@@ -9,7 +9,7 @@ echo '{"text":"wiik","limit":3,"fuzzy":true}' | target/release/indicis colophon 
 
 Use synthetic or already authorised data. Native CLI snapshots contain compressed plaintext. Only the optional checked ingestion path requires a clean scanner verdict.
 
-See [compact history indexes](docs/segments.md) for persistent segments, incremental writes, compaction, CLI examples and measured performance.
+Index one screened UTF-8 file with `indicis init library --text README.md < README.md`. Use `append` for subsequent files. See [compact history indexes](docs/segments.md) for persistent segments, incremental writes, compaction, CLI examples and measured performance.
 
 ## Two distinct contracts
 

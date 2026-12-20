@@ -4,6 +4,8 @@
 
 ### Added
 
+- UTF-8 file input, paged cold search, selective delta compaction, explicit generation recovery, cleanup previews and fresh-process benchmarks.
+
 - Compact timeline segments with indexed literal search, append-only generations, delete keys, compaction and a range probe for misses.
 
 - Colophon v1 reader and conformance fixtures, local timeline search, typed filters, source revisions, exact vector retrieval, rank fusion and statistics.

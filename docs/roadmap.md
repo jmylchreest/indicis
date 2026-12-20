@@ -12,7 +12,7 @@ The embedded library stays synchronous and usable offline. The [usage guide](usa
 | Replication | Immutable source replacement, revision requirements, cancellation and invalidation | Caller integration, persistent revision floors, partial coverage reporting and purge propagation |
 | Vectors | Exact cosine, dot and L2 with weighted rank fusion | Labelled recall benchmarks before approximate retrieval or reranking |
 | Analytics | Counts, distinct text, groups, numeric distributions and buckets | Multi-level grouping and mergeable streaming statistics |
-| Developer tools | Local CLI, immutable diagnostic snapshots, compact timeline segments and Go subprocess batches | Stable protocol, crash recovery, incremental compaction, native bindings and profiling |
+| Developer tools | Local CLI, immutable diagnostic snapshots, paged bases, selective compaction, explicit recovery and Go subprocess batches | Stable protocol, crash fault injection, native bindings and profiling |
 | Privacy | Checked writes, separate offline detector, selected buffer clearing | Coverage audit, allocation inventory and locked-memory lifecycle tests |
 
 ## 1. Establish the compatibility boundary
