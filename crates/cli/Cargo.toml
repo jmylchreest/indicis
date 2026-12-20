@@ -1,0 +1,25 @@
+[package]
+name = "indicis-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Local Indicis diagnostics"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "indicis"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+indicis = { path = "../indicis", version = "0.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.8"
+cap-std = "4"
+flate2 = "1"
+tempfile = "3"

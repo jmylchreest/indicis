@@ -101,6 +101,12 @@ jobs:
       - run: cargo test --workspace
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
+      - name: Exercise Go client against the Rust binary
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cargo build --locked -p indicis-cli
+          cd go
+          INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis" go test -count=1 ./...
   deny:
     runs-on: ubuntu-latest
     permissions:

@@ -1,0 +1,206 @@
+//! Local diagnostics. Requests come from stdin to keep queries out of argv.
+#![allow(clippy::multiple_crate_versions)] // cap-std platform compatibility dependencies.
+use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
+use indicis::{Error, Index, Reader, Record, Request, Weights};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    env,
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+};
+use zeroize::Zeroizing;
+
+const MAX: u64 = 64 << 20;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    version: u8,
+    #[serde(default)]
+    weights: Weights,
+    records: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queries: Vec<Request>,
+}
+fn read(r: impl Read) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut buf = Zeroizing::new(Vec::new());
+    r.take(MAX + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Error::Unavailable)?;
+    if buf.len() as u64 > MAX {
+        return Err(Error::Limit);
+    }
+    Ok(buf)
+}
+fn decode<T: DeserializeOwned>(r: impl Read) -> Result<T, Error> {
+    serde_json::from_slice(&read(r)?).map_err(|_| Error::Invalid)
+}
+fn emit(v: &impl Serialize) -> Result<(), Error> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, v).map_err(|_| Error::Unavailable)?;
+    writeln!(out).map_err(|_| Error::Unavailable)
+}
+fn open(path: &Path) -> Result<Batch, Error> {
+    let bytes = read(File::open(path).map_err(|_| Error::Unavailable)?)?;
+    let mut decoder = GzDecoder::new(bytes.as_slice());
+    let batch: Batch = decode(&mut decoder)?;
+    if !decoder.into_inner().is_empty() || !batch.queries.is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(batch)
+}
+fn build(path: &Path, batch: &Batch) -> Result<(), Error> {
+    if !batch.queries.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let encoded = Zeroizing::new(serde_json::to_vec(batch).map_err(|_| Error::Invalid)?);
+    if encoded.len() as u64 > MAX {
+        return Err(Error::Limit);
+    }
+    let _: Index = index(serde_json::from_slice(&encoded).map_err(|_| Error::Invalid)?)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staging = tempfile::NamedTempFile::new_in(parent).map_err(|_| Error::Unavailable)?;
+    let mut gzip = GzEncoder::new(&mut staging, Compression::fast());
+    gzip.write_all(&encoded).map_err(|_| Error::Unavailable)?;
+    gzip.finish().map_err(|_| Error::Unavailable)?;
+    staging
+        .as_file()
+        .sync_all()
+        .map_err(|_| Error::Unavailable)?;
+    if staging
+        .as_file()
+        .metadata()
+        .map_err(|_| Error::Unavailable)?
+        .len()
+        > MAX
+    {
+        return Err(Error::Limit);
+    }
+    staging
+        .persist_noclobber(path)
+        .map_err(|_| Error::Unavailable)?;
+    Ok(())
+}
+fn index(batch: Batch) -> Result<Index, Error> {
+    if batch.version != 1 {
+        return Err(Error::Invalid);
+    }
+    let mut index = Index::new(batch.weights)?;
+    for record in batch.records {
+        index.upsert(record)?;
+    }
+    Ok(index)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    text: String,
+    limit: usize,
+    #[serde(default)]
+    fuzzy: bool,
+}
+fn execute() -> Result<(), Error> {
+    let mut args = env::args_os().skip(1);
+    let operation = args.next().ok_or(Error::Invalid)?;
+    let mode = operation.to_str().ok_or(Error::Invalid)?;
+    if matches!(mode, "--help" | "-h" | "help") {
+        println!(
+            "Indicis {}     local search diagnostics
+Supply JSON through stdin. Snapshots store compressed plaintext.
+Use already authorised, screened records. No automatic secrets scan.
+
+  run               Search a batch of records and queries
+  build FILE        Write a new version 1 snapshot from a batch
+  inspect FILE      Print version, input count and live count
+  verify FILE       Check decoding and record validity
+  query FILE        Read a request and print hits with scores
+  explain FILE      Alias for query
+  compact IN OUT    Write the last entry for each namespace and ID
+  colophon DIR      Search a v1 publication with text, limit and optional fuzzy
+
+See docs/usage.md for request examples.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+    let stdin = io::stdin().lock();
+    if mode == "run" {
+        if args.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        let mut batch: Batch = decode(stdin)?;
+        let queries = std::mem::take(&mut batch.queries);
+        if queries.len() > 128
+            || queries.iter().map(|q| q.limit.min(10001)).sum::<usize>() > 10000
+            || queries
+                .iter()
+                .filter(|q| q.group.is_some() || q.stats.is_some())
+                .count()
+                > 1
+        {
+            return Err(Error::Limit);
+        }
+        let db = index(batch)?;
+        let results = queries
+            .iter()
+            .map(|q| db.search(q, |_, _| true))
+            .collect::<Result<Vec<_>, _>>()?;
+        return emit(&results);
+    }
+    let name = args.next().ok_or(Error::Invalid)?;
+    let path = Path::new(&name);
+    if mode == "compact" {
+        let dest = args.next().ok_or(Error::Invalid)?;
+        if args.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        let mut batch = open(path)?;
+        let mut keys = std::collections::BTreeSet::new();
+        batch.records.reverse();
+        batch
+            .records
+            .retain(|r| keys.insert((r.namespace.clone(), r.id.clone())));
+        batch.records.reverse();
+        return build(Path::new(&dest), &batch);
+    }
+    if args.next().is_some() {
+        return Err(Error::Invalid);
+    }
+    match mode {
+        "build" => build(path, &decode(stdin)?),
+        "colophon" => {
+            let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+                .map_err(|_| Error::Unavailable)?;
+            let reader = Reader::open(|p| dir.open(p))?;
+            let q: Lookup = decode(stdin)?;
+            emit(&reader.search(&q.text, q.limit, q.fuzzy)?)
+        }
+        "query" | "explain" => {
+            let db = index(open(path)?)?;
+            emit(&db.search(&decode(stdin)?, |_, _| true)?)
+        }
+        "inspect" | "verify" => {
+            let batch = open(path)?;
+            let n = batch.records.len();
+            let db = index(batch)?;
+            let result = db.search(&Request::literal(""), |_, _| true)?;
+            emit(&serde_json::json!({"version":1,"records":n,"live":result.total}))
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+fn main() -> ExitCode {
+    match execute() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!(
+                "indicis {e:?}. Usage: indicis run | build/inspect/verify/query/explain FILE | colophon DIR | compact IN OUT"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
