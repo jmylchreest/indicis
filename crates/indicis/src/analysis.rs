@@ -1,0 +1,169 @@
+use serde::{Deserialize, Serialize};
+use unicode_general_category::{GeneralCategory as C, get_general_category};
+use zeroize::Zeroize;
+
+/// A normalised term and its original UTF-8 byte interval.
+pub struct Token {
+    /// Searchable spelling.
+    pub term: String,
+    /// Inclusive start.
+    pub start: usize,
+    /// Exclusive end.
+    pub end: usize,
+}
+
+/// Versioned tokenisation profiles.
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Analyzer {
+    /// Colophon simple-1.
+    #[default]
+    #[serde(rename = "simple-1")]
+    Simple,
+    /// Whole value.
+    #[serde(rename = "keyword-1")]
+    Keyword,
+    /// Preserve punctuation.
+    #[serde(rename = "whitespace-1")]
+    Whitespace,
+    /// Full argument plus components, without shell expansion.
+    #[serde(rename = "shell-1")]
+    Shell,
+    /// Original path and components.
+    #[serde(rename = "path-1")]
+    Path,
+    /// Split identifiers including acronyms.
+    #[serde(rename = "identifier-1")]
+    Identifier,
+    /// Sliding windows in Unicode scalars.
+    #[serde(rename = "ngram-1")]
+    Ngram(std::num::NonZeroU8),
+    /// Prefix windows up to the supplied length.
+    #[serde(rename = "edge-1")]
+    Edge(std::num::NonZeroU8),
+}
+
+#[must_use]
+/// Simple lowercase mapping.
+pub fn fold(s: &str) -> String {
+    s.chars().filter_map(|c| c.to_lowercase().next()).collect()
+}
+fn word(c: char) -> bool {
+    matches!(
+        get_general_category(c),
+        C::LowercaseLetter
+            | C::UppercaseLetter
+            | C::TitlecaseLetter
+            | C::ModifierLetter
+            | C::OtherLetter
+            | C::DecimalNumber
+            | C::LetterNumber
+            | C::OtherNumber
+    )
+}
+impl Analyzer {
+    /// Produce terms without modifying the source.
+    #[must_use]
+    pub fn tokens(self, s: &str) -> Vec<Token> {
+        let mut out = vec![];
+        let mut emit = |a: usize, b: usize| {
+            if a < b {
+                out.push(Token {
+                    term: fold(&s[a..b]),
+                    start: a,
+                    end: b,
+                });
+            }
+        };
+        match self {
+            Self::Keyword => emit(0, s.len()),
+            Self::Ngram(n) | Self::Edge(n) => {
+                let n = usize::from(n.get());
+                let offsets: Vec<_> = s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
+                if matches!(self, Self::Edge(_)) {
+                    for &end in offsets.iter().skip(1).take(n) {
+                        emit(0, end);
+                    }
+                } else {
+                    for w in offsets.windows(n + 1) {
+                        emit(w[0], w[n]);
+                    }
+                }
+            }
+            Self::Whitespace | Self::Shell | Self::Path => {
+                let mut start = 0;
+                for (i, c) in s.char_indices().chain([(s.len(), ' ')]) {
+                    if i == s.len() || (self != Self::Path && c.is_whitespace()) {
+                        if i > start {
+                            out.push(Token {
+                                term: fold(&s[start..i]),
+                                start,
+                                end: i,
+                            });
+                            if self != Self::Whitespace {
+                                for mut t in Self::Simple.tokens(&s[start..i]) {
+                                    t.start += start;
+                                    t.end += start;
+                                    if t.start != start || t.end != i {
+                                        out.push(t);
+                                    }
+                                }
+                            }
+                        }
+                        start = i + c.len_utf8();
+                    }
+                }
+            }
+            Self::Simple | Self::Identifier => {
+                let mut start = 0;
+                let mut prev = ' ';
+                let mut it = s.char_indices().peekable();
+                while let Some((i, c)) = it.next() {
+                    if !word(c) {
+                        emit(start, i);
+                        start = i + c.len_utf8();
+                    } else if self == Self::Identifier
+                        && c.is_uppercase()
+                        && (prev.is_lowercase()
+                            || prev.is_numeric()
+                            || (prev.is_uppercase()
+                                && it.peek().is_some_and(|(_, n)| n.is_lowercase())))
+                    {
+                        emit(start, i);
+                        start = i;
+                    }
+                    prev = c;
+                }
+                emit(start, s.len());
+            }
+        }
+        out
+    }
+}
+
+#[allow(clippy::many_single_char_names)]
+#[must_use]
+/// Prefix edit distance predicate.
+pub fn fuzzy(q: &str, t: &str) -> bool {
+    let m = q.chars().count();
+    let k = if m <= 4 { 1 } else { 2 };
+    let b: Vec<_> = t.chars().take(m + k).collect();
+    let mut row: Vec<_> = (0..=b.len()).collect();
+    for (i, a) in q.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, c) in b.iter().enumerate() {
+            let next = (row[j] + 1)
+                .min(row[j + 1] + 1)
+                .min(diag + usize::from(a != *c));
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row.into_iter().any(|x| x <= k)
+}
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.term.zeroize();
+    }
+}

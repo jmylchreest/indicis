@@ -1,0 +1,263 @@
+use crate::{Analyzer, Error, analysis::fuzzy};
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    io::{self, Read},
+};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+struct Manifest {
+    v: u32,
+    analyzer: String,
+    bm25: Params,
+    #[serde(rename = "docCount")]
+    count: u32,
+    avgdl: f64,
+    docs: Map<String, Doc>,
+    shards: Vec<Shard>,
+    #[serde(default)]
+    trigrams: Vec<Shard>,
+}
+#[derive(Deserialize)]
+struct Params {
+    k1: f64,
+    b: f64,
+}
+#[derive(Deserialize)]
+struct Doc {
+    len: u32,
+    frag: String,
+}
+#[derive(Deserialize)]
+struct Shard {
+    lo: char,
+    hi: char,
+    file: String,
+}
+/// V1 result metadata, fetched only for the requested page.
+#[derive(Serialize, Deserialize)]
+pub struct Card {
+    /// Display label.
+    pub title: String,
+    /// Untrusted destination.
+    pub url: String,
+    /// Precomputed snippet.
+    pub excerpt: String,
+    /// Optional attributes.
+    #[serde(default)]
+    pub meta: Map<String, String>,
+}
+/// A scored v1 match.
+#[derive(Serialize)]
+pub struct Match {
+    /// Document key.
+    pub id: String,
+    /// Reference BM25 score.
+    pub score: f64,
+    /// Display metadata.
+    pub card: Card,
+}
+/// Lazy Colophon v1 reader over caller-owned, confined object access.
+pub struct Reader<F> {
+    get: F,
+    m: Manifest,
+}
+
+fn safe(name: &str) -> bool {
+    name.len() <= 512
+        && name.split('/').all(|p| {
+            !p.is_empty()
+                && !p.starts_with('.')
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+}
+fn parse<T: DeserializeOwned>(r: impl Read, budget: &mut u64) -> Result<T, Error> {
+    let mut buf = Zeroizing::new(Vec::new());
+    let max = (*budget).min(16 << 20);
+    r.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Error::Invalid)?;
+    if buf.len() as u64 > max {
+        return Err(Error::Limit);
+    }
+    *budget -= buf.len() as u64;
+    serde_json::from_slice(&buf).map_err(|_| Error::Invalid)
+}
+fn shard(shards: &[Shard], c: char) -> Option<&str> {
+    shards
+        .get(shards.partition_point(|s| s.hi < c))
+        .filter(|s| s.lo <= c)
+        .map(|s| s.file.as_str())
+}
+type Postings = Map<String, Vec<(String, u32)>>;
+struct Cache<'a, F> {
+    reader: &'a Reader<F>,
+    budget: u64,
+    lex: Map<String, Postings>,
+    tri: Map<String, Map<String, Vec<String>>>,
+}
+impl<F, R> Cache<'_, F>
+where
+    F: Fn(&str) -> io::Result<R>,
+    R: Read,
+{
+    fn terms(&mut self, t: &str) -> Result<Option<&Postings>, Error> {
+        let Some(path) = shard(
+            &self.reader.m.shards,
+            t.chars().next().ok_or(Error::Invalid)?,
+        ) else {
+            return Ok(None);
+        };
+        if !self.lex.contains_key(path) {
+            let data = self.reader.load(path, &mut self.budget)?;
+            self.lex.insert(path.into(), data);
+        }
+        Ok(self.lex.get(path))
+    }
+    fn expand(&mut self, q: &str, typos: bool, matched: &mut Set<String>) -> Result<(), Error> {
+        let mut found = false;
+        if let Some(terms) = self.terms(q)? {
+            for (t, _) in terms
+                .range(q.to_owned()..)
+                .take_while(|(t, _)| t.starts_with(q))
+            {
+                matched.insert(t.clone());
+                found = true;
+            }
+        }
+        if found || !typos || self.reader.m.trigrams.is_empty() {
+            return Ok(());
+        }
+        let padded: Vec<_> = format!("${q}$").chars().collect();
+        let mut seen = Set::new();
+        for gram in padded.windows(3) {
+            let Some(path) = shard(&self.reader.m.trigrams, gram[0]) else {
+                continue;
+            };
+            if !self.tri.contains_key(path) {
+                let data = self.reader.load(path, &mut self.budget)?;
+                self.tri.insert(path.into(), data);
+            }
+            if let Some(terms) = self.tri[path].get(&gram.iter().collect::<String>()) {
+                for t in terms {
+                    if seen.insert(t.clone()) {
+                        if seen.len() > 10_000 {
+                            return Err(Error::Limit);
+                        }
+                        if fuzzy(q, t) {
+                            matched.insert(t.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl<F, R> Reader<F>
+where
+    F: Fn(&str) -> io::Result<R>,
+    R: Read,
+{
+    /// Read the manifest. The callback must confine reads to a trusted root, including symlinks.
+    /// # Errors
+    /// Rejects unsupported versions, unsafe object keys and invalid ranges.
+    pub fn open(get: F) -> Result<Self, Error> {
+        let m: Manifest = parse(
+            get("manifest.json").map_err(|_| Error::Unavailable)?,
+            &mut (16 << 20),
+        )?;
+        if m.v != 1
+            || m.analyzer != "simple-1"
+            || m.count as usize != m.docs.len()
+            || m.bm25.k1 < 0.0
+            || !(0.0..=1.0).contains(&m.bm25.b)
+            || m.docs.values().any(|d| !safe(&d.frag))
+            || m.avgdl < 0.0
+        {
+            return Err(Error::Invalid);
+        }
+        for list in [&m.shards, &m.trigrams] {
+            if list.iter().any(|s| s.lo > s.hi || !safe(&s.file))
+                || list.windows(2).any(|w| w[0].hi >= w[1].lo)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(Self { get, m })
+    }
+    fn load<T: DeserializeOwned>(&self, path: &str, budget: &mut u64) -> Result<T, Error> {
+        let r = (self.get)(path).map_err(|_| Error::Unavailable)?;
+        parse(GzDecoder::new(r.take(16 << 20)), budget)
+    }
+    /// Match prefixes with optional per-token fallback. Zero limit returns all hits.
+    /// # Errors
+    /// Rejects corrupt or missing objects and queries exceeding the read or token budget.
+    #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
+    pub fn search(&self, q: &str, limit: usize, typos: bool) -> Result<Vec<Match>, Error> {
+        if q.len() > 4096 {
+            return Err(Error::Limit);
+        }
+        let mut cache = Cache {
+            reader: self,
+            budget: 64 << 20,
+            lex: Map::new(),
+            tri: Map::new(),
+        };
+        let tokens = Analyzer::Simple.tokens(q);
+        if tokens.len() > 64 {
+            return Err(Error::Limit);
+        }
+        let mut matched = Set::new();
+        for token in tokens {
+            if token.term.chars().count() > 128 {
+                return Err(Error::Limit);
+            }
+            cache.expand(&token.term, typos, &mut matched)?;
+        }
+        let mut scores = Map::<String, f64>::new();
+        let Params { k1, b } = self.m.bm25;
+        for term in matched {
+            let postings = cache
+                .terms(&term)?
+                .and_then(|m| m.get(&term))
+                .ok_or(Error::Invalid)?;
+            let df = f64::from(u32::try_from(postings.len()).map_err(|_| Error::Limit)?);
+            if df > f64::from(self.m.count) || self.m.avgdl <= 0.0 {
+                return Err(Error::Invalid);
+            }
+            let idf = ((f64::from(self.m.count) + 1.0) / (df + 0.5)).ln();
+            let mut seen = Set::new();
+            for (id, n) in postings {
+                let d = self.m.docs.get(id).ok_or(Error::Invalid)?;
+                if *n == 0 || *n > d.len || !seen.insert(id) {
+                    return Err(Error::Invalid);
+                }
+                let tf = f64::from(*n);
+                let score = scores.entry(id.clone()).or_default();
+                *score += idf * tf * (k1 + 1.0)
+                    / (tf + k1 * (1.0 - b + b * f64::from(d.len) / self.m.avgdl));
+                if !score.is_finite() {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+        let mut rows: Vec<_> = scores.into_iter().collect();
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if limit > 0 {
+            rows.truncate(limit);
+        }
+        rows.into_iter()
+            .map(|(id, score)| {
+                let card = parse(
+                    (self.get)(&self.m.docs[&id].frag).map_err(|_| Error::Unavailable)?,
+                    &mut cache.budget,
+                )?;
+                Ok(Match { id, score, card })
+            })
+            .collect()
+    }
+}

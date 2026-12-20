@@ -2,7 +2,7 @@
 yanked = "deny"
 
 [licenses]
-allow = []
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib", "Apache-2.0 WITH LLVM-exception"]
 
 [licenses.private]
 ignore = true

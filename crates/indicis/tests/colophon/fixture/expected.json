@@ -1,0 +1,141 @@
+{
+  "bread recipe": [
+    {
+      "id": "/bread/",
+      "score": 3.7242790160587202,
+      "title": "Bread",
+      "url": "/bread/"
+    }
+  ],
+  "go": [
+    {
+      "id": "/go/",
+      "score": 1.0770837229518855,
+      "title": "Go",
+      "url": "/go/"
+    },
+    {
+      "id": "/tigris/",
+      "score": 0.7083998080050296,
+      "title": "Tigris",
+      "url": "/tigris/"
+    },
+    {
+      "id": "/search/",
+      "score": 0.6510910594922632,
+      "title": "Search",
+      "url": "/search/"
+    }
+  ],
+  "go search": [
+    {
+      "id": "/search/",
+      "score": 2.679141538597486,
+      "title": "Search",
+      "url": "/search/"
+    },
+    {
+      "id": "/go/",
+      "score": 1.0770837229518855,
+      "title": "Go",
+      "url": "/go/"
+    },
+    {
+      "id": "/tigris/",
+      "score": 0.7083998080050296,
+      "title": "Tigris",
+      "url": "/tigris/"
+    }
+  ],
+  "nomatchxyz": [],
+  "obj": [
+    {
+      "id": "/tigris/",
+      "score": 1.5743423645865726,
+      "title": "Tigris",
+      "url": "/tigris/"
+    }
+  ],
+  "object storage": [
+    {
+      "id": "/tigris/",
+      "score": 3.1486847291731452,
+      "title": "Tigris",
+      "url": "/tigris/"
+    }
+  ],
+  "objet": [
+    {
+      "id": "/tigris/",
+      "score": 1.5743423645865726,
+      "title": "Tigris",
+      "url": "/tigris/"
+    }
+  ],
+  "program": [
+    {
+      "id": "/go/",
+      "score": 1.0079178369595414,
+      "title": "Go",
+      "url": "/go/"
+    },
+    {
+      "id": "/rust/",
+      "score": 1.0079178369595414,
+      "title": "Rust",
+      "url": "/rust/"
+    }
+  ],
+  "programming language": [
+    {
+      "id": "/go/",
+      "score": 2.015835673919083,
+      "title": "Go",
+      "url": "/go/"
+    },
+    {
+      "id": "/rust/",
+      "score": 2.015835673919083,
+      "title": "Rust",
+      "url": "/rust/"
+    }
+  ],
+  "progrm": [
+    {
+      "id": "/go/",
+      "score": 1.0079178369595414,
+      "title": "Go",
+      "url": "/go/"
+    },
+    {
+      "id": "/rust/",
+      "score": 1.0079178369595414,
+      "title": "Rust",
+      "url": "/rust/"
+    }
+  ],
+  "stor": [
+    {
+      "id": "/tigris/",
+      "score": 1.5743423645865726,
+      "title": "Tigris",
+      "url": "/tigris/"
+    }
+  ],
+  "tigirs": [
+    {
+      "id": "/tigris/",
+      "score": 2.1499366514721476,
+      "title": "Tigris",
+      "url": "/tigris/"
+    }
+  ],
+  "wiik": [
+    {
+      "id": "/wiki/",
+      "score": 3.293636967344799,
+      "title": "Wiki",
+      "url": "/wiki/"
+    }
+  ]
+}

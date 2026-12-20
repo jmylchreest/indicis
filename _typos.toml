@@ -1,3 +1,7 @@
 # Historical CLI candidate in the registry survey.
 [default.extend-words]
 recommand = "recommand"
+
+[files]
+# Reference queries deliberately exercise spelling mistakes. Object names are hashes.
+extend-exclude = ["crates/indicis/tests/colophon/**"]

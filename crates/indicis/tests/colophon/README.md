@@ -1,0 +1,1 @@
+Unmodified Colophon search/testdata from the local fix/search-unicode-order branch, including the Unicode and casing regression fixtures. Apache-2.0, see LICENSE. The checked-in files pin the inputs and expectations independently of upstream releases.

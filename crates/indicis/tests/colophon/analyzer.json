@@ -1,0 +1,18 @@
+[
+  { "in": "I İ ı i", "out": ["i", "i", "ı", "i"] },
+  { "in": "ẞ ß SS K 𐐀", "out": ["ß", "ß", "ss", "k", "𐐨"] },
+  { "in": "CAFÉ CAFE\u0301S", "out": ["café", "cafe", "s"] },
+  { "in": "ΟΣ", "out": ["οσ"] },
+  { "in": "ΟΣΑ", "out": ["οσα"] },
+  { "in": "ος", "out": ["ος"] },
+  { "in": "İstanbul", "out": ["istanbul"] },
+  { "in": "i\u0307stanbul", "out": ["i", "stanbul"] },
+  { "in": "Hello, World!", "out": ["hello", "world"] },
+  { "in": "Tigris & R2 publishing", "out": ["tigris", "r2", "publishing"] },
+  { "in": "  multiple   spaces\tand\nnewlines ", "out": ["multiple", "spaces", "and", "newlines"] },
+  { "in": "CamelCase stays whole", "out": ["camelcase", "stays", "whole"] },
+  { "in": "snake_case-dash.dot", "out": ["snake", "case", "dash", "dot"] },
+  { "in": "version2.0.1", "out": ["version2", "0", "1"] },
+  { "in": "", "out": [] },
+  { "in": "!!!", "out": [] }
+]
