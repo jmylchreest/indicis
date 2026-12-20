@@ -9,6 +9,8 @@ echo '{"text":"wiik","limit":3,"fuzzy":true}' | target/release/indicis colophon 
 
 Use synthetic or already authorised data. Native CLI snapshots contain compressed plaintext. Only the optional checked ingestion path requires a clean scanner verdict.
 
+See [compact history indexes](docs/segments.md) for persistent segments, incremental writes, compaction, CLI examples and measured performance.
+
 ## Two distinct contracts
 
 **Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Keep the existing Go implementation and JavaScript reader as references. The Rust reader runs against checked-in upstream fixtures. A native builder follows if a consumer needs it.

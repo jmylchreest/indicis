@@ -7,12 +7,12 @@ The embedded library stays synchronous and usable offline. The [usage guide](usa
 | Workload | Implemented | Next evidence or work |
 | --- | --- | --- |
 | Documentation | Lazy v1 reader, deterministic BM25 and prefix typo fallback | Broader corpus, Unicode version drift, bounded shared cache and v1 writer |
-| Command history | Literal fragments, syntax, filters, newest-first index, grouping and deduplication | Infix candidate index for misses, shell quoting, writer churn and encrypted end-to-end tests |
+| Command history | Literal fragments, syntax, filters, [compact substring index](segments.md), grouping and deduplication | Test shell quoting, writer churn and encrypted replication |
 | Application search | Typed records and snapshot schemas, field boosts, frequency, frecency and numeric sorting | Per-field policies, proximity, highlights, optional linguistic processing and context scoring |
 | Replication | Immutable source replacement, revision requirements, cancellation and invalidation | Caller integration, persistent revision floors, partial coverage reporting and purge propagation |
 | Vectors | Exact cosine, dot and L2 with weighted rank fusion | Labelled recall benchmarks before approximate retrieval or reranking |
 | Analytics | Counts, distinct text, groups, numeric distributions and buckets | Multi-level grouping and mergeable streaming statistics |
-| Developer tools | Local CLI, immutable diagnostic snapshots and Go subprocess batches | Stable protocol, persistent segments, recovery, incremental compaction, native bindings and profiling |
+| Developer tools | Local CLI, immutable diagnostic snapshots, compact timeline segments and Go subprocess batches | Stable protocol, crash recovery, incremental compaction, native bindings and profiling |
 | Privacy | Checked writes, separate offline detector, selected buffer clearing | Coverage audit, allocation inventory and locked-memory lifecycle tests |
 
 ## 1. Establish the compatibility boundary

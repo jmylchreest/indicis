@@ -28,6 +28,8 @@ Exact vector search accepts `cosine`, `dot` and `l2`. Higher scores win, so L2 d
 
 ## Local application API
 
+For immutable newest-first data, see [compact history indexes](segments.md). The mutable API below remains the general-purpose search path.
+
 ```rust
 use indicis::{Index, Order, Record, Request};
 let mut db = Index::default();
@@ -71,7 +73,7 @@ cargo run --release -p indicis --example history
 
 The synthetic history example measures warm pages over 100,000 records across eight sources, excluding disk, decryption, scanning, terminal rendering and process launch. Report misses separately from common queries.
 
-### Measurement sample
+### Mutable timeline measurement sample
 
 A Linux release run on 20 December 2026 measured 101 queries per case. Reproduce the larger workload with `cargo run --release -p indicis --example history -- --million`. Each request asks for 20 distinct commands. All sources are allowed. These numbers are observations from a shared machine, with no regression threshold.
 
