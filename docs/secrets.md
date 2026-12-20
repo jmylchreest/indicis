@@ -1,0 +1,34 @@
+# Optional secrets feature
+
+## Current implementation
+
+The [provider interface](../src/secrets.rs) is behind the optional Cargo feature `secrets`. Only `Noop` ships. Every call returns `Disabled`. There is no detection, credential validation, network request, helper invocation or rules dependency. A caller must distinguish disabled scanning from a completed clean scan. When scanning is required, reject a disabled or unavailable provider. Never report an audit as successful when no scan ran.
+
+The adapter accepts a borrowed field and bytes. Map Gitleaks rule IDs and TruffleHog detector names to static labels with optional byte spans. Do not retain raw matches, verification payloads or input. The remaining sections describe future evaluation.
+
+## Rust candidates reviewed on 20 December 2026
+
+| Candidate | Relationship | Decision |
+| --- | --- | --- |
+| [MongoDB Kingfisher](https://github.com/mongodb/kingfisher) | Independent Rust implementation. The embeddable package is `kingfisher-scanner`. Validation is optional. | First technical trial in detection-only mode. Measure Vectorscan build requirements, Windows support, size and startup. No assumption of Gitleaks rule parity. |
+| [New Relic Rusty Hog](https://github.com/newrelic/rusty-hog) | Derived from the earlier Python TruffleHog | Historical reference. Check maintenance and current detector coverage before any trial. |
+| [secret-guard](https://docs.rs/secret-guard/latest/secret_guard/index.html) | Advertises Gitleaks-compatible detectors for model traffic | Compatibility lead only. Adoption, release maturity and handling of shell inputs remain unverified. |
+| [Nosey Parker](https://github.com/praetorian-inc/noseyparker) | Independent Rust scanner | Archived upstream in April 2026. Exclude from new dependencies. |
+
+None have been installed or benchmarked. Require active maintenance, independent usage, a reviewed dependency tree and measurable coverage before selection.
+
+## First experiment
+
+Use [Gitleaks](https://github.com/gitleaks/gitleaks) as the established reference implementation for offline audit and rule conformance. Pin a tested release and its TOML rules. Invoke the official executable through stdin for bulk audit only, with trusted config, redacted results and no raw diagnostics or persisted reports. Verify coverage for streams without filenames and handle tool errors separately from findings. Keep [TruffleHog](https://github.com/trufflesecurity/trufflehog) as a secondary benchmark with verification disabled. Never submit history or suspected credentials to external services.
+
+For capture compare a long-lived local Gitleaks Go library helper against a small in-process Rust implementation of an explicitly supported rule subset. No process launch per command. Prefer the official engine if measured footprint, packaging and startup work across platforms. A Rust subset is independent software, not Gitleaks parity. Check licences and produce a machine-readable report of unsupported rules, patterns, entropy semantics and allowlists. Disable publication when required rules cannot load. Run differential fixtures against the official engine and Aide cases before adopting any subset. Additional shell context checks remain necessary whichever backend wins. No unreviewed third-party scanner port.
+
+Expose an adapter accepting field kind and borrowed input, returning clean, detected, ambiguous or unavailable with static rule IDs and ranges only. Never expose raw matched values through errors or Debug. Allow locally configured extra rules, rule-specific exclusions and in-process custom detectors. Reject invalid or oversized expressions and report unsupported rules. Do not load executable rules or config from shared history.
+
+The shell adapter handles literal quoting, concatenation, flags, header context, URLs and placeholders without evaluation. Scan each field independently, then check for repeated sensitive values across fields in transient memory. Translate ambiguous boundaries into a policy decision for the consumer. Histories skip unsafe or unavailable writes. A retrospective hit requires review before purge. The search library never deletes data.
+
+## Acceptance gates
+
+- Adapt [Aide fixtures](https://github.com/jmylchreest/aide/blob/main/aide/pkg/secrets/redact_test.go) for mixed quoting, multiline values, punctuation, repeated copies, Basic authentication and safe placeholder lookalikes. Include benign commands and false-positive rates.
+- Measure added stripped binary size, memory, rule compilation, cold one-shot latency, warm p95 per command and bulk audit throughput. Compare identical corpora and rule coverage. No small or fast claim before measurement.
+- Assert no canary in logs, debug output, reports, persisted indexes or crash messages. Verify no network or child process on capture. Confirm a build without this feature has no scanner dependencies.

@@ -1,0 +1,23 @@
+{
+  "profile": "literal-all-recent",
+  "fields": ["id", "time", "writer", "exit", "command"],
+  "events": [
+    ["a1", 1, "a", 0, "kubectl logs -n production deployment/api"],
+    ["b1", 2, "b", 0, "git checkout feature/search-index"],
+    ["a2", 3, "a", 0, "docker compose logs --follow api"],
+    ["b2", 4, "b", 1, "kubectl logs -n production deployment/api"],
+    ["a3", 5, "a", 0, "kubectl get pods -n staging"],
+    ["b3", 6, "b", 0, "kubectl get pods -n staging"]
+  ],
+  "cases": [
+    {"q":"prod logs","want":["b2"]},
+    {"q":"git ind","want":["b1"]},
+    {"q":"ctl prod","want":["b2"]},
+    {"q":"--fol api","want":["a2"]},
+    {"q":"logs api","success_only":true,"want":["a2","a1"]},
+    {"q":"kub","writers":["a"],"want":["a3","a1"]},
+    {"q":"kub","limit":2,"want":["b3","b2"]},
+    {"q":"kub","hidden":["b2"],"want":["b3","a1"]},
+    {"q":"kbu prod","want":[]}
+  ]
+}
