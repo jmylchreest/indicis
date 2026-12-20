@@ -12,6 +12,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod store;
 const MAX: u64 = 64 << 20;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +114,11 @@ fn execute() -> Result<(), Error> {
 Supply JSON through stdin. Snapshots store compressed plaintext.
 Use already authorised, screened records. No automatic secrets scan.
 
+  init DIR          Publish a compact timeline from records
+  append DIR        Publish an immutable delta of records and delete keys
+  recent DIR        Search a timeline with a literal recent request
+  check DIR         Validate the active generation and report counts
+  vacuum DIR        Publish a compacted base, retaining prior generations
   run               Search a batch of records and queries
   build FILE        Write a new version 1 snapshot from a batch
   inspect FILE      Print version, input count and live count
@@ -171,6 +177,7 @@ See docs/usage.md for request examples.",
         return Err(Error::Invalid);
     }
     match mode {
+        "init" | "append" | "recent" | "check" | "vacuum" => store::execute(mode, path, stdin),
         "build" => build(path, &decode(stdin)?),
         "colophon" => {
             let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
