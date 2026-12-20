@@ -1,5 +1,7 @@
 # Implementation and evaluation
 
+See the [usage guide](usage.md) for working APIs and current limitations. The phases below include outstanding release gates.
+
 ## Phase 1 — compatible Rust reader
 
 Use the [Colophon v1 spec](https://github.com/jmylchreest/colophon/blob/main/search/SPEC.md), [analyser vectors](https://github.com/jmylchreest/colophon/blob/main/search/testdata/analyzer.json) and [fixture rankings](https://github.com/jmylchreest/colophon/blob/main/search/testdata/fixture/expected.json). Pin a reference revision and verify redistribution terms before vendoring fixtures. Start with an explicit local fixture path in development.

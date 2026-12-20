@@ -1,10 +1,17 @@
 # Indicis
 
-A proposed Rust search library for Colophon indexes, shell commands and permitted vault metadata. The optional [secrets interface](crates/indicis/src/secrets.rs) currently ships only a no-op provider. Search itself is at the design and acceptance-fixture stage. Run `cargo test --features secrets` to exercise the interface.
+Indicis is an experimental synchronous Rust search library for Colophon indexes and local records. It includes a diagnostic CLI and a [Go batch client](go/client.go). [Start here](docs/usage.md) for query examples, scoring, storage and security boundaries.
+
+```sh
+cargo build --release -p indicis-cli
+echo '{"text":"wiik","limit":3,"fuzzy":true}' | target/release/indicis colophon crates/indicis/tests/colophon/fixture
+```
+
+Use synthetic or already authorised data. Native CLI snapshots contain compressed plaintext. Only the optional checked ingestion path requires a clean scanner verdict.
 
 ## Two distinct contracts
 
-**Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Keep the existing Go implementation and JavaScript reader as references. A conformant reader is the first deliverable. A native builder follows if a consumer needs it.
+**Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Keep the existing Go implementation and JavaScript reader as references. The Rust reader runs against checked-in upstream fixtures. A native builder follows if a consumer needs it.
 
 **Extensible local search.** Allow different analysis, candidate generation, filters and ranking without changing the meaning of v1 indexes. Strict command search and vault label suggestions are separate profiles. No network, key storage, shell execution, database or systemd dependency in the core library.
 
@@ -13,7 +20,7 @@ A proposed Rust search library for Colophon indexes, shell commands and permitte
 | Consumer | Inputs and ranking | Boundaries |
 | --- | --- | --- |
 | [Colophon](https://github.com/jmylchreest/colophon/blob/main/search/SPEC.md) | Unicode tokens, prefix expansion, BM25, optional typo tolerance | Preserve v1, including tie-breaks and errors |
-| [Recursh](https://github.com/jmylchreest/recursh/blob/main/README.md) | Literal fragments, optional shell tokens, time-ordered iterators and explicit fuzzy fallback | Caller authorises records, handles encryption, host policy, event identity and deduplication |
+| [Recursh](https://github.com/jmylchreest/recursh/blob/main/README.md) | Literal fragments, optional shell tokens, time-ordered iterators and explicit fuzzy fallback | Caller handles authorisation, encryption, host policy and event identity. The library can collapse repeated text |
 | [Rosec](https://github.com/jmylchreest/rosec/blob/main/README.md) | Future opt-in interactive search of permitted labels and provider metadata | No secret values, no changes to standard exact lookup or glob behaviour |
 | Atuin experiment | Compare a strict fragment mode with existing quoted fuzzy terms and daemon mode | Propose a small upstream change only after demonstrated benefit |
 
@@ -22,3 +29,5 @@ See the [optional secrets feature](docs/secrets.md), [implementation and evaluat
 See the [name and registry checks](docs/names.md).
 
 See [contributing](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).
+
+See the [search roadmap and compatibility review](docs/roadmap.md) for implementation status, reference discrepancies and product experiments.
