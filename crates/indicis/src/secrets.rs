@@ -6,38 +6,53 @@ use std::ops::Range;
 /// Which part of a record is being inspected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
+    /// Shell command before expansion.
     Command,
+    /// Working directory in the native path encoding.
     Directory,
+    /// One attribute associated with a record.
     Metadata,
+    /// Unstructured text without shell semantics.
     Text,
 }
 
-/// Borrowed input. Deliberately has no Debug implementation.
+/// Borrowed input. Deliberately has no `Debug` implementation.
 pub struct Input<'a> {
+    /// Selects the interpretation of this field.
     pub field: Field,
+    /// Original, potentially non-UTF-8 data.
     pub bytes: &'a [u8],
 }
 
-/// Map Gitleaks rule IDs or TruffleHog detector IDs to stable, non-secret labels.
+/// Map Gitleaks rule IDs or `TruffleHog` detector IDs to stable, non-secret labels.
 /// Byte offsets refer to the original field, if known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
+    /// Stable rule label that contains no user input.
     pub detector: &'static str,
+    /// Half-open byte offsets into the original input when known.
     pub span: Option<Range<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of inspecting one field. Only [`Self::Clean`] indicates a completed negative scan.
 #[must_use = "Only Clean means a scan completed without findings"]
 pub enum Outcome {
+    /// No scanner was configured.
     Disabled,
+    /// The provider could not complete the scan.
     Unavailable,
+    /// The configured rules completed without a match.
     Clean,
+    /// The provider could not determine safe match boundaries.
     Ambiguous,
+    /// A first finding and any additional findings, so a positive result is never empty.
     Detected(Finding, Vec<Finding>),
 }
 
 /// Implementations must not verify credentials remotely or retain input.
 pub trait Provider: Send + Sync {
+    /// Inspect one borrowed field without performing network verification.
     fn scan(&self, input: Input<'_>) -> Outcome;
 }
 

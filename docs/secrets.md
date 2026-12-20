@@ -2,7 +2,7 @@
 
 ## Current implementation
 
-The [provider interface](../src/secrets.rs) is behind the optional Cargo feature `secrets`. Only `Noop` ships. Every call returns `Disabled`. There is no detection, credential validation, network request, helper invocation or rules dependency. A caller must distinguish disabled scanning from a completed clean scan. When scanning is required, reject a disabled or unavailable provider. Never report an audit as successful when no scan ran.
+The [provider interface](../crates/indicis/src/secrets.rs) is behind the optional Cargo feature `secrets`. Only `Noop` ships. Every call returns `Disabled`. There is no detection, credential validation, network request, helper invocation or rules dependency. A caller must distinguish disabled scanning from a completed clean scan. When scanning is required, reject a disabled or unavailable provider. Never report an audit as successful when no scan ran.
 
 The adapter accepts a borrowed field and bytes. Map Gitleaks rule IDs and TruffleHog detector names to static labels with optional byte spans. Do not retain raw matches, verification payloads or input. The remaining sections describe future evaluation.
 

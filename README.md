@@ -1,6 +1,6 @@
 # Indicis
 
-A proposed Rust search library for Colophon indexes, shell commands and permitted vault metadata. The optional [secrets interface](src/secrets.rs) currently ships only a no-op provider. Search itself is at the design and acceptance-fixture stage. Run `cargo test --features secrets` to exercise the interface.
+A proposed Rust search library for Colophon indexes, shell commands and permitted vault metadata. The optional [secrets interface](crates/indicis/src/secrets.rs) currently ships only a no-op provider. Search itself is at the design and acceptance-fixture stage. Run `cargo test --features secrets` to exercise the interface.
 
 ## Two distinct contracts
 
@@ -20,3 +20,5 @@ A proposed Rust search library for Colophon indexes, shell commands and permitte
 See the [optional secrets feature](docs/secrets.md), [implementation and evaluation](docs/design.md) and [synthetic history cases](history-cases.json).
 
 See the [name and registry checks](docs/names.md).
+
+See [contributing](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).

@@ -1,1 +1,7 @@
+/.aide/
 /target/
+.env
+.env.*
+!.env.example
+/Cargo.lock
+/lcov.info
