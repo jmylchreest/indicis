@@ -340,12 +340,25 @@ impl Segment {
         Ok(())
     }
     fn build_postings(&mut self) -> Result<(), Error> {
+        // Keep the first gram in each slot hot. Collisions use the full-key map.
+        let size = if self.texts.len() >= 1024 { 4096 } else { 64 };
+        let mut hot: Vec<Option<([u8; 3], Posting)>> =
+            std::iter::repeat_with(|| None).take(size).collect();
         for (i, text) in self.texts.iter().enumerate() {
             let id = slot(i)?;
             for w in text.as_bytes().windows(3) {
-                self.grams.entry([w[0], w[1], w[2]]).or_default().add(id);
+                let key = [w[0], w[1], w[2]];
+                let n = u32::from_le_bytes([w[0], w[1], w[2], 0]);
+                let index = (n.wrapping_mul(2_654_435_769) >> 20) as usize & (size - 1);
+                let (cached, posting) = hot[index].get_or_insert_with(|| (key, Posting::default()));
+                if *cached == key {
+                    posting.add(id);
+                } else {
+                    self.grams.entry(key).or_default().add(id);
+                }
             }
         }
+        self.grams.extend(hot.into_iter().flatten());
         Ok(())
     }
     fn candidates(&self, terms: &[&str], cancel: &impl Fn() -> bool) -> Result<Candidates, Error> {
@@ -528,6 +541,23 @@ impl Segments {
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<Key>, Error> {
+        Ok(self
+            .selected(q, &allow, &cancel, q.offset, q.limit)?
+            .into_iter()
+            .map(|hit| Key {
+                namespace: hit.ns.into(),
+                id: hit.id.into(),
+            })
+            .collect())
+    }
+    fn selected(
+        &self,
+        q: &Request,
+        allow: &impl Fn(&str, &str) -> bool,
+        cancel: &impl Fn() -> bool,
+        mut skip: usize,
+        limit: usize,
+    ) -> Result<Vec<Selected<'_>>, Error> {
         validate(q)?;
         let stop = || cancel() || !self.current(self.generation);
         if stop() {
@@ -551,8 +581,7 @@ impl Segments {
         }
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut skip = q.offset;
-        while out.len() < q.limit {
+        while out.len() < limit {
             let Some(Reverse((_, ns, id, i, n))) = heap.pop() else {
                 break;
             };
@@ -590,9 +619,11 @@ impl Segments {
                 skip -= 1;
                 continue;
             }
-            out.push(Key {
-                namespace: ns.into(),
-                id: id.into(),
+            out.push(Selected {
+                ns,
+                id,
+                time: r.time,
+                text,
             });
         }
         if stop() {
@@ -617,4 +648,57 @@ fn validate(q: &Request) -> Result<(), Error> {
     }
     q.plan()?;
     Ok(())
+}
+
+struct Selected<'a> {
+    ns: &'a str,
+    id: &'a str,
+    text: &'a str,
+    time: i64,
+}
+impl Segments {
+    fn shadows(&self, ns: &str, id: &str) -> bool {
+        self.layers.iter().rev().any(|l| {
+            l.seg
+                .keys
+                .binary_search_by(|&n| l.seg.identity(n).cmp(&(ns, id)))
+                .is_ok()
+        })
+    }
+    /// Merge an ordered suffix, retaining deletes that must still mask an older base.
+    /// # Errors
+    /// Rejects stale views and oversized merged output.
+    pub fn merged_delta(&self) -> Result<Segment, Error> {
+        if !self.current(self.generation) {
+            return Err(Error::Cancelled);
+        }
+        let deletes = self.layers.iter().enumerate().flat_map(|(index, layer)| {
+            layer
+                .seg
+                .rows
+                .iter()
+                .filter(|r| r.text == DELETED)
+                .filter_map(move |row| {
+                    let ns = layer.seg.names.get(row.ns);
+                    let id = row.id.get(&layer.seg.ids);
+                    if self.layers[index + 1..].iter().any(|l| {
+                        l.seg
+                            .keys
+                            .binary_search_by(|&n| l.seg.identity(n).cmp(&(ns, id)))
+                            .is_ok()
+                    }) {
+                        return None;
+                    }
+                    Some(Key {
+                        namespace: ns.into(),
+                        id: id.into(),
+                    })
+                })
+        });
+        let merged = Segment::build(self.layers.iter().flat_map(Layer::records), deletes)?;
+        if !self.current(self.generation) {
+            return Err(Error::Cancelled);
+        }
+        Ok(merged)
+    }
 }

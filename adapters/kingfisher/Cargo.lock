@@ -1478,6 +1478,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "hashbrown 0.16.1",
+ "memchr",
  "serde",
  "serde_json",
  "unicode-general-category",

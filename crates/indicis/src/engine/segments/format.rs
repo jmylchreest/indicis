@@ -3,6 +3,7 @@ use super::{DELETED, Error, MAX_ROWS, Posting, Record, Row, Segment, Zeroizing, 
 use flate2::{Compression, bufread::DeflateDecoder, write::DeflateEncoder};
 use std::io::{Read, Write};
 
+mod paged;
 const MAGIC: &[u8; 8] = b"INDS\x01\0\0\0";
 const MAX: usize = 128 << 20;
 type Buffer = Zeroizing<Vec<u8>>;
@@ -29,6 +30,9 @@ fn write_block(out: &mut impl Write, tag: u8, raw: &[u8]) -> Result<(), Error> {
         .map_err(|_| Error::Unavailable)
 }
 fn read_block(input: &mut impl Read, tag: u8) -> Result<Buffer, Error> {
+    decode_block(input, tag, true)
+}
+fn decode_block(input: &mut impl Read, tag: u8, inflate: bool) -> Result<Buffer, Error> {
     let mut head = [0; 13];
     input.read_exact(&mut head).map_err(|_| Error::Invalid)?;
     let mut data = &head[..];
@@ -51,6 +55,9 @@ fn read_block(input: &mut impl Read, tag: u8) -> Result<Buffer, Error> {
     crc.update(&bytes);
     if bytes.len() != packed || crc.finalize() != expected {
         return Err(Error::Invalid);
+    }
+    if !inflate {
+        return Ok(Buffer::default());
     }
     let mut raw = Buffer::default();
     let mut decoder = DeflateDecoder::new(bytes.as_slice());
@@ -100,10 +107,10 @@ fn dictionary(s: &mut &[u8], max: usize) -> Result<super::Strings, Error> {
     }
     Ok(result)
 }
-fn read_directory(input: &mut impl Read) -> Result<Buffer, Error> {
+fn read_directory(input: &mut impl Read, expected: [u8; 8]) -> Result<Buffer, Error> {
     let mut magic = [0; 8];
     input.read_exact(&mut magic).map_err(|_| Error::Invalid)?;
-    if &magic != MAGIC {
+    if magic != expected {
         return Err(Error::Invalid);
     }
     let directory = read_block(input, 0)?;
@@ -125,7 +132,10 @@ impl Segment {
     /// Rejects unsupported requests and malformed directories. Unread blocks are not checked.
     pub fn might_match(mut input: impl Read, q: &super::Request) -> Result<bool, Error> {
         super::validate(q)?;
-        let directory = read_directory(&mut input)?;
+        let directory = read_directory(&mut input, *MAGIC)?;
+        Ok(Self::directory_matches(&directory, q))
+    }
+    fn directory_matches(directory: &[u8], q: &super::Request) -> bool {
         for term in q.text.split_whitespace() {
             for gram in term.as_bytes().windows(3) {
                 let mut lo = 0;
@@ -139,11 +149,11 @@ impl Segment {
                     }
                 }
                 if directory.get(3 * lo..3 * lo + 3) != Some(gram) {
-                    return Ok(false);
+                    return false;
                 }
             }
         }
-        Ok(true)
+        true
     }
 
     /// Write an immutable binary segment. Publish only after successful completion.
@@ -195,7 +205,7 @@ impl Segment {
     /// # Errors
     /// Rejects unknown versions, malformed references, corrupt blocks and trailing data.
     pub fn read_from(mut input: impl Read) -> Result<Self, Error> {
-        let directory = read_directory(&mut input)?;
+        let directory = read_directory(&mut input, *MAGIC)?;
         let mut seg = Self::default();
         {
             let dict = read_block(&mut input, 1)?;

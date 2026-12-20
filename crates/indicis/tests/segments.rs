@@ -260,3 +260,66 @@ fn sparse_postings_cross_block_and_varint_boundaries() {
         );
     }
 }
+
+#[test]
+fn paged_overlay_matches_scan() {
+    let mut db = Index::default();
+    for i in 0..8000 {
+        db.upsert(row(i)).expect("base");
+    }
+    let segment = Segment::build((0..8000).map(row), []).expect("base");
+    let mut bytes = Vec::new();
+    segment.write_paged(&mut bytes).expect("write");
+    let mut deltas = Segments::default();
+    let changed = || Record::new("w1", "1", "changed");
+    db.upsert(changed()).expect("replace");
+    db.purge("w2", "2");
+    deltas
+        .append(
+            Segment::build(
+                [changed(), row(9000)],
+                [Key {
+                    namespace: "w2".into(),
+                    id: "2".into(),
+                }],
+            )
+            .expect("seg"),
+        )
+        .expect("append");
+    db.upsert(row(9000)).expect("update");
+    for text in ["git", "λ", "--since=1", "absent", "changed", ""] {
+        for distinct in [false, true] {
+            let mut q = Request::literal(text);
+            q.order = Order::Recent;
+            q.distinct = distinct;
+            q.limit = 11;
+            let mut input = std::io::Cursor::new(&bytes);
+            let actual = deltas
+                .recent_paged(&mut input, &q, |_, _| true, || false)
+                .expect("read");
+            assert_eq!(
+                keys(actual),
+                keys(db.recent(&q, |_, _| true, || false).expect("scan"))
+            );
+            if text == "git" {
+                assert!(input.position() < bytes.len() as u64);
+            }
+            q.offset = 3;
+            q.filter = Filter::Range("exit".into(), 1, 2);
+            let allow = |ns: &str, id: &str| ns != "w1" && !id.ends_with('7');
+            assert_eq!(
+                keys(
+                    deltas
+                        .recent_paged(std::io::Cursor::new(&bytes), &q, allow, || false)
+                        .expect("read")
+                ),
+                keys(db.recent(&q, allow, || false).expect("scan"))
+            );
+        }
+    }
+    for i in [0, 8, bytes.len() / 2, bytes.len() - 1] {
+        let mut bad = bytes.clone();
+        bad[i] ^= 1;
+        assert!(Segment::read_paged(&bad[..]).is_err());
+    }
+}
