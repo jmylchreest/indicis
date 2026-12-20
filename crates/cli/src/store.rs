@@ -24,6 +24,8 @@ struct Delta {
 struct Manifest {
     generation: u64,
     files: Vec<String>,
+    #[serde(default)]
+    paged: bool,
 }
 fn unavailable<T>(_: T) -> Error {
     Error::Unavailable
@@ -46,6 +48,12 @@ fn current(dir: &Dir) -> Result<Manifest, Error> {
     }
     if latest == 0 {
         return Err(Error::Unavailable);
+    }
+    generation(dir, latest)
+}
+fn generation(dir: &Dir, latest: u64) -> Result<Manifest, Error> {
+    if latest == 0 {
+        return Err(Error::Invalid);
     }
     let mut bytes = Vec::new();
     dir.open(format!("manifest-{latest}"))
@@ -95,7 +103,12 @@ fn publish(root: &Path, mut manifest: Manifest, segment: &Segment) -> Result<(),
         .rand_bytes(20)
         .tempfile_in(root)
         .map_err(unavailable)?;
-    segment.write_to(&mut file)?;
+    if manifest.files.is_empty() {
+        segment.write_paged(&mut file)?;
+        manifest.paged = true;
+    } else {
+        segment.write_to(&mut file)?;
+    }
     file.as_file().sync_all().map_err(unavailable)?;
     manifest.files.push(
         file.path()
@@ -118,20 +131,25 @@ fn publish(root: &Path, mut manifest: Manifest, segment: &Segment) -> Result<(),
     sync_directory(root)?;
     emit(&manifest.generation)
 }
-fn load(dir: &Dir, manifest: &Manifest) -> Result<Segments, Error> {
+fn load(dir: &Dir, manifest: &Manifest, skip: usize) -> Result<Segments, Error> {
     let mut db = Segments::default();
-    for name in &manifest.files {
-        db.append(Segment::read_from(dir.open(name).map_err(unavailable)?)?)?;
+    for (index, name) in manifest.files.iter().enumerate().skip(skip) {
+        let file = dir.open(name).map_err(unavailable)?;
+        db.append(if index == 0 && manifest.paged {
+            Segment::read_paged(file)?
+        } else {
+            Segment::read_from(file)?
+        })?;
     }
     Ok(db)
 }
-fn write(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
+fn write(mode: &str, path: &Path, delta: Delta) -> Result<(), Error> {
     let manifest = if mode == "init" {
         Manifest::default()
     } else {
         current(&open(path)?)?
     };
-    let delta: Delta = decode(stdin)?;
+
     if delta
         .expected_generation
         .is_some_and(|g| g != manifest.generation)
@@ -140,26 +158,20 @@ fn write(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
     }
     let seg = Segment::build(delta.records, delta.delete)?;
     if mode == "init" {
-        let mut dir = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            dir.mode(0o700);
-        }
-        dir.create(path).map_err(unavailable)?;
+        create(path)?;
     }
     publish(path, manifest, &seg)
 }
 pub fn execute(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
     if matches!(mode, "init" | "append") {
-        return write(mode, path, stdin);
+        return write(mode, path, decode(stdin)?);
     }
     let dir = open(path)?;
     let mut manifest = current(&dir)?;
 
     match mode {
         "check" => {
-            let db = load(&dir, &manifest)?;
+            let db = load(&dir, &manifest, 0)?;
             emit(
                 &serde_json::json!({"generation":manifest.generation,"segments":manifest.files.len(),"live":db.count()?}),
             )
@@ -167,9 +179,24 @@ pub fn execute(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
         "recent" => {
             let req: Request = decode(stdin)?;
             let mut page = Vec::new();
-            for name in &manifest.files {
-                if Segment::might_match(dir.open(name).map_err(unavailable)?, &req)? {
-                    page = load(&dir, &manifest)?.recent(&req, |_, _| true, || false)?;
+            for (index, name) in manifest.files.iter().enumerate() {
+                let file = dir.open(name).map_err(unavailable)?;
+                let possible = if index == 0 && manifest.paged {
+                    Segment::paged_might_match(file, &req)?
+                } else {
+                    Segment::might_match(file, &req)?
+                };
+                if possible {
+                    page = if manifest.paged {
+                        load(&dir, &manifest, 1)?.recent_paged(
+                            dir.open(&manifest.files[0]).map_err(unavailable)?,
+                            &req,
+                            |_, _| true,
+                            || false,
+                        )?
+                    } else {
+                        load(&dir, &manifest, 0)?.recent(&req, |_, _| true, || false)?
+                    };
                     break;
                 }
             }
@@ -178,12 +205,119 @@ pub fn execute(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
             }
             emit(&page)
         }
+        "squash" => {
+            if manifest.files.len() < 3 {
+                return emit(&manifest.generation);
+            }
+            let merged = load(&dir, &manifest, 1)?.merged_delta()?;
+            manifest.files.truncate(1);
+            publish(path, manifest, &merged)
+        }
         "vacuum" => {
-            let mut db = load(&dir, &manifest)?;
+            let mut db = load(&dir, &manifest, 0)?;
             db.compact()?;
             manifest.files.clear();
             publish(path, manifest, db.single().ok_or(Error::Cancelled)?)
         }
         _ => Err(Error::Invalid),
     }
+}
+
+pub fn text(mode: &str, path: &Path, id: String, stdin: impl Read) -> Result<(), Error> {
+    let bytes = crate::read(stdin.take((1 << 20) + 1))?;
+    if bytes.len() > 1 << 20 {
+        return Err(Error::Limit);
+    }
+    if bytes.contains(&0) {
+        return Err(Error::Invalid);
+    }
+    let content = std::str::from_utf8(&bytes).map_err(|_| Error::Invalid)?;
+    let mut r = Record::new("files", id, content);
+    r.time = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(unavailable)?
+            .as_secs(),
+    )
+    .map_err(unavailable)?;
+    write(
+        mode,
+        path,
+        Delta {
+            records: vec![r],
+            delete: vec![],
+            expected_generation: None,
+        },
+    )
+}
+
+fn create(path: &Path) -> Result<(), Error> {
+    let mut dir = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    dir.create(path).map_err(unavailable)?;
+    Ok(())
+}
+
+pub fn recover(root: &Path, number: u64, dest: &Path) -> Result<(), Error> {
+    let dir = open(root)?;
+    let mut db = load(&dir, &generation(&dir, number)?, 0)?;
+    db.compact()?;
+    create(dest)?;
+    publish(
+        dest,
+        Manifest::default(),
+        db.single().ok_or(Error::Cancelled)?,
+    )
+}
+
+pub fn prune(root: &Path, apply: bool) -> Result<(), Error> {
+    let dir = open(root)?;
+    let active = current(&dir)?;
+    // Refuse reclamation if the current generation cannot be fully read.
+    load(&dir, &active, 0)?;
+    let mut old = Vec::new();
+    let mut files = std::collections::BTreeSet::new();
+    for entry in dir.entries().map_err(unavailable)? {
+        let name = entry.map_err(unavailable)?.file_name();
+        let Some(number) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("manifest-"))
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if number >= active.generation {
+            continue;
+        }
+        let previous = generation(&dir, number)?;
+        for file in previous.files {
+            if !active.files.contains(&file) {
+                files.insert(file);
+            }
+        }
+        old.push(name);
+    }
+    if apply {
+        if current(&dir)?.generation != active.generation {
+            return Err(Error::Cancelled);
+        }
+        for file in &files {
+            if let Err(err) = dir.remove_file(file) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(Error::Unavailable);
+                }
+            }
+        }
+        for name in &old {
+            dir.remove_file(name).map_err(unavailable)?;
+        }
+        sync_directory(root)?;
+    }
+    emit(
+        &serde_json::json!({"applied":apply,"segments":files.len(),"manifests":old.len(),"generation":active.generation}),
+    )
 }

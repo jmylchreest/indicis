@@ -109,28 +109,7 @@ fn execute() -> Result<(), Error> {
     let operation = args.next().ok_or(Error::Invalid)?;
     let mode = operation.to_str().ok_or(Error::Invalid)?;
     if matches!(mode, "--help" | "-h" | "help") {
-        println!(
-            "Indicis {}     local search diagnostics
-Supply JSON through stdin. Snapshots store compressed plaintext.
-Use already authorised, screened records. No automatic secrets scan.
-
-  init DIR          Publish a compact timeline from records
-  append DIR        Publish an immutable delta of records and delete keys
-  recent DIR        Search a timeline with a literal recent request
-  check DIR         Validate the active generation and report counts
-  vacuum DIR        Publish a compacted base, retaining prior generations
-  run               Search a batch of records and queries
-  build FILE        Write a new version 1 snapshot from a batch
-  inspect FILE      Print version, input count and live count
-  verify FILE       Check decoding and record validity
-  query FILE        Read a request and print hits with scores
-  explain FILE      Alias for query
-  compact IN OUT    Write the last entry for each namespace and ID
-  colophon DIR      Search a v1 publication with text, limit and optional fuzzy
-
-See docs/usage.md for request examples.",
-            env!("CARGO_PKG_VERSION")
-        );
+        help();
         return Ok(());
     }
     let stdin = io::stdin().lock();
@@ -138,27 +117,48 @@ See docs/usage.md for request examples.",
         if args.next().is_some() {
             return Err(Error::Invalid);
         }
-        let mut batch: Batch = decode(stdin)?;
-        let queries = std::mem::take(&mut batch.queries);
-        if queries.len() > 128
-            || queries.iter().map(|q| q.limit.min(10001)).sum::<usize>() > 10000
-            || queries
-                .iter()
-                .filter(|q| q.group.is_some() || q.stats.is_some())
-                .count()
-                > 1
-        {
-            return Err(Error::Limit);
-        }
-        let db = index(batch)?;
-        let results = queries
-            .iter()
-            .map(|q| db.search(q, |_, _| true))
-            .collect::<Result<Vec<_>, _>>()?;
-        return emit(&results);
+        return run(stdin);
     }
     let name = args.next().ok_or(Error::Invalid)?;
     let path = Path::new(&name);
+    if matches!(mode, "init" | "append") {
+        if let Some(flag) = args.next() {
+            if flag != "--text" {
+                return Err(Error::Invalid);
+            }
+            let id = args
+                .next()
+                .ok_or(Error::Invalid)?
+                .into_string()
+                .map_err(|_| Error::Invalid)?;
+            if args.next().is_some() {
+                return Err(Error::Invalid);
+            }
+            return store::text(mode, path, id, stdin);
+        }
+    }
+    if mode == "prune" {
+        let apply = match args.next() {
+            None => false,
+            Some(arg) if arg == "--apply" => true,
+            _ => return Err(Error::Invalid),
+        };
+        if args.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        return store::prune(path, apply);
+    }
+    if mode == "recover" {
+        let generation = args
+            .next()
+            .and_then(|s| s.to_str()?.parse().ok())
+            .ok_or(Error::Invalid)?;
+        let dest = args.next().ok_or(Error::Invalid)?;
+        if args.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        return store::recover(path, generation, Path::new(&dest));
+    }
     if mode == "compact" {
         let dest = args.next().ok_or(Error::Invalid)?;
         if args.next().is_some() {
@@ -177,7 +177,9 @@ See docs/usage.md for request examples.",
         return Err(Error::Invalid);
     }
     match mode {
-        "init" | "append" | "recent" | "check" | "vacuum" => store::execute(mode, path, stdin),
+        "init" | "append" | "recent" | "check" | "vacuum" | "squash" => {
+            store::execute(mode, path, stdin)
+        }
         "build" => build(path, &decode(stdin)?),
         "colophon" => {
             let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
@@ -204,10 +206,57 @@ fn main() -> ExitCode {
     match execute() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!(
-                "indicis {e:?}. Usage: indicis run | build/inspect/verify/query/explain FILE | colophon DIR | compact IN OUT"
-            );
+            eprintln!("indicis {e:?}. Run indicis --help for usage.");
             ExitCode::FAILURE
         }
     }
+}
+
+fn help() {
+    println!(
+        "Indicis {}     local search diagnostics
+Supply JSON through stdin. Snapshots store compressed plaintext.
+Use already authorised, screened records. No automatic secrets scan.
+
+  init DIR          Publish a compact timeline from records
+  append DIR        Publish an immutable delta of records and delete keys
+  init/append DIR --text ID    Read one UTF-8 document from stdin (up to 1 MiB)
+  squash DIR        Merge only deltas, preserving the base
+  recent DIR        Search a timeline with a literal recent request
+  prune DIR [--apply]    Preview or remove superseded generations
+  recover DIR GENERATION OUT    Restore an explicit generation to a new directory
+  check DIR         Validate the active generation and report counts
+  vacuum DIR        Publish a compacted base, retaining prior generations
+  run               Search a batch of records and queries
+  build FILE        Write a new version 1 snapshot from a batch
+  inspect FILE      Print version, input count and live count
+  verify FILE       Check decoding and record validity
+  query FILE        Read a request and print hits with scores
+  explain FILE      Alias for query
+  compact IN OUT    Write the last entry for each namespace and ID
+  colophon DIR      Search a v1 publication with text, limit and optional fuzzy
+
+See docs/usage.md for request examples.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+fn run(stdin: impl Read) -> Result<(), Error> {
+    let mut batch: Batch = decode(stdin)?;
+    let queries = std::mem::take(&mut batch.queries);
+    if queries.len() > 128
+        || queries.iter().map(|q| q.limit.min(10001)).sum::<usize>() > 10000
+        || queries
+            .iter()
+            .filter(|q| q.group.is_some() || q.stats.is_some())
+            .count()
+            > 1
+    {
+        return Err(Error::Limit);
+    }
+    let db = index(batch)?;
+    let results = queries
+        .iter()
+        .map(|q| db.search(q, |_, _| true))
+        .collect::<Result<Vec<_>, _>>()?;
+    emit(&results)
 }

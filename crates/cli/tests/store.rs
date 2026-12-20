@@ -92,3 +92,97 @@ fn exactly_one_successor() {
     assert_eq!(meta["generation"], 2);
     assert_eq!(meta["live"], 1);
 }
+
+#[test]
+fn raw_text_and_maintenance() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let root = tmp.path().join("docs");
+    let run = |op: &str, args: &[&str], data: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .arg(op)
+            .arg(&root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(data)
+            .expect("send");
+        child.wait_with_output().expect("wait")
+    };
+    assert!(
+        run("init", &["--text", "notes.md"], b"hello\nworld")
+            .status
+            .success()
+    );
+    assert!(
+        run("append", &["--text", "lib.rs"], b"pub fn demo() {}")
+            .status
+            .success()
+    );
+    assert!(!run("append", &["--text", "bad"], b"\xff").status.success());
+    let query = br#"{"order":"recent","text":"hello world"}"#;
+    assert!(String::from_utf8_lossy(&run("recent", &[], query).stdout).contains("notes.md"));
+    assert!(
+        run("append", &["--text", "notes.md"], b"replacement")
+            .status
+            .success()
+    );
+    assert!(run("squash", &[], b"").status.success());
+    assert_eq!(run("recent", &[], query).stdout, b"[]\n");
+    assert!(run("prune", &[], b"").status.success());
+    assert!(run("prune", &["--apply"], b"").status.success());
+    assert!(run("check", &[], b"").status.success());
+    assert_eq!(run("recent", &[], query).stdout, b"[]\n");
+}
+
+#[test]
+fn recover_previous_generation_after_damage() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let root = tmp.path().join("store");
+    let restored = tmp.path().join("restored");
+    for (op, id) in [("init", "first"), ("append", "second")] {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .arg(op)
+            .arg(&root)
+            .args(["--text", id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("cli");
+        p.stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"canary")
+            .expect("send");
+        assert!(p.wait().expect("wait").success());
+    }
+    std::fs::write(root.join("manifest-2"), b"invalid").expect("simulate damage");
+    let recover = || {
+        Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .arg("recover")
+            .arg(&root)
+            .arg("1")
+            .arg(&restored)
+            .output()
+            .expect("recover")
+    };
+    assert!(recover().status.success());
+    assert!(!recover().status.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_indicis"))
+        .arg("check")
+        .arg(restored)
+        .output()
+        .expect("check");
+    let meta: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(meta["live"], 1);
+    assert_eq!(
+        std::fs::read(root.join("manifest-2")).expect("original"),
+        b"invalid"
+    );
+}
