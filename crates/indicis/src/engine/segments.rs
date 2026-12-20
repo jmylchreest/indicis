@@ -1,0 +1,620 @@
+//! Immutable timeline for strict primary-text queries.
+use super::{Error, Filter, Key, Order, Record, Request};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use zeroize::{Zeroize, Zeroizing};
+mod format;
+
+const DELETED: u32 = u32::MAX;
+const MAX_ROWS: usize = 4_000_000;
+fn slot(i: usize) -> Result<u32, Error> {
+    u32::try_from(i).map_err(|_| Error::Limit)
+}
+
+#[derive(Clone, Copy)]
+struct Id {
+    start: u32,
+    end: u32,
+}
+impl Id {
+    fn add(pool: &mut String, value: &str) -> Result<Self, Error> {
+        let start = slot(pool.len())?;
+        let end = slot(pool.len().checked_add(value.len()).ok_or(Error::Limit)?)?;
+        pool.push_str(value);
+        Ok(Self { start, end })
+    }
+    fn get(self, pool: &str) -> &str {
+        &pool[self.start as usize..self.end as usize]
+    }
+}
+struct Row {
+    rank: u32,
+    time: i64,
+    ns: u32,
+    id: Id,
+    text: u32,
+    extra: Option<Box<Record>>,
+}
+impl Drop for Row {
+    fn drop(&mut self) {
+        self.time.zeroize();
+    }
+}
+#[derive(Default)]
+struct Strings {
+    // Never grow a filled block. This avoids leaving old copies behind after reallocations.
+    blocks: Vec<Zeroizing<String>>,
+    entries: Vec<(u32, Id)>,
+}
+impl Strings {
+    fn add(&mut self, value: &str) -> Result<u32, Error> {
+        if self
+            .blocks
+            .last()
+            .is_none_or(|b| b.capacity() - b.len() < value.len())
+        {
+            self.blocks.push(Zeroizing::new(String::with_capacity(
+                value.len().max(65536),
+            )));
+        }
+        let ordinal = slot(self.entries.len())?;
+        let block = slot(self.blocks.len() - 1)?;
+        let id = Id::add(&mut self.blocks[block as usize], value)?;
+        self.entries.push((block, id));
+        Ok(ordinal)
+    }
+    fn get(&self, id: u32) -> &str {
+        let (block, range) = self.entries[id as usize];
+        range.get(&self.blocks[block as usize])
+    }
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .map(|(block, range)| range.get(&self.blocks[*block as usize]))
+    }
+}
+#[derive(Default)]
+struct Dictionary {
+    values: Strings,
+    hash: std::hash::RandomState,
+    table: hashbrown::HashTable<u32>,
+}
+impl Dictionary {
+    fn intern(&mut self, value: &str) -> Result<u32, Error> {
+        use std::hash::BuildHasher;
+        let hash = self.hash.hash_one(value);
+        if let Some(&id) = self.table.find(hash, |&id| self.values.get(id) == value) {
+            return Ok(id);
+        }
+        let id = self.values.add(value)?;
+        self.table
+            .insert_unique(hash, id, |&i| self.hash.hash_one(self.values.get(i)));
+        Ok(id)
+    }
+    fn finish(self) -> Strings {
+        self.values
+    }
+}
+
+#[derive(Default)]
+struct Posting {
+    prefix: u32,
+    last: u32,
+    bytes: Vec<u8>,
+    count: usize,
+}
+impl Posting {
+    fn add(&mut self, id: u32) {
+        if self.count != 0 && self.last == id {
+            return;
+        }
+        if self.bytes.is_empty() && id == self.prefix {
+            self.prefix += 1;
+            self.count += 1;
+            self.last = id;
+            return;
+        }
+        let mut delta = id - self.last;
+        while delta >= 128 {
+            self.bytes.push((delta.to_le_bytes()[0] & 127) | 128);
+            delta >>= 7;
+        }
+        self.bytes.push(delta.to_le_bytes()[0]);
+        self.last = id;
+        self.count += 1;
+    }
+    fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        let mut bytes = self.bytes.iter();
+        let mut last = self.prefix.saturating_sub(1);
+        (0..self.prefix).chain(std::iter::from_fn(move || {
+            let mut delta = 0;
+            for shift in (0..=28).step_by(7) {
+                let b = *bytes.next()?;
+                delta |= u32::from(b & 127) << shift;
+                if b < 128 {
+                    last += delta;
+                    return Some(last);
+                }
+            }
+            None
+        }))
+    }
+}
+/// A sealed batch of upserts and deletions ordered by time.
+#[derive(Default)]
+pub struct Segment {
+    ids: String,
+    names: Strings,
+    texts: Strings,
+    rows: Vec<Row>,
+    keys: Vec<u32>,
+    positions: Vec<u32>,
+    offsets: Vec<u32>,
+    grams: HashMap<[u8; 3], Posting>,
+}
+impl Segment {
+    /// Build from a stream. The last occurrence of each key wins. Deletions win over writes.
+    /// # Errors
+    /// Invalid records, keys or oversized batches fail before publication.
+    pub fn build(
+        records: impl IntoIterator<Item = Record>,
+        delete: impl IntoIterator<Item = Key>,
+    ) -> Result<Self, Error> {
+        let mut ids = String::new();
+        let mut names = Dictionary::default();
+        let mut texts = Dictionary::default();
+        let records = records.into_iter();
+        let mut rows = Vec::with_capacity(records.size_hint().0.min(MAX_ROWS));
+        for mut r in records {
+            if rows.len() >= MAX_ROWS {
+                return Err(Error::Limit);
+            }
+            r.validate()?;
+            let ns = names.intern(&r.namespace)?;
+            let text = texts.intern(&r.text)?;
+            let id = Id::add(&mut ids, &r.id)?;
+            r.id.clear();
+            let time = r.time;
+            let extra = if r.fields.is_empty() && r.numbers.is_empty() && r.vectors.is_empty() {
+                None
+            } else {
+                r.text.zeroize();
+                r.namespace.clear();
+                Some(Box::new(r))
+            };
+            rows.push(Row {
+                rank: 0,
+                time,
+                ns,
+                id,
+                text,
+                extra,
+            });
+        }
+        for key in delete {
+            if key.namespace.is_empty()
+                || key.id.is_empty()
+                || key.namespace.len() > 256
+                || key.id.len() > 1024
+            {
+                return Err(Error::Invalid);
+            }
+            if rows.len() >= MAX_ROWS {
+                return Err(Error::Limit);
+            }
+            rows.push(Row {
+                rank: 0,
+                time: 0,
+                ns: names.intern(&key.namespace)?,
+                id: Id::add(&mut ids, &key.id)?,
+                text: DELETED,
+                extra: None,
+            });
+        }
+        let mut seg = Self {
+            names: names.finish(),
+            ids,
+            texts: texts.finish(),
+            rows,
+            ..Self::default()
+        };
+        seg.normalize()?;
+        seg.build_postings()?;
+        Ok(seg)
+    }
+    fn identity(&self, pos: u32) -> (&str, &str) {
+        let row = &self.rows[pos as usize];
+        (self.names.get(row.ns), row.id.get(&self.ids))
+    }
+    fn normalize(&mut self) -> Result<(), Error> {
+        // Keep namespace order and the leading ID bytes inline during the sort.
+        // Compare full IDs on prefix collisions, including embedded NULs.
+        let mut names: Vec<_> = (0..slot(self.names.len())?).collect();
+        names.sort_unstable_by_key(|&i| self.names.get(i));
+        let mut order = vec![0; names.len()];
+        for (rank, n) in names.into_iter().enumerate() {
+            order[n as usize] = slot(rank)?;
+        }
+        let mut keys = Vec::with_capacity(self.rows.len());
+        for (i, r) in self.rows.iter().enumerate() {
+            let mut prefix = [0; 8];
+            let id = r.id.get(&self.ids).as_bytes();
+            let n = id.len().min(prefix.len());
+            prefix[..n].copy_from_slice(&id[..n]);
+            keys.push((order[r.ns as usize], u64::from_be_bytes(prefix), slot(i)?));
+        }
+        keys.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| self.identity(a.2).1.cmp(self.identity(b.2).1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        let mut keep = vec![true; keys.len()];
+        for w in keys.windows(2) {
+            if w[0].0 == w[1].0
+                && w[0].1 == w[1].1
+                && self.identity(w[0].2) == self.identity(w[1].2)
+            {
+                keep[w[1].2 as usize] = false;
+            }
+        }
+        let mut rank = 0;
+        for (_, _, i) in keys {
+            let pos = i as usize;
+            if keep[pos] {
+                self.rows[pos].rank = rank;
+                rank += 1;
+            }
+        }
+        let mut live = keep.into_iter();
+        self.rows.retain(|_| live.next() == Some(true));
+        let mut used = vec![DELETED; self.texts.len()];
+        for row in &self.rows {
+            if row.text != DELETED {
+                used[row.text as usize] = 0;
+            }
+        }
+        if used.contains(&DELETED) {
+            let mut live_texts = Strings::default();
+            for (id, value) in used.iter_mut().zip(self.texts.iter()) {
+                if *id != DELETED {
+                    *id = live_texts.add(value)?;
+                }
+            }
+            self.texts = live_texts;
+            for row in &mut self.rows {
+                if row.text != DELETED {
+                    row.text = used[row.text as usize];
+                }
+            }
+        }
+        self.rows
+            .sort_unstable_by(|a, b| b.time.cmp(&a.time).then_with(|| a.rank.cmp(&b.rank)));
+        self.reindex()
+    }
+    fn reindex(&mut self) -> Result<(), Error> {
+        let mut keys = vec![DELETED; self.rows.len()];
+        for (i, row) in self.rows.iter().enumerate() {
+            let entry = keys.get_mut(row.rank as usize).ok_or(Error::Invalid)?;
+            if *entry != DELETED {
+                return Err(Error::Invalid);
+            }
+            *entry = slot(i)?;
+        }
+        if keys
+            .windows(2)
+            .any(|w| self.identity(w[0]) >= self.identity(w[1]))
+        {
+            return Err(Error::Invalid);
+        }
+        self.keys = keys;
+        // Prefix sums give a single flat occurrence list instead of one allocation per term.
+        self.offsets = vec![0; self.texts.len() + 1];
+        for r in &self.rows {
+            if r.text != DELETED {
+                self.offsets[r.text as usize] += 1;
+            }
+        }
+        let mut total = 0;
+        for count in &mut self.offsets {
+            total += *count;
+            *count = total;
+        }
+        self.positions = vec![0; total as usize];
+        for (i, row) in self.rows.iter().enumerate().rev() {
+            if row.text != DELETED {
+                let index = &mut self.offsets[row.text as usize];
+                *index -= 1;
+                self.positions[*index as usize] = slot(i)?;
+            }
+        }
+        Ok(())
+    }
+    fn build_postings(&mut self) -> Result<(), Error> {
+        for (i, text) in self.texts.iter().enumerate() {
+            let id = slot(i)?;
+            for w in text.as_bytes().windows(3) {
+                self.grams.entry([w[0], w[1], w[2]]).or_default().add(id);
+            }
+        }
+        Ok(())
+    }
+    fn candidates(&self, terms: &[&str], cancel: &impl Fn() -> bool) -> Result<Candidates, Error> {
+        let mut rare: Option<&Posting> = None;
+        for term in terms {
+            for gram in term.as_bytes().windows(3) {
+                let Some(list) = self.grams.get(gram) else {
+                    return Ok(Candidates::empty());
+                };
+                if rare.is_none_or(|best| list.count < best.count) {
+                    rare = Some(list);
+                }
+            }
+        }
+        let all = Candidates::All(0..slot(self.rows.len())?);
+        let Some(list) = rare else { return Ok(all) };
+        if list.count > self.texts.len() / 4 {
+            return Ok(all);
+        }
+        let mut ids = Vec::new();
+        for text in list.ids() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let n = text as usize;
+            let positions = &self.positions[self.offsets[n] as usize..self.offsets[n + 1] as usize];
+            if ids.len() + positions.len() > self.rows.len() / 4 {
+                return Ok(all);
+            }
+            ids.extend_from_slice(positions);
+        }
+        ids.sort_unstable();
+        Ok(Candidates::Sparse(ids.into_iter()))
+    }
+}
+enum Candidates {
+    All(std::ops::Range<u32>),
+    Sparse(std::vec::IntoIter<u32>),
+}
+impl Candidates {
+    const fn empty() -> Self {
+        Self::All(0..0)
+    }
+}
+impl Iterator for Candidates {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::All(it) => it.next(),
+            Self::Sparse(it) => it.next(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Layer {
+    seg: Arc<Segment>,
+    visible: Arc<Vec<bool>>,
+}
+impl Layer {
+    fn new(seg: Segment) -> Self {
+        let visible = Arc::new(seg.rows.iter().map(|r| r.text != DELETED).collect());
+        Self {
+            seg: Arc::new(seg),
+            visible,
+        }
+    }
+    fn hide(&mut self, newer: &Segment) {
+        let old = &self.seg;
+        for &key in &newer.keys {
+            let id = newer.identity(key);
+            if let Ok(k) = old.keys.binary_search_by(|&n| old.identity(n).cmp(&id)) {
+                Arc::make_mut(&mut self.visible)[old.keys[k] as usize] = false;
+            }
+        }
+    }
+    fn records(&self) -> impl Iterator<Item = Record> + '_ {
+        let seg = &self.seg;
+        seg.rows
+            .iter()
+            .zip(self.visible.iter())
+            .filter(|(_, live)| **live)
+            .map(|(row, _)| {
+                let mut record = Record::new(
+                    seg.names.get(row.ns),
+                    row.id.get(&seg.ids),
+                    seg.texts.get(row.text),
+                );
+                record.time = row.time;
+                if let Some(extra) = &row.extra {
+                    record.fields.clone_from(&extra.fields);
+                    record.numbers.clone_from(&extra.numbers);
+                    record.vectors.clone_from(&extra.vectors);
+                }
+                record
+            })
+    }
+}
+/// Compact newest-first reader over caller-authorised immutable segments.
+/// Append in publication order. Replacing or compacting invalidates older clones.
+#[derive(Clone, Default)]
+pub struct Segments {
+    layers: Vec<Layer>,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+}
+impl Segments {
+    /// Add a delta, hiding any replaced keys regardless of event timestamp.
+    /// # Errors
+    /// Stale writers or more than 256 layers require a fresh view or compaction.
+    pub fn append(&mut self, segment: Segment) -> Result<(), Error> {
+        if self.layers.len() >= 256 {
+            return Err(Error::Limit);
+        }
+        self.advance()?;
+        for layer in &mut self.layers {
+            layer.hide(&segment);
+        }
+        self.layers.push(Layer::new(segment));
+        Ok(())
+    }
+    fn advance(&mut self) -> Result<(), Error> {
+        let next = self.generation.checked_add(1).ok_or(Error::Limit)?;
+        self.epoch
+            .compare_exchange(self.generation, next, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Cancelled)?;
+        self.generation = next;
+        Ok(())
+    }
+    /// Generation for validating asynchronous responses.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Check against the same in-memory lineage before displaying a page.
+    #[must_use]
+    pub fn current(&self, generation: u64) -> bool {
+        self.generation == generation && self.epoch.load(Ordering::Acquire) == generation
+    }
+    /// Combine all visible records into one new base. Old files remain caller-owned.
+    /// # Errors
+    /// Rejects stale views and oversized output.
+    pub fn compact(&mut self) -> Result<(), Error> {
+        if !self.current(self.generation) {
+            return Err(Error::Cancelled);
+        }
+        let merged = Segment::build(self.layers.iter().flat_map(Layer::records), [])?;
+        self.advance()?;
+        self.layers = vec![Layer::new(merged)];
+        Ok(())
+    }
+    /// The sole segment after compaction, if the view is still current.
+    #[must_use]
+    pub fn single(&self) -> Option<&Segment> {
+        if self.layers.len() == 1 && self.current(self.generation) {
+            Some(&self.layers[0].seg)
+        } else {
+            None
+        }
+    }
+    /// Number of visible occurrences across all layers.
+    /// # Errors
+    /// Stale views have no readable counts.
+    pub fn count(&self) -> Result<usize, Error> {
+        if !self.current(self.generation) {
+            return Err(Error::Cancelled);
+        }
+        Ok(self
+            .layers
+            .iter()
+            .map(|l| l.visible.iter().filter(|&&v| v).count())
+            .sum())
+    }
+    /// Find literal fragments in the primary text, newest first.
+    /// # Errors
+    /// Rejects other query profiles, revision requirements, stale views and cancellation.
+    pub fn recent(
+        &self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Vec<Key>, Error> {
+        validate(q)?;
+        let stop = || cancel() || !self.current(self.generation);
+        if stop() {
+            return Err(Error::Cancelled);
+        }
+
+        let terms: Vec<_> = q.text.split_whitespace().collect();
+        let mut cursors = Vec::new();
+        let mut heap = BinaryHeap::new();
+        let priority = |layer: usize, n: u32| {
+            let seg = &self.layers[layer].seg;
+            let (ns, id) = seg.identity(n);
+            Reverse((Reverse(seg.rows[n as usize].time), ns, id, layer, n))
+        };
+        for (i, layer) in self.layers.iter().enumerate() {
+            let mut iter = layer.seg.candidates(&terms, &stop)?;
+            if let Some(n) = iter.next() {
+                heap.push(priority(i, n));
+            }
+            cursors.push(iter);
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut skip = q.offset;
+        while out.len() < q.limit {
+            let Some(Reverse((_, ns, id, i, n))) = heap.pop() else {
+                break;
+            };
+            if stop() {
+                return Err(Error::Cancelled);
+            }
+            if let Some(next) = cursors[i].next() {
+                heap.push(priority(i, next));
+            }
+            let layer = &self.layers[i];
+            if !layer.visible[n as usize]
+                || q.namespaces.as_ref().is_some_and(|s| !s.contains(ns))
+                || !allow(ns, id)
+            {
+                continue;
+            }
+            let r = &layer.seg.rows[n as usize];
+            if !matches!(q.filter, Filter::AnyRecord)
+                && !r.extra.as_ref().map_or_else(
+                    || {
+                        let mut empty = Record::default();
+                        empty.time = r.time;
+                        q.filter.accepts(&empty)
+                    },
+                    |extra| q.filter.accepts(extra),
+                )
+            {
+                continue;
+            }
+            let text = layer.seg.texts.get(r.text);
+            if !terms.iter().all(|t| text.contains(t)) || q.distinct && !seen.insert(text) {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            out.push(Key {
+                namespace: ns.into(),
+                id: id.into(),
+            });
+        }
+        if stop() {
+            return Err(Error::Cancelled);
+        }
+        Ok(out)
+    }
+}
+
+fn validate(q: &Request) -> Result<(), Error> {
+    if q.order != Order::Recent
+        || q.vector.is_some()
+        || q.group.is_some()
+        || q.stats.is_some()
+        || q.syntax
+        || q.analyzer.is_some()
+    {
+        return Err(Error::Invalid);
+    }
+    if !q.minimum_revisions.is_empty() {
+        return Err(Error::Unavailable);
+    }
+    q.plan()?;
+    Ok(())
+}

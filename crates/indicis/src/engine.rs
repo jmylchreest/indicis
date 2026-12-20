@@ -13,7 +13,9 @@ use std::{
 };
 use zeroize::Zeroize;
 mod query;
+mod segments;
 pub use query::*;
+pub use segments::{Segment, Segments};
 
 /// A single occurrence. Keys and attribute names must be non-secret.
 #[derive(Default, Serialize, Deserialize)]
@@ -428,11 +430,13 @@ fn summary(mut values: Vec<i64>, width: i64) -> Option<Summary> {
 }
 #[allow(clippy::cast_precision_loss)] // Exponential decay and display scores use f64.
 fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u64) -> Results {
-    let mut counts = Map::new();
+    let mut counts = std::collections::HashMap::new();
     let mut groups = Map::new();
     let mut values = vec![];
     for c in &rows {
-        let pair = counts.entry(c.r.text.as_str()).or_insert((0usize, 0.));
+        let pair = counts
+            .entry(c.r.text.as_str())
+            .or_insert((0usize, 0., None::<usize>));
         pair.0 += 1;
         if let Order::Frecency(now) = q.order {
             pair.1 += (-(now.saturating_sub(c.r.time).max(0) as f64) / w.half_life).exp2();
@@ -450,7 +454,7 @@ fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u6
         rank(&mut rows, w.vector, w.fusion, |c| c.similarity);
     }
     for c in &mut rows {
-        let (n, decay) = counts[c.r.text.as_str()];
+        let (n, decay, _) = counts[c.r.text.as_str()];
         c.frequency = n;
         c.score = match &q.order {
             Order::Relevance if hybrid => c.score,
@@ -464,7 +468,7 @@ fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u6
             Order::Frecency(_) => decay,
         };
     }
-    rows.sort_unstable_by(|a, b| {
+    let compare = |a: &Candidate<'_>, b: &Candidate<'_>| {
         (match &q.order {
             Order::Recent => b.r.time.cmp(&a.r.time),
             Order::Desc(k) => b.r.number(k).cmp(&a.r.number(k)),
@@ -474,12 +478,38 @@ fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u6
                 .then_with(|| b.r.time.cmp(&a.r.time)),
         })
         .then_with(|| tie(a, b))
-    });
+    };
     let total = rows.len();
-    let mut seen = Set::new();
+    if q.distinct && total != counts.len() {
+        // Compact in place. Every retained position is at or before the read cursor.
+        let mut kept = 0;
+        for i in 0..total {
+            let Some((_, _, best)) = counts.get_mut(rows[i].r.text.as_str()) else {
+                continue;
+            };
+            if let Some(existing) = *best {
+                if compare(&rows[i], &rows[existing]).is_lt() {
+                    rows.swap(i, existing);
+                }
+            } else {
+                *best = Some(kept);
+                rows.swap(i, kept);
+                kept += 1;
+            }
+        }
+        rows.truncate(kept);
+    }
+    if q.offset >= rows.len() || q.limit == 0 {
+        rows.clear();
+    }
+    let end = q.offset.saturating_add(q.limit);
+    if end < rows.len() {
+        rows.select_nth_unstable_by(end, compare);
+        rows.truncate(end);
+    }
+    rows.sort_unstable_by(compare);
     let hits = rows
         .into_iter()
-        .filter(|c| !q.distinct || seen.insert(c.r.text.as_str()))
         .skip(q.offset)
         .take(q.limit)
         .map(|c| Hit {
@@ -526,7 +556,8 @@ impl PartialEq for Occurrence {
 impl Eq for Occurrence {}
 
 /// Identifier for a recent result. No plaintext or approximate counts.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Key {
     /// Source.
     pub namespace: String,

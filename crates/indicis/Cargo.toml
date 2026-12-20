@@ -18,5 +18,7 @@ secrets = []
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
+crc32fast = "1"
+hashbrown = { version = "0.16", default-features = false }
 unicode-general-category = "1"
 zeroize = "1.8"
