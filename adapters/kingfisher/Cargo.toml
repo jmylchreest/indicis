@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "indicis-kingfisher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+indicis = { path = "../../crates/indicis", features = ["secrets"] }
+kingfisher-scanner = { version = "=5.0.2", default-features = false, optional = true }
+
+[features]
+default = ["kingfisher"]
+kingfisher = ["dep:kingfisher-scanner"]

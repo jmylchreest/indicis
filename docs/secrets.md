@@ -2,7 +2,7 @@
 
 ## Current implementation
 
-The [provider interface](../crates/indicis/src/secrets.rs) is behind the optional Cargo feature `secrets`. Only `Noop` ships. Every call returns `Disabled`. There is no detection, credential validation, network request, helper invocation or rules dependency. A caller must distinguish disabled scanning from a completed clean scan. When scanning is required, reject a disabled or unavailable provider. Never report an audit as successful when no scan ran.
+The [provider interface](../crates/indicis/src/secrets.rs) is behind the optional Cargo feature `secrets`. The core supplies `Noop`, which always returns `Disabled`. The [Kingfisher adapter](../adapters/kingfisher/src/lib.rs) builds separately with Rust 1.99 or newer. It uses the built-in medium-or-higher rules, redacted results, repeated detection and no credential validation. `Index::checked_upsert` requires a clean verdict for the primary text and each string attribute. Ordinary writes, snapshot installation and the CLI assume caller-screened data. Scan sensitive sources before creating embeddings. A caller must distinguish disabled scanning from a completed clean scan. When scanning is required, reject a disabled or unavailable provider. Never report an audit as successful when no scan ran.
 
 The adapter accepts a borrowed field and bytes. Map Gitleaks rule IDs and TruffleHog detector names to static labels with optional byte spans. Do not retain raw matches, verification payloads or input. The remaining sections describe future evaluation.
 
@@ -15,7 +15,16 @@ The adapter accepts a borrowed field and bytes. Map Gitleaks rule IDs and Truffl
 | [secret-guard](https://docs.rs/secret-guard/latest/secret_guard/index.html) | Advertises Gitleaks-compatible detectors for model traffic | Compatibility lead only. Adoption, release maturity and handling of shell inputs remain unverified. |
 | [Nosey Parker](https://github.com/praetorian-inc/noseyparker) | Independent Rust scanner | Archived upstream in April 2026. Exclude from new dependencies. |
 
-None have been installed or benchmarked. Require active maintenance, independent usage, a reviewed dependency tree and measurable coverage before selection.
+A Linux release probe on 20 December 2026 used Rust 1.100.1 and kingfisher-scanner 5.0.2 with default features disabled. The scanner harness was 459,768 bytes disabled and 20,376,784 bytes enabled. One run took 31.6 seconds to initialise and 11.3 ms for 100 passes over [20 short synthetic lines](../adapters/kingfisher/samples.txt). Four lines per pass triggered findings. The public AWS example identifier alone was missed. A separate generated GitHub-style token triggered twice. These observations measure the harness, exclude real history and say little about recall. Reuse an initialised detector. Do not compile rules on each shell invocation.
+
+```sh
+cd adapters/kingfisher
+cargo test --locked --release
+cargo run --locked --release --no-default-features
+cargo run --locked --release
+```
+
+Review the native build, bundled rule licences, scanner-internal copies and cache behaviour before redistribution. Require active maintenance, independent usage, a reviewed dependency tree and measurable coverage before selection.
 
 ## First experiment
 

@@ -1,0 +1,20 @@
+git status
+echo "$HOME"
+export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+env TOKEN="$TOKEN" ./deploy
+export PASSWORD=changeme
+echo '-----BEGIN RSA PRIVATE KEY-----'
+docker login --password-stdin
+@basic-user@
+@basic-header@
+export DATABASE_URL=postgres://demo:pass@example.invalid/db
+git push https://user:pass@example.invalid/project
+export EMPTY=
+kubectl logs -n production deployment/api
+git commit -m 'fix password placeholder'
+export API_KEY=<REDACTED>
+unset SECRET
+cat ~/.ssh/id_ed25519.pub
+python -c 'print("λ")'
+printf '%s' "${TOKEN}"
