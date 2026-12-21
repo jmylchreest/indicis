@@ -7,7 +7,7 @@ cargo run --locked -p indicis --example search
 cargo test --locked --workspace --all-features
 ```
 
-For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
+After editing `js/search.js`, run `(cd go && go generate ./search/browser)` and commit the matching embedded copy. For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
 
 ## Git hooks
 

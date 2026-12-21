@@ -289,7 +289,7 @@ checksum = "090571b154cbd5481c7dc51a4528fe94c75a292e0fd7719fe677526143d723ed"
 
 [[package]]
 name = "indicis"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "indicis-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "indicis-native"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "indicis",
  "serde_json",

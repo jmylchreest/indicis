@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-21
+
+### Added
+
+- Go publishers can embed the matching JavaScript reader with [`browser.Bytes()`](docs/static.md#browser).
 - Publish [optional passages](docs/static.md#matches-beyond-the-preview) from Rust or Go for matches beyond the short preview.
 - Open independent history blocks with [`Segments::from_disjoint`](docs/segments.md#reopen-independent-blocks).
 - Added [Husky hooks](CONTRIBUTING.md#git-hooks) for Aide decisions, secret scanning and Rust checks.

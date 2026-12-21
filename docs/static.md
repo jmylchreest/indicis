@@ -24,7 +24,7 @@ Supply a fresh output directory. The default manifest is `manifest.json`. Use `-
 From your Go module with Go 1.22 or newer, install the reader and builder.
 
 ```sh
-go get github.com/jmylchreest/indicis/go/search@v0.0.1
+go get github.com/jmylchreest/indicis/go/search@v0.0.2
 ```
 
 See the [runnable example](../go/search/example_test.go) to build an index in memory. The package uses only the standard library. Use a trusted local publication. Open it once per generation and reuse the index.
@@ -41,7 +41,16 @@ Use `search.Open` for the default manifest or `search.NewIndex(docs, search.Buil
 
 ## Browser
 
-Copy [search.js](../js/search.js) and the generated `public-index/` directory to your web root. Run this code in a module at the root.
+Go publishers can write the matching module with the [optional browser package](../go/search/browser). In a function returning an error, use the same `search.Writer` as the publisher.
+
+```go
+// import "github.com/jmylchreest/indicis/go/search/browser"
+return dst.Put("search.js", browser.Bytes())
+```
+
+This needs only Go. Importing `search` alone leaves the script out of your binary. Keep the script’s attribution and distribute its [Apache-2.0 licence](../go/search/LICENSE).
+
+Alternatively, copy [search.js](../js/search.js) and the generated `public-index/` directory to your web root. Run this code in a module at the root.
 
 ```js
 import {createReader, snippet} from './search.js';
@@ -80,7 +89,7 @@ From the repository root, run the following commands. Tests use the [pinned fixt
 cargo build --locked -p indicis-cli
 export INDICIS_BIN="$PWD/target/debug/indicis"
 node --test js/search.test.mjs
-(cd go && CGO_ENABLED=0 go test ./search && go test -race ./search)
+(cd go && CGO_ENABLED=0 go test ./search/... && go test -race ./search/...)
 ```
 
 The Go package, ES module and format description derive from Colophon search at 24749d2 under Apache-2.0.
