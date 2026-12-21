@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.0.1] - 2026-12-21
+
 ### Changed
 
 - Rust and Go source APIs now use `Analyser` and `analyser`. Go uses `Analyse` and `SimpleAnalyserID`. JavaScript exports `analyse`. Update source callers when upgrading. Existing `analyzer` and `catalog` wire keys are preserved.
