@@ -113,8 +113,8 @@ fn restore(data: &[u8], c: &Chunk, w: &Weights, scope: &str) -> Option<Derived> 
         let (bytes, tail) = rest.split_at_checked(2 * n)?;
         let key = out.hash.hash_one(&header[..3]);
         let mut ids = Vec::with_capacity(n);
-        for pair in bytes.chunks_exact(2) {
-            let id = u16::from_le_bytes([pair[0], pair[1]]);
+        for &pair in bytes.as_chunks::<2>().0 {
+            let id = u16::from_le_bytes(pair);
             if usize::from(id) >= c.rows.len() || ids.last().is_some_and(|prev| *prev >= id) {
                 return None;
             }
