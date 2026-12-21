@@ -10,7 +10,7 @@
 
 ### Added
 
-- The Rust library can be packaged independently for crates.io. CI verifies the extracted crate with all features enabled.
+- The Rust library can be packaged independently for crates.io. Stable release tags trigger [publication checks](CONTRIBUTING.md#publish-a-release), including all-feature tests of the extracted crate.
 
 ## [0.0.4] - 2026-12-21
 

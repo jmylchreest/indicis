@@ -1,6 +1,8 @@
 name: Publish indicis to crates.io
 
 on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
     inputs:
       version:
@@ -23,10 +25,14 @@ concurrency:
 
 jobs:
   verify:
-    if: github.repository == 'jmylchreest/indicis' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'jmylchreest/indicis' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'push' && github.event.created && !github.event.deleted))
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.release.outputs.commit }}
+      registered: ${{ steps.registry.outputs.registered }}
     permissions:
       contents: read
       actions: read
@@ -43,29 +49,55 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            VERSION=${GITHUB_REF_NAME#v}
+          fi
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           commit=$(git rev-parse --verify "refs/tags/v$VERSION^{commit}")
-          if [[ "$HISTORICAL" == true ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$commit" = "$GITHUB_SHA"
+            test "$commit" = "$(git rev-parse refs/remotes/origin/main)"
+          elif [[ "$HISTORICAL" == true ]]; then
             git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
           else
             test "$commit" = "$GITHUB_SHA"
           fi
-          result=$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 --json conclusion --jq '.[0].conclusion')
+          # The tag can arrive while the matching main build is still running.
+          for attempt in {1..60}; do
+            result=$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 --json conclusion --jq '.[0].conclusion // ""')
+            if [[ -n "$result" ]]; then break; fi
+            sleep 20
+          done
           test "$result" = success
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Check the selected library without publishing credentials
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.release.outputs.version }}
           COMMIT: ${{ steps.release.outputs.commit }}
         run: |
           set -euo pipefail
           git checkout --detach "$COMMIT"
           cargo metadata --no-deps --format-version 1 | jq -e --arg version "$VERSION" '
             any(.packages[]; .name == "indicis" and .version == $version and .publish == ["crates-io"])'
-          cargo publish --locked --dry-run --registry crates-io -p indicis
+          cargo package --locked -p indicis
+          unpack=$(mktemp -d "$RUNNER_TEMP/indicis.XXXXXXXX")
+          tar -xzf "target/package/indicis-$VERSION.crate" -C "$unpack"
+          cargo test --locked --all-features --manifest-path "$unpack/indicis-$VERSION/Cargo.toml" --target-dir "$GITHUB_WORKSPACE/target"
+      - name: Check whether the crate needs a manual first upload
+        id: registry
+        run: |
+          set -euo pipefail
+          status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' https://index.crates.io/in/di/indicis)
+          case "$status" in
+            200) echo "registered=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "registered=false" >> "$GITHUB_OUTPUT"
+                 echo "First publication requires a manual dispatch." >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo "Registry lookup failed ($status)" >&2; exit 1 ;;
+          esac
 
   first-upload:
-    if: inputs.first_upload
+    if: github.event_name == 'workflow_dispatch' && inputs.first_upload && needs.verify.outputs.registered == 'false'
     needs: verify
     runs-on: ubuntu-latest
     environment: crates-io
@@ -84,10 +116,10 @@ jobs:
           cargo publish --locked --registry crates-io -p indicis
 
   publish:
-    if: ${{ !inputs.first_upload }}
+    if: needs.verify.outputs.registered == 'true' && (github.event_name == 'push' || !inputs.first_upload)
     needs: verify
     runs-on: ubuntu-latest
-    environment: crates-io
+    environment: crates-io-trusted
     permissions:
       contents: read
       id-token: write
