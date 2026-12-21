@@ -18,6 +18,7 @@ type Capability struct {
 }
 
 type ResidentOptions struct {
+	Shared  *Budget  `json:"-"`
 	Engines []Engine `json:"engines,omitempty"`
 	Prepare bool     `json:"prepare"`
 	Budget  uint64   `json:"budget"`
@@ -34,23 +35,26 @@ type Timing struct {
 }
 
 type Diagnostics struct {
-	ChunksReused        int `json:"chunks_reused"`
-	Engines             []Engine
-	Fallback            []string
-	Generation          uint64
-	IndexBytes          uint64 `json:"index_bytes"`
-	ChunksSkipped       int    `json:"chunks_skipped"`
-	RowsVisited         int    `json:"rows_visited"`
-	RecordsMaterialised int    `json:"records_materialised"`
-	FieldsTokenised     int    `json:"fields_tokenised"`
-	PreparedFields      int    `json:"prepared_fields"`
-	PostingsRead        int    `json:"postings_read"`
-	CandidatesScored    int    `json:"candidates_scored"`
-	HitsReturned        int    `json:"hits_returned"`
-	SelectionNS         uint64 `json:"selection_ns"`
-	MatchingNS          uint64 `json:"matching_ns"`
-	RankingNS           uint64 `json:"ranking_ns"`
-	EncodeNS            uint64 `json:"encode_ns"`
+	Strategy              string `json:"strategy"`
+	EstimatedRows         int    `json:"estimated_rows"`
+	MaskPositionsExamined int    `json:"mask_positions_examined"`
+	ChunksReused          int    `json:"chunks_reused"`
+	Engines               []Engine
+	Fallback              []string
+	Generation            uint64
+	IndexBytes            uint64 `json:"index_bytes"`
+	ChunksSkipped         int    `json:"chunks_skipped"`
+	RowsVisited           int    `json:"rows_visited"`
+	RecordsMaterialised   int    `json:"records_materialised"`
+	FieldsTokenised       int    `json:"fields_tokenised"`
+	PreparedFields        int    `json:"prepared_fields"`
+	PostingsRead          int    `json:"postings_read"`
+	CandidatesScored      int    `json:"candidates_scored"`
+	HitsReturned          int    `json:"hits_returned"`
+	SelectionNS           uint64 `json:"selection_ns"`
+	MatchingNS            uint64 `json:"matching_ns"`
+	RankingNS             uint64 `json:"ranking_ns"`
+	EncodeNS              uint64 `json:"encode_ns"`
 	Timing
 }
 
@@ -72,11 +76,19 @@ func (r *Resident) Configure(ctx context.Context, options ResidentOptions) error
 	if r.id == 0 {
 		return ErrClosed
 	}
+	var shared *pool
+	if options.Shared != nil {
+		if options.Shared.p.ID == 0 {
+			return ErrInvalid
+		}
+		shared = &options.Shared.p
+	}
 	return call(struct {
 		operation
+		Pool        *pool           `json:"pool,omitempty"`
 		Options     ResidentOptions `json:"options"`
 		Cancellable bool            `json:"cancellable,omitempty"`
-	}{operation{"ranked", "configure", r.id}, options, ctx.Done() != nil}, &host{ctx: ctx}, nil)
+	}{operation{"ranked", "configure", r.id}, shared, options, ctx.Done() != nil}, &host{ctx: ctx}, nil)
 }
 
 func SearchWith[Q, R any](ctx context.Context, r *Resident, query Q, selection Selection, diagnostics bool) (R, *Diagnostics, error) {

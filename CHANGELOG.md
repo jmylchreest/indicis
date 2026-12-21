@@ -7,6 +7,7 @@
 - Rust and Go resident collections support engine discovery, per-query plan selection, explanations, optional diagnostics and budgeted trigram, equality and analysed-field indexes.
 - Go `NativeClient.OpenChunked` loads collections above 64 MiB in bounded frames with a final publication check.
 - Paired Rust and Go synthetic benchmarks check exact search results against a scan before comparing timings.
+- Resident collections can share memory limits, choose sparse execution by selectivity and cancel active Rust work from Go contexts.
 
 ### Changed
 
