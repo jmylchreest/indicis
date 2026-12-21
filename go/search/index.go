@@ -47,6 +47,9 @@ type BuildOptions struct {
 	// Fuzzy enables typo-tolerant matching: the build emits a trigram index, and Search falls
 	// back to trigram + bounded-Levenshtein candidates when a token has no exact/prefix match.
 	Fuzzy bool
+	// Passages publishes the rest of long bodies for query-aware snippets.
+	// Enable only when every document is public.
+	Passages bool
 }
 
 func (o BuildOptions) withDefaults() BuildOptions {
@@ -69,12 +72,13 @@ type posting struct {
 }
 
 type docMeta struct {
-	id      string
-	url     string
-	title   string
-	excerpt string
-	text    string // capped plain body, for query-aware snippets + highlighting in the reader
-	meta    map[string]string
+	passageBody string
+	id          string
+	url         string
+	title       string
+	excerpt     string
+	text        string // capped plain body, for query-aware snippets + highlighting in the reader
+	meta        map[string]string
 }
 
 // Index is an in-memory inverted index with BM25 statistics — the shared core behind both the
@@ -119,6 +123,12 @@ func NewIndex(docs []Doc, opts BuildOptions) (*Index, error) {
 			meta:    d.Meta,
 		})
 
+		if opts.Passages && len(d.Body) > snippetTextCap {
+			if len(d.Body) > 1<<20 {
+				return nil, fmt.Errorf("search: passage input exceeds 1 MiB")
+			}
+			ix.docs[n].passageBody = d.Body
+		}
 		tokens := opts.Analyser(d.Title + " " + d.Body)
 		ix.docLen = append(ix.docLen, len(tokens))
 		totalLen += len(tokens)

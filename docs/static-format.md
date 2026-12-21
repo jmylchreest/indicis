@@ -156,6 +156,15 @@ human-facing result card and nothing the scorer needs:
 | `excerpt` | string | A short prebuilt snippet (builder-defined; e.g. the first ~200 characters). |
 | `text` | string | Optional. A capped plain-text body the reader uses to build a *query-aware* highlighted snippet and an occurrence count. Omitted when empty; readers degrade to `excerpt`. |
 | `meta` | object | Optional `string → string` map (e.g. `{"type":"post"}`). Omitted when empty. |
+| `passages` | string | Optional path to a passage directory for this document. |
+
+### Optional passage directory
+
+A publisher may expose additional body text for long public documents. Keep the first 1,500 Unicode scalar values of whitespace-normalised body text in `text`. If more remain, emit windows of up to 1,500 scalar values at offsets 1,300, 2,600 and so on, stopping as soon as a window reaches the end. Collapse runs of Unicode whitespace to one space and trim the ends before splitting. Each window is a separate UTF-8 JSON string.
+
+The directory is a UTF-8 JSON array in document order. Each element has a `file` path to a window and a `terms` array of its distinct simple-1 terms in code-point order. Both directory and window paths have the form `passage/<hash>.json`, relative to the manifest. The hash is 16 to 64 lowercase hexadecimal digits. These objects are immutable. A builder can reuse identical objects. No passage data enters the manifest or BM25 statistics.
+
+When no query prefix matches the preview, the browser selects the first window covering the most distinct query prefixes, provided it covers at least one. It reads at most one directory and one window per selected card. Missing, malformed or unavailable objects leave the preview unchanged. Readers may ignore this extension.
 
 ### The analyser (`simple-1`)
 

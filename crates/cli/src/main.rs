@@ -126,12 +126,14 @@ fn static_index(
     stdin: impl Read,
 ) -> Result<(), Error> {
     let mut options = indicis::PublicationOptions::default();
+    let mut passages = false;
     let mut name = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--manifest") if name.is_none() => {
                 name = Some(args.next().ok_or(Error::Invalid)?);
             }
+            Some("--passages") if mode == "publish" => passages = true,
             Some("--no-fuzzy") if mode == "publish" => options.fuzzy = false,
             _ => return Err(Error::Invalid),
         }
@@ -140,7 +142,7 @@ fn static_index(
         options.manifest = n.to_str().ok_or(Error::Invalid)?;
     }
     if mode == "publish" {
-        return db::publish(path, stdin, options);
+        return db::publish(path, stdin, options, passages);
     }
     let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
         .map_err(|_| Error::Unavailable)?;
@@ -296,7 +298,7 @@ Use already authorised, screened records. No automatic secrets scan.
   db OP DIR [ARGS]  Ranked store. Run indicis db --help for operations
   db compression DIR   Show the effective codec for the next write
   compact IN OUT    Write the last entry for each namespace and ID
-  publish DIR [--no-fuzzy] [--manifest NAME]    Publish public v1 documents
+  publish DIR [--passages] [--no-fuzzy] [--manifest NAME]    Publish public v1 documents
   colophon DIR [--manifest NAME]    Search a v1 publication with text, limit and optional fuzzy
 
 See docs/usage.md for request examples.",

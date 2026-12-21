@@ -5,7 +5,7 @@ The [guides](README.md) describe the current release. These are open questions a
 ## Search quality
 
 - Measure an inverted index for exact keyword filters. The [current implementation](benchmarks/provider-benchmarks.md#optional-providers) stores extra tags and scans them. Compare disk use, ingestion and latency against the same exact matches.
-- Test snippets for matches beyond the first 1,500 characters. Compare section-level indexing with fetching passages for the highest-ranked results.
+- Compare section-level indexing with [optional passages](static.md#matches-beyond-the-preview) for long documents. Measure bytes transferred and snippet relevance.
 - Measure field weights, proximity and reranking with labelled document and identifier queries. Track the position of the first useful result and preserve exact identifiers.
 - Compare approximate vector retrieval with the existing exact implementation. Measure recall, latency and memory with and without filters.
 

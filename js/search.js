@@ -247,12 +247,12 @@ function withDeadline(run, ms) {
 
 // Remote shards are compressed on disk. Limit the expanded JSON bytes before parsing, so
 // manifest and fragment responses and decompressed shards have the same memory bound.
-async function readRemoteJSON(body) {
+async function readRemoteJSON(body, ceiling = 32 * 1024 * 1024) {
   let bytes = 0;
   const bounded = body.pipeThrough(new TransformStream({
     transform(chunk, controller) {
       bytes += chunk.byteLength;
-      if (bytes > 32 * 1024 * 1024) throw new RangeError('Search index resource exceeds 32 MiB');
+      if (bytes > ceiling) throw new RangeError('Search index resource exceeds byte limit');
       controller.enqueue(chunk);
     },
   }));
@@ -292,7 +292,7 @@ export function createReader(opts) {
       throw new TypeError('Discovered result site must share the configured origin');
     }
     const manifest = httpURL(descriptor.url, discovery);
-    index ??= openIndex({siteURL: site.href}, manifest, fetch);
+    index ??= openIndex({siteURL: site.href, timeoutMs: timeout}, manifest, fetch);
     return index;
   }
   async function run(operation, external, budget = timeout) {
@@ -318,27 +318,28 @@ export function createReader(opts) {
   const revisions = new WeakMap();
   return {
     rank: (q, limit = 10, {signal} = {}) => run(async (current, token) => {
-      const {manifest, ranked} = await current.rank(q, token);
+      const {manifest, ranked, terms} = await current.rank(q, token);
+      const revision = {manifest, terms};
       return ranked.slice(0, limit > 0 ? limit : undefined).map(([id, score]) => {
         const hit = Object.freeze({id, score});
-        revisions.set(hit, manifest);
+        revisions.set(hit, revision);
         return hit;
       });
     }, signal),
     async hydrate(hits, {signal} = {}) {
       signal?.throwIfAborted();
       if (!hits.length) return [];
-      const manifest = revisions.get(hits[0]);
-      if (!manifest || hits.some(hit => revisions.get(hit) !== manifest) || !index?.current(manifest)) {
+      const revision = revisions.get(hits[0]);
+      if (!revision || hits.some(hit => revisions.get(hit) !== revision) || !index?.current(revision.manifest)) {
         throw new TypeError('Foreign or stale search hit');
       }
       const rows = hits.map(({id, score}) => [id, score]);
-      return run((current, token) => current.cards(manifest, rows, 0, token), signal);
+      return run((current, token) => current.cards(revision.manifest, rows, 0, token, revision.terms), signal);
     },
     // Charge this source for ranking and refills, excluding time waiting for other sites.
     async [prepare](q, limit, {signal} = {}) {
       const start = performance.now();
-      const {manifest, ranked} = await run((current, token) => current.rank(q, token), signal);
+      const {manifest, ranked, terms} = await run((current, token) => current.rank(q, token), signal);
       let budget = timeout - (performance.now() - start);
       return {
         length: ranked.length,
@@ -346,7 +347,7 @@ export function createReader(opts) {
         async read(indices) {
           const start = performance.now();
           const cards = await run((current, token) =>
-            current.cards(manifest, indices.map(i => ranked[i]), 0, token), signal, budget);
+            current.cards(manifest, indices.map(i => ranked[i]), 0, token, terms), signal, budget);
           budget -= performance.now() - start;
           return cards;
         },
@@ -545,10 +546,56 @@ function openIndex(opts, remote, fetch) {
       (a, b) => b[1] - a[1] || compareCodePoints(a[0], b[0])
     );
 
-    return {manifest: m, ranked};
+    return {manifest: m, ranked, terms};
   }
 
-  async function cards(m, ranked, limit, signal) {
+  // Optional passage files never participate in scoring. Read one directory
+  // and at most one matching text, only after validating the card URL.
+  const passageCache = new Map();
+  async function passageFile(file, signal, ceiling) {
+    if (typeof file !== 'string' || !/^passage\/[a-f0-9]{16,64}\.json$/u.test(file)) {
+      throw new Error('Invalid passage path');
+    }
+    if (passageCache.has(file)) return passageCache.get(file);
+    const res = await request(remote ? resourceURL(base, file) : base + file, signal);
+    const data = await readRemoteJSON(res.body, ceiling);
+    signal.throwIfAborted();
+    if (passageCache.size >= 16) passageCache.delete(passageCache.keys().next().value);
+    passageCache.set(file, data);
+    return data;
+  }
+
+  async function preview(frag, terms, signal) {
+    const fallback = frag.text ?? null;
+    if (!frag.passages || terms.length > 32 ||
+        analyse(fallback || frag.excerpt || '').some(t => isMatch(t, terms))) return fallback;
+    try {
+      return await withDeadline(async deadline => {
+        const token = signal ? AbortSignal.any([signal, deadline]) : deadline;
+        const directory = await passageFile(frag.passages, token, 8 << 20);
+        if (!Array.isArray(directory) || directory.length > 1024) return fallback;
+        let best, score = 0;
+        for (const entry of directory) {
+          if (!Array.isArray(entry.terms) || entry.terms.length > 1500) return fallback;
+          const matches = terms.filter(t => entry.terms.some(word => word.startsWith(t))).length;
+          if (matches > score) {
+            best = entry;
+            score = matches;
+            if (score === terms.length) break;
+          }
+        }
+        if (!best) return fallback;
+        const text = await passageFile(best.file, token, 16384);
+        return typeof text === 'string' && text.length <= 3000 &&
+          analyse(text).some(t => isMatch(t, terms)) ? text : fallback;
+      }, Math.min(750, (opts.timeoutMs ?? 5000) / 2));
+    } catch {
+      signal?.throwIfAborted();
+      return fallback;
+    }
+  }
+
+  async function cards(m, ranked, limit, signal, terms) {
     if (m !== manifest) throw new Error('Stale search manifest');
     const results = [];
     // Preserve rank order and refill the window if a remote URL is rejected.
@@ -558,20 +605,21 @@ function openIndex(opts, remote, fetch) {
       const group = ranked.slice(i, i + Math.min(batchSize, remaining));
       i += group.length;
       const fragments = await Promise.all(group.map(([id]) => loadFragment(m.docs[id].frag, signal)));
-      for (const [j, [docId, score]] of group.entries()) {
+      const selected = await Promise.all(group.map(async ([docId, score], j) => {
         const frag = fragments[j];
         const url = remote ? resultURL(frag.url, site) : frag.url;
-        if (remote && !url) continue;
-        results.push({
+        if (remote && !url) return null;
+        return {
           id: docId,
           url,
           title: frag.title,
           excerpt: frag.excerpt,
-          text: frag.text ?? null,
+          text: await preview(frag, terms, signal),
           meta: frag.meta || {},
           score,
-        });
-      }
+        };
+      }));
+      for (const card of selected) if (card) results.push(card);
     }
     signal?.throwIfAborted();
     if (m !== manifest) throw new Error('Stale search manifest');
@@ -579,8 +627,8 @@ function openIndex(opts, remote, fetch) {
   }
 
   async function query(q, limit, signal) {
-    const {manifest: m, ranked} = await rank(q, signal);
-    return cards(m, ranked, limit, signal);
+    const {manifest: m, ranked, terms} = await rank(q, signal);
+    return cards(m, ranked, limit, signal, terms);
   }
   return {query, rank, cards, current: m => m === manifest, loadManifest: getManifest};
 }

@@ -55,7 +55,7 @@ Render segments as text nodes. Abort superseded requests with the controller. Th
 
 ### Rank before fetching cards
 
-Use `query()` for a single request. To select results yourself, call `rank()` to get frozen `{id, score}` objects in BM25 order without fetching fragments. A limit of zero returns every match. Pass the original objects back to the same reader.
+Use `query()` for a single request. To select results yourself, call `rank()` to get frozen `{id, score}` objects in BM25 order without fetching fragments. A limit of zero returns every match. Pass the original objects from one ranking back to the same reader.
 
 ```js
 const hits = await reader.rank('rollback', 20, {signal: controller.signal});
@@ -65,6 +65,12 @@ const cards = await reader.hydrate(hits.slice(0, 4), {signal: controller.signal}
 You can reorder or filter the hits. Copies, hits from other readers and hits from an invalidated manifest are rejected. Rank again after a failed remote request invalidates the reader. Invalid remote destinations are omitted. If you select cards yourself, request more hits to fill any gaps.
 
 `createMultiReader` allocates slots by rank across sites, then loads the selected cards. It refills invalid links and reports failed sources through `queryWithStatus`. `createHybridReader` combines ranks before requesting cards. Readers that only expose `query` can still participate but return their cards upfront. Each remote static reader applies its own time budget to ranking and card requests.
+
+### Matches beyond the preview
+
+**Enabling passages publishes the full normalised body.** Only use this for public text. Set `search.BuildOptions{Passages: true}` in Go, use `write_colophon_with_passages` in Rust or run `indicis publish DIR --passages`. Deploy the generated `passage/` directory alongside the fragments. Leave the option off for the original publication layout.
+
+The browser uses the short preview first. If no query prefix matches, it may fetch a [passage directory](static-format.md#optional-passage-directory) and one matching passage. It returns the selected text in `hit.text`. A missing file or unsupported query falls back to the preview. Cancellation still ends the query. The reader limits lookup to 32 distinct terms, 1,024 directory entries and a 750 ms budget per card, subject to the source deadline.
 
 ## Verification
 

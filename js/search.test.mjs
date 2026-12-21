@@ -511,3 +511,52 @@ test('cancelling card retrieval rejects the whole federated query', async () => 
   });
   await assert.rejects(createMultiReader([site]).query('go', 1, {signal: controller.signal}), {name: 'AbortError'});
 });
+
+test('Go and Rust serve the same late passage only when the preview misses',
+  {skip: !process.env.INDICIS_BIN}, async t => {
+  const {execFileSync} = await import('node:child_process');
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'indicis-passages-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const body = 'start ' + '東京\n'.repeat(600) + 'fisherman ' + 'water '.repeat(300) + 'fisherman downgrade';
+  const input = JSON.stringify([{id:'a', title:'Guide', url:'/a', body}, {id:'b', title:'Guide', url:'/b', body}]);
+  const go = join(root,'go'), rust = join(root,'rust'), plain = join(root,'plain');
+  execFileSync(process.env.INDICIS_BIN, ['publish', rust, '--passages','--no-fuzzy'], {input});
+  execFileSync(process.env.INDICIS_BIN, ['publish', plain, '--no-fuzzy'], {input});
+  execFileSync('go', ['run','./search/testdata/publish',go], {input,
+    cwd: fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'}});
+  const query = 'fisherman down';
+  const disk = async url => new Response(readFileSync(url));
+  const legacy = await createReader({base:plain,fetch:disk}).query(query,1);
+  assert.equal(countMatches(legacy[0].text,query),0);
+  const previews = [];
+  for (const base of [go,rust]) {
+    const files = [];
+    const reader = createReader({base,fetch:async url => { files.push(url); return disk(url); }});
+    const manifest = await reader.loadManifest();
+    assert.ok(!JSON.stringify(manifest).includes('fisherman'));
+    await reader.query('start',1);
+    const ranks = await reader.rank(query,0);
+    assert.equal(ranks.length,2);
+    assert.equal(files.filter(f => f.includes('/passage/')).length,0);
+    const [card] = await reader.hydrate(ranks.slice(0,1));
+    assert.equal(card.id,legacy[0].id);
+    assert.ok(Math.abs(card.score-legacy[0].score)<1e-9);
+    assert.equal(countMatches(card.text,query),2);
+    previews.push(snippet(card.text,query));
+    assert.deepEqual(await reader.query(query,1),[card]);
+    assert.equal(files.filter(f => f.includes('/passage/')).length,2);
+    assert.equal(files.filter(f => f.includes('/fragment/')).length,1);
+    const missing = createReader({base,fetch:async url => url.includes('/passage/') ?
+      new Response('',{status:404}) : disk(url)});
+    assert.deepEqual(await missing.query(query,1),legacy);
+    const controller = new AbortController();
+    const cancelled = createReader({base,fetch:async url => {
+      if (url.includes('/passage/')) controller.abort();
+      return disk(url);
+    }});
+    await assert.rejects(cancelled.query(query,1,{signal:controller.signal}),{name:'AbortError'});
+  }
+  assert.deepEqual(previews[0],previews[1]);
+});

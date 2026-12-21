@@ -134,6 +134,91 @@ fn card(d: &Document) -> Card {
 pub fn write_colophon_with(
     docs: &[Document],
     options: PublicationOptions<'_>,
+    put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    publish(docs, options, false, put)
+}
+
+/// Publish public v1 documents with optional matching passages beyond the preview.
+/// This exposes the rest of each long document as public, addressable text.
+/// # Errors
+/// Rejects invalid options, duplicate keys, excessive input and sink failures.
+pub fn write_colophon_with_passages(
+    docs: &[Document],
+    options: PublicationOptions<'_>,
+    put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    publish(docs, options, true, put)
+}
+
+#[derive(Serialize)]
+struct Passage {
+    file: String,
+    terms: Set<String>,
+}
+
+fn object(
+    dir: &str,
+    bytes: &[u8],
+    seen: &mut Set<String>,
+    put: &mut Sink<'_>,
+) -> Result<String, Error> {
+    let path = format!("{dir}/{:x}.json", Sha256::digest(bytes));
+    if seen.insert(path.clone()) {
+        put(&path, bytes)?;
+    }
+    Ok(path)
+}
+
+fn fragment(
+    d: &Document,
+    passages: bool,
+    seen: &mut Set<String>,
+    put: &mut Sink<'_>,
+) -> Result<String, Error> {
+    #[derive(Serialize)]
+    struct Extended {
+        #[serde(flatten)]
+        card: Card,
+        passages: String,
+    }
+    let card = card(d);
+    if !passages || d.body.len() <= 1500 {
+        return object("fragment", &encode(&card)?, seen, put);
+    }
+    let body: Vec<_> = d
+        .body
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()))
+        .collect();
+    let mut entries = Vec::new();
+    let mut end = 1500;
+    while end < body.len() {
+        let start = end - 200;
+        end = (start + 1500).min(body.len());
+        let text: String = body[start..end].iter().collect();
+        let terms = Analyser::Simple
+            .tokens(&text)
+            .into_iter()
+            .map(|mut t| std::mem::take(&mut t.term))
+            .collect();
+        let file = object("passage", &encode(&text)?, seen, put)?;
+        entries.push(Passage { file, terms });
+    }
+    let bytes = if entries.is_empty() {
+        encode(&card)?
+    } else {
+        let passages = object("passage", &encode(&entries)?, seen, put)?;
+        encode(&Extended { card, passages })?
+    };
+    object("fragment", &bytes, seen, put)
+}
+
+fn publish(
+    docs: &[Document],
+    options: PublicationOptions<'_>,
+    passages: bool,
     mut put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     options.validate()?;
@@ -177,11 +262,7 @@ pub fn write_colophon_with(
                 .or_default()
                 .push((id, n));
         }
-        let card = encode(&card(d))?;
-        let frag = format!("fragment/{:x}.json", Sha256::digest(&card));
-        if fragments.insert(frag.clone()) {
-            put(&frag, &card)?;
-        }
+        let frag = fragment(d, passages, &mut fragments, &mut put)?;
         metadata.insert(id.into(), Doc { len, frag });
     }
     let mut grams = Map::<char, Map<String, Vec<&str>>>::new();

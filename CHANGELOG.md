@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Publish [optional passages](docs/static.md#matches-beyond-the-preview) from Rust or Go for matches beyond the short preview.
 - Open independent history blocks with [`Segments::from_disjoint`](docs/segments.md#reopen-independent-blocks).
 - Added [Husky hooks](CONTRIBUTING.md#git-hooks) for Aide decisions, secret scanning and Rust checks.
 - Grouped benchmark reports under `docs/benchmarks/` and moved raw data and flame graphs to `benches/results/`.

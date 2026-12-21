@@ -123,11 +123,12 @@ func (w *wirePosting) UnmarshalJSON(b []byte) error {
 }
 
 type fragment struct {
-	URL     string            `json:"url"`
-	Title   string            `json:"title"`
-	Excerpt string            `json:"excerpt"`
-	Text    string            `json:"text,omitempty"` // capped plain body for query-aware snippets
-	Meta    map[string]string `json:"meta,omitempty"`
+	Passages string            `json:"passages,omitempty"`
+	URL      string            `json:"url"`
+	Title    string            `json:"title"`
+	Excerpt  string            `json:"excerpt"`
+	Text     string            `json:"text,omitempty"` // capped plain body for query-aware snippets
+	Meta     map[string]string `json:"meta,omitempty"`
 }
 
 // Build constructs an index from docs and emits the static files to dst, returning the manifest.
@@ -159,10 +160,17 @@ func (ix *Index) Emit(dst Writer) (*Manifest, error) {
 		Docs:     make(map[string]DocEntry, len(ix.docs)),
 	}
 
-	// Fragments — one per doc, content-addressed.
+	written := make(map[string]bool)
 	for i := range ix.docs {
 		m := ix.docs[i]
 		frag := fragment{URL: m.url, Title: m.title, Excerpt: m.excerpt, Text: m.text, Meta: m.meta}
+		if m.passageBody != "" {
+			path, err := emitPassages(dst, written, m.passageBody)
+			if err != nil {
+				return nil, err
+			}
+			frag.Passages = path
+		}
 		b, err := canonicalJSON(frag)
 		if err != nil {
 			return nil, err

@@ -165,6 +165,7 @@ pub fn publish(
     path: &Path,
     input: impl Read,
     options: indicis::PublicationOptions<'_>,
+    passages: bool,
 ) -> Result<(), Error> {
     options.validate()?;
     let docs: Vec<indicis::Document> = decode(input)?;
@@ -172,7 +173,10 @@ pub fn publish(
     for name in ["index", "fragment", "trigram"] {
         fresh(&path.join(name))?;
     }
-    indicis::write_colophon_with(&docs, options, |name, data| {
+    if passages {
+        fresh(&path.join("passage"))?;
+    }
+    let put = |name: &str, data: &[u8]| {
         use std::io::Write;
         let target = path.join(name);
         let mut file = tempfile::NamedTempFile::new_in(path).map_err(|_| Error::Unavailable)?;
@@ -180,5 +184,10 @@ pub fn publish(
         file.persist_noclobber(target)
             .map_err(|_| Error::Unavailable)?;
         Ok(())
-    })
+    };
+    if passages {
+        indicis::write_colophon_with_passages(&docs, options, put)
+    } else {
+        indicis::write_colophon_with(&docs, options, put)
+    }
 }
