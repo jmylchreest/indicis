@@ -5,6 +5,10 @@
 - Added [Husky hooks](CONTRIBUTING.md#git-hooks) for Aide decisions, secret scanning and Rust checks.
 - Grouped benchmark reports under `docs/benchmarks/` and moved raw data and flame graphs to `benches/results/`.
 
+### Fixed
+
+- Browser snippets keep the matching word when a long unbroken suffix leaves no space after it in the preview window.
+
 ## [0.0.1] - 2026-12-21
 
 ### Changed
