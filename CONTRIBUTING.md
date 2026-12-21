@@ -25,7 +25,23 @@ After initial Aide setup, run `./scripts/aide-share import` once. Branch changes
 
 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --workspace --all-features`, `cargo test --workspace --doc --all-features` and `cargo deny --all-features check`. Test both default and all features on Rust 1.89 and stable. Commit both binary workspace lockfiles. Test the separate scanner workspace on its own compiler floor. Put package guidance beside the crate and cross-cutting design in docs/.
 
-Keep the core synchronous. Use typed errors and tracing when needed. Keep sensitive inputs out of diagnostics. Add property tests for ranking invariants, snapshots for stable structured output and Criterion or Divan baselines when those paths exist. Before publishing, check semver and use release-plz for version and changelog updates. Publishing is currently disabled.
+Keep the core synchronous. Use typed errors and tracing when needed. Keep sensitive inputs out of diagnostics. Add property tests for ranking invariants, snapshots for stable structured output and Criterion or Divan baselines when those paths exist. Before publishing, check semver and use release-plz for version and changelog updates. Only the `indicis` library allows publication to crates.io. The CLI and native bindings remain private to the workspace.
+
+## Verify the crates.io package
+
+Run `cargo publish --dry-run --locked --registry crates-io -p indicis` from a clean checkout. CI also extracts the archive and tests it outside the checkout with every feature enabled. Neither step uploads the package.
+
+## Publish a release
+
+Dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. By default the release tag must point at the dispatch commit and main CI must have passed for that commit. Restrict the GitHub environment `crates-io` to the `main` branch.
+
+To publish a skipped release after `main` has advanced, select `historical` and enter its version. The workflow resolves the tag once and uses the same commit for verification and upload. It requires a commit on the history of `main`, a successful main CI run for that commit and a manifest that permits crates.io publication. Tags through 0.0.4 are ineligible. Keep existing tags intact. An [already published version](https://doc.rust-lang.org/cargo/reference/publishing.html) cannot be overwritten.
+
+For the first upload, choose a new version and select `first_upload`. Only this job uses the `CRATE_IO_API_INDICIS` environment secret. Keep personal credentials out of GitHub Actions.
+
+Once the crate exists, add a [trusted publisher](https://crates.io/docs/trusted-publishing) in its settings. Select GitHub, owner `jmylchreest`, repository `indicis`, workflow filename `publish.yml` and environment `crates-io`. Remove the initial environment secret and revoke its token after switching. Leave `first_upload` unchecked for subsequent releases. The default job uses OIDC and stops if authentication fails.
+
+The Go module uses a separate `go/vX.Y.Z` tag on the release commit. Verify it from outside the checkout with `GOPROXY=https://proxy.golang.org go list -m github.com/jmylchreest/indicis/go@vX.Y.Z`. No Go registry token is needed.
 
 ## Repository settings
 

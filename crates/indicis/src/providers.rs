@@ -2,7 +2,7 @@
 //! Keep the same analyser and embedding configuration for ingestion and queries.
 
 #[cfg(doctest)]
-#[doc = include_str!("../../../docs/extraction.md")]
+#[doc = include_str!("../README.md")]
 mod guide {}
 
 mod objects;

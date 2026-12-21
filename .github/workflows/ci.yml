@@ -99,6 +99,17 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154
       - run: cargo test --workspace
+      - name: Verify the standalone library package
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cmp LICENSE crates/indicis/LICENSE
+          cmp go/search/UNICODE-LICENSE crates/indicis/UNICODE-LICENSE
+          cmp go/search/unicode17.bin crates/indicis/src/unicode17.bin
+          cargo package --locked -p indicis
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "indicis") | .version')
+          unpack=$(mktemp -d "$RUNNER_TEMP/indicis.XXXXXXXX")
+          tar -xzf "target/package/indicis-$version.crate" -C "$unpack"
+          cargo test --locked --all-features --manifest-path "$unpack/indicis-$version/Cargo.toml" --target-dir "$GITHUB_WORKSPACE/target"
       - name: Check ranked store codecs independently
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |

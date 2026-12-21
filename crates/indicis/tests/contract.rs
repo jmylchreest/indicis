@@ -469,7 +469,7 @@ fn optional_preview_text() {
 #[test]
 fn unicode17_profiles() {
     let cases: Vec<(String, Vec<String>, Vec<String>)> =
-        serde_json::from_str(include_str!("../../../spec/unicode17.json")).expect("vectors");
+        serde_json::from_str(include_str!("unicode17.json")).expect("vectors");
     for (input, simple, full) in cases {
         for (profile, expected) in [(Analyser::Simple2, simple), (Analyser::Simple2Full, full)] {
             let tokens = profile.tokens(&input);

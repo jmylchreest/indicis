@@ -1,7 +1,56 @@
 # Indicis
 
-Ranked stores default to LZ4 with gzip compatibility. See [codec features and per-index settings](../../docs/pages.md#compression).
+Search local records in Rust or publish a static BM25 index for a website.
+The static format also has a pure Go publisher and a JavaScript reader.
 
-The optional `secrets` feature exposes the [offline provider interface](src/secrets.rs). Its only bundled provider returns `Disabled` for every input. Applications requiring a scan must handle this explicitly.
+```rust
+use indicis::{Index, Record, Request};
 
-See the [scanner design](../../docs/secrets.md) and [workspace checks](../../CONTRIBUTING.md).
+fn main() -> Result<(), indicis::Error> {
+    let mut index = Index::default();
+    index.upsert(Record::new("work", "deploy", "kubectl logs -n production"))?;
+    let query = Request::literal("prod ctl");
+    let hits = index.search(&query, |source, _| source == "work")?;
+    assert_eq!(hits.hits[0].id, "deploy");
+    Ok(())
+}
+```
+
+The callback controls which records the caller may search. Only publish public
+documents in static indexes. Indexed terms and previews are readable.
+
+Ranked stores default to LZ4 with gzip compatibility. The `zstd` and `encrypted`
+features are optional. The `secrets` feature provides a scanner interface.
+Its bundled provider returns `Disabled` and performs no scanning.
+
+## Providers
+
+Enable the `providers` feature for custom extractors and query parsers.
+This example indexes a plain text record and searches for an exact term.
+
+```rust
+use indicis::{Analyser, Error, Index, providers::{PlainText, QueryParser, Terms, stage}};
+
+fn main() -> Result<(), Error> {
+    let source = PlainText { namespace: "manual", id: "intro" };
+    let words = Terms { field: "words-v1".into(), analyser: Analyser::Simple };
+    let batch = stage(&source, "Installing Indicis".as_bytes(), 1, |r| words.index(r))?;
+    let mut index = Index::default();
+    for record in batch.records {
+        index.upsert(record)?;
+    }
+    let query = words.parse("INDICIS")?;
+    let results = index.search(&query, |namespace, _| namespace == "manual")?;
+    assert_eq!(results.hits[0].id, "intro");
+    Ok(())
+}
+```
+
+See the [guides](https://github.com/jmylchreest/indicis/tree/main/docs) for storage,
+static publishing and integration examples.
+
+## Licence
+
+Indicis uses the MIT licence. Unicode data is distributed under the Unicode
+License v3 (see `UNICODE-LICENSE`). The Colophon test fixtures retain their
+Apache-2.0 licence in `tests/colophon/LICENSE`.
