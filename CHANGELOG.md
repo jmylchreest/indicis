@@ -12,6 +12,8 @@
 
 ### Changed
 
+- Browser [ranking and card retrieval](docs/static.md#rank-before-fetching-cards) can run separately. Federated and hybrid readers fetch cards after selection.
+
 - The static browser reader loads up to four independent postings shards together so multi-term searches need fewer network round trips.
 
 ## [0.0.1] - 2026-12-21

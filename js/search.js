@@ -267,6 +267,8 @@ async function requestRemote(fetch, url, signal) {
   return response;
 }
 
+const prepare = Symbol("prepare");
+
 // A discovered site supplies data only. The application owns all executable readers.
 export function createReader(opts) {
   const fetch = opts.fetch || ((url, init) => globalThis.fetch(url, init));
@@ -293,24 +295,63 @@ export function createReader(opts) {
     index ??= openIndex({siteURL: site.href}, manifest, fetch);
     return index;
   }
-  async function run(operation, external) {
+  async function run(operation, external, budget = timeout) {
     external?.throwIfAborted();
     if (!remote && !discovery) return operation(index, external);
+    if (budget <= 0) throw new Error("Search index request timed out");
     return withDeadline(async deadline => {
       const signal = external ? AbortSignal.any([deadline, external]) : deadline;
       const current = await resolve(signal);
       try {
-        return await operation(current, signal);
+        const result = await operation(current, signal);
+        signal.throwIfAborted();
+        return result;
       } catch (error) {
         if (external?.aborted) throw error;
         // Allow moved deployments and transient failures to recover on the next query.
-        if (discovery && current === index) index = null;
-        else current.resetManifest();
+        if (current === index) index = discovery ? null : openIndex(opts, remote, fetch);
         throw error;
       }
-    }, timeout);
+    }, budget);
   }
+  // Expose only IDs and scores. The reader owns the corresponding manifest.
+  const revisions = new WeakMap();
   return {
+    rank: (q, limit = 10, {signal} = {}) => run(async (current, token) => {
+      const {manifest, ranked} = await current.rank(q, token);
+      return ranked.slice(0, limit > 0 ? limit : undefined).map(([id, score]) => {
+        const hit = Object.freeze({id, score});
+        revisions.set(hit, manifest);
+        return hit;
+      });
+    }, signal),
+    async hydrate(hits, {signal} = {}) {
+      signal?.throwIfAborted();
+      if (!hits.length) return [];
+      const manifest = revisions.get(hits[0]);
+      if (!manifest || hits.some(hit => revisions.get(hit) !== manifest) || !index?.current(manifest)) {
+        throw new TypeError('Foreign or stale search hit');
+      }
+      const rows = hits.map(({id, score}) => [id, score]);
+      return run((current, token) => current.cards(manifest, rows, 0, token), signal);
+    },
+    // Charge this source for ranking and refills, excluding time waiting for other sites.
+    async [prepare](q, limit, {signal} = {}) {
+      const start = performance.now();
+      const {manifest, ranked} = await run((current, token) => current.rank(q, token), signal);
+      let budget = timeout - (performance.now() - start);
+      return {
+        length: ranked.length,
+        hit: i => ({id: ranked[i][0]}),
+        async read(indices) {
+          const start = performance.now();
+          const cards = await run((current, token) =>
+            current.cards(manifest, indices.map(i => ranked[i]), 0, token), signal, budget);
+          budget -= performance.now() - start;
+          return cards;
+        },
+      };
+    },
     query: (q, limit = 10, {signal} = {}) => run((current, token) => current.query(q, limit, token), signal),
     loadManifest: () => run((current, signal) => current.loadManifest(signal)),
     analyse,
@@ -357,7 +398,7 @@ function openIndex(opts, remote, fetch) {
       // The Go writer serialises an empty shard slice as null.
       if (data.shards === null) data.shards = [];
       if (!Array.isArray(data.shards) || !data.docs || !data.bm25) throw new Error('Invalid search index manifest');
-      manifest = data;
+      manifest ??= data;
     }
     return manifest;
   }
@@ -439,9 +480,7 @@ function openIndex(opts, remote, fetch) {
     return data;
   }
 
-  // query ranks documents against q with BM25 and returns up to limit results (all if limit <= 0),
-  // each with { id, url, title, excerpt, meta, score }. Identical math + tie-break to Go's Search.
-  async function runQuery(q, limit, signal) {
+  async function rank(q, signal) {
     const m = await getManifest(signal);
     const terms = [...new Set(analyse(q))];
     const N = m.docCount;
@@ -506,6 +545,11 @@ function openIndex(opts, remote, fetch) {
       (a, b) => b[1] - a[1] || compareCodePoints(a[0], b[0])
     );
 
+    return {manifest: m, ranked};
+  }
+
+  async function cards(m, ranked, limit, signal) {
+    if (m !== manifest) throw new Error('Stale search manifest');
     const results = [];
     // Preserve rank order and refill the window if a remote URL is rejected.
     for (let i = 0; i < ranked.length;) {
@@ -529,10 +573,24 @@ function openIndex(opts, remote, fetch) {
         });
       }
     }
+    signal?.throwIfAborted();
+    if (m !== manifest) throw new Error('Stale search manifest');
     return results;
   }
 
-  return {query: runQuery, loadManifest: getManifest, resetManifest() { manifest = null; }};
+  async function query(q, limit, signal) {
+    const {manifest: m, ranked} = await rank(q, signal);
+    return cards(m, ranked, limit, signal);
+  }
+  return {query, rank, cards, current: m => m === manifest, loadManifest: getManifest};
+}
+
+// Query-only application readers already return complete cards.
+async function candidates(reader, q, limit, options) {
+  if (reader[prepare]) return reader[prepare](q, limit, options);
+  const rows = await reader.query(q, limit, options);
+  if (!Array.isArray(rows)) throw new TypeError('Invalid search results');
+  return {length: rows.length, hit: i => rows[i], read: async indices => indices.map(i => rows[i])};
 }
 
 // Fuse ranked candidates from two readers of the same corpus using reciprocal rank fusion.
@@ -544,20 +602,37 @@ export function createHybridReader({lexical, semantic}) {
   async function query(text, limit = 10, options) {
     // Retrieve a wider window so an agreement just below the cutoff can surface.
     const window = limit > 0 ? Math.max(50, limit) : limit;
-    const lists = await Promise.all(readers.map(reader => reader.query(text, window, options)));
+    const lists = await Promise.all(readers.map(reader => candidates(reader, text, window, options)));
     const hits = new Map();
     for (const list of lists) {
       const seen = new Set();
-      for (const [rank, hit] of list.entries()) {
+      const count = window > 0 ? Math.min(window, list.length) : list.length;
+      for (let rank = 0; rank < count; rank++) {
+        const hit = list.hit(rank);
         const key = hit.id ?? hit.url;
         if (typeof key !== 'string' || !key || seen.has(key)) continue;
         seen.add(key);
-        if (!hits.has(key)) hits.set(key, {...hit, score: 0});
+        if (!hits.has(key)) hits.set(key, {key, list, rank, score: 0});
         hits.get(key).score += 1 / (60 + rank + 1);
       }
     }
     const ranked = [...hits.values()].sort((a, b) => b.score - a.score);
-    return limit > 0 ? ranked.slice(0, limit) : ranked;
+    const results = [];
+    for (let i = 0; i < ranked.length && (!(limit > 0) || results.length < limit);) {
+      const selected = ranked.slice(i, limit > 0 ? i + Math.ceil(limit) - results.length : undefined);
+      i += selected.length;
+      const cards = new Map();
+      await Promise.all(lists.map(async list => {
+        const indices = selected.filter(hit => hit.list === list).map(hit => hit.rank);
+        if (!indices.length) return;
+        for (const card of await list.read(indices)) cards.set(card.id ?? card.url, card);
+      }));
+      options?.signal?.throwIfAborted();
+      for (const {key, score} of selected) {
+        if (cards.has(key)) results.push({...cards.get(key), score});
+      }
+    }
+    return results;
   }
   return {query};
 }
@@ -575,27 +650,43 @@ export function createMultiReader(sources) {
   });
 
   async function queryWithStatus(q, limit = 10, options) {
-    const batches = await Promise.allSettled(sites.map(async ({reader}) => reader.query(q, limit, options)));
+    const batches = await Promise.allSettled(sites.map(({reader}) => candidates(reader, q, limit, options)));
     options?.signal?.throwIfAborted();
-    const unavailable = [];
-    const available = [];
-    let count = 0;
-    for (const [i, batch] of batches.entries()) {
-      const name = sites[i].name;
-      if (batch.status === 'rejected' || !Array.isArray(batch.value)) unavailable.push(name);
-      else {
-        available.push({name, rows: batch.value});
-        count = Math.max(count, batch.value.length);
+    const sources = batches.map((batch, i) => ({
+      name: sites[i].name, plan: batch.value, failed: batch.status === 'rejected', next: 0, rows: [],
+    }));
+    // Allocate by ordinal rank. A rejected URL costs only its own slot. If a
+    // source fails, redistribute its entire allocation among surviving sources.
+    for (;;) {
+      const results = [];
+      const requests = new Map();
+      let slots = limit > 0 ? Math.ceil(limit) : Infinity;
+      for (let rank = 0; slots > 0; rank++) {
+        let selected = false;
+        for (const source of sources) {
+          if (source.failed) continue;
+          const {name, plan, rows} = source;
+          if (rank < rows.length) results.push({...rows[rank], source: name});
+          else if (source.next < plan.length) {
+            if (!requests.has(source)) requests.set(source, []);
+            requests.get(source).push(source.next++);
+          } else continue;
+          selected = true;
+          if (--slots === 0) break;
+        }
+        if (!selected) break;
       }
+      if (!requests.size) return {results, unavailable: sources.filter(s => s.failed).map(s => s.name)};
+      await Promise.all([...requests].map(async ([source, indices]) => {
+        try {
+          const cards = await source.plan.read(indices);
+          for (const card of cards) source.rows.push(card);
+        } catch {
+          source.failed = true;
+        }
+      }));
+      options?.signal?.throwIfAborted();
     }
-    const results = [];
-    for (let rank = 0; rank < count; rank++) {
-      for (const {name, rows} of available) {
-        if (rank < rows.length) results.push({...rows[rank], source: name});
-        if (limit > 0 && results.length >= limit) return {results, unavailable};
-      }
-    }
-    return {results, unavailable};
   }
 
   async function query(q, limit = 10, options) {

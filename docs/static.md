@@ -53,6 +53,19 @@ const previews = hits.map(h => snippet(h.text || h.excerpt, 'rollback'));
 
 Render segments as text nodes. Abort superseded requests with the controller. The reader caches decoded objects, sorts keys once per accessed shard and requests up to four files per batch per query. It loads independent postings shards together, fetches trigram shards only for missed terms and loads result cards after ranking. Concurrent local lookups without cancellation share pending requests. Independently cancellable requests share completed data. Remote sources retain per-site deadlines and URL checks. Multiple readers can be composed with `createMultiReader` or `createHybridReader`. Hybrid retrieval requires a caller-supplied semantic reader.
 
+### Rank before fetching cards
+
+Use `query()` for a single request. To select results yourself, call `rank()` to get frozen `{id, score}` objects in BM25 order without fetching fragments. A limit of zero returns every match. Pass the original objects back to the same reader.
+
+```js
+const hits = await reader.rank('rollback', 20, {signal: controller.signal});
+const cards = await reader.hydrate(hits.slice(0, 4), {signal: controller.signal});
+```
+
+You can reorder or filter the hits. Copies, hits from other readers and hits from an invalidated manifest are rejected. Rank again after a failed remote request invalidates the reader. Invalid remote destinations are omitted. If you select cards yourself, request more hits to fill any gaps.
+
+`createMultiReader` allocates slots by rank across sites, then loads the selected cards. It refills invalid links and reports failed sources through `queryWithStatus`. `createHybridReader` combines ranks before requesting cards. Readers that only expose `query` can still participate but return their cards upfront. Each remote static reader applies its own time budget to ranking and card requests.
+
 ## Verification
 
 From the repository root, run the following commands. Tests use the [pinned fixtures](../crates/indicis/tests/colophon) and open fresh Rust publications with both readers.
@@ -72,4 +85,4 @@ Today v1 separates the searchable title and body from string-valued display meta
 
 For an application with arbitrary JSON, the fastest existing route is to keep that object in the application and resolve only the returned IDs. Batch lookups and bind them to the same generation as the index. The general ranked store also supports field policies, weights, tags and selected result fields.
 
-A possible static extension would accept explicit index-only keywords and an optional opaque payload in the content-addressed result fragment. Keep the payload out of postings and manifests. Offer an IDs-and-scores query that skips fragments entirely. The application owns rendering and validation. All published objects are accessible regardless of whether a search returns them. Separate keyword weighting would need defined scoring semantics and parity tests across readers. These extensions are proposals.
+A possible static extension would accept explicit index-only keywords and an optional opaque payload in the content-addressed result fragment. Keep the payload out of postings and manifests. The application owns rendering and validation. All published objects are accessible regardless of whether a search returns them. Separate keyword weighting would need defined scoring semantics and parity tests across readers. These extensions are proposals.

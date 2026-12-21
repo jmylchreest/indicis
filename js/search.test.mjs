@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { gzipSync } from "node:zlib";
 import { analyse, createReader, createMultiReader, highlight, snippet, countMatches, trigrams, levenshtein, prefixLevenshtein, maxEditDist } from './search.js';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '../crates/indicis/tests/colophon');
@@ -427,4 +428,86 @@ test('missing or null preview text falls back to the excerpt', async () => {
     assert.equal(hit.text, text ?? null);
     assert.equal(hit.text || hit.excerpt, 'a recipe for fresh sourdough bread at home');
   }
+});
+
+function eightCards(name, override, timeoutMs) {
+  const ids = Array.from({length: 8}, (_, i) => String(i));
+  const calls = [];
+  const reader = createReader({
+    url: 'https://' + name + '.example/manifest.json', timeoutMs,
+    fetch: async (url, init) => {
+      const file = new URL(url).pathname.slice(1);
+      if (file === 'manifest.json') return Response.json({
+        v: 1, analyzer: 'simple-1', docCount: 8, avgdl: 1, bm25: {k1: 1.2, b: 0.75},
+        shards: [{lo: 'a', hi: 'z', file: 'words'}],
+        docs: Object.fromEntries(ids.map(id => [id, {len: 1, frag: id}])),
+      });
+      if (file === 'words') return new Response(gzipSync(JSON.stringify({go: ids.map(id => [id, 1])})));
+      calls.push(file);
+      return override?.(file, init) ?? Response.json({url: '/' + file, title: file, excerpt: 'go'});
+    },
+  });
+  return {reader, calls, name};
+}
+
+test('rank reads no cards, hydrate preserves selection and rejects foreign and stale hits', async () => {
+  let offline = false;
+  const site = eightCards('docs', () => offline ? new Response('', {status: 503}) : undefined);
+  const {reader, calls} = site;
+  const hits = await reader.rank('go', 0);
+  assert.equal(hits.length, 8);
+  assert.deepEqual(Object.keys(hits[0]), ['id', 'score']);
+  assert.deepEqual(calls, []);
+  await assert.rejects(eightCards('other').reader.hydrate(hits), /Foreign/);
+  await assert.rejects(reader.hydrate([{...hits[0]}]), /Foreign/);
+  const cards = await reader.hydrate([hits[2], hits[0]]);
+  assert.deepEqual(calls, ['2', '0']);
+  assert.equal(cards[0].text, null);
+  assert.deepEqual(await reader.hydrate(hits.slice(0, 3)), await reader.query('go', 3));
+  assert.deepEqual(calls, ['2', '0', '1']);
+  offline = true;
+  await assert.rejects(reader.hydrate([hits[4]]));
+  offline = false;
+  await reader.rank('go');
+  await assert.rejects(reader.hydrate(hits), /stale/);
+});
+
+test('federated and hybrid selection load only displayed cards and reuse them', async () => {
+  const a = eightCards('a'), b = eightCards('b');
+  const both = createMultiReader([a, b]);
+  const results = await both.query('go', 8);
+  assert.deepEqual(results.map(r => r.source + r.id), ['a0','b0','a1','b1','a2','b2','a3','b3']);
+  assert.deepEqual(await both.query('go', 8), results);
+  assert.deepEqual(a.calls, ['0','1','2','3']);
+  assert.deepEqual(b.calls, a.calls);
+  const {createHybridReader} = await import('./search.js');
+  const lexical = eightCards('lex');
+  const hybrid = createHybridReader({lexical: lexical.reader, semantic: {query: async () => [{id: '7'}]}});
+  assert.deepEqual((await hybrid.query('go', 2)).map(row => row.id), ['7','0']);
+  assert.deepEqual(lexical.calls, ['7','0']);
+});
+
+test('invalid destinations refill by source and fragment failures redistribute slots', async () => {
+  const bad = eightCards('bad', id => id === '0' ?
+    Response.json({url: 'https://elsewhere.example/', title: id, excerpt: 'go'}) : undefined);
+  const good = eightCards('good');
+  const results = await createMultiReader([bad,good]).query('go',4);
+  assert.deepEqual(results.map(r => r.source + r.id), ['bad1','good0','bad2','good1']);
+  assert.equal(bad.calls.length, 3);
+  for (const failure of [() => new Response('', {status: 503}), () => new Promise(() => {})]) {
+    const broken = eightCards('broken', failure, 300);
+    const partial = await createMultiReader([good,broken]).queryWithStatus('go',8);
+    assert.deepEqual(partial.unavailable, ['broken']);
+    assert.equal(partial.results.length,8);
+    assert.ok(partial.results.every(r => r.source === 'good'));
+  }
+});
+
+test('cancelling card retrieval rejects the whole federated query', async () => {
+  const controller = new AbortController();
+  const site = eightCards('cancel', (_, {signal}) => {
+    controller.abort();
+    signal.throwIfAborted();
+  });
+  await assert.rejects(createMultiReader([site]).query('go', 1, {signal: controller.signal}), {name: 'AbortError'});
 });
