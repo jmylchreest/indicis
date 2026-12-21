@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-21
+
 ### Fixed
 
 - Browser results select passages using fuzzy matches. Pass [`hit.match`](docs/static.md#highlight-fuzzy-matches) to the formatting helpers for matching highlights and counts.
