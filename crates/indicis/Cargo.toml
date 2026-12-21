@@ -57,3 +57,7 @@ harness = false
 [[bench]]
 name = "publication"
 harness = false
+
+[[bench]]
+name = "resident"
+harness = false
