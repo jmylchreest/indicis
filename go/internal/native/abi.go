@@ -3,10 +3,7 @@
 package native
 
 import (
-	"bytes"
-	"compress/gzip"
 	"fmt"
-	"io"
 	"runtime"
 	"sync"
 
@@ -28,12 +25,7 @@ func loadRuntime(load func([]byte) (uintptr, error)) (*nativeABI, error) {
 }
 
 func loadABI(load func([]byte) (uintptr, error)) (*nativeABI, error) {
-	zr, err := gzip.NewReader(bytes.NewReader(library))
-	if err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(zr)
-	zr.Close()
+	data, err := unpackLibrary(library)
 	if err != nil {
 		return nil, err
 	}

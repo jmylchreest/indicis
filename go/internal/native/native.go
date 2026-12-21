@@ -3,9 +3,11 @@ package native
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -301,4 +303,13 @@ func (h *handle) dropIfIdle() {
 		ID uint64 `json:"id"`
 	}{"drop", id}
 	_ = call(req, nil, nil)
+}
+
+func unpackLibrary(payload []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
 }
