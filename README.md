@@ -20,7 +20,7 @@ Add Indicis to your application's `Cargo.toml` from the Git tag.
 
 ```toml
 [dependencies]
-indicis = { git = "https://github.com/jmylchreest/indicis", tag = "v0.0.3" }
+indicis = { git = "https://github.com/jmylchreest/indicis", tag = "v0.0.4" }
 ```
 
 ```rust
@@ -43,7 +43,7 @@ The callback decides which records the caller may search. Use the returned IDs t
 
 ## Publish a static index in Go
 
-Install the pure Go package with `go get github.com/jmylchreest/indicis/go/search@v0.0.3`. This program writes an index and the matching browser module to `public/search/`.
+Install the pure Go package with `go get github.com/jmylchreest/indicis/go/search@v0.0.4`. This program writes an index and the matching browser module to `public/search/`.
 
 ```go
 package main
