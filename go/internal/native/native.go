@@ -26,14 +26,15 @@ type exchange struct {
 	panicValue    any
 }
 type host struct {
-	ctx       context.Context
-	timing    *Timing
-	sensitive bool
-	Get       func(string) ([]byte, error)
-	Put       func(string, []byte) error
-	Keys      func(string)
-	Allow     func([]byte) bool
-	Emit      func([]byte) bool
+	ctx          context.Context
+	requestBytes *int
+	timing       *Timing
+	sensitive    bool
+	Get          func(string) ([]byte, error)
+	Put          func(string, []byte) error
+	Keys         func(string)
+	Allow        func([]byte) bool
+	Emit         func([]byte) bool
 }
 type nativeABI struct {
 	batch, call        func(uintptr, uintptr, uintptr, uintptr) int32
@@ -255,6 +256,9 @@ func call(request any, host *host, out any) error {
 		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	defer clear(input)
+	if host != nil && host.requestBytes != nil {
+		*host.requestBytes = len(input)
+	}
 	x := &exchange{Input: input, host: host}
 	id := register(x)
 	defer calls.Delete(id)

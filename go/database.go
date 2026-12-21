@@ -1,0 +1,177 @@
+package indicis
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"github.com/jmylchreest/indicis/go/internal/native"
+)
+
+// ErrBusy indicates that the storage lease could not be acquired.
+var ErrBusy = native.ErrBusy
+
+// ErrAmbiguous requires closing and reopening the database to inspect its generation.
+var ErrAmbiguous = native.ErrAmbiguous
+
+// Changes applies complete upserts in order followed by deletions.
+type Changes struct {
+	Records []Record `json:"records,omitempty"`
+	Delete  []Key    `json:"delete,omitempty"`
+}
+
+// DatabaseStats reports the snapshot and the last publication or refresh.
+// Revision belongs to the host. RequestBytes counts the last write or open request.
+type DatabaseStats struct {
+	Generation, Revision       uint64
+	ChunksReused, RequestBytes int
+}
+
+// Database owns a durable store or a rebuildable host view. Copies share a lifetime.
+type Database struct{ state *databaseState }
+type databaseState struct {
+	mu        sync.RWMutex
+	revoked   *atomic.Bool
+	preparing sync.WaitGroup
+	writer    sync.Mutex
+	id        native.DatabaseID
+	bytes     int
+}
+
+type dbRequest struct {
+	Op       string            `json:"op"`
+	Action   string            `json:"action"`
+	ID       native.DatabaseID `json:"id,omitempty"`
+	Path     string            `json:"path,omitempty"`
+	Weights  map[string]any    `json:"weights,omitempty"`
+	Records  []Record          `json:"records,omitempty"`
+	Revision uint64            `json:"revision"`
+	Expected uint64            `json:"expected"`
+	Changes  *Changes          `json:"changes,omitempty"`
+	Query    *Query            `json:"query,omitempty"`
+}
+
+func openIndex(ctx context.Context, req dbRequest) (*Database, error) {
+	req.Op = "database_v1"
+	if req.Action != "host" && (req.Path == "" || !utf8.ValidString(req.Path)) {
+		return nil, ErrInvalid
+	}
+	state := &databaseState{revoked: new(atomic.Bool)}
+	n, err := native.DatabaseCall(ctx, req, &state.id)
+	if err != nil {
+		return nil, err
+	}
+	state.bytes = n
+	return &Database{state}, nil
+}
+
+// CreateDatabase creates generation one in an existing private directory.
+func (c NativeClient) CreateDatabase(ctx context.Context, path string) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "create", Path: path, Weights: c.Weights})
+}
+
+// OpenDatabase leases a trusted directory and reads the latest committed generation.
+func OpenDatabase(ctx context.Context, path string) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "open", Path: path})
+}
+
+// OpenHost builds a disposable view of pre-authorised records at a source revision.
+func (c NativeClient) OpenHost(ctx context.Context, revision uint64, rows []Record) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "host", Revision: revision, Records: rows, Weights: c.Weights})
+}
+
+// Close waits for outstanding operations and releases the lease. Repeated calls are safe.
+func (d *Database) Close() {
+	if d == nil || d.state == nil {
+		return
+	}
+	s := d.state
+	s.mu.Lock()
+	id := s.id
+	s.id = 0
+	s.mu.Unlock()
+	s.preparing.Wait()
+	if id != 0 {
+		native.DropDatabase(id)
+	}
+}
+
+func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStats, error) {
+	if d == nil || d.state == nil {
+		return Result{}, DatabaseStats{}, ErrClosed
+	}
+	s := d.state
+	read := req.Action == "stats" || req.Action == "read"
+	if read {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	} else {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	if s.id == 0 {
+		return Result{}, DatabaseStats{}, ErrClosed
+	}
+	req.Op = "database_v1"
+	req.ID = s.id
+	var reply struct {
+		DatabaseStats
+		Failure string
+		Stats   DatabaseStats
+		Result  Result
+	}
+	check := s.check(ctx)
+	n, err := native.DatabaseCallUntil(check, req, &reply, nil)
+	if reply.Failure == "ambiguous" {
+		err = ErrAmbiguous
+	}
+	if read && check() != nil {
+		err = check()
+	}
+	if err != nil {
+		return Result{}, DatabaseStats{}, err
+	}
+	if req.Changes != nil {
+		s.bytes = n
+	}
+	if req.Query != nil {
+		reply.DatabaseStats = reply.Stats
+	}
+	reply.RequestBytes = s.bytes
+	return reply.Result, reply.DatabaseStats, nil
+}
+
+// Search returns results and metadata for the same snapshot.
+func (d *Database) Search(ctx context.Context, q Query) (Result, DatabaseStats, error) {
+	return d.run(ctx, dbRequest{Action: "read", Query: &q})
+}
+
+// Stats reports the current generation and last write metrics.
+func (d *Database) Stats(ctx context.Context) (DatabaseStats, error) {
+	_, s, err := d.run(ctx, dbRequest{Action: "stats"})
+	return s, err
+}
+
+// Commit atomically applies a durable batch against the expected generation.
+// Cancellation after native admission cannot abort publication.
+func (d *Database) Commit(ctx context.Context, expected uint64, changes Changes) (DatabaseStats, error) {
+	if d != nil && d.state != nil {
+		d.state.writer.Lock()
+		defer d.state.writer.Unlock()
+	}
+	_, s, err := d.run(ctx, dbRequest{Action: "commit", Expected: expected, Changes: &changes})
+	return s, err
+}
+
+// Refresh reloads the durable view and reports reused chunks. Commit refreshes automatically.
+func (d *Database) Refresh(ctx context.Context) (DatabaseStats, error) {
+	_, s, err := d.run(ctx, dbRequest{Action: "refresh"})
+	return s, err
+}
+
+// Publish advances a host revision. Repeating the last identical transition is safe.
+func (d *Database) Publish(ctx context.Context, expected, revision uint64, changes Changes) (DatabaseStats, error) {
+	_, s, err := d.run(ctx, dbRequest{Action: "publish", Expected: expected, Revision: revision, Changes: &changes})
+	return s, err
+}

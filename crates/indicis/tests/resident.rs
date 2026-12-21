@@ -233,3 +233,33 @@ fn sparse_denied_vectors_and_cancellation() {
         Err(Error::Cancelled)
     ));
 }
+
+#[test]
+fn host_edits_reuse_chunks_and_preserve_previous_view() {
+    let raw = Resident::from_batch(indicis::Batch {
+        version: 1,
+        weights: Weights::default(),
+        queries: vec![],
+        records: (0..9000)
+            .map(|i| Record::new("ns", i.to_string(), "prior"))
+            .collect(),
+    })
+    .expect("host");
+    let changes = || indicis::Changes {
+        records: vec![Record::new("ns", "0", "replacement")],
+        delete: vec![],
+    };
+    let polls = std::cell::Cell::new(0);
+    assert!(matches!(
+        raw.edited_until(changes(), || {
+            polls.set(polls.get() + 1);
+            polls.get() == 2
+        }),
+        Err(Error::Cancelled)
+    ));
+    let (next, reused) = raw.edited_until(changes(), || false).expect("retry");
+    assert_eq!(reused, 1);
+    let q = Request::literal("replacement");
+    assert_eq!(next.search(&q).expect("new").total, 1);
+    assert_eq!(raw.search(&q).expect("old").total, 0);
+}

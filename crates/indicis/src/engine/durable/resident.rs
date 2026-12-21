@@ -12,6 +12,7 @@ use std::{
     sync::Weak,
 };
 mod planner;
+mod updates;
 use super::super::Row;
 pub use planner::*;
 const MAX: usize = 4_000_000;
@@ -751,5 +752,30 @@ impl Resident {
         }
 
         Ok((records, freq, total, unique))
+    }
+}
+
+impl Database<super::FileStore> {
+    /// Keep an authorised view across data commits while its database owner lives.
+    /// # Errors
+    /// Rejects unrelated or obsolete views.
+    pub fn pin(&self, view: &Resident) -> Result<super::Pinned, Error> {
+        if !view.owner.ptr_eq(&Arc::downgrade(&self.owner))
+            || !view
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.ptr_eq(&Arc::downgrade(&self.lease)))
+        {
+            return Err(Error::Cancelled);
+        }
+        let mut copy = view.clone();
+        let owner = Arc::new(());
+        copy.lease = Some(Arc::downgrade(&owner));
+        Ok(super::Pinned {
+            view: copy,
+            _guard: self.owner.clone(),
+            _access: owner,
+            _store: self.store.share()?,
+        })
     }
 }

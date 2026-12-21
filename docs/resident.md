@@ -1,5 +1,7 @@
 # Resident ranked search
 
+For atomic edits from Go, see [mutable ranked collections](mutable.md).
+
 Use this mode when one process repeatedly searches a fixed, authorised collection. Opening pays the cost of reading checked blocks and preparing a generation. Keep the ordinary [ranked reader](embedded.md) for occasional searches, changing permissions and small memory budgets.
 
 ## Interfaces and lifetime
