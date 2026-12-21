@@ -436,8 +436,11 @@ impl<'a> Page<'a> {
                     found = true;
                     scratch.clear();
                     scratch.extend(
-                        raw.chunks_exact(4)
-                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                        raw.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(f32::from_le_bytes),
                     );
                     visit(i, &scratch)?;
                 }
@@ -474,8 +477,11 @@ impl<'a> Page<'a> {
                     .get_mut(if only.is_some() { 0 } else { i })
                     .ok_or(Error::Invalid)?;
                 let v = values
-                    .chunks_exact(4)
-                    .map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
                     .collect();
                 if row.vectors.insert(k.into(), v).is_some() {
                     return Err(Error::Invalid);

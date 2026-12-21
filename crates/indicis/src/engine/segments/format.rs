@@ -131,12 +131,8 @@ fn read_directory(input: &mut impl Read, expected: [u8; 8]) -> Result<Buffer, Er
 }
 fn directory_body(input: &mut impl Read) -> Result<Buffer, Error> {
     let directory = read_block(input, 0)?;
-    if directory.len() % 3 != 0
-        || directory
-            .chunks_exact(3)
-            .zip(directory.chunks_exact(3).skip(1))
-            .any(|(a, b)| a >= b)
-    {
+    let (entries, remainder) = directory.as_chunks::<3>();
+    if !remainder.is_empty() || entries.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(Error::Invalid);
     }
     Ok(directory)
@@ -238,7 +234,9 @@ impl Segment {
         seg.read_postings(&read_block(&mut input, 3)?)?;
         if directory.len() / 3 != seg.grams.len()
             || directory
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .any(|k| !seg.grams.contains_key(k))
         {
             return Err(Error::Invalid);

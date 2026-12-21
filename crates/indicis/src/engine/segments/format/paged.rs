@@ -186,11 +186,12 @@ impl Directory {
         }
         if self.0.is_empty() {
             let raw = super::bounded_block(input, 8, GROUP_SIZE * ENTRY)?;
-            if raw.is_empty() || raw.len() % ENTRY != 0 {
+            let (entries, remainder) = raw.as_chunks::<ENTRY>();
+            if entries.is_empty() || !remainder.is_empty() {
                 return Err(Error::Invalid);
             }
             let mut left = remaining;
-            for entry in raw.chunks_exact(ENTRY) {
+            for entry in entries {
                 let header =
                     Header::parse(Zeroizing::new(entry.to_vec()), Version::Seekable, left)?;
                 left -= header.count.ok_or(Error::Invalid)?;
@@ -307,7 +308,9 @@ impl Segment {
             || seg.rows.len() != count
             || directory.len() / 3 != seg.grams.len()
             || directory
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .any(|g| !seg.grams.contains_key(g))
             || input.read(&mut [0]).map_err(|_| Error::Unavailable)? != 0
         {

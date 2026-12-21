@@ -129,8 +129,11 @@ impl Fragments {
         let mut lists = Vec::new();
         for list in bytes.chunks_exact(stride) {
             let mut words = list
-                .chunks_exact(8)
-                .map(|v| u64::from_le_bytes(v.try_into().expect("eight bytes")));
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes);
             let k = words.next().ok_or(Error::Invalid)?;
             let bits: Vec<_> = words.collect();
             if !count.is_multiple_of(64) && bits.last().is_some_and(|v| v >> (count % 64) != 0) {
