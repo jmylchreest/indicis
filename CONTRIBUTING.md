@@ -33,7 +33,9 @@ Run `cargo publish --dry-run --locked --registry crates-io -p indicis` from a cl
 
 ## Publish a release
 
-Dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. The release tag must point at the dispatch commit and main CI must have passed for that commit. Restrict the GitHub environment `crates-io` to the `main` branch.
+Dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. By default the release tag must point at the dispatch commit and main CI must have passed for that commit. Restrict the GitHub environment `crates-io` to the `main` branch.
+
+To publish a skipped release after `main` has advanced, select `historical` and enter its version. The workflow resolves the tag once and uses the same commit for verification and upload. It requires a commit on the history of `main`, a successful main CI run for that commit and a manifest that permits crates.io publication. Tags through 0.0.4 are ineligible. Keep existing tags intact. An [already published version](https://doc.rust-lang.org/cargo/reference/publishing.html) cannot be overwritten.
 
 For the first upload, choose a new version and select `first_upload`. Only this job uses the `CRATE_IO_API_INDICIS` environment secret. Keep personal credentials out of GitHub Actions.
 
