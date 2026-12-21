@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "indicis"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "indicis-kingfisher"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "indicis",
  "kingfisher-scanner",

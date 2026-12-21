@@ -31,6 +31,45 @@ The first callback filters visible keys before they reach the caller. The second
 
 The iterator scans distinct texts once per layer and visits the occurrence lists for matches. It requires no extra index. Run `cargo bench -p indicis --bench candidates` for median times over 21 complete iterations on 100,000 unique commands and 1,000,000 executions of 10,000 commands. The timer excludes startup, construction, opening, decryption and ranking.
 
+### Pure Go history
+
+The root Go package implements in-memory candidate search with the standard library. It works with `CGO_ENABLED=0` and needs no CLI. Build segments from already authorised records. The index retains only namespace, ID and primary text. It does not read Rust segment files.
+
+```go
+import (
+    "context"
+    "github.com/jmylchreest/indicis/go"
+)
+
+func countGit(ctx context.Context, records []indicis.Record, writer string) (int, error) {
+    base, err := indicis.BuildSegment(records, nil)
+    if err != nil {
+        return 0, err
+    }
+    view, err := indicis.FromDisjoint(base)
+    if err != nil {
+        return 0, err
+    }
+    count := 0
+    err = view.Candidates(ctx, indicis.Prefix("git "),
+        func(k indicis.Key) bool { return k.Namespace == writer },
+        func(k indicis.Key) bool {
+            count++
+            return true
+        })
+    if err != nil {
+        return 0, err
+    }
+    return count, nil
+}
+```
+
+Reuse the view for subsequent queries. Use `indicis.Subsequence("gst")` for the same conservative narrowing as Rust. The second callback receives each eligible matching key. Return `false` to stop early. Callbacks run synchronously and may start another query.
+
+Use `view.Append(delta)` for overlapping writes and deletions. Pass deleted keys as the second argument to `BuildSegment`. Call `view.Compact()` to combine layers before exceeding 256. Updates invalidate active scans. Discard partial results on context errors or `indicis.ErrStaleGeneration`. Before publishing asynchronous results, check `view.Current(generation)` with the token from `view.Generation()` captured before the scan.
+
+Rust and Go exercise the [same candidate cases](../go/testdata/candidates.json). For the Go benchmark, run `CGO_ENABLED=0 go test -bench '^BenchmarkCandidates$' -benchtime=21x -benchmem .` from `go/`. Go reports the mean time per complete scan.
+
 ## Index text files
 
 Use a stable document ID. Each invocation reads one UTF-8 document of up to 1 MiB, including newlines. A NUL byte or invalid UTF-8 fails the write. The ID is stored in the `files` namespace with the current Unix timestamp in seconds. Reusing it replaces the previous document. Equal timestamps use namespace and ID order. The CLI treats an ID as a label and never opens that path.

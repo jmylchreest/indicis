@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.0.7] - 2026-12-21
+
+### Added
+
+- Go callers can [stream history candidates in pure Go](docs/segments.md#pure-go-history) with the same prefix, subsequence and execution visibility rules as Rust.
+
 ## [0.0.6] - 2026-12-21
 
 ### Added
