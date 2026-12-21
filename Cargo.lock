@@ -282,6 +282,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "husky-rs"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "090571b154cbd5481c7dc51a4528fe94c75a292e0fd7719fe677526143d723ed"
+
+[[package]]
 name = "indicis"
 version = "0.0.1"
 dependencies = [
@@ -312,6 +318,7 @@ dependencies = [
  "cap-std",
  "crc32fast",
  "flate2",
+ "husky-rs",
  "indicis",
  "serde",
  "serde_json",

@@ -1,4 +1,11 @@
-/.aide/
+!/.aide/
+/.aide/*
+!/.aide/shared/
+/.aide/shared/*
+!/.aide/shared/decisions/
+!/.aide/shared/manifest.json
+!/.aide/shared/tombstones/
+/.ruff_cache/
 /target/
 .env
 .env.*

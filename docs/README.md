@@ -18,7 +18,7 @@ The [binary specification](../SPEC.md) covers local records and the [static v1 s
 
 ## Measure performance
 
-Start with [reader and provider benchmarks](provider-benchmarks.md) or [comparisons across engines](comparison.md). For specific workloads, see [fresh processes](fresh.md), [resident queries](resident.md), [page layout](pages.md), [compression](codecs.md) and [CPU profiles](cpu.md). Each report identifies its workload and revision.
+Start with [reader and provider benchmarks](benchmarks/provider-benchmarks.md) or [comparisons across engines](benchmarks/comparison.md). For specific workloads, see [fresh processes](benchmarks/fresh.md), [resident queries](resident.md), [page layout](pages.md), [compression](benchmarks/codecs.md) and [CPU profiles](benchmarks/cpu.md). Each report identifies its workload and revision.
 
 ## Contribute
 

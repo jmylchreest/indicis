@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+./scripts/aide-share export
+gitleaks git --pre-commit --staged --redact --no-banner
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings

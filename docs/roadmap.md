@@ -4,7 +4,7 @@ The [guides](README.md) describe the current release. These are open questions a
 
 ## Search quality
 
-- Measure an inverted index for exact keyword filters. The [current implementation](provider-benchmarks.md#optional-providers) stores extra tags and scans them. Compare disk use, ingestion and latency against the same exact matches.
+- Measure an inverted index for exact keyword filters. The [current implementation](benchmarks/provider-benchmarks.md#optional-providers) stores extra tags and scans them. Compare disk use, ingestion and latency against the same exact matches.
 - Test snippets for matches beyond the first 1,500 characters. Compare section-level indexing with fetching passages for the highest-ranked results.
 - Measure field weights, proximity and reranking with labelled document and identifier queries. Track the position of the first useful result and preserve exact identifiers.
 - Compare approximate vector retrieval with the existing exact implementation. Measure recall, latency and memory with and without filters.
@@ -19,7 +19,7 @@ Keep the [binary interchange tests](../SPEC.md#5-interoperability-vectors) curre
 
 - Test updates during interactive searches, especially when a new write shadows an older match. Measure the cost of maintaining summaries and refreshing resident views.
 - Test expiry, cancellation and revocation across multiple sources. Decide how to report incomplete results when a source is locked or unavailable.
-- Measure startup, peak memory, bytes read and tail latency on fixed hardware. Include common terms, rare identifiers, misses and repeated commands. Compare with the [existing benchmarks](comparison.md).
+- Measure startup, peak memory, bytes read and tail latency on fixed hardware. Include common terms, rare identifiers, misses and repeated commands. Compare with the [existing benchmarks](benchmarks/comparison.md).
 
 ## Optional hosting
 

@@ -1,6 +1,6 @@
 # Colophon v1 without CGO
 
-For the integrated readers, see the [subsequent paired measurements](../../docs/provider-benchmarks.md). The publication gaps below describe the earlier revision.
+For the integrated readers, see the [subsequent paired measurements](../../docs/benchmarks/provider-benchmarks.md). The publication gaps below describe the earlier revision.
 
 Indicis `287e7d8`, Colophon `24749d2` (search module unchanged from `36b4b17`), Go 1.27.5, Linux amd64. This benchmark uses the bodies of 68 tracked Markdown files under docs and site, with filenames as titles. These are raw inputs, separate from the earlier 123 rendered documents. Only use public, trusted local files.
 

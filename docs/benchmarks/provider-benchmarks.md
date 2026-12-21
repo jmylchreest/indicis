@@ -4,9 +4,9 @@ Linux amd64, 21 December 2026. These local release measurements compare the stat
 
 ## Ranked search
 
-Each default CLI imported 100,000 records using the synthetic generator in [compare.py](../benches/compare.py). The two directories were byte-identical at 1,749,749 bytes each. The release CLI grew from 3,573,304 to 3,588,360 bytes (+0.42%). Optional providers are disabled in that build.
+Each default CLI imported 100,000 records using the synthetic generator in [compare.py](../../benches/compare.py). The two directories were byte-identical at 1,749,749 bytes each. The release CLI grew from 3,573,304 to 3,588,360 bytes (+0.42%). Optional providers are disabled in that build.
 
-[paired.py](../benches/paired.py) alternated binaries and required identical JSON responses. Each repeat used one warm-up and 31 timed pairs per query on one CPU. Values below are the median of the seven per-query changes in median wall time. Positive values mean slower. Fresh processes include startup with a warm filesystem cache. The resident measurement excludes opening.
+[paired.py](../../benches/paired.py) alternated binaries and required identical JSON responses. Each repeat used one warm-up and 31 timed pairs per query on one CPU. Values below are the median of the seven per-query changes in median wall time. Positive values mean slower. Fresh processes include startup with a warm filesystem cache. The resident measurement excludes opening.
 
 | Mode | Repeat 1 | Repeat 2 |
 | --- | ---: | ---: |
@@ -18,7 +18,7 @@ An initial unpinned 13-pair run showed a 26% slowdown for the multi-term ranked 
 
 ## Optional providers
 
-Run `cargo run --locked --release -p indicis --features providers --example provider_probe`. The [probe](../crates/indicis/examples/provider_probe.rs) uses 10,000 short commands with 1,000 matches. It checks counts and the ten newest IDs on every query. Each row below reports the median of five runs of 15 timed searches after warm-up, on one CPU. The database stays open with decoded block caching disabled.
+Run `cargo run --locked --release -p indicis --features providers --example provider_probe`. The [probe](../../crates/indicis/examples/provider_probe.rs) uses 10,000 short commands with 1,000 matches. It checks counts and the ten newest IDs on every query. Each row below reports the median of five runs of 15 timed searches after warm-up, on one CPU. The database stays open with decoded block caching disabled.
 
 | Mode | Stored bytes | Query median |
 | --- | ---: | ---: |
@@ -30,7 +30,7 @@ The direct medians ranged from 3.28 to 6.92 ms. There is no evidence here that a
 
 ## Static readers
 
-The [paired Go driver](../benches/colophon_v1/paired/main.go) opens one Rust publication of 68 Markdown documents with both pure Go packages. Use a Go workspace containing the Indicis Go module and the original Colophon search module, then run `CGO_ENABLED=0 go run benches/colophon_v1/paired/main.go PUBLICATION_DIR`. Use the [corpus recipe](../benches/colophon_v1/main.go) and the default manifest. Each pair alternates order. The driver checks complete serialised hits before timing and excludes one warm-up.
+The [paired Go driver](../../benches/colophon_v1/paired/main.go) opens one Rust publication of 68 Markdown documents with both pure Go packages. Use a Go workspace containing the Indicis Go module and the original Colophon search module, then run `CGO_ENABLED=0 go run benches/colophon_v1/paired/main.go PUBLICATION_DIR`. Use the [corpus recipe](../../benches/colophon_v1/main.go) and the default manifest. Each pair alternates order. The driver checks complete serialised hits before timing and excludes one warm-up.
 
 | Operation | Original Go | Indicis Go |
 | --- | ---: | ---: |

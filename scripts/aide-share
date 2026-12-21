@@ -1,0 +1,25 @@
+#!/bin/sh
+# Only decision records are public. Never stage the local store or memories.
+set -eu
+[ "${AIDE_HOOKS:-1}" != 0 ] || exit 0
+if [ -x .aide/bin/aide ]; then
+    aide=./.aide/bin/aide
+elif command -v aide >/dev/null 2>&1; then
+    aide=aide
+else
+    exit 0
+fi
+
+case "${1:-}" in
+    export)
+        [ -d .aide/memory ] || exit 0
+        "$aide" share export --decisions
+        git add -- .aide/shared/manifest.json .aide/shared/decisions .aide/shared/tombstones
+        ;;
+    import)
+        [ -f .aide/shared/manifest.json ] || exit 0
+        "$aide" share import --decisions ||
+            echo 'Aide import failed. Retry with scripts/aide-share import.' >&2
+        ;;
+    *) exit 2 ;;
+esac

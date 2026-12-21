@@ -53,7 +53,7 @@ Commands follow `indicis db OP DIR [ARGS]`. JSON requests arrive over stdin. Mut
 | `export` | Emit the full live batch and settings as plaintext JSON. Pipe to `db import NEW` or `build FILE` within the 64 MiB input limit. |
 | `commit HEAD` | Apply a JSON object with optional `records` and `delete` arrays. Deletions win. |
 | `query [GEN]` | Rank the current or a retained generation. |
-| `recent` | [Return newest keys](fresh.md) for an `order=recent` request without totals, projections or highlights. |
+| `recent` | [Return newest keys](benchmarks/fresh.md) for an `order=recent` request without totals, projections or highlights. |
 | `batch` | Evaluate an array of requests over one snapshot. |
 | `shell` | Keep the lease open, read one JSON request per line and emit one result or error per line. EOF ends the session. Each line is limited to 1 MiB. |
 | `resident` | Same framing as `shell`. Load the [resident index](resident.md) once and keep the exclusive lease until EOF. |
@@ -79,7 +79,7 @@ Literal fragments can skip blocks using a trigram bitmap. Syntax and analysed se
 
 ### Binary blocks
 
-New blocks use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace, ID and primary content, little-endian timestamps, sparse keyword and numeric columns and a JSON extension for arrays and nulls. Vectors use little-endian f32 values. Each block holds an inverted list per case-sensitive whitespace term, referring to its byte offset in the first matching row and delta-coded row IDs. Full verification reconstructs the dictionary. Size and row count determine boundaries with a 4,096-row ceiling. For larger blocks the writer records selected sparse trigram posting masks over 64-row pages. Absent postings never exclude a page. The reader checks the actual fragments before accepting a result. IRB4 adds [frequent fragment bitmaps and time ordering](fresh.md). IRB4, IRB3, IRB2 and JSON blocks remain readable. Run `db compact DIR HEAD` to upgrade the live generation. Older executables cannot read the new manifests.
+New blocks use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace, ID and primary content, little-endian timestamps, sparse keyword and numeric columns and a JSON extension for arrays and nulls. Vectors use little-endian f32 values. Each block holds an inverted list per case-sensitive whitespace term, referring to its byte offset in the first matching row and delta-coded row IDs. Full verification reconstructs the dictionary. Size and row count determine boundaries with a 4,096-row ceiling. For larger blocks the writer records selected sparse trigram posting masks over 64-row pages. Absent postings never exclude a page. The reader checks the actual fragments before accepting a result. IRB4 adds [frequent fragment bitmaps and time ordering](benchmarks/fresh.md). IRB4, IRB3, IRB2 and JSON blocks remain readable. Run `db compact DIR HEAD` to upgrade the live generation. Older executables cannot read the new manifests.
 
 For vector-only relevance searches with no extra output, grouping, analytics, filters, distinct or context scoring, `db explain` can report `direct`. This path uses a bounded heap and checks authorisation before scoring. The same flag applies to literal primary-text searches ordered by relevance or time without context, syntax, highlighting, vector scoring or legacy stats and grouping. This path filters and accumulates facets and nested metrics per block, retains a bounded heap for the requested prefix and fetches projections for winners. Time bounds can skip ranking older blocks after the heap fills. Scoped searches compute exact totals and duplicate frequencies over eligible matches. Unrestricted recent searches can use generation summaries via Rust `search_all`, CLI `query` and `shell`. The path retains candidate block buffers and per-text counts. Distinct requests also keep a best candidate per text. Multi-field scoring, batches, historical reads and mixed legacy stores use the general path.
 
@@ -121,4 +121,4 @@ The [contract suite](../crates/indicis/tests/contract.rs) rebuilds three pinned 
 
 ## Measurement
 
-Run `python3 benches/ranked.py --rows 100000 --runs 5` after the release build. It compares ranked responses against the gzip scan oracle and reports build, update, size and query costs. See the [comparison suite](comparison.md) for additional engines and workload differences.
+Run `python3 benches/ranked.py --rows 100000 --runs 5` after the release build. It compares ranked responses against the gzip scan oracle and reports build, update, size and query costs. See the [comparison suite](benchmarks/comparison.md) for additional engines and workload differences.

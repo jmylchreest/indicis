@@ -1,6 +1,6 @@
 # One-shot ranked store searches
 
-Use a fresh process for interactive history lookup. No worker, service or persistent plaintext cache is required. With the [demo database](embedded.md#try-a-ranked-store), request newest keys as follows.
+Use a fresh process for interactive history lookup. No worker, service or persistent plaintext cache is required. With the [demo database](../embedded.md#try-a-ranked-store), request newest keys as follows.
 
 ```sh
 echo '{"text":"git","order":"recent","limit":10}' | target/release/indicis db recent demo
@@ -8,7 +8,7 @@ echo '{"text":"git","order":"recent","limit":10}' | target/release/indicis db re
 
 The response is an array of namespace and ID pairs. Use `db query` with the same input for scores, frequencies and exact counts. In Rust, `db.recent(&request, allow, cancel)?` checks eligibility before pagination. It requires recent order and rejects vector, context, highlight, grouping, statistics and output requests. Filters, distinct requests, complex matching and large offsets can use the full evaluator. The CLI assumes access to the entire store.
 
-See [IRB5](pages.md) for current writer behaviour, summary eligibility and paired measurements.
+See [IRB5](../pages.md) for current writer behaviour, summary eligibility and paired measurements.
 
 ## IRB4 execution and migration
 
@@ -16,11 +16,11 @@ IRB4 stores each block newest first, breaking ties by namespace and ID. The mani
 
 The IRB4 writer samples up to 64 rows to select up to 48 frequent one- to four-byte fragments per block. It calculates exact row bitmaps over every word and discards lists with few uniform words to limit storage overhead. Queries intersect available masks, checking remaining substrings literally. Sampling never establishes absence. The complete store check regenerates accelerators. Run `db verify DIR` on imported stores. A fast search only checks the objects it reads.
 
-The reader accepts older JSON, IRB2 and IRB3 data. Writes update affected blocks. Use `db compact DIR HEAD` to upgrade the entire live generation. Upgrade readers first. Existing retention and [privacy requirements](privacy.md) apply. The optional [resident view](resident.md) can load and refresh the same blocks.
+The reader accepts older JSON, IRB2 and IRB3 data. Writes update affected blocks. Use `db compact DIR HEAD` to upgrade the entire live generation. Upgrade readers first. Existing retention and [privacy requirements](../privacy.md) apply. The optional [resident view](../resident.md) can load and refresh the same blocks.
 
 ## Measurements
 
-Linux amd64, one million synthetic records, newest ten keys checked on every request. [Raw lexical measurements](fresh.jsonl) give milliseconds as median and p95 for five repetitions after the first query. Each process timing includes a new CLI, an exclusive store lease and JSON input and output. OS filesystem caches were uncontrolled. Timings vary with system load.
+Linux amd64, one million synthetic records, newest ten keys checked on every request. [Raw lexical measurements](../../benches/results/fresh.jsonl) give milliseconds as median and p95 for five repetitions after the first query. Each process timing includes a new CLI, an exclusive store lease and JSON input and output. OS filesystem caches were uncontrolled. Timings vary with system load.
 
 | Query | Ranked at 5bdbf5c | Ranked IRB4 | Keys IRB4 |
 | --- | ---: | ---: | ---: |

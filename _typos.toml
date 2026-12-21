@@ -8,6 +8,6 @@ objet = "objet"
 # Pinned fixture data, generated profiles and embedded profiler scripts.
 extend-exclude = [
     "crates/indicis/tests/colophon/**",
-    "docs/flames.html",
+    "benches/results/flames.html",
     "benches/flames.html.in",
 ]

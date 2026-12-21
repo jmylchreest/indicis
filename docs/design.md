@@ -24,4 +24,4 @@ The [binary specification](../SPEC.md) defines the stored records. The [static s
 
 ## Checking changes
 
-Compare history queries against the [synthetic cases](../history-cases.json) and an exact scan. For static search, run the [shared reader tests](static.md#verification). Confirm matching IDs, order and scores before comparing timings. Report first queries separately from repeated ones.
+Compare history queries against the [synthetic cases](../crates/indicis/tests/history-cases.json) and an exact scan. For static search, run the [shared reader tests](static.md#verification). Confirm matching IDs, order and scores before comparing timings. Report first queries separately from repeated ones.
