@@ -83,9 +83,21 @@ func loadABI() (*nativeABI, error) {
 	abi.event = purego.NewCallback(event)
 	purego.RegisterFunc(&abi.batch, batch)
 	purego.RegisterFunc(&abi.resident, resident)
-	abi.read = purego.NewCallback(readBytes)
-	abi.write = purego.NewCallback(writeBytes)
+	abi.read = bufferCallback(readBytes)
+	abi.write = bufferCallback(writeBytes)
 	return abi, nil
+}
+
+func bufferCallback(fn func(uintptr, *byte, uintptr)) uintptr {
+	if runtime.GOOS == "windows" {
+		// Windows requires a pointer-sized callback result. The native void
+		// caller ignores the return register on Windows amd64.
+		return purego.NewCallback(func(id uintptr, data *byte, size uintptr) uintptr {
+			fn(id, data, size)
+			return 0
+		})
+	}
+	return purego.NewCallback(fn)
 }
 
 // Only numeric handles cross the ABI. Rust calls back synchronously, borrowing

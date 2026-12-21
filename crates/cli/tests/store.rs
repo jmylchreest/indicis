@@ -16,12 +16,16 @@ fn generations() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("cli");
-        p.stdin
-            .take()
-            .expect("pipe")
-            .write_all(data.as_bytes())
-            .expect("input");
-        p.wait_with_output().expect("output")
+        let input = p.stdin.take().expect("pipe").write_all(data.as_bytes());
+        let output = p.wait_with_output().expect("output");
+        // A rejected operation can exit before reading stdin.
+        if let Err(error) = input {
+            assert!(
+                !output.status.success() && error.kind() == std::io::ErrorKind::BrokenPipe,
+                "{error}"
+            );
+        }
+        output
     };
     let batch = r#"{"records":[{"namespace":"w","id":"1","text":"git log"}]}"#;
     assert!(run("init", batch).status.success());

@@ -6,9 +6,14 @@ test "$(rustc --version | cut -d' ' -f2)" = 1.97.1
 test "$(zig version)" = 0.17.1
 case "${1:-}" in
   --check)
-    INDICIS_LIB_DIR=$(mktemp -d)
-    export INDICIS_LIB_DIR
-    trap 'rm -rf "$INDICIS_LIB_DIR"' EXIT ;;
+    if [ -n "${INDICIS_REBUILD_DIR:-}" ]; then
+        INDICIS_LIB_DIR=$INDICIS_REBUILD_DIR
+        mkdir "$INDICIS_LIB_DIR"
+    else
+        INDICIS_LIB_DIR=$(mktemp -d)
+        trap 'rm -rf "$INDICIS_LIB_DIR"' EXIT
+    fi
+    export INDICIS_LIB_DIR ;;
   '') unset INDICIS_LIB_DIR ;;
   *) echo 'usage: scripts/package-purego [--check]' >&2; exit 2 ;;
 esac

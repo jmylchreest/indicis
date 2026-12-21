@@ -169,7 +169,15 @@ jobs:
           mkdir -p "$TMPDIR/zig"
           tar -xf "$TMPDIR/zig.tar.xz" -C "$TMPDIR/zig" --strip-components=1
           export PATH="$TMPDIR/zig:/usr/lib/llvm-18/bin:$PATH"
-          ./scripts/package-purego --check
+          INDICIS_REBUILD_DIR="$RUNNER_TEMP/rebuilt" ./scripts/package-purego --check
+      - name: Retain mismatched libraries for comparison
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rebuilt-go-libraries
+          path: ${{ runner.temp }}/rebuilt/*.gz
+          retention-days: 1
+          if-no-files-found: ignore
   packaged-go:
     permissions:
       contents: read

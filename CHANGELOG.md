@@ -11,6 +11,10 @@
 
 - Resident ranking borrows pooled rows and sparse attributes. Refresh reuses prepared analysis and postings for unchanged authorised chunks.
 
+### Fixed
+
+- Windows amd64 now registers native buffer callbacks with the return type required by the Go runtime.
+
 ## [0.0.8] - 2026-12-21
 
 ### Added
