@@ -164,7 +164,7 @@ A publisher may expose additional body text for long public documents. Keep the 
 
 The directory is a UTF-8 JSON array in document order. Each element has a `file` path to a window and a `terms` array of its distinct simple-1 terms in code-point order. Both directory and window paths have the form `passage/<hash>.json`, relative to the manifest. The hash is 16 to 64 lowercase hexadecimal digits. These objects are immutable. A builder can reuse identical objects. No passage data enters the manifest or BM25 statistics.
 
-When no query prefix matches the preview, the browser selects the first window covering the most distinct query prefixes, provided it covers at least one. It reads at most one directory and one window per selected card. Missing, malformed or unavailable objects leave the preview unchanged. Readers may ignore this extension.
+By default the browser checks the directory only when no query prefix matches the preview. Readers may also check partial matches. Select the first window covering the most distinct query prefixes and replace the preview only when the retrieved text covers strictly more prefixes. The optional density strategy chooses a display window within that text using the greatest number of distinct prefixes, then the shortest span, then the earliest match. It reads at most one directory and one window per selected card. Missing, malformed or unavailable objects leave the preview unchanged. Readers may ignore this extension.
 
 ### The analyser (`simple-1`)
 

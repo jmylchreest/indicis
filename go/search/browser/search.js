@@ -63,28 +63,74 @@ export function highlight(text, query) {
 
 let graphemeSegmenter;
 
-// snippet returns segments of a window around the first match (with "…" where clipped), or the
-// text's start when nothing matches — the query-aware excerpt for a result.
+function snippetStrategy(value = 'first') {
+  if (value === 'first' || value === 'coverage' || value === 'density') return value;
+  throw new TypeError('snippetStrategy must be first, coverage or density');
+}
+
+function coverage(words, terms) {
+  let count = 0;
+  for (const term of terms) if (words.some(word => word.startsWith(term))) count++;
+  return count;
+}
+
+// At each matching token the latest occurrence of each prefix gives the
+// shortest span ending here that covers all the prefixes still in range.
+function denseSpan(spans, terms, width, first) {
+  const latest = new Map();
+  let best = first, bestCount = 1, bestWidth = Infinity;
+  for (const span of spans) {
+    let matched = false;
+    for (const term of terms) {
+      if (span.term.startsWith(term)) {
+        latest.set(term, span.start);
+        matched = true;
+      }
+    }
+    if (!matched) continue;
+    let start = span.start, count = 0;
+    for (const offset of latest.values()) {
+      if (span.end - offset > width) continue;
+      start = Math.min(start, offset);
+      count++;
+    }
+    const size = span.end - start;
+    if (count > bestCount || (count > 1 && count === bestCount && size < bestWidth)) {
+      best = {start, end: span.end};
+      bestCount = count;
+      bestWidth = size;
+    }
+  }
+  return best;
+}
+
+// Return highlighted segments, expanding the window to whole graphemes.
 export function snippet(text, query, opts = {}) {
   const radius = opts.radius ?? 90;
   const max = opts.max ?? 200;
   const terms = queryTerms(query);
-  const first = tokenSpans(text).find((s) => isMatch(s.term, terms));
+  const strategy = snippetStrategy(opts.snippetStrategy);
+  const spans = tokenSpans(text);
+  const first = spans.find(s => isMatch(s.term, terms));
+  const width = Math.min(max, radius * 2);
+  const anchor = first && strategy === 'density' && terms.length > 1 && terms.length <= 32
+    ? denseSpan(spans, terms, width, first) : first;
 
   let from = 0;
   let to = Math.min(text.length, max);
-  if (first) {
-    from = Math.max(0, first.start - radius);
-    to = Math.min(text.length, first.end + radius);
+  if (anchor) {
+    const padding = anchor === first ? radius : Math.floor((width - (anchor.end - anchor.start)) / 2);
+    from = Math.max(0, anchor.start - padding);
+    to = Math.min(text.length, anchor.end + padding);
     if (from > 0) {
       const sp = text.indexOf(' ', from);
-      if (sp >= 0 && sp < first.start) from = sp + 1; // don't start mid-word
+      if (sp >= 0 && sp < anchor.start) from = sp + 1; // don't start mid-word
     }
   }
   if (to < text.length) {
     const sp = text.lastIndexOf(' ', to);
     // The last space can precede the match when a long URL or code follows it.
-    if (sp > from && (!first || sp >= first.end)) to = sp;
+    if (sp > from && (!anchor || sp >= anchor.end)) to = sp;
   }
 
   // Window sizes are UTF-16 offsets. Expand a cut through a grapheme so a
@@ -271,6 +317,7 @@ const prepare = Symbol("prepare");
 
 // A discovered site supplies data only. The application owns all executable readers.
 export function createReader(opts) {
+  const strategy = snippetStrategy(opts.snippetStrategy);
   const fetch = opts.fetch || ((url, init) => globalThis.fetch(url, init));
   const discovery = opts.discover === undefined ? null : httpURL(opts.discover);
   if (discovery && (opts.url !== undefined || opts.base !== undefined || /[?#]/u.test(discovery.href))) {
@@ -282,7 +329,7 @@ export function createReader(opts) {
   if ((remote || discovery) && (!Number.isInteger(timeout) || timeout <= 0 || timeout > 2147483647)) {
     throw new RangeError('timeoutMs must be a positive timer duration');
   }
-  let index = discovery ? null : openIndex(opts, remote, fetch);
+  let index = discovery ? null : openIndex(opts, remote, fetch, strategy);
   async function resolve(signal) {
     if (index) return index;
     const response = await requestRemote(fetch, new URL('search-index.json', discovery).href, signal);
@@ -292,7 +339,7 @@ export function createReader(opts) {
       throw new TypeError('Discovered result site must share the configured origin');
     }
     const manifest = httpURL(descriptor.url, discovery);
-    index ??= openIndex({siteURL: site.href, timeoutMs: timeout}, manifest, fetch);
+    index ??= openIndex({siteURL: site.href, timeoutMs: timeout}, manifest, fetch, strategy);
     return index;
   }
   async function run(operation, external, budget = timeout) {
@@ -309,7 +356,7 @@ export function createReader(opts) {
       } catch (error) {
         if (external?.aborted) throw error;
         // Allow moved deployments and transient failures to recover on the next query.
-        if (current === index) index = discovery ? null : openIndex(opts, remote, fetch);
+        if (current === index) index = discovery ? null : openIndex(opts, remote, fetch, strategy);
         throw error;
       }
     }, budget);
@@ -355,11 +402,12 @@ export function createReader(opts) {
     },
     query: (q, limit = 10, {signal} = {}) => run((current, token) => current.query(q, limit, token), signal),
     loadManifest: () => run((current, signal) => current.loadManifest(signal)),
+    snippet: (text, query, options) => snippet(text, query, {...options, snippetStrategy: strategy}),
     analyse,
   };
 }
 
-function openIndex(opts, remote, fetch) {
+function openIndex(opts, remote, fetch, strategy) {
   const base = remote ? new URL('.', remote) : opts.base.replace(/\/?$/, '/');
   const manifestURL = remote ? remote.href : base + (opts.manifest || 'manifest.json');
   const site = remote ? httpURL(opts.siteURL ?? remote.origin) : null;
@@ -567,17 +615,20 @@ function openIndex(opts, remote, fetch) {
 
   async function preview(frag, terms, signal) {
     const fallback = frag.text ?? null;
-    if (!frag.passages || terms.length > 32 ||
-        analyse(fallback || frag.excerpt || '').some(t => isMatch(t, terms))) return fallback;
+    if (!frag.passages || !terms.length || terms.length > 32) return fallback;
+    const words = analyse(fallback || frag.excerpt || '');
+    if (strategy === 'first' && words.some(word => isMatch(word, terms))) return fallback;
+    const baseline = strategy === 'first' ? 0 : coverage(words, terms);
+    if (baseline === terms.length) return fallback;
     try {
       return await withDeadline(async deadline => {
         const token = signal ? AbortSignal.any([signal, deadline]) : deadline;
         const directory = await passageFile(frag.passages, token, 8 << 20);
         if (!Array.isArray(directory) || directory.length > 1024) return fallback;
-        let best, score = 0;
+        let best, score = baseline;
         for (const entry of directory) {
           if (!Array.isArray(entry.terms) || entry.terms.length > 1500) return fallback;
-          const matches = terms.filter(t => entry.terms.some(word => word.startsWith(t))).length;
+          const matches = coverage(entry.terms, terms);
           if (matches > score) {
             best = entry;
             score = matches;
@@ -587,7 +638,7 @@ function openIndex(opts, remote, fetch) {
         if (!best) return fallback;
         const text = await passageFile(best.file, token, 16384);
         return typeof text === 'string' && text.length <= 3000 &&
-          analyse(text).some(t => isMatch(t, terms)) ? text : fallback;
+          coverage(analyse(text), terms) > baseline ? text : fallback;
       }, Math.min(750, (opts.timeoutMs ?? 5000) / 2));
     } catch {
       signal?.throwIfAborted();

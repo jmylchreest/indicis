@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Browser readers can opt into [multi-term snippets](docs/static.md#multi-term-snippets) with `snippetStrategy: 'coverage'` or `'density'`. The default remains `'first'`.
+
 ### Changed
 
 - The Rust workspace and fuzz targets now require Rust 1.89. File leases use the standard library. The separate Kingfisher adapter still requires Rust 1.99.

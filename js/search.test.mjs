@@ -519,7 +519,7 @@ test('Go and Rust serve the same late passage only when the preview misses',
   const {tmpdir} = await import('node:os');
   const root = mkdtempSync(join(tmpdir(), 'indicis-passages-'));
   t.after(() => rmSync(root, {recursive:true, force:true}));
-  const body = 'start ' + '東京\n'.repeat(600) + 'fisherman ' + 'water '.repeat(300) + 'fisherman downgrade';
+  const body = 'start image ' + '東京\n'.repeat(600) + 'fisherman ' + 'water '.repeat(300) + 'image fisherman downgrade';
   const input = JSON.stringify([{id:'a', title:'Guide', url:'/a', body}, {id:'b', title:'Guide', url:'/b', body}]);
   const go = join(root,'go'), rust = join(root,'rust'), plain = join(root,'plain');
   execFileSync(process.env.INDICIS_BIN, ['publish', rust, '--passages','--no-fuzzy'], {input});
@@ -537,6 +537,25 @@ test('Go and Rust serve the same late passage only when the preview misses',
     const manifest = await reader.loadManifest();
     assert.ok(!JSON.stringify(manifest).includes('fisherman'));
     await reader.query('start',1);
+    const partial = 'image fisherman';
+    const [intro] = await reader.query(partial, 1);
+    assert.equal(countMatches(intro.text, partial), 1);
+    for (const snippetStrategy of ['coverage', 'density']) {
+      const requests = [];
+      const enhanced = createReader({base, snippetStrategy, fetch: async url => {
+        if (url.includes('/passage/')) requests.push(url);
+        return disk(url);
+      }});
+      const ranked = await enhanced.rank(partial, 2);
+      assert.equal(requests.length, 0);
+      const [hit] = await enhanced.hydrate(ranked.slice(0, 1));
+      assert.equal(hit.id, intro.id);
+      assert.equal(hit.score, intro.score);
+      assert.equal(countMatches(hit.text, partial), 2);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(await enhanced.query(partial, 1), [hit]);
+      assert.equal(requests.length, 2);
+    }
     const ranks = await reader.rank(query,0);
     assert.equal(ranks.length,2);
     assert.equal(files.filter(f => f.includes('/passage/')).length,0);
@@ -559,4 +578,56 @@ test('Go and Rust serve the same late passage only when the preview misses',
     await assert.rejects(cancelled.query(query,1,{signal:controller.signal}),{name:'AbortError'});
   }
   assert.deepEqual(previews[0],previews[1]);
+});
+
+test('density centres the tightest group of distinct prefixes while first keeps the introduction', () => {
+  const text = 'image image image ' + 'x '.repeat(130) + 'image of a distant fisherman ' +
+    '水 '.repeat(120) + '東京 image fisherman 👩‍💻';
+  const query = 'IMAGE fish fish';
+  const marks = parts => parts.filter(s => s.mark).map(s => s.text);
+  const reader = createReader({base: fixtureRoot, snippetStrategy: 'density'});
+  assert.deepEqual(marks(snippet(text, query)), ['image', 'image', 'image']);
+  const best = reader.snippet(text, query, {radius: 24});
+  assert.deepEqual(marks(best), ['image', 'fisherman']);
+  assert.ok(best.map(s => s.text).join('').includes('東京 image fisherman'));
+  assert.deepEqual(best, snippet(text, query, {radius:24, snippetStrategy:'density'}));
+  assert.deepEqual(reader.snippet(text, 'image'), snippet(text, 'image'));
+  assert.throws(() => createReader({base:fixtureRoot, snippetStrategy:'unknown'}), /snippetStrategy/);
+});
+
+test('partial previews retain ties, failures and misleading passages within one bounded lookup', async () => {
+  const url = 'https://docs.example/manifest.json';
+  const directory = 'passage/' + 'a'.repeat(16) + '.json';
+  const file = 'passage/' + 'b'.repeat(16) + '.json';
+  for (const mode of ['first', 'full', 'tie', 'missing', 'misleading', 'timeout', 'cancel', 'better']) {
+    const calls = [];
+    const controller = new AbortController();
+    const original = mode === 'full' ? 'go search' : 'go go go';
+    const site = fixtureSite(url, (path, bytes) => {
+      if (path.startsWith('fragment/')) {
+        return Response.json({...JSON.parse(bytes), text: original, passages: directory});
+      }
+    });
+    const reader = createReader({url, snippetStrategy: mode === 'first' ? 'first' : 'coverage',
+      timeoutMs: mode === 'timeout' ? 500 : 5000,
+      fetch: async (path, init) => {
+        if (!path.includes('/passage/')) return site.fetch(path, init);
+        const name = new URL(path).pathname.slice(1);
+        calls.push(name);
+        if (name === directory) {
+          const terms = mode === 'tie' ? ['search'] : ['go', 'search'];
+          return Response.json([{terms, file}]);
+        }
+        if (mode === 'missing') return new Response('', {status:404});
+        if (mode === 'misleading') return Response.json('search');
+        if (mode === 'timeout') return new Promise(() => {});
+        if (mode === 'cancel') controller.abort();
+        return Response.json('go search guide');
+      }});
+    const result = reader.query('go sear sear', 1, {signal:controller.signal});
+    if (mode === 'cancel') await assert.rejects(result, {name:'AbortError'});
+    else assert.equal((await result)[0].text, mode === 'better' ? 'go search guide' : original, mode);
+    assert.deepEqual(calls, ['first','full'].includes(mode) ? [] :
+      mode === 'tie' ? [directory] : [directory,file], mode);
+  }
 });

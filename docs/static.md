@@ -79,7 +79,28 @@ You can reorder or filter the hits. Copies, hits from other readers and hits fro
 
 **Enabling passages publishes the full normalised body.** Only use this for public text. Set `search.BuildOptions{Passages: true}` in Go, use `write_colophon_with_passages` in Rust or run `indicis publish DIR --passages`. Deploy the generated `passage/` directory alongside the fragments. Leave the option off for the original publication layout.
 
-The browser uses the short preview first. If no query prefix matches, it may fetch a [passage directory](static-format.md#optional-passage-directory) and one matching passage. It returns the selected text in `hit.text`. A missing file or unsupported query falls back to the preview. Cancellation still ends the query. The reader limits lookup to 32 distinct terms, 1,024 directory entries and a 750 ms budget per card, subject to the source deadline.
+By default the browser uses the short preview first. If no query prefix matches, it may fetch a [passage directory](static-format.md#optional-passage-directory) and one matching passage. It returns the selected text in `hit.text`. A missing file or unsupported query falls back to the preview. Cancellation still ends the query. The reader limits lookup to 32 distinct terms, 1,024 directory entries and a 750 ms budget per card, subject to the source deadline.
+
+### Multi-term snippets
+
+Choose `snippetStrategy` when creating the reader. The choice affects previews only. Document IDs, scores and order stay the same.
+
+| Strategy | When to check for a better passage | Where the snippet starts |
+| --- | --- | --- |
+| `first` (default) | No query term matches the preview | Around the first match |
+| `coverage` | At least one distinct query term is missing | Around the first match |
+| `density` | Same as `coverage` | Around the tightest group covering the most distinct terms |
+
+```js
+const reader = createReader({base: '/public-index/', snippetStrategy: 'density'});
+const query = 'image fisherman';
+const hits = await reader.query(query, 8);
+const previews = hits.map(hit => reader.snippet(hit.text || hit.excerpt, query));
+```
+
+If the introduction mentions only `image`, both opt-in strategies look for a passage containing both terms. A tie or failed lookup keeps the preview. Each selected result needs at most one directory and one passage request. Repeated query terms count once. Matching uses token prefixes.
+
+Use `reader.snippet()` to apply the reader’s strategy when formatting. The standalone `snippet(text, query, {snippetStrategy: 'density'})` also works on text you already have, without making requests. With more than 32 distinct terms the reader keeps the preview and anchors on the first match.
 
 ## Verification
 
