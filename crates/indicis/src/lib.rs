@@ -25,6 +25,7 @@ pub mod providers;
 mod analysis;
 mod engine;
 mod reader;
+mod unicode17;
 pub mod v1;
 pub use analysis::{Analyser, Token};
 pub use engine::*;

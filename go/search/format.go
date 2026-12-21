@@ -149,15 +149,16 @@ func (ix *Index) Emit(dst Writer) (*Manifest, error) {
 		return nil, fmt.Errorf("search: invalid BM25 settings")
 	}
 	if ix.customAnalyser || !validManifest(ix.manifestName) {
-		return nil, fmt.Errorf("search: v1 requires the default analyser and a local JSON manifest name")
+		return nil, fmt.Errorf("search: v1 requires a built-in analyser and a local JSON manifest name")
 	}
 	man := &Manifest{
 		Version:  formatVersion,
-		Analyser: SimpleAnalyserID,
+		Analyser: ix.analyserID,
 		BM25:     ix.params,
 		DocCount: len(ix.docs),
 		AvgDL:    ix.avgdl,
 		Docs:     make(map[string]DocEntry, len(ix.docs)),
+		Shards:   []ShardEntry{},
 	}
 
 	written := make(map[string]bool)
@@ -165,7 +166,7 @@ func (ix *Index) Emit(dst Writer) (*Manifest, error) {
 		m := ix.docs[i]
 		frag := fragment{URL: m.url, Title: m.title, Excerpt: m.excerpt, Text: m.text, Meta: m.meta}
 		if m.passageBody != "" {
-			path, err := emitPassages(dst, written, m.passageBody)
+			path, err := emitPassages(dst, written, m.passageBody, ix.analyser)
 			if err != nil {
 				return nil, err
 			}
@@ -273,69 +274,11 @@ func Open(fsys fs.FS) (*Index, error) {
 
 // OpenManifest opens a named v1 deployment from a trusted filesystem rooted at the index.
 func OpenManifest(fsys fs.FS, name string) (*Index, error) {
-	if !validManifest(name) {
-		return nil, fmt.Errorf("search: invalid manifest name")
-	}
-	mb, err := readObject(fsys, name)
+	r, err := OpenWithMode(fsys, name, Eager)
 	if err != nil {
 		return nil, err
 	}
-	var man Manifest
-	if err := json.Unmarshal(mb, &man); err != nil {
-		return nil, fmt.Errorf("search: bad manifest: %w", err)
-	}
-	if man.Version != formatVersion {
-		return nil, fmt.Errorf("search: index format v%d differs from supported v%d", man.Version, formatVersion)
-	}
-	if man.DocCount != len(man.Docs) || man.AvgDL < 0 || man.BM25.K1 < 0 || man.BM25.B < 0 || man.BM25.B > 1 {
-		return nil, fmt.Errorf("search: invalid document statistics")
-	}
-	if man.Analyser != SimpleAnalyserID {
-		return nil, fmt.Errorf("search: index built with analyser %q, this build only has %q", man.Analyser, SimpleAnalyserID)
-	}
-
-	ix := &Index{manifestName: name, params: man.BM25, analyser: Analyse, avgdl: man.AvgDL, fuzzy: len(man.Trigrams) > 0, post: map[string][]posting{}}
-
-	// Intern doc IDs by sorted order so internal ints match the builder's convention.
-	ids := make([]string, 0, len(man.Docs))
-	for id := range man.Docs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	docNum := make(map[string]int, len(ids))
-	for n, id := range ids {
-		docNum[id] = n
-		entry := man.Docs[id]
-		frag, err := readFragment(fsys, entry.Frag)
-		if err != nil {
-			return nil, err
-		}
-		ix.docs = append(ix.docs, docMeta{
-			id: id, url: frag.URL, title: frag.Title, excerpt: frag.Excerpt, text: frag.Text, meta: frag.Meta,
-		})
-		ix.docLen = append(ix.docLen, entry.Len)
-	}
-
-	for _, sh := range man.Shards {
-		data, err := readShard(fsys, sh.File)
-		if err != nil {
-			return nil, err
-		}
-		for term, wire := range data {
-			ps := make([]posting, 0, len(wire))
-			for _, w := range wire {
-				n, ok := docNum[w.ID]
-				if !ok {
-					return nil, fmt.Errorf("search: shard references unknown doc %q", w.ID)
-				}
-				ps = append(ps, posting{doc: n, tf: w.TF})
-			}
-			sort.Slice(ps, func(i, j int) bool { return ps[i].doc < ps[j].doc })
-			ix.post[term] = ps
-		}
-	}
-	ix.prepare()
-	return ix, nil
+	return r.base, nil
 }
 
 func readFragment(fsys fs.FS, name string) (fragment, error) {
@@ -349,24 +292,32 @@ func readFragment(fsys fs.FS, name string) (fragment, error) {
 }
 
 func readShard(fsys fs.FS, name string) (shardData, error) {
+	var data shardData
+	err := decodeShard(fsys, name, &data, nil)
+	return data, err
+}
+
+func decodeShard(fsys fs.FS, name string, data any, budget *int) error {
 	b, err := readObject(fsys, name)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = zr.Close() }()
 	raw, err := readBounded(zr)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var data shardData
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, err
+	if budget != nil {
+		*budget -= len(raw)
+		if *budget < 0 {
+			return fmt.Errorf("search: query shard budget exceeded")
+		}
 	}
-	return data, nil
+	return json.Unmarshal(raw, data)
 }
 
 // firstChar returns the first character of a term as the shard bucket key. Terms are non-empty
@@ -440,4 +391,30 @@ func makeExcerpt(body string, maxRunes int) string {
 		cut = cut[:i]
 	}
 	return cut + "…"
+}
+
+func loadManifest(fsys fs.FS, name string) (*Manifest, error) {
+	if !validManifest(name) {
+		return nil, fmt.Errorf("search: invalid manifest name")
+	}
+	mb, err := readObject(fsys, name)
+	if err != nil {
+		return nil, err
+	}
+	var man Manifest
+	if err := json.Unmarshal(mb, &man); err != nil {
+		return nil, fmt.Errorf("search: bad manifest: %w", err)
+	}
+	if man.Version != formatVersion {
+		return nil, fmt.Errorf("search: index format v%d differs from supported v%d", man.Version, formatVersion)
+	}
+	if man.DocCount != len(man.Docs) || man.AvgDL < 0 || man.BM25.K1 < 0 || man.BM25.B < 0 || man.BM25.B > 1 {
+		return nil, fmt.Errorf("search: invalid document statistics")
+	}
+	analyse := builtin(man.Analyser)
+	if analyse == nil {
+		return nil, fmt.Errorf("search: unknown analyser %q", man.Analyser)
+	}
+
+	return &man, nil
 }

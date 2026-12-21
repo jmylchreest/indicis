@@ -136,7 +136,7 @@ pub fn write_colophon_with(
     options: PublicationOptions<'_>,
     put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    publish(docs, options, false, put)
+    publish_static(docs, options, Analyser::Simple, false, put)
 }
 
 /// Publish public v1 documents with optional matching passages beyond the preview.
@@ -148,7 +148,7 @@ pub fn write_colophon_with_passages(
     options: PublicationOptions<'_>,
     put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    publish(docs, options, true, put)
+    publish_static(docs, options, Analyser::Simple, true, put)
 }
 
 #[derive(Serialize)]
@@ -172,6 +172,7 @@ fn object(
 
 fn fragment(
     d: &Document,
+    analyser: Analyser,
     passages: bool,
     seen: &mut Set<String>,
     put: &mut Sink<'_>,
@@ -198,7 +199,7 @@ fn fragment(
         let start = end - 200;
         end = (start + 1500).min(body.len());
         let text: String = body[start..end].iter().collect();
-        let terms = Analyser::Simple
+        let terms = analyser
             .tokens(&text)
             .into_iter()
             .map(|mut t| std::mem::take(&mut t.term))
@@ -215,12 +216,23 @@ fn fragment(
     object("fragment", &bytes, seen, put)
 }
 
-fn publish(
+/// Publish a static index with a named analyser. Passages expose the full public body.
+/// Existing Colophon publication helpers continue to select simple-1.
+/// # Errors
+/// Rejects non-static analysers, invalid options, duplicate IDs, excess input or sink errors.
+pub fn publish_static(
     docs: &[Document],
     options: PublicationOptions<'_>,
+    analyser: Analyser,
     passages: bool,
     mut put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let id = match analyser {
+        Analyser::Simple => "simple-1",
+        Analyser::Simple2 => "simple-2",
+        Analyser::Simple2Full => "simple-2-full",
+        _ => return Err(Error::Invalid),
+    };
     options.validate()?;
     let mut sorted = Map::new();
     let mut budget = 64usize << 20;
@@ -242,7 +254,7 @@ fn publish(
         if d.body.len() + d.title.len() > 1 << 20 {
             return Err(Error::Limit);
         }
-        let tokens = Analyser::Simple.tokens(&format!("{} {}", d.title, d.body));
+        let tokens = analyser.tokens(&format!("{} {}", d.title, d.body));
         terms_left = terms_left.checked_sub(tokens.len()).ok_or(Error::Limit)?;
         let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
         total = total.checked_add(len).ok_or(Error::Limit)?;
@@ -262,7 +274,7 @@ fn publish(
                 .or_default()
                 .push((id, n));
         }
-        let frag = fragment(d, passages, &mut fragments, &mut put)?;
+        let frag = fragment(d, analyser, passages, &mut fragments, &mut put)?;
         metadata.insert(id.into(), Doc { len, frag });
     }
     let mut grams = Map::<char, Map<String, Vec<&str>>>::new();
@@ -293,7 +305,7 @@ fn publish(
     }
     let m = Manifest {
         v: 1,
-        analyser: "simple-1".into(),
+        analyser: id.into(),
         bm25: Params { k1: 1.2, b: 0.75 },
         count,
         avgdl: f64::from(total) / f64::from(count.max(1)),

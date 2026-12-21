@@ -15,7 +15,11 @@ func main() {
 	if err := json.NewDecoder(os.Stdin).Decode(&docs); err != nil {
 		log.Fatal(err)
 	}
-	if _, err := search.Build(docs, search.DirWriter(os.Args[1]), search.BuildOptions{Passages: true}); err != nil {
+	opts := search.BuildOptions{Passages: true}
+	if len(os.Args) > 2 {
+		opts.AnalyserID = os.Args[2]
+	}
+	if _, err := search.Build(docs, search.DirWriter(os.Args[1]), opts); err != nil {
 		log.Fatal(err)
 	}
 }

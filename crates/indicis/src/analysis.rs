@@ -20,6 +20,12 @@ pub enum Analyser {
     #[default]
     #[serde(rename = "simple-1")]
     Simple,
+    /// Unicode 17 with NFC and simple case folding.
+    #[serde(rename = "simple-2")]
+    Simple2,
+    /// Unicode 17 with NFC and full case folding, including expansions.
+    #[serde(rename = "simple-2-full")]
+    Simple2Full,
     /// Whole value.
     #[serde(rename = "keyword-1")]
     Keyword,
@@ -62,6 +68,29 @@ fn word(c: char) -> bool {
     )
 }
 impl Analyser {
+    /// Resolve a built-in static index analyser. Unknown names are not compatible.
+    #[must_use]
+    pub fn from_static_id(id: &str) -> Option<Self> {
+        match id {
+            "simple-1" => Some(Self::Simple),
+            "simple-2" => Some(Self::Simple2),
+            "simple-2-full" => Some(Self::Simple2Full),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn unicode17(self) -> bool {
+        matches!(self, Self::Simple2 | Self::Simple2Full)
+    }
+
+    pub(crate) fn normalise(self, text: &str) -> String {
+        if self.unicode17() {
+            crate::unicode17::fold(text, self == Self::Simple2Full)
+        } else {
+            fold(text)
+        }
+    }
+
     /// Produce terms without modifying the source.
     #[must_use]
     pub fn tokens(self, s: &str) -> Vec<Token> {
@@ -76,6 +105,9 @@ impl Analyser {
             }
         };
         match self {
+            Self::Simple2 | Self::Simple2Full => {
+                return crate::unicode17::tokens(s, self == Self::Simple2Full);
+            }
             Self::Keyword => emit(0, s.len()),
             Self::Ngram(n) | Self::Edge(n) => {
                 let n = usize::from(n.get());

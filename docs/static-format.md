@@ -2,7 +2,7 @@
 
 Adapted from Colophon search at 24749d2 under [Apache-2.0](../go/search/LICENSE). Paths refer to the shared fixtures in this repository.
 
-> Status: **normative, stable** · analyser id `simple-1`, manifest `v: 1`.
+> Status: **normative, stable** · versioned analysers, manifest `v: 1`.
 > This document defines the on-disk format and query contract precisely enough to implement a
 > conformant reader or builder **in any language** without reading the Go. The Go module
 > `github.com/jmylchreest/colophon/search` is the original reference implementation. See [the reader guide](static.md).
@@ -85,7 +85,7 @@ references is immutable.
 | Field | Type | Meaning |
 |-------|------|---------|
 | `v` | integer | Format version. `1`. |
-| `analyzer` | string | Analyser id. `"simple-1"`. |
+| `analyzer` | string | Analyser ID. `simple-1`, `simple-2` or `simple-2-full`. Reject unknown IDs. |
 | `bm25` | object | `{ "k1": number, "b": number }` sets the BM25 constants (§7). |
 | `docCount` | integer | `N`, the number of documents. Equals `len(docs)`. |
 | `avgdl` | number | Mean document length in tokens (§7). |
@@ -139,6 +139,8 @@ shard for a term, a reader takes the term's first character `c` and selects the 
 still implement range containment so future multi-character ranges work unchanged. A term whose
 first character matches no shard has no postings (no documents contain it).
 
+Both route lists MUST be sorted by lower bound with no overlaps. For each analysed query term, binary search for the first upper bound at least as large as its first scalar and check the lower bound. Deduplicate posting paths in first-use order for prefetch. Consult trigram routes only for tokens without prefix matches when typo fallback is enabled. Fetch result cards after ranking and limiting.
+
 `docCount` (`N`) and the per-term **document frequency** `df = len(postings[term])` are the only
 corpus statistics needed for scoring beyond `avgdl` and the per-document `len`.
 
@@ -162,7 +164,7 @@ human-facing result card and nothing the scorer needs:
 
 A publisher may expose additional body text for long public documents. Keep the first 1,500 Unicode scalar values of whitespace-normalised body text in `text`. If more remain, emit windows of up to 1,500 scalar values at offsets 1,300, 2,600 and so on, stopping as soon as a window reaches the end. Collapse runs of Unicode whitespace to one space and trim the ends before splitting. Each window is a separate UTF-8 JSON string.
 
-The directory is a UTF-8 JSON array in document order. Each element has a `file` path to a window and a `terms` array of its distinct simple-1 terms in code-point order. Both directory and window paths have the form `passage/<hash>.json`, relative to the manifest. The hash is 16 to 64 lowercase hexadecimal digits. These objects are immutable. A builder can reuse identical objects. No passage data enters the manifest or BM25 statistics.
+The directory is a UTF-8 JSON array in document order. Each element has a `file` path to a window and a `terms` array of its distinct terms from the manifest analyser in code-point order. Both directory and window paths have the form `passage/<hash>.json`, relative to the manifest. The hash is 16 to 64 lowercase hexadecimal digits. These objects are immutable. A builder can reuse identical objects. No passage data enters the manifest or BM25 statistics.
 
 By default the browser checks the directory only when no query prefix matches the preview. Readers may also check partial matches. Select the first window covering the most distinct query prefixes and replace the preview only when the retrieved text covers strictly more prefixes. The optional density strategy chooses a display window within that text using the greatest number of distinct prefixes, then the shortest span, then the earliest match. It reads at most one directory and one window per selected card. Missing, malformed or unavailable objects leave the preview unchanged. Readers may ignore this extension.
 
@@ -184,10 +186,21 @@ There is **no** NFC normalisation, **no** stop-word removal, and **no** stemming
 Consequences a conformant implementation must accept: a *decomposed* accented character (base
 letter + combining mark) tokenises differently from a *precomposed* one, because combining marks
 are category M, not L/N. Content is assumed precomposed (NFC). Adding normalisation or stemming
-is a **new analyser id** (e.g. `simple-2`), never a silent change.
+requires a **new analyser ID** and a rebuild.
 
 Conformance is pinned by the golden vectors in [`testdata/analyzer.json`](../crates/indicis/tests/colophon/analyzer.json)
 (`{ "in": string, "out": [string,…] }` cases). A conformant analyser reproduces every `out`.
+
+### Unicode 17 analysers
+
+For `simple-2` and `simple-2-full`, all publishers and readers MUST use the [Unicode 17.0.0 character database](https://www.unicode.org/Public/17.0.0/ucd/). Apply these steps to document text, queries and passage terms.
+
+1. Start a token at a letter or number (general category L or N). Continue through letters, numbers and marks (M). Ignore all other characters and any marks outside a token. Retain the original source interval for highlighting.
+2. Normalise the token to NFC, including canonical ordering, composition exclusions and algorithmic Hangul processing.
+3. Apply `CaseFolding.txt` once per scalar. Use statuses C and S for `simple-2` or C and F for `simple-2-full`. Preserve unmapped scalars. Ignore locale-specific T mappings.
+4. Normalise the result to NFC again. Use this spelling for routing, prefix matching, trigrams and ranking. Preserve diacritics.
+
+The [shared vectors](../spec/unicode17.json) contain rows of input, expected simple terms and expected full terms. To regenerate the packed tables, place `UnicodeData.txt`, `CaseFolding.txt` and `DerivedNormalizationProps.txt` in a local directory and run `python3 scripts/unicode17.py DIRECTORY`. The generator checks the pinned input digests. Builds require no network access for Unicode data.
 
 ---
 

@@ -20,7 +20,7 @@ Add Indicis to your application's `Cargo.toml` from the Git tag.
 
 ```toml
 [dependencies]
-indicis = { git = "https://github.com/jmylchreest/indicis", tag = "v0.0.2" }
+indicis = { git = "https://github.com/jmylchreest/indicis", tag = "v0.0.3" }
 ```
 
 ```rust

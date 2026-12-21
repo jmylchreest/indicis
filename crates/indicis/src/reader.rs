@@ -69,6 +69,7 @@ pub struct Match {
 pub struct Reader<F> {
     get: F,
     m: Manifest,
+    analyser: Analyser,
 }
 
 fn valid_manifest(name: &str) -> bool {
@@ -195,8 +196,8 @@ where
             return Err(Error::Invalid);
         }
         let m: Manifest = parse(get(name).map_err(|_| Error::Unavailable)?, &mut (16 << 20))?;
+        let analyser = Analyser::from_static_id(&m.analyser).ok_or(Error::Invalid)?;
         if m.v != 1
-            || m.analyser != "simple-1"
             || m.count as usize != m.docs.len()
             || m.bm25.k1 < 0.0
             || !(0.0..=1.0).contains(&m.bm25.b)
@@ -212,35 +213,56 @@ where
                 return Err(Error::Invalid);
             }
         }
-        Ok(Self { get, m })
+        Ok(Self { get, m, analyser })
     }
     fn load<T: DeserializeOwned>(&self, path: &str, budget: &mut u64) -> Result<T, Error> {
         let r = (self.get)(path).map_err(|_| Error::Unavailable)?;
         parse(GzDecoder::new(r.take(16 << 20)), budget)
     }
+    fn query_tokens(&self, q: &str) -> Result<Vec<crate::Token>, Error> {
+        if q.len() > 4096 {
+            return Err(Error::Limit);
+        }
+        let tokens = self.analyser.tokens(q);
+        if tokens.len() > 64 || tokens.iter().any(|t| t.term.chars().count() > 128) {
+            return Err(Error::Limit);
+        }
+        Ok(tokens)
+    }
+
+    /// Initial posting paths in query order for optional host-side prefetch.
+    /// Performs no I/O and omits typo and result objects.
+    /// # Errors
+    /// Rejects queries exceeding the search token budget.
+    pub fn posting_files(&self, q: &str) -> Result<Vec<&str>, Error> {
+        let mut paths = Vec::new();
+        for token in self.query_tokens(q)? {
+            if let Some(path) = token
+                .term
+                .chars()
+                .next()
+                .and_then(|c| shard(&self.m.shards, c))
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
     /// Match prefixes with optional per-token fallback. Zero limit returns all hits.
     /// # Errors
     /// Rejects corrupt or missing objects and queries exceeding the read or token budget.
     #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
     pub fn search(&self, q: &str, limit: usize, typos: bool) -> Result<Vec<Match>, Error> {
-        if q.len() > 4096 {
-            return Err(Error::Limit);
-        }
         let mut cache = Cache {
             reader: self,
             budget: 64 << 20,
             lex: Map::new(),
             tri: Map::new(),
         };
-        let tokens = Analyser::Simple.tokens(q);
-        if tokens.len() > 64 {
-            return Err(Error::Limit);
-        }
         let mut matched = Set::new();
-        for token in tokens {
-            if token.term.chars().count() > 128 {
-                return Err(Error::Limit);
-            }
+        for token in self.query_tokens(q)? {
             cache.expand(&token.term, typos, &mut matched)?;
         }
         let mut scores = Map::<String, f64>::new();

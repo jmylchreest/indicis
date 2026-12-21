@@ -1,6 +1,6 @@
 # Static search for public documentation
 
-Build once with either the [pure Go package](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three use simple-1, BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
+Build once with either the [pure Go package](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three default to simple-1 and use BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
 
 ## Publish
 
@@ -24,7 +24,7 @@ Supply a fresh output directory. The default manifest is `manifest.json`. Use `-
 From your Go module with Go 1.22 or newer, install the reader and builder.
 
 ```sh
-go get github.com/jmylchreest/indicis/go/search@v0.0.2
+go get github.com/jmylchreest/indicis/go/search@v0.0.3
 ```
 
 See the [runnable example](../go/search/example_test.go) to build an index in memory. The package uses only the standard library. Use a trusted local publication. Open it once per generation and reuse the index.
@@ -37,7 +37,17 @@ if err != nil {
 hits := idx.Search("rollback", 8)
 ```
 
-Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors sort the vocabulary once. Concurrent typo searches share one lazily built trigram map. Custom analysers must be concurrency-safe and are for in-memory queries only. Leave the analyser unset for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. The total size of an eager Go index depends on the trusted publication.
+Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors sort the vocabulary once. Concurrent typo searches share one lazily built trigram map. Custom analysers must be concurrency-safe and are for in-memory queries only. Select a built-in profile with `BuildOptions.AnalyserID` for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. The total size of an eager Go index depends on the trusted publication.
+
+## Loading shards
+
+Use `search.OpenLazy(fsys)` for occasional queries. It reads the manifest, then loads postings on demand and opens cards only for the requested hits. Handle the error from `hits, err := reader.Search(query, limit)` because a later read can fail. Use `search.Open(fsys)` to load the index up front for repeated searches.
+
+To choose at runtime, call `search.OpenWithMode(fsys, "manifest.json", mode)` with `search.Lazy` or `search.Eager`. Both modes return a reader with the same error-returning search method. Lazy Go and Rust searches accept up to 4,096 query bytes, 64 tokens and 128 Unicode scalars per token.
+
+Go’s `reader.PostingFiles(query)` and Rust’s `reader.posting_files(query)` list the initial paths in query order without reading any shards. A host can warm its own filesystem or object cache. Both readers discard decoded lazy shards after each search.
+
+In JavaScript, call `await reader.loadManifest()` on focus if appropriate. After a short pause in typing, `await reader.prefetch(query, {signal})` warms the postings cache in batches of up to four. Abort obsolete requests with an `AbortController`. Prefetch never loads typo candidates, result cards or passages. A normal query needs no prefetch.
 
 ## Browser
 
@@ -104,9 +114,15 @@ Use `reader.snippet()` to apply the reader’s strategy when formatting. The sta
 
 ### Unicode matching
 
-The [simple-1 analyser](static-format.md#the-analyser-simple-1) lowercases individual characters. With fuzzy matching disabled, `прив` finds `ПРИВЕТ` and `київ` finds `КИЇВ`. The letters `ё` and `е` remain distinct. Greek `Σ` becomes `σ`, while a final `ς` stays distinct. A query for `μέσος` can therefore miss `ΜΈΣΟΣ`.
+Existing publishers default to `simple-1`. It lowercases characters independently, splits at combining marks and distinguishes Greek final sigma. Existing indexes keep those rules.
 
-Combining marks split tokens. Where possible, normalise both documents and queries to NFC before passing them to the reader or publisher. The set of recognised letters and numbers can also vary with the Unicode tables used by each runtime.
+Choose [`simple-2`](static-format.md#unicode-17-analysers) for multilingual text. It matches `μέσος` with `ΜΈΣΟΣ` and decomposed accents with precomposed letters. Cyrillic `ё` and `е` remain distinct. Choose `simple-2-full` to also match `Straße` with `STRASSE`.
+
+- CLI publishers accept `--analyser simple-2` or `--analyser simple-2-full`.
+- Go publishers take `search.BuildOptions{AnalyserID: search.Simple2ID}` or `search.Simple2FullID`.
+- Rust publishers use `publish_static` with `Analyser::Simple2` or `Analyser::Simple2Full`.
+
+Update readers before rebuilding with a new profile. Readers select it from the manifest. In JavaScript use `reader.analyse`, `reader.highlight`, `reader.countMatches` and `reader.snippet` after loading the manifest or querying. Before loading they default to `simple-1`. Standalone helpers accept an optional final profile ID, except `snippet`, which takes `{analyser: 'simple-2'}`. Highlights preserve the original spelling.
 
 ## Verification
 

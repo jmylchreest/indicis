@@ -2,7 +2,12 @@
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-21
+
 ### Added
+
+- Rust, Go and JavaScript support [Unicode 17 analysers](docs/static.md#unicode-matching). Choose `simple-2` for NFC and case folding or `simple-2-full` for expansions such as ß to ss. Existing publications default to `simple-1`.
+- Go can open [lazy static readers](docs/static.md#loading-shards) with `OpenLazy` or select either mode with `OpenWithMode`. Rust and Go expose initial posting paths. Browser readers can prefetch them with cancellation.
 
 - Browser readers can opt into [multi-term snippets](docs/static.md#multi-term-snippets) with `snippetStrategy: 'coverage'` or `'density'`. The default remains `'first'`.
 

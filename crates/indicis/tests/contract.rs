@@ -198,6 +198,10 @@ fn lazy_and_confined() {
         )
     })
     .expect("manifest");
+    assert_eq!(
+        reader.posting_files("RUST ru").expect("routes"),
+        ["index/245f6da509ad980a.json.gz"]
+    );
     assert_eq!(reader.search("rust", 1, true).expect("query").len(), 1);
 }
 
@@ -337,7 +341,7 @@ fn hostile_static_inputs() {
     use std::io::Cursor;
     let manifest = include_str!("colophon/fixture/manifest.json");
     for input in [
-        manifest.replace("simple-1", "simple-2"),
+        manifest.replace("simple-1", "unknown"),
         manifest.replace("\"v\":1", "\"v\":3"),
         manifest.replace("\"docCount\":6", "\"docCount\":1"),
     ] {
@@ -459,5 +463,40 @@ fn optional_preview_text() {
         let json = format!(r#"{{"url":"/","title":"Guide","excerpt":"Preview"{suffix}}}"#);
         let card: indicis::Card = serde_json::from_str(&json).expect("optional text");
         assert_eq!(card.text.as_deref().unwrap_or(&card.excerpt), "Preview");
+    }
+}
+
+#[test]
+fn unicode17_profiles() {
+    let cases: Vec<(String, Vec<String>, Vec<String>)> =
+        serde_json::from_str(include_str!("../../../spec/unicode17.json")).expect("vectors");
+    for (input, simple, full) in cases {
+        for (profile, expected) in [(Analyser::Simple2, simple), (Analyser::Simple2Full, full)] {
+            let tokens = profile.tokens(&input);
+            assert_eq!(
+                tokens.iter().map(|t| &t.term).collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn original_unicode17_offsets() {
+    let source = "🎈 Straße cafe\u{301} ΜΈΣΟΣ";
+    let mut db = Index::default();
+    db.upsert(Record::new("a", "1", source)).expect("write");
+    for (query, matched) in [
+        ("strass", "Straße"),
+        ("café", "cafe\u{301}"),
+        ("μέσος", "ΜΈΣΟΣ"),
+        (r#""café μέσος""#, "cafe\u{301} ΜΈΣΟΣ"),
+    ] {
+        let mut q = Request::parse(query).expect("syntax");
+        q.analyser = Some(Analyser::Simple2Full);
+        q.highlight = true;
+        let result = db.search(&q, |_, _| true).expect("search");
+        let span = &result.hits[0].spans[0];
+        assert_eq!(&source[span.start..span.end], matched);
     }
 }

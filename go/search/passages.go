@@ -12,7 +12,7 @@ type passage struct {
 }
 
 // Store the directory separately so preview hits pay only for its path.
-func emitPassages(dst Writer, written map[string]bool, body string) (string, error) {
+func emitPassages(dst Writer, written map[string]bool, body string, analyse Analyser) (string, error) {
 	put := func(value any) (string, error) {
 		data, err := canonicalJSON(value)
 		if err != nil {
@@ -37,7 +37,7 @@ func emitPassages(dst Writer, written map[string]bool, body string) (string, err
 		if err != nil {
 			return "", err
 		}
-		terms := Analyse(chunk)
+		terms := analyse(chunk)
 		if terms == nil {
 			terms = []string{}
 		}

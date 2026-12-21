@@ -165,6 +165,7 @@ pub fn publish(
     path: &Path,
     input: impl Read,
     options: indicis::PublicationOptions<'_>,
+    analyser: indicis::Analyser,
     passages: bool,
 ) -> Result<(), Error> {
     options.validate()?;
@@ -185,9 +186,5 @@ pub fn publish(
             .map_err(|_| Error::Unavailable)?;
         Ok(())
     };
-    if passages {
-        indicis::write_colophon_with_passages(&docs, options, put)
-    } else {
-        indicis::write_colophon_with(&docs, options, put)
-    }
+    indicis::publish_static(&docs, options, analyser, passages, put)
 }

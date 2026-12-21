@@ -37,6 +37,8 @@ type Analyser func(string) []string
 // BuildOptions configure index construction. The zero value is valid (simple analyser, default
 // BM25, "manifest.json").
 type BuildOptions struct {
+	// AnalyserID selects a built-in tokeniser. Empty means simple-1.
+	AnalyserID string
 	// Analyser overrides tokenisation for in-memory searches only. Leave nil for v1 publication.
 	Analyser Analyser
 	BM25     Params
@@ -53,8 +55,11 @@ type BuildOptions struct {
 }
 
 func (o BuildOptions) withDefaults() BuildOptions {
+	if o.AnalyserID == "" {
+		o.AnalyserID = SimpleAnalyserID
+	}
 	if o.Analyser == nil {
-		o.Analyser = Analyse
+		o.Analyser = builtin(o.AnalyserID)
 	}
 	if o.BM25 == (Params{}) {
 		o.BM25 = DefaultParams()
@@ -88,6 +93,7 @@ type Index struct {
 	params         Params
 	analyser       Analyser
 	customAnalyser bool
+	analyserID     string
 	manifestName   string
 	fuzzy          bool
 	docs           []docMeta // interned int id → metadata
@@ -102,12 +108,18 @@ type Index struct {
 // ID, so the assignment is deterministic. It errors on an empty or duplicate ID.
 func NewIndex(docs []Doc, opts BuildOptions) (*Index, error) {
 	custom := opts.Analyser != nil
+	if custom && opts.AnalyserID != "" {
+		return nil, fmt.Errorf("search: choose a custom analyser or a built-in ID")
+	}
 	opts = opts.withDefaults()
+	if opts.Analyser == nil {
+		return nil, fmt.Errorf("search: unknown analyser %q", opts.AnalyserID)
+	}
 
 	sorted := append([]Doc(nil), docs...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
 
-	ix := &Index{customAnalyser: custom, params: opts.BM25, analyser: opts.Analyser, manifestName: opts.ManifestName, fuzzy: opts.Fuzzy, post: map[string][]posting{}}
+	ix := &Index{customAnalyser: custom, analyserID: opts.AnalyserID, params: opts.BM25, analyser: opts.Analyser, manifestName: opts.ManifestName, fuzzy: opts.Fuzzy, post: map[string][]posting{}}
 	var totalLen int
 	for n, d := range sorted {
 		if d.ID == "" {
@@ -213,9 +225,6 @@ type Result struct {
 // matched index terms is scored once each, in sorted order, so the result is deterministic and
 // matches the JS reader within the format’s score tolerance. Ties break on doc ID.
 func (ix *Index) Search(query string, limit int) []Result {
-	n := float64(len(ix.docs))
-	scores := map[int]float64{}
-
 	matched := map[string]struct{}{}
 	for _, qt := range ix.analyser(query) {
 		hit := false
@@ -234,6 +243,12 @@ func (ix *Index) Search(query string, limit int) []Result {
 			}
 		}
 	}
+	return ix.score(matched, limit)
+}
+
+func (ix *Index) score(matched map[string]struct{}, limit int) []Result {
+	n := float64(len(ix.docs))
+	scores := map[int]float64{}
 	terms := make([]string, 0, len(matched))
 	for t := range matched {
 		terms = append(terms, t)

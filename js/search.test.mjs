@@ -632,29 +632,68 @@ test('partial previews retain ties, failures and misleading passages within one 
   }
 });
 
-test('simple-1 keeps Greek and Cyrillic prefix matches consistent across publishers',
+test('Unicode 17 token vectors', () => {
+  const rows = JSON.parse(readFileSync(new URL('../spec/unicode17.json', import.meta.url)));
+  for (const [text, simple, full] of rows) {
+    assert.deepEqual(analyse(text, 'simple-2'), simple);
+    assert.deepEqual(analyse(text, 'simple-2-full'), full);
+  }
+});
+
+for (const id of ['simple-1','simple-2','simple-2-full']) {
+test(id + ' matches and highlights across publishers',
   {skip: !process.env.INDICIS_BIN}, async t => {
   const {execFileSync} = await import('node:child_process');
   const {mkdtempSync, rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const root = mkdtempSync(join(tmpdir(), 'indicis-scripts-'));
   t.after(() => rmSync(root, {recursive:true, force:true}));
-  const docs = {greek:'ΜΈΣΟΣ', russian:'ПРИВЕТ Ёлка', ukrainian:'КИЇВ', latin:'café', mixed:'сat'};
+  const docs = {greek:'ΜΈΣΟΣ', russian:'ПРИВЕТ Ёлка', ukrainian:'КИЇВ', latin:'café', mixed:'сat', german:'🎈 Straße',
+    late:'image ' + 'water '.repeat(350) + 'image ΣΊΓΜΑΣ'};
   const input = JSON.stringify(Object.entries(docs).map(([id, body]) => ({id, url:'/'+id, title:'', body})));
   const go = join(root,'go'), rust = join(root,'rust');
-  execFileSync(process.env.INDICIS_BIN, ['publish',rust,'--no-fuzzy'], {input});
-  execFileSync('go', ['run','./search/testdata/publish',go], {input,
+  execFileSync(process.env.INDICIS_BIN, ['publish',rust,'--no-fuzzy','--analyser',id,'--passages'], {input});
+  execFileSync('go', ['run','./search/testdata/publish',go,id], {input,
     cwd:fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'}});
   for (const base of [go,rust]) {
     const reader = createReader({base,fetch: async url => new Response(readFileSync(url))});
+    const modern = id !== 'simple-1';
+    if (modern) {
+      const [hit] = await reader.query('σίγμας');
+      assert.ok(hit.text.includes('ΣΊΓΜΑΣ'));
+      assert.deepEqual(reader.analyse('ς'), ['σ']);
+      assert.equal(reader.countMatches('ς Σ','σ'), 2);
+      assert.deepEqual(reader.highlight('🎈 cafe\u0301', 'café').filter(p => p.mark),
+        [{text:'cafe\u0301',mark:true}]);
+      const input = JSON.stringify({text:'μέσος',limit:10,fuzzy:false});
+      const hits = JSON.parse(execFileSync(process.env.INDICIS_BIN, ['colophon',base], {input}));
+      assert.deepEqual(hits.map(h => h.id), ['greek']);
+    }
     for (const [query, expected] of [
-      ['μέσοσ','greek'], ['μέσος',null], ['прив','russian'], ['ёлка','russian'],
+      ['μέσοσ','greek'], ['μέσος',modern ? 'greek' : null], ['прив','russian'], ['ёлка','russian'],
       ['елка',null], ['київ','ukrainian'], ['киив',null], ['café','latin'],
-      ['cafe\u0301',null], ['cat',null], ['сat','mixed'],
+      ['cafe\u0301',modern ? 'latin' : null], ['strasse',id === 'simple-2-full' ? 'german' : null], ['cat',null], ['сat','mixed'],
     ]) {
       const hits = await reader.query(query);
       assert.deepEqual(hits.map(h => h.id), expected ? [expected] : [], query);
       if (expected) assert.ok(reader.snippet(hits[0].text, query).some(s => s.mark), query);
     }
   }
+});
+}
+
+test('prefetch warms only initial postings and honours cancellation', async () => {
+  const base = join(here, 'fixture');
+  const calls = [];
+  const reader = createReader({base, fetch: async url => {
+    calls.push(url.slice(base.length + 1));
+    return new Response(readFileSync(url));
+  }});
+  await assert.rejects(reader.prefetch('rust', {signal:AbortSignal.abort()}), {name:'AbortError'});
+  assert.deepEqual(calls, []);
+  await reader.prefetch('rust ru');
+  assert.deepEqual(calls, ['manifest.json','index/245f6da509ad980a.json.gz']);
+  await reader.query('rust', 1);
+  assert.equal(calls.length, 3);
+  assert.match(calls[2], /^fragment\//);
 });

@@ -381,7 +381,7 @@ impl Request {
                 if !self.syntax || analysed {
                     continue;
                 }
-                let lower = fold(&t.value);
+                let lower = self.analyser.unwrap_or_default().normalise(&t.value);
                 t.value.zeroize();
                 t.value = lower;
             }
@@ -420,7 +420,24 @@ impl Field<'_> {
 
     // Simple folding emits exactly one scalar per input scalar. Its UTF-8
     // width can change, so normalised byte offsets cannot be returned.
-    fn original(&self, offset: usize) -> usize {
+    fn original(&self, offset: usize, end: bool) -> usize {
+        // NFC and case expansion can change the number of scalars. A partial
+        // match inside a normalised word highlights its complete source span.
+        if self.analyser.is_some_and(Analyser::unicode17) {
+            let (mut raw, mut folded) = (0, 0);
+            for token in self.tokens.iter().flatten() {
+                let start = folded + token.start - raw;
+                if offset <= start {
+                    return raw + offset - folded;
+                }
+                folded = start + token.term.len();
+                if offset < folded {
+                    return if end { token.end } else { token.start };
+                }
+                raw = token.end;
+            }
+            return (raw + offset - folded).min(self.raw.len());
+        }
         if self.folded.is_none() {
             return offset;
         }
@@ -439,6 +456,9 @@ impl Field<'_> {
             && let Some(tokens) = &self.tokens
         {
             if let Some(tok) = tokens.iter().find(|v| v.term.starts_with(needle)) {
+                if self.analyser.is_some_and(Analyser::unicode17) {
+                    return Some((tok.start, tok.end));
+                }
                 let end = self.raw[tok.start..tok.end]
                     .char_indices()
                     .nth(needle.chars().count())
@@ -475,7 +495,10 @@ impl Field<'_> {
             (false, true) => value.strip_suffix(needle)?.len(),
             _ => value.find(needle)?,
         };
-        Some((self.original(start), self.original(start + needle.len())))
+        Some((
+            self.original(start, false),
+            self.original(start + needle.len(), true),
+        ))
     }
 }
 
@@ -511,14 +534,30 @@ impl Plan {
                 };
                 let rule = w.policy.as_ref().and_then(|map| map.get(key));
                 let analyser = rule.map_or(q.analyser, |f| f.analyser);
+                let tokens = analyser.map(|a| a.tokens(raw));
+                let folded = analyser.map(|a| {
+                    if !a.unicode17() {
+                        return Zeroizing::new(fold(raw));
+                    }
+                    // Keep separators byte-identical for original() and avoid folding twice.
+                    let mut value = Zeroizing::new(String::with_capacity(raw.len()));
+                    let mut cursor = 0;
+                    for token in tokens.iter().flatten() {
+                        value.push_str(&raw[cursor..token.start]);
+                        value.push_str(&token.term);
+                        cursor = token.end;
+                    }
+                    value.push_str(&raw[cursor..]);
+                    value
+                });
                 Some(Field {
                     name: key,
                     raw,
                     weight,
                     analyser,
                     visible: rule.is_none_or(|f| f.highlight),
-                    folded: analyser.map(|_| Zeroizing::new(fold(raw))),
-                    tokens: analyser.map(|a| a.tokens(raw)),
+                    folded,
+                    tokens,
                 })
             })
             .collect();
@@ -542,10 +581,14 @@ impl Plan {
             let lower = w.policy.as_ref().map(|_| Zeroizing::new(fold(&term.value)));
             let mut best = None;
             for field in fields {
-                let needle = if field.analyser.is_some() {
-                    lower.as_ref().map_or(term.value.as_str(), |s| s.as_str())
-                } else {
-                    &term.value
+                let normal;
+                let needle = match field.analyser {
+                    Some(a) if a.unicode17() && w.policy.is_some() => {
+                        normal = Zeroizing::new(a.normalise(&term.value));
+                        normal.as_str()
+                    }
+                    Some(_) => lower.as_ref().map_or(term.value.as_str(), |s| s.as_str()),
+                    None => &term.value,
                 };
                 let Some((start, end)) = field.locate(term, needle, q) else {
                     continue;
