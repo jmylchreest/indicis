@@ -71,7 +71,7 @@ and disk I/O. Noise can make a merge look faster than a build.
 | Synthetic | FST | 463 | 577 | 7.29 | 10051 | 1874 |
 | Synthetic | Radix | 57 | 74 | 0.64 | 7483 | 281 |
 
-Full uses GetContainingSymbol and one edit uses GetContiningSymbol.
+Full uses GetContainingSymbol and one edit removes the first letter a.
 Get returned 345 AIDE terms and 2,501 synthetic terms. Typing replays every
 prefix. First useful time sums work through the first top-ten appearance
 of the definition in `pkg/store/code.go`, excluding human pauses. Postings

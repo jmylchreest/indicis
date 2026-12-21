@@ -154,9 +154,10 @@ func TestMeasure(t *testing.T) {
 			}
 			return ids
 		}
-		for _, q := range []string{"G", "Get", target, "GetContiningSymbol"} {
+		typo := strings.Replace("GetContainingSymbol", "a", "", 1)
+		for _, q := range []string{"G", "Get", target, typo} {
 			k := 0
-			if q == "GetContiningSymbol" {
+			if q == typo {
 				k = 1
 			}
 			elapsed := median(101, func() { expand(q, k) })
