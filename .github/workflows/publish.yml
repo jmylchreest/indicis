@@ -1,0 +1,56 @@
+name: Publish indicis to crates.io
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact release version without the v prefix
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: crates-io-indicis
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'jmylchreest/indicis' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require a matching release tag and successful main CI
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$GITHUB_SHA"
+          test "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "indicis") | .version')" = "$VERSION"
+          result=$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')
+          test "$result" = success
+      - run: cargo publish --locked --dry-run --registry crates-io -p indicis
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - run: cargo publish --locked --registry crates-io -p indicis
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

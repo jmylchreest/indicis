@@ -31,7 +31,15 @@ Keep the core synchronous. Use typed errors and tracing when needed. Keep sensit
 
 Run `cargo publish --dry-run --locked --registry crates-io -p indicis` from a clean checkout. CI also extracts the archive and tests it outside the checkout with every feature enabled. Neither step uploads the package.
 
-Use a new release version for the first upload so the archive matches the corresponding Git tag. Check that the publishing account owns the intended namespace or that the name remains available. Keep credentials in a local Cargo credential provider. For subsequent automated releases, configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for a dedicated release workflow. CI needs no publishing credentials.
+## Publish a release
+
+Use a new version for the first upload so the archive matches its Git tag. Publish the first version manually from the checked, tagged commit using Cargo’s local credentials and `cargo publish --locked --registry crates-io -p indicis`. Never store a long-lived registry token in GitHub Actions.
+
+Once the crate exists, add a [trusted publisher](https://crates.io/docs/trusted-publishing) in its settings. Select GitHub, owner `jmylchreest`, repository `indicis`, workflow filename `publish.yml` and environment `crates-io`. Restrict that GitHub environment to the `main` branch.
+
+For later releases, dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. The release tag must point at the dispatch commit and main CI must have passed for that commit. Only the publishing job can request an OIDC token.
+
+The Go module uses a separate `go/vX.Y.Z` tag on the release commit. Verify it from outside the checkout with `GOPROXY=https://proxy.golang.org go list -m github.com/jmylchreest/indicis/go@vX.Y.Z`. No Go registry token is needed.
 
 ## Repository settings
 
