@@ -8,8 +8,12 @@ use std::collections::VecDeque;
 use zeroize::Zeroizing;
 mod backend;
 mod binary;
-mod catalog;
+mod catalogue;
 mod codec;
+#[cfg(feature = "providers")]
+mod ranked_codec;
+#[cfg(feature = "providers")]
+pub use ranked_codec::RankedCodec;
 mod direct;
 mod fragments;
 mod resident;
@@ -120,10 +124,10 @@ impl Block {
     fn possible(&self, q: &Request, w: &Weights) -> bool {
         if q.syntax
             || q.vector.is_some()
-            || q.analyzer.is_some()
+            || q.analyser.is_some()
             || w.policy
                 .as_ref()
-                .is_some_and(|p| p.values().any(|f| f.analyzer.is_some()))
+                .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
         {
             return true;
         }
@@ -143,7 +147,8 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compression: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    catalog: Option<catalog::Catalog>,
+    #[serde(rename = "catalog")]
+    catalogue: Option<catalogue::Catalogue>,
     version: u8,
     generation: u64,
     weights: Weights,
@@ -211,7 +216,7 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
             }
         }
     }
-    if let Some(c) = &m.catalog {
+    if let Some(c) = &m.catalogue {
         c.validate(&m)?;
     }
     Index::new(m.weights.clone())?;
@@ -295,7 +300,7 @@ impl<S: Storage> Database<S> {
         Index::new(weights.clone())?;
         let head = Manifest {
             compression: None,
-            catalog: None,
+            catalogue: None,
             version: 1,
             generation: 0,
             weights,
@@ -367,6 +372,7 @@ impl<S: Storage> Database<S> {
     }
     /// Release all cached record references.
     pub fn clear_cache(&mut self) {
+        self.store.clear_cache();
         self.cache = Cache::default();
     }
     fn check(&self, expected: u64) -> Result<(), Error> {
@@ -431,7 +437,7 @@ impl<S: Storage> Database<S> {
             }
         }
         if queries.is_empty() {
-            self.check_catalog(m)?;
+            self.check_catalogue(m)?;
         }
         index.generation = m.generation;
         index.epoch.store(m.generation, super::Ordering::Release);
@@ -720,9 +726,9 @@ impl<S: Storage> Database<S> {
         if total > 4_000_000 {
             return Err(Error::Limit);
         }
-        next.catalog = None;
+        next.catalogue = None;
         if inserted >= 1024 && inserted >= total / 8 {
-            self.summarize(&mut next)?;
+            self.summarise(&mut next)?;
         }
         self.advance(next)
     }
@@ -736,7 +742,7 @@ impl<S: Storage> Database<S> {
         for (slot, blocks) in &mut next.blocks {
             *blocks = self.rewrite(*slot, Changes::default())?;
         }
-        self.summarize(&mut next)?;
+        self.summarise(&mut next)?;
         self.advance(next)
     }
     /// Validate and republish a retained snapshot as a new generation.
@@ -767,7 +773,7 @@ impl<S: Storage> Database<S> {
                 self.clear_cache();
                 self.view(&m, &[])?;
             }
-            if let Some(name) = m.catalog.and_then(|c| c.ids) {
+            if let Some(name) = m.catalogue.and_then(|c| c.ids) {
                 live.insert(name);
             }
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));

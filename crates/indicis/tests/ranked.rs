@@ -179,7 +179,7 @@ fn folded_spans_and_merged_highlights() {
     db.upsert(Record::new("a", "1", "İSTANBUL λog"))
         .expect("write");
     let mut q = Request::parse(r#""istanbul λ""#).expect("syntax");
-    q.analyzer = Some(indicis::Analyzer::Simple);
+    q.analyser = Some(indicis::Analyser::Simple);
     q.highlight = true;
     let result = db.search(&q, |_, _| true).expect("query");
     let hit = &result.hits[0];

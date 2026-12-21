@@ -103,6 +103,8 @@ The compatibility boundary includes the version 1 JSON batch, the bounded Rust f
 
 ## Go and Colophon
 
+For v1 documentation search, use the [pure Go package or JavaScript reader](static.md). Public fragments include up to 1,500 characters of body text. The general batch API below has different ranking semantics.
+
 The default [Go client](../go/client.go) uses a subprocess. Build the optional [in-process client](../go/native.go) with a C compiler and the matching static library in the default target directory.
 
 ```sh

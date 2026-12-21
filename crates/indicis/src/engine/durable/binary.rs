@@ -366,11 +366,11 @@ impl<'a> Page<'a> {
                 return Err(Error::Invalid);
             }
         }
-        self.materialize()
+        self.materialise()
     }
     // Immutable blocks have already passed their content identifier check.
     // Full verification additionally regenerates all search accelerators.
-    pub fn materialize(&self) -> Result<Vec<Record>, Error> {
+    pub fn materialise(&self) -> Result<Vec<Record>, Error> {
         let mut out: Vec<_> = self
             .rows
             .iter()

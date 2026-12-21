@@ -1,0 +1,7 @@
+{
+  "name": "@indicis/search",
+  "private": true,
+  "type": "module",
+  "exports": "./search.js",
+  "scripts": { "test": "node --test search.test.mjs" }
+}

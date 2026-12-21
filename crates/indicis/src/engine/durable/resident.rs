@@ -231,7 +231,7 @@ impl<S: Storage> Database<S> {
                 let (mut records, loaded) = if b.binary {
                     let page = Page::open(&data, b.count)?;
                     (
-                        page.materialize()?,
+                        page.materialise()?,
                         page.ordered.then(|| (b.clone(), page.fragments)),
                     )
                 } else {
@@ -258,9 +258,9 @@ impl<S: Storage> Database<S> {
         }
         let unique = self
             .head
-            .catalog
+            .catalogue
             .as_ref()
-            .is_some_and(|catalog| catalog.ids.is_none());
+            .is_some_and(|catalogue| catalogue.ids.is_none());
         let mut view = Resident::assemble(
             &chunks,
             self.head.weights.clone(),
@@ -388,13 +388,13 @@ impl Resident {
     fn primary(&self, q: &Request) -> bool {
         let w = &self.weights;
         !q.syntax
-            && q.analyzer.is_none()
+            && q.analyser.is_none()
             && q.vector.is_none()
             && w.fields.len() == 1
             && w.fields.get("text").is_some_and(|v| *v > 0.)
             && w.policy
                 .as_ref()
-                .is_none_or(|p| p.get("text").is_none_or(|f| f.analyzer.is_none()))
+                .is_none_or(|p| p.get("text").is_none_or(|f| f.analyser.is_none()))
     }
     /// Search with cooperative cancellation and no partial results.
     /// # Errors

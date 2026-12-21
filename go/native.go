@@ -45,7 +45,7 @@ type exchange struct{ input, output []byte }
 //export readIndicisV1
 func readIndicisV1(h C.uintptr_t, p *C.uchar, n C.size_t) {
 	x := cgo.Handle(h).Value().(*exchange)
-	// Rust owns an initialized, writable n-byte allocation until return.
+	// Rust owns an initialised, writable n-byte allocation until return.
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n)), x.input)
 }
 

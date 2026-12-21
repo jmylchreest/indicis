@@ -129,13 +129,18 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     }
 }
 
-pub fn publish(path: &Path, input: impl Read) -> Result<(), Error> {
+pub fn publish(
+    path: &Path,
+    input: impl Read,
+    options: indicis::PublicationOptions<'_>,
+) -> Result<(), Error> {
+    options.validate()?;
     let docs: Vec<indicis::Document> = decode(input)?;
     fresh(path)?;
     for name in ["index", "fragment", "trigram"] {
         fresh(&path.join(name))?;
     }
-    indicis::write_colophon(&docs, true, |name, data| {
+    indicis::write_colophon_with(&docs, options, |name, data| {
         use std::io::Write;
         let target = path.join(name);
         let mut file = tempfile::NamedTempFile::new_in(path).map_err(|_| Error::Unavailable)?;

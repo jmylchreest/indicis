@@ -38,7 +38,7 @@ type Query struct {
 	Highlight bool           `json:"highlight,omitempty"`
 	Context   map[string]any `json:"context,omitempty"`
 	Offset    int            `json:"offset,omitempty"`
-	Analyzer  any            `json:"analyzer,omitempty"`
+	Analyser  any            `json:"analyzer,omitempty"`
 	Fuzzy     bool           `json:"fuzzy,omitempty"`
 
 	Text       string   `json:"text"`

@@ -6,11 +6,14 @@
 #[cfg(feature = "secrets")]
 pub mod secrets;
 
+#[cfg(feature = "providers")]
+pub mod providers;
+
 mod analysis;
 mod engine;
 mod reader;
 pub mod v1;
-pub use analysis::{Analyzer, Token};
+pub use analysis::{Analyser, Token};
 pub use engine::*;
 pub use reader::*;
 

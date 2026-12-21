@@ -108,6 +108,16 @@ jobs:
           done
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
+      - name: Check binary interchange and static readers against Rust
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cargo build --locked -p indicis-cli
+          export INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis"
+          python3 spec/check.py "$INDICIS_BIN"
+          node --test js/search.test.mjs
+          cd go
+          CGO_ENABLED=0 go test -count=1 ./search
+          go test -race -count=1 ./search
       - name: Exercise Go client against the Rust binary
         if: matrix.os != 'windows-latest' && matrix.rust == 'stable'
         run: |

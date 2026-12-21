@@ -60,7 +60,7 @@ impl<S: Storage> Database<S> {
                 && self.head.weights.ranking(q).is_none()
                 && !q.highlight
                 && !q.syntax
-                && q.analyzer.is_none()
+                && q.analyser.is_none()
                 && !q.has_output()
                 && !q.distinct
                 && q.stats.is_none()
@@ -74,12 +74,12 @@ impl<S: Storage> Database<S> {
             && w.fields.get("text").is_some_and(|v| *v > 0.)
             && w.policy
                 .as_ref()
-                .is_none_or(|p| p.get("text").is_none_or(|f| f.analyzer.is_none()))
+                .is_none_or(|p| p.get("text").is_none_or(|f| f.analyser.is_none()))
             && w.ranking(q).is_none()
             && matches!(q.order, Order::Relevance | Order::Recent)
             && !q.syntax
             && !q.highlight
-            && q.analyzer.is_none()
+            && q.analyser.is_none()
             && q.vector.is_none()
             && q.stats.is_none()
             && q.group.is_none()
@@ -444,7 +444,7 @@ impl<S: Storage> Database<S> {
             (Some(t), None) if t.len() <= 4 => super::fragments::key(t.as_bytes()),
             _ => return self.search(q, |_, _| true),
         };
-        let Some(summary) = self.head.catalog.as_ref() else {
+        let Some(summary) = self.head.catalogue.as_ref() else {
             return self.search(q, |_, _| true);
         };
         let Some(&[total, unique]) = summary.totals.get(&key) else {

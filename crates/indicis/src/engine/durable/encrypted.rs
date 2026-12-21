@@ -32,6 +32,9 @@ impl<S: Storage> Encrypted<S> {
     }
 }
 impl<S: Storage> Storage for Encrypted<S> {
+    fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
     fn block_id(&self, bytes: &[u8]) -> String {
         let mut mac = <Hmac<Sha256> as Mac>::new((&*self.names).into());
         mac.update(bytes);

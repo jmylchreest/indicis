@@ -1,6 +1,6 @@
 //! Synchronous local search with caller-owned access policy.
 use crate::{
-    Analyzer, Error,
+    Analyser, Error,
     analysis::{fold, fuzzy},
 };
 use serde::{Deserialize, Serialize};
@@ -78,7 +78,7 @@ impl Record {
             self.numbers.get(key).copied()
         }
     }
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.namespace.is_empty() || self.id.is_empty() {
             return Err(Error::Invalid);
         }
@@ -306,20 +306,8 @@ impl Index {
         r: Record,
         provider: &dyn crate::secrets::Provider,
     ) -> Result<(), Error> {
-        use crate::secrets::{Field, Input, Outcome};
         self.weights.check_record(&r)?;
-        for value in std::iter::once(&r.text)
-            .chain(r.fields.values())
-            .chain(r.tags.values().flatten())
-        {
-            if provider.scan(Input {
-                field: Field::Text,
-                bytes: value.as_bytes(),
-            }) != Outcome::Clean
-            {
-                return Err(Error::Blocked);
-            }
-        }
+        crate::secrets::screen(&r, provider)?;
         self.upsert(r)
     }
     /// Remove one mutable entry. Returns false for stale, immutable or absent entries.

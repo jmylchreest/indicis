@@ -15,9 +15,13 @@ See [IRB5 storage, codecs and measurements](docs/pages.md) for the current forma
 
 ## Two distinct contracts
 
-**Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Keep the existing Go implementation and JavaScript reader as references. The Rust reader runs against checked-in upstream fixtures. Use `indicis publish DIR` to build a v1 publication from public documents.
+For independent implementations, see the [binary storage specification and test vectors](SPEC.md) and the [static v1 search specification](docs/static-format.md).
+
+**Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Use the [standalone Go and JavaScript readers](docs/static.md) without CGO or a runtime Rust process. The Rust reader runs against checked-in upstream fixtures. Use `indicis publish DIR` to build a v1 publication from public documents.
 
 **Extensible local search.** Allow different analysis, candidate generation, filters and ranking without changing the meaning of v1 indexes. Strict command search and vault label suggestions are separate profiles. No network, key storage, shell execution, database or systemd dependency in the core library.
+
+See the [optional Rust providers](docs/extraction.md#rust-providers) for build-time extension points and examples.
 
 ## Consumers
 

@@ -241,7 +241,7 @@ impl Segment {
             rows,
             ..Self::default()
         };
-        seg.normalize()?;
+        seg.normalise()?;
         seg.build_postings()?;
         Ok(seg)
     }
@@ -249,7 +249,7 @@ impl Segment {
         let row = &self.rows[pos as usize];
         (self.names.get(row.ns), row.id.get(&self.ids))
     }
-    fn normalize(&mut self) -> Result<(), Error> {
+    fn normalise(&mut self) -> Result<(), Error> {
         // Keep namespace order and the leading ID bytes inline during the sort.
         // Compare full IDs on prefix collisions, including embedded NULs.
         let mut names: Vec<_> = (0..slot(self.names.len())?).collect();
@@ -660,7 +660,7 @@ fn validate(q: &Request) -> Result<(), Error> {
         || q.group.is_some()
         || q.stats.is_some()
         || q.syntax
-        || q.analyzer.is_some()
+        || q.analyser.is_some()
     {
         return Err(Error::Invalid);
     }

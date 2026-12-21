@@ -16,4 +16,4 @@ Keep the core synchronous. Use typed errors and tracing when needed. Keep sensit
 
 Protect main with required pull requests, current status checks and stale approval dismissal where the GitHub plan supports it. Pin Actions to full SHAs with version comments. Keep workflow permissions empty and grant minimum per-job access. Use vMAJOR.MINOR.PATCH tags and keep development snapshots distinct from stable releases.
 
-The weekly workflow runs audit, Miri and separate address and thread sanitizer jobs with Rust UB checks. Coverage runs on main. Set the repository variable `CODECOV_ENABLED=true` only after configuring Codecov OIDC for this private repository.
+The weekly workflow runs audit, Miri and separate address and thread sanitiser jobs with Rust UB checks. Coverage runs on main. Set the repository variable `CODECOV_ENABLED=true` only after configuring Codecov OIDC for this private repository.

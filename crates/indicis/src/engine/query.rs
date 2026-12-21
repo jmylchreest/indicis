@@ -1,4 +1,4 @@
-use super::{Analyzer, Deserialize, Error, Record, Serialize, Set, Weights, fold, fuzzy};
+use super::{Analyser, Deserialize, Error, Record, Serialize, Set, Weights, fold, fuzzy};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Boolean eligibility predicates over attributes.
@@ -176,7 +176,8 @@ pub struct Request {
     pub syntax: bool,
     /// Match normalised token prefixes, optionally allowing typos.
     #[serde(default)]
-    pub analyzer: Option<Analyzer>,
+    #[serde(rename = "analyzer", alias = "analyser")]
+    pub analyser: Option<Analyser>,
     /// Opt in to fuzzy token matching.
     #[serde(default)]
     pub fuzzy: bool,
@@ -224,7 +225,7 @@ impl Default for Request {
             context: None,
             text: String::new(),
             syntax: false,
-            analyzer: None,
+            analyser: None,
             fuzzy: false,
             filter: Filter::default(),
             namespaces: None,
@@ -322,20 +323,20 @@ impl Request {
         self.compile(false)
     }
     pub(super) fn plan_for(&self, weights: &Weights) -> Result<Plan, Error> {
-        let analyzed = weights.policy.as_ref().is_some_and(|fields| {
+        let analysed = weights.policy.as_ref().is_some_and(|fields| {
             fields.iter().any(|(name, f)| {
-                f.analyzer.is_some() && weights.fields.get(name).is_some_and(|w| *w > 0.)
+                f.analyser.is_some() && weights.fields.get(name).is_some_and(|w| *w > 0.)
             })
         });
-        let plan = self.compile(analyzed)?;
+        let plan = self.compile(analysed)?;
         weights.check_query(self)?;
         Ok(plan)
     }
-    fn compile(&self, analyzed: bool) -> Result<Plan, Error> {
+    fn compile(&self, analysed: bool) -> Result<Plan, Error> {
         if self.text.len() > 4096 || self.limit > 10000 {
             return Err(Error::Limit);
         }
-        if self.width <= 0 || self.fuzzy && self.analyzer.is_none() && !analyzed {
+        if self.width <= 0 || self.fuzzy && self.analyser.is_none() && !analysed {
             return Err(Error::Invalid);
         }
         self.filter.validate(0, &mut 128)?;
@@ -349,8 +350,8 @@ impl Request {
         let mut terms = Vec::new();
         if self.syntax {
             self.parse_terms(&mut sets, &mut terms)?;
-        } else if let Some(analyzer) = self.analyzer {
-            for mut token in analyzer.tokens(&self.text) {
+        } else if let Some(analyser) = self.analyser {
+            for mut token in analyser.tokens(&self.text) {
                 if terms.len() == 64 {
                     return Err(Error::Limit);
                 }
@@ -372,12 +373,12 @@ impl Request {
         if sets.iter().map(Vec::len).sum::<usize>() > 64 {
             return Err(Error::Limit);
         }
-        if self.analyzer.is_some() || analyzed {
+        if self.analyser.is_some() || analysed {
             for t in sets.iter_mut().flatten() {
                 if t.value.len() > 128 {
                     return Err(Error::Limit);
                 }
-                if !self.syntax || analyzed {
+                if !self.syntax || analysed {
                     continue;
                 }
                 let lower = fold(&t.value);
@@ -409,7 +410,7 @@ struct Field<'a> {
     weight: f64,
     folded: Option<Zeroizing<String>>,
     tokens: Option<Vec<crate::Token>>,
-    analyzer: Option<Analyzer>,
+    analyser: Option<Analyser>,
     visible: bool,
 }
 impl Field<'_> {
@@ -447,8 +448,8 @@ impl Field<'_> {
                     }
                 }
                 // An identifier fragment such as HTTPClient can span two tokens.
-                if q.analyzer.is_none() && !q.syntax {
-                    let parts = self.analyzer?.tokens(&t.value);
+                if q.analyser.is_none() && !q.syntax {
+                    let parts = self.analyser?.tokens(&t.value);
                     if parts.len() < 2 || parts.len() > 64 {
                         return None;
                     }
@@ -507,15 +508,15 @@ impl Plan {
                     r.fields.get(key)?
                 };
                 let rule = w.policy.as_ref().and_then(|map| map.get(key));
-                let analyzer = rule.map_or(q.analyzer, |f| f.analyzer);
+                let analyser = rule.map_or(q.analyser, |f| f.analyser);
                 Some(Field {
                     name: key,
                     raw,
                     weight,
-                    analyzer,
+                    analyser,
                     visible: rule.is_none_or(|f| f.highlight),
-                    folded: analyzer.map(|_| Zeroizing::new(fold(raw))),
-                    tokens: analyzer.map(|a| a.tokens(raw)),
+                    folded: analyser.map(|_| Zeroizing::new(fold(raw))),
+                    tokens: analyser.map(|a| a.tokens(raw)),
                 })
             })
             .collect();
@@ -539,7 +540,7 @@ impl Plan {
             let lower = w.policy.as_ref().map(|_| Zeroizing::new(fold(&term.value)));
             let mut best = None;
             for field in fields {
-                let needle = if field.analyzer.is_some() {
+                let needle = if field.analyser.is_some() {
                     lower.as_ref().map_or(term.value.as_str(), |s| s.as_str())
                 } else {
                     &term.value
@@ -595,7 +596,7 @@ impl Drop for Term {
 impl Plan {
     pub(super) fn matches(&self, q: &Request, r: &Record, w: &Weights) -> bool {
         if !q.syntax
-            && q.analyzer.is_none()
+            && q.analyser.is_none()
             && w.policy.is_none()
             && w.fields.len() == 1
             && w.fields.get("text").is_some_and(|v| *v > 0.)

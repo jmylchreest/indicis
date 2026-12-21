@@ -14,6 +14,7 @@ workspace = true
 default = ["lz4", "gzip"]
 gzip = []
 secrets = []
+providers = []
 lz4 = ["dep:lz4_flex"]
 zstd = ["dep:zstd"]
 encrypted = ["dep:aes-gcm","dep:aes","dep:hkdf","dep:hmac","dep:getrandom"]
@@ -37,3 +38,7 @@ memchr.workspace = true
 hashbrown.workspace = true
 unicode-general-category.workspace = true
 zeroize.workspace = true
+
+[[example]]
+name = "provider_probe"
+required-features = ["providers"]

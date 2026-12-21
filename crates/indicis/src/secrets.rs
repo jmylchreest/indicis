@@ -66,6 +66,26 @@ impl Provider for Noop {
     }
 }
 
+/// Screen primary text, string fields and tag values after extraction.
+/// Identifiers and attribute names must already be public.
+/// # Errors
+/// Reject any result other than an explicit clean verdict.
+pub fn screen(record: &crate::Record, provider: &dyn Provider) -> Result<(), crate::Error> {
+    for value in std::iter::once(&record.text)
+        .chain(record.fields.values())
+        .chain(record.tags.values().flatten())
+    {
+        if provider.scan(Input {
+            field: Field::Text,
+            bytes: value.as_bytes(),
+        }) != Outcome::Clean
+        {
+            return Err(crate::Error::Blocked);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

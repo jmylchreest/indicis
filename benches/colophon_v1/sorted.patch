@@ -1,0 +1,29 @@
+--- a/index.go
++++ b/index.go
+@@ -80,0 +81 @@
++	sortedTerms  []string
+@@ -191,2 +192,6 @@
+-		for term := range ix.post {
+-			if strings.HasPrefix(term, qt) {
++		if ix.sortedTerms != nil {
++			pos := sort.SearchStrings(ix.sortedTerms, qt)
++			for _, term := range ix.sortedTerms[pos:] {
++				if !strings.HasPrefix(term, qt) {
++					break
++				}
+@@ -194,0 +200,7 @@
++			}
++		} else {
++			for term := range ix.post {
++				if strings.HasPrefix(term, qt) {
++					matched[term] = struct{}{}
++					hit = true
++				}
+--- a/format.go
++++ b/format.go
+@@ -279,0 +280,5 @@
++	ix.sortedTerms = make([]string, 0, len(ix.post))
++	for term := range ix.post {
++		ix.sortedTerms = append(ix.sortedTerms, term)
++	}
++	sort.Strings(ix.sortedTerms)

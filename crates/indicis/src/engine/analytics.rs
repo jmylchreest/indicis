@@ -90,7 +90,7 @@ impl Record {
         }
         Ok(())
     }
-    pub(super) fn present(&self, k: &str) -> bool {
+    pub(crate) fn present(&self, k: &str) -> bool {
         k == "text"
             || self.fields.contains_key(k)
             || self.number(k).is_some()

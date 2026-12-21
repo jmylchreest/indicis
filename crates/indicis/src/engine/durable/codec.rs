@@ -102,10 +102,14 @@ pub(super) fn encode(raw: Zeroizing<Vec<u8>>, level: u32) -> Result<Zeroizing<Ve
 }
 
 pub(super) fn decode(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    decode_limited(data, LIMIT)
+}
+
+pub(super) fn decode_limited(data: &[u8], limit: u64) -> Result<Zeroizing<Vec<u8>>, Error> {
     if data.starts_with(b"LZ4B") || data.starts_with(b"ZSTB") {
         let (header, body) = data.split_at_checked(8).ok_or(Error::Invalid)?;
         let len = u32::from_le_bytes(header[4..].try_into().map_err(|_| Error::Invalid)?) as usize;
-        if len == 0 || len as u64 > LIMIT || body.is_empty() {
+        if len == 0 || len as u64 > limit || body.is_empty() {
             return Err(Error::Limit);
         }
         #[cfg(feature = "lz4")]
@@ -137,18 +141,18 @@ pub(super) fn decode(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     #[cfg(not(feature = "gzip"))]
     return Err(Error::Unavailable);
     #[cfg(feature = "gzip")]
-    decode_gzip(data)
+    decode_gzip(data, limit)
 }
 
 #[cfg(feature = "gzip")]
-fn decode_gzip(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn decode_gzip(data: &[u8], limit: u64) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut decoder = GzDecoder::new(data);
     let mut raw = Zeroizing::new(Vec::new());
     (&mut decoder)
-        .take(LIMIT + 1)
+        .take(limit + 1)
         .read_to_end(&mut raw)
         .map_err(|_| Error::Invalid)?;
-    if !decoder.into_inner().is_empty() || raw.len() as u64 > LIMIT {
+    if !decoder.into_inner().is_empty() || raw.len() as u64 > limit {
         return Err(Error::Invalid);
     }
     Ok(raw)

@@ -10,12 +10,12 @@ use std::collections::HashMap;
 const FIRST: u32 = 1 << 31;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Catalog {
+pub(super) struct Catalogue {
     pub totals: Map<u64, [usize; 2]>,
     pub ids: Option<String>,
 }
 
-impl Catalog {
+impl Catalogue {
     pub fn validate(&self, m: &Manifest) -> Result<(), Error> {
         let n = m
             .blocks
@@ -84,7 +84,7 @@ impl Catalog {
         if store.block_id(&data) != *name {
             return Err(Error::Invalid);
         }
-        // Historical catalogs always wrote gzip. New ones follow the manifest.
+        // Historical catalogues always wrote gzip. New ones follow the manifest.
         let raw = if compression == Some(0) {
             data
         } else {
@@ -125,9 +125,9 @@ impl Catalog {
     }
 }
 
-type Built = Option<(Catalog, Zeroizing<Vec<u8>>)>;
+type Built = Option<(Catalogue, Zeroizing<Vec<u8>>)>;
 impl<S: Storage> Database<S> {
-    fn build_catalog(&self, m: &Manifest) -> Result<Built, Error> {
+    fn build_catalogue(&self, m: &Manifest) -> Result<Built, Error> {
         let mut budget = 512usize << 20;
         let mut buffers = Vec::new();
         for b in m.blocks.values().flatten() {
@@ -145,11 +145,11 @@ impl<S: Storage> Database<S> {
         for (raw, count) in &buffers {
             texts.extend(Page::open(raw, *count)?.rows.into_iter().map(|r| r.text));
         }
-        Ok(Some(Catalog::build(&texts)?))
+        Ok(Some(Catalogue::build(&texts)?))
     }
-    pub(super) fn summarize(&mut self, m: &mut Manifest) -> Result<(), Error> {
-        m.catalog = None;
-        if let Some((mut catalog, ids)) = self.build_catalog(m)? {
+    pub(super) fn summarise(&mut self, m: &mut Manifest) -> Result<(), Error> {
+        m.catalogue = None;
+        if let Some((mut catalogue, ids)) = self.build_catalogue(m)? {
             if !ids.is_empty() {
                 let bytes = codec::encode(ids, self.compression())?;
                 let name = self.store.block_id(&bytes);
@@ -158,15 +158,15 @@ impl<S: Storage> Database<S> {
                         return Err(e);
                     }
                 }
-                catalog.ids = Some(name);
+                catalogue.ids = Some(name);
             }
-            m.catalog = Some(catalog);
+            m.catalogue = Some(catalogue);
         }
         Ok(())
     }
-    pub(super) fn check_catalog(&self, m: &Manifest) -> Result<(), Error> {
-        if let Some(c) = &m.catalog {
-            let (expected, ids) = self.build_catalog(m)?.ok_or(Error::Invalid)?;
+    pub(super) fn check_catalogue(&self, m: &Manifest) -> Result<(), Error> {
+        if let Some(c) = &m.catalogue {
+            let (expected, ids) = self.build_catalogue(m)?.ok_or(Error::Invalid)?;
             if expected.totals != c.totals || ids != c.load(&self.store, m.compression)? {
                 return Err(Error::Invalid);
             }

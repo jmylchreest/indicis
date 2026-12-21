@@ -10,6 +10,8 @@ use zeroize::Zeroizing;
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
 pub trait Storage {
+    /// Discard any retained objects before verification. Uncached stores need no action.
+    fn clear_cache(&self) {}
     /// Stable content identifier. Confidential backends should key it.
     fn block_id(&self, bytes: &[u8]) -> String {
         super::object(bytes)

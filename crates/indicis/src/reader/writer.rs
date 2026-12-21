@@ -1,5 +1,5 @@
 //! Deterministic v1 publication for public documents.
-use super::{Analyzer, Card, Doc, Error, Manifest, Map, Params, Set, Shard};
+use super::{Analyser, Card, Doc, Error, Manifest, Map, Params, Set, Shard};
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,8 +61,82 @@ fn shards<T: Serialize>(
 pub fn write_colophon(
     docs: &[Document],
     fuzzy: bool,
+    put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    write_colophon_with(
+        docs,
+        PublicationOptions {
+            fuzzy,
+            ..PublicationOptions::default()
+        },
+        put,
+    )
+}
+
+/// Settings for public v1 objects. Each fragment exposes up to 1,500 body characters.
+#[derive(Clone, Copy)]
+pub struct PublicationOptions<'a> {
+    /// File name for the deployment manifest, relative to the index root.
+    pub manifest: &'a str,
+    /// Publish trigram shards for typo fallback.
+    pub fuzzy: bool,
+}
+
+impl Default for PublicationOptions<'_> {
+    fn default() -> Self {
+        Self {
+            manifest: "manifest.json",
+            fuzzy: true,
+        }
+    }
+}
+
+impl PublicationOptions<'_> {
+    /// Check the manifest name before creating output.
+    /// # Errors
+    /// Rejects paths and non-JSON names.
+    pub fn validate(self) -> Result<(), Error> {
+        if !super::valid_manifest(self.manifest) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+
+fn card(d: &Document) -> Card {
+    // Insert separators only between words, including at the exact cap.
+    let text: String = d
+        .body
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()))
+        .take(1500)
+        .collect();
+    let mut excerpt: String = text.chars().take(200).collect();
+    if text.len() > excerpt.len() {
+        if let Some(i) = excerpt.rfind(' ') {
+            excerpt.truncate(i);
+        }
+        excerpt.push('…');
+    }
+    Card {
+        title: d.title.clone(),
+        url: d.url.clone(),
+        excerpt,
+        text: (!text.is_empty()).then_some(text),
+        meta: d.meta.clone(),
+    }
+}
+
+/// Publish public documents to a fresh or atomic sink, writing the manifest last.
+/// # Errors
+/// Rejects invalid options, duplicate keys, excessive input and sink failures.
+pub fn write_colophon_with(
+    docs: &[Document],
+    options: PublicationOptions<'_>,
     mut put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    options.validate()?;
     let mut sorted = Map::new();
     let mut budget = 64usize << 20;
     for d in docs {
@@ -83,7 +157,7 @@ pub fn write_colophon(
         if d.body.len() + d.title.len() > 1 << 20 {
             return Err(Error::Limit);
         }
-        let tokens = Analyzer::Simple.tokens(&format!("{} {}", d.title, d.body));
+        let tokens = Analyser::Simple.tokens(&format!("{} {}", d.title, d.body));
         terms_left = terms_left.checked_sub(tokens.len()).ok_or(Error::Limit)?;
         let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
         total = total.checked_add(len).ok_or(Error::Limit)?;
@@ -103,12 +177,7 @@ pub fn write_colophon(
                 .or_default()
                 .push((id, n));
         }
-        let card = encode(&Card {
-            title: d.title.clone(),
-            url: d.url.clone(),
-            excerpt: d.body.chars().take(200).collect(),
-            meta: d.meta.clone(),
-        })?;
+        let card = encode(&card(d))?;
         let frag = format!("fragment/{:x}.json", Sha256::digest(&card));
         if fragments.insert(frag.clone()) {
             put(&frag, &card)?;
@@ -116,7 +185,7 @@ pub fn write_colophon(
         metadata.insert(id.into(), Doc { len, frag });
     }
     let mut grams = Map::<char, Map<String, Vec<&str>>>::new();
-    if fuzzy {
+    if options.fuzzy {
         let mut remaining = 4_000_000usize;
         for term in postings.values().flat_map(|p| p.keys()) {
             let padded: Vec<_> = std::iter::once('$')
@@ -143,7 +212,7 @@ pub fn write_colophon(
     }
     let m = Manifest {
         v: 1,
-        analyzer: "simple-1".into(),
+        analyser: "simple-1".into(),
         bm25: Params { k1: 1.2, b: 0.75 },
         count,
         avgdl: f64::from(total) / f64::from(count.max(1)),
@@ -151,5 +220,5 @@ pub fn write_colophon(
         shards: shards("index", &postings, &mut put)?,
         trigrams: shards("trigram", &grams, &mut put)?,
     };
-    put("manifest.json", &encode(&m)?)
+    put(options.manifest, &encode(&m)?)
 }

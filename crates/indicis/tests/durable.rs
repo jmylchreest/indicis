@@ -298,7 +298,7 @@ fn failed_generation_does_not_return_partial_results() {
 }
 
 #[test]
-fn optimized_pages_preserve_authority_counts_and_ties() {
+fn optimised_pages_preserve_authority_counts_and_ties() {
     let tmp = tempfile::tempdir().expect("dir");
     let rows = (0..40000)
         .map(|i| {
@@ -349,7 +349,7 @@ fn optimized_pages_preserve_authority_counts_and_ties() {
     db.collect(4, 1, true).expect("collect");
     assert_eq!(db.verify().expect("verify"), 40000);
     let manifest = std::fs::read(tmp.path().join("commit-4")).expect("manifest");
-    let json: serde_json::Value = serde_json::from_slice(&manifest[32..]).expect("catalog");
+    let json: serde_json::Value = serde_json::from_slice(&manifest[32..]).expect("catalogue");
     let ids = json["catalog"]["ids"].as_str().expect("frequency block");
     std::fs::write(tmp.path().join(ids), b"broken").expect("damage");
     assert!(db.search_all(&q).is_err());

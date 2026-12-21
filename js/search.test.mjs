@@ -1,0 +1,374 @@
+// Adapted from Colophon search (Apache-2.0). Modified for Indicis.
+// Node parity tests for the browser reader. Run: node --test js/search.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { analyse, createReader, createMultiReader, highlight, snippet, countMatches, trigrams, levenshtein, prefixLevenshtein, maxEditDist } from './search.js';
+
+const here = join(dirname(fileURLToPath(import.meta.url)), '../crates/indicis/tests/colophon');
+
+test('trigrams + levenshtein mirror Go', () => {
+  assert.deepEqual(trigrams('go'), ['$go', 'go$']);
+  assert.deepEqual(trigrams('aaa'), ['$aa', 'aa$', 'aaa']);
+  assert.equal(levenshtein('tigirs', 'tigris'), 2);
+  assert.equal(levenshtein('wikilnk', 'wikilink'), 1);
+  assert.equal(maxEditDist('cat'), 1);
+  assert.equal(maxEditDist('storage'), 2);
+});
+
+test('fuzzy helpers count and order Unicode code points', () => {
+  assert.deepEqual(trigrams('𐐨２𐐨２'), ['$𐐨２', '２𐐨２', '𐐨２$', '𐐨２𐐨']);
+  assert.equal(levenshtein('𐐨a', 'a'), 1);
+  assert.equal(prefixLevenshtein('𐐨b', 'abacus'), 1);
+  assert.equal(maxEditDist('𐐨abc'), 1);
+  assert.equal(maxEditDist('𐐨abcd'), 2);
+});
+
+test('highlight marks prefix matches, losslessly', () => {
+  const seg = highlight('Go and wikilinks', 'wiki');
+  assert.deepEqual(seg.filter((s) => s.mark).map((s) => s.text), ['wikilinks']);
+  assert.equal(seg.map((s) => s.text).join(''), 'Go and wikilinks'); // segments reconstruct the input
+});
+
+test('highlight keeps original offsets and distinguishes lowercase final sigma', () => {
+  const text = '🌍 İstanbul ice ΟΣ ος';
+  const expected = [
+    { text: '🌍 ', mark: false },
+    { text: 'İstanbul', mark: true },
+    { text: ' ice ', mark: false },
+    { text: 'ΟΣ', mark: true },
+    { text: ' ος', mark: false },
+  ];
+  assert.deepEqual(highlight(text, 'istanbul οσ'), expected);
+  assert.deepEqual(highlight(text, 'İstanbul ΟΣ'), expected);
+});
+
+test('countMatches counts prefix-matching tokens', () => {
+  assert.equal(countMatches('wiki wikilink wikilinks foo', 'wiki'), 3);
+  assert.equal(countMatches('nothing here', 'wiki'), 0);
+});
+
+test('snippet keeps whole characters at both window edges', () => {
+  const plain = parts => parts.map(s => s.text).join('');
+  assert.equal(plain(snippet('🍎abc🍎', 'abc', { radius: 1 })), '🍎abc🍎');
+  if (typeof Intl.Segmenter === 'function') {
+    assert.equal(plain(snippet('e\u0301abc👩‍💻', 'abc', { radius: 1 })), 'e\u0301abc👩‍💻');
+  }
+  assert.equal(plain(snippet('𐐨abc', 'missing', { max: 1 })), '𐐨 …');
+});
+
+test('snippet preserves surrogate pairs without Intl.Segmenter', () => {
+  const original = Intl.Segmenter;
+  try {
+    Intl.Segmenter = undefined;
+    const parts = snippet('🍎abc🍎', 'abc', { radius: 1 });
+    assert.equal(parts.map(s => s.text).join(''), '🍎abc🍎');
+  } finally {
+    Intl.Segmenter = original;
+  }
+});
+
+test('snippet windows around the first match with ellipses', () => {
+  const text = 'aaa '.repeat(40) + 'needle ' + 'bbb '.repeat(40);
+  const seg = snippet(text, 'needle', { radius: 20 });
+  assert.ok(seg.some((s) => s.mark && s.text === 'needle'), 'the match is marked');
+  const joined = seg.map((s) => s.text).join('');
+  assert.ok(joined.startsWith('…') && joined.endsWith('…'), 'clipped ends carry an ellipsis');
+});
+
+test('analyse matches the Go golden vectors', () => {
+  const cases = JSON.parse(readFileSync(join(here, 'analyzer.json')));
+  for (const c of cases) {
+    assert.deepEqual(analyse(c.in), c.out, `analyse(${JSON.stringify(c.in)})`);
+  }
+});
+
+test('postings and trigram ranges use code point order across planes', async () => {
+  const base = join(here, 'unicode') + '/';
+  const reader = createReader({ base, fetch: async url => {
+    const bytes = readFileSync(url);
+    if (!url.endsWith('manifest.json')) return new Response(bytes);
+    const manifest = JSON.parse(bytes);
+    // Extend the ranges into the unused gap before the Deseret letter.
+    manifest.shards[0].lo = '３';
+    manifest.trigrams.find(s => s.hi === '𐐨').lo = '３';
+    return Response.json(manifest);
+  }});
+  assert.equal((await reader.query('𐐨２')).length, 2);
+  // Typos at both ends leave only the internal trigram shared with the term.
+  assert.equal((await reader.query('x𐐨２𐐨x')).length, 2);
+});
+
+test('query ranking matches Go on the emitted fixture', async () => {
+  await checkRanking(join(here, 'fixture'));
+  await checkRanking(join(here, 'casing'));
+  await checkRanking(join(here, 'unicode'));
+});
+
+async function checkRanking(dir) {
+  if (!existsSync(join(dir, 'manifest.json'))) {
+    throw new Error('fixture missing — run `go test ./search/...` to generate testdata/fixture/');
+  }
+  const expected = JSON.parse(readFileSync(join(dir, 'expected.json')));
+  const fetchFromDisk = async (url) => new Response(readFileSync(url));
+  const reader = createReader({ base: dir + '/', fetch: fetchFromDisk });
+
+  for (const [q, want] of Object.entries(expected)) {
+    const got = await reader.query(q, 0);
+    assert.equal(got.length, want.length, `result count for ${JSON.stringify(q)}`);
+    for (let i = 0; i < want.length; i++) {
+      assert.equal(got[i].id, want[i].id, `rank ${i} for ${JSON.stringify(q)}`);
+      assert.ok(
+        Math.abs(got[i].score - want[i].score) < 1e-9,
+        `score for ${want[i].id} on ${JSON.stringify(q)}: ${got[i].score} vs ${want[i].score}`
+      );
+    }
+  }
+}
+
+const fixtureRoot = join(here, 'fixture');
+
+// Serve Go-emitted fixtures at independent origins with per-deployment manifest names.
+// Optionally replace an individual response to exercise CORS/network error handling.
+function fixtureSite(manifest, override) {
+  const directory = new URL('.', manifest).href;
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({url, init});
+    assert.ok(url.startsWith(directory), `unexpected fetch outside ${directory}`);
+    const path = url === manifest ? 'manifest.json' : url.slice(directory.length);
+    const bytes = readFileSync(join(fixtureRoot, path));
+    return (override && await override(path, bytes, init)) || new Response(bytes);
+  };
+  return {fetch, calls};
+}
+
+test('multi-reader keeps site identity and interleaves real fixture rankings in source order', async () => {
+  const first = 'https://index.example/a/manifest-preview.json';
+  const second = 'https://blog.example/site/_search/manifest-live.json';
+  const a = fixtureSite(first, (file, bytes) => {
+    if (!file.startsWith('fragment/')) return;
+    const fragment = JSON.parse(bytes);
+    fragment.url = 'guide' + fragment.url; // site-relative URL on a CDN-hosted corpus
+    return Response.json(fragment);
+  });
+  const b = fixtureSite(second, (file, bytes) => {
+    if (!file.startsWith('fragment/')) return;
+    const fragment = JSON.parse(bytes);
+    fragment.url = '/site' + fragment.url; // Go sites under a base_path already include it
+    return Response.json(fragment);
+  });
+  const docs = createReader({url: first, siteURL: 'https://docs.example/app', fetch: a.fetch});
+  const blog = createReader({url: second, fetch: b.fetch});
+  const both = createMultiReader([{name: 'Manual', reader: docs}, {name: 'Blog', reader: blog}]);
+  const {results, unavailable} = await both.queryWithStatus('go', 4);
+  assert.deepEqual(unavailable, []);
+  assert.deepEqual(results.map(r => [r.source, r.id, r.url]), [
+    ['Manual', '/go/', 'https://docs.example/app/guide/go/'],
+    ['Blog', '/go/', 'https://blog.example/site/go/'],
+    ['Manual', '/tigris/', 'https://docs.example/app/guide/tigris/'],
+    ['Blog', '/tigris/', 'https://blog.example/site/tigris/'],
+  ]);
+  const requests = a.calls.length + b.calls.length;
+  assert.deepEqual(await both.query('go', 4), results);
+  assert.equal(a.calls.length + b.calls.length, requests, 'cached second query');
+  assert.equal((await both.query('go', 0)).length, 6, 'unbounded local API remains available');
+  for (const {init} of [...a.calls, ...b.calls]) {
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.referrerPolicy, 'no-referrer');
+    assert.ok(init.signal instanceof AbortSignal);
+  }
+});
+
+test('unsupported manifest, transient error and timeout each isolate their site and recover', async () => {
+  const manifest = 'https://example.org/shared/manifest.json';
+  const healthy = fixtureSite(manifest);
+  for (const failure of ['http', 'timeout', 'version', 'analyser', 'redirect']) {
+    let first = true;
+    const site = fixtureSite(manifest, (file, bytes) => {
+      if (file !== 'manifest.json' || !first) return;
+      first = false;
+      if (failure === 'http') return new Response('temporarily offline', {status: 503});
+      if (failure === 'timeout') return new Promise(() => {});
+      if (failure === 'redirect') return {ok: true, redirected: true};
+      const value = JSON.parse(bytes);
+      if (failure === 'version') value.v++;
+      else value.analyzer = 'other';
+      return Response.json(value);
+    });
+    const multi = createMultiReader([
+      {name: 'Healthy', reader: createReader({url: manifest, fetch: healthy.fetch})},
+      {name: 'Retry', reader: createReader({url: manifest, fetch: site.fetch, timeoutMs: failure === 'timeout' ? 200 : 5000})},
+    ]);
+    const partial = await multi.queryWithStatus('bread', 2);
+    assert.deepEqual(partial.unavailable, ['Retry'], failure);
+    assert.deepEqual(partial.results.map(r => r.source), ['Healthy']);
+    const recovered = await multi.queryWithStatus('bread', 2);
+    assert.deepEqual(recovered.unavailable, [], failure);
+    assert.deepEqual(recovered.results.map(r => r.source), ['Healthy', 'Retry']);
+  }
+});
+
+test('URL readers constrain data requests to the manifest directory', async () => {
+  const url = 'https://indexes.example/tenant/corpus.json';
+  for (const file of ['../shard', '/other', '//other.example/x', 'https://other.example/f',
+    'index/%2e%2e/q', 'index/a%2fb', 'fragment/%252e%252e/private', 'index\\outside']) {
+    for (const badFragment of [true, false]) {
+      const site = fixtureSite(url, (path, bytes) => {
+        if (path !== 'manifest.json') return;
+        const m = JSON.parse(bytes);
+        if (badFragment) m.docs['/bread/'].frag = file;
+        else m.shards.find(s => s.lo === 'b').file = file;
+        return Response.json(m);
+      });
+      await assert.rejects(createReader({url, fetch: site.fetch}).query('bread'), /resource/);
+      assert.equal(site.calls.length, badFragment ? 2 : 1, `invalid path reached transport: ${file}`);
+    }
+  }
+});
+
+test('URL readers backfill unsafe result links and reject invalid configurations', async () => {
+  const url = 'https://index.example/manifest.json';
+  const siteURL = 'https://manual.example';
+  for (const unsafe of ['data:text/plain,hello', 'javascript:void(0)', '//other.example/page',
+    'https://other.example/path', 'https://user:pass@manual.example/page', null]) {
+    const site = fixtureSite(url, (path, bytes) => {
+      if (!path.startsWith('fragment/')) return;
+      const f = JSON.parse(bytes);
+      if (f.url === '/go/') f.url = unsafe;
+      return Response.json(f);
+    });
+    const [result] = await createReader({url, siteURL, fetch: site.fetch}).query('go', 1);
+    assert.equal(result.url, siteURL + '/tigris/');
+  }
+  for (const value of ['ftp://host/manifest.json', '/manifest.json', 'https://user:pass@host/manifest.json']) {
+    assert.throws(() => createReader({url: value}));
+    assert.throws(() => createReader({url, siteURL: value}));
+  }
+  const reader = createReader({url});
+  assert.throws(() => createMultiReader([{name: 'a', reader}, {name: 'a', reader}]));
+});
+
+test('discovery follows a subpath descriptor to a CDN, retries failures and caches success', async () => {
+  const cdn = fixtureSite('https://cdn.example/i/manifest.json');
+  let requests = 0;
+  const reader = createReader({discover: 'https://docs.example/manual', fetch: async (url, init) => {
+    if (url !== 'https://docs.example/manual/search-index.json') return cdn.fetch(url, init);
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    requests++;
+    if (requests === 1) return new Response(null, {status: 503});
+    return Response.json({url: 'https://cdn.example/i/manifest.json', site_url: 'https://docs.example/manual/'});
+  }});
+  await assert.rejects(reader.query('go'));
+  assert.equal((await reader.query('go', 1))[0].url, 'https://docs.example/go/');
+  await reader.query('bread', 1);
+  assert.equal(requests, 2);
+});
+
+test('discovery resolves relative manifests and rejects unsafe descriptors', async () => {
+  const root = 'https://docs.example/manual/';
+  const site = fixtureSite(root + '_search/manifest.json');
+  for (const url of ['_search/manifest.json', 'file:///index', 'https://user:pw@example.org/']) {
+    const reader = createReader({discover: root, fetch: (path, init) =>
+      path === root + 'search-index.json' ? Response.json({url}) : site.fetch(path, init)});
+    if (url.startsWith('_')) assert.equal((await reader.query('bread'))[0].url, 'https://docs.example/bread/');
+    else await assert.rejects(reader.query('bread'));
+  }
+});
+
+test('hybrid fuses source-local ranks once per ID and preserves section hits and limits', async () => {
+  const {createHybridReader} = await import('./search.js');
+  const ranked = ids => ({query: async () => ids.map(id => ({id, url: id, title: id}))});
+  const hybrid = createHybridReader({
+    lexical: ranked(['/flag', '/publish#a', '/flag']),
+    semantic: ranked(['/publish#b', '/publish#a']),
+  });
+  assert.deepEqual((await hybrid.query('publish', 0)).map(r => r.id), ['/publish#a', '/flag', '/publish#b']);
+  assert.equal((await hybrid.query('publish', 1))[0].id, '/publish#a');
+});
+
+test('a discovered descriptor cannot change the trusted result origin', async () => {
+  const reader = createReader({discover: 'https://docs.example/', fetch: () =>
+    Response.json({url: 'https://cdn.example/manifest', site_url: 'https://other.example/'})});
+  await assert.rejects(reader.loadManifest(), /origin/);
+});
+
+test('concurrent local queries coalesce requests, preserve rank order and bound batches', async () => {
+  let pending = 0, peak = 0;
+  const counts = new Map();
+  const reader = createReader({base: fixtureRoot, fetch: async url => {
+    counts.set(url, (counts.get(url) || 0) + 1);
+    peak = Math.max(++pending, peak);
+    await new Promise(resolve => setTimeout(resolve, url.includes('fragment/') ? 5 : 1));
+    pending--;
+    return new Response(readFileSync(url));
+  }});
+  const results = await Promise.all([reader.query('go'), reader.query('go')]);
+  assert.deepEqual(results[0].map(r => r.id), ['/go/', '/tigris/', '/search/']);
+  assert.deepEqual(results[0], results[1]);
+  assert.equal(peak, 3);
+  assert.ok([...counts.values()].every(n => n === 1));
+  peak = 0;
+  await reader.query('programing');
+  assert.ok(peak > 1 && peak <= 4);
+});
+
+test('cancelled query can be retried and does not cancel independent lookups', async () => {
+  const controller = new AbortController();
+  const reader = createReader({base: fixtureRoot, fetch: async (url, opts) => {
+    if (opts?.signal) {
+      controller.abort();
+      opts.signal.throwIfAborted();
+    }
+    return new Response(readFileSync(url));
+  }});
+  await assert.rejects(reader.query('go', 8, {signal: controller.signal}), {name:'AbortError'});
+  assert.equal((await reader.query('go', 1))[0].id, '/go/');
+});
+
+test('a rejected local request is evicted before retry', async () => {
+  let attempts = 0;
+  const reader = createReader({base: fixtureRoot, fetch: async url => {
+    if (!attempts++) throw new Error('offline');
+    return new Response(readFileSync(url));
+  }});
+  await assert.rejects(reader.query('go'), /offline/);
+  assert.equal((await reader.query('go', 1))[0].id, '/go/');
+});
+
+test('Rust named publication serves full snippets and optional typo lookup', {skip: !process.env.INDICIS_BIN}, async t => {
+  const {execFileSync} = await import('node:child_process');
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'indicis-web-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const body = 'Hello\n world\t' + '東'.repeat(300) + ' needle ' + '界'.repeat(1700);
+  for (const fuzzy of [true, false]) {
+    const dir = join(root, String(fuzzy));
+    const args = ['publish', dir, '--manifest', 'preview.json'];
+    if (!fuzzy) args.push('--no-fuzzy');
+    execFileSync(process.env.INDICIS_BIN, args, {input: JSON.stringify([{id:'x', url:'/x', title:'wikilinks', body}])});
+    const reader = createReader({base:dir, manifest:'preview.json', fetch:async url=>new Response(readFileSync(url))});
+    const [hit] = await reader.query('needle');
+    assert.equal(hit.excerpt, 'Hello world…');
+    assert.equal([...hit.text].length, 1500);
+    assert.ok(snippet(hit.text, 'needle').some(s => s.mark && s.text === 'needle'));
+    assert.equal((await reader.query('wiik')).length, Number(fuzzy));
+  }
+});
+
+test('missing or null preview text falls back to the excerpt', async () => {
+  const url = 'https://docs.example/manifest.json';
+  for (const text of [undefined, null, '']) {
+    const site = fixtureSite(url, (path, bytes) => {
+      if (path.startsWith('fragment/')) return Response.json({...JSON.parse(bytes), text});
+    });
+    const [hit] = await createReader({url, fetch:site.fetch}).query('bread', 1);
+    assert.equal(hit.text, text ?? null);
+    assert.equal(hit.text || hit.excerpt, 'a recipe for fresh sourdough bread at home');
+  }
+});

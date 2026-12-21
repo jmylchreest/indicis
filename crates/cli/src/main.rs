@@ -119,6 +119,36 @@ fn query_many(paths: impl Iterator<Item = std::ffi::OsString>, q: &Request) -> R
     let views: Vec<_> = sources.iter().collect();
     emit(&Index::search_many(&views, q, |_, _| true)?)
 }
+fn static_index(
+    mode: &str,
+    path: &Path,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    stdin: impl Read,
+) -> Result<(), Error> {
+    let mut options = indicis::PublicationOptions::default();
+    let mut name = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--manifest") if name.is_none() => {
+                name = Some(args.next().ok_or(Error::Invalid)?);
+            }
+            Some("--no-fuzzy") if mode == "publish" => options.fuzzy = false,
+            _ => return Err(Error::Invalid),
+        }
+    }
+    if let Some(n) = &name {
+        options.manifest = n.to_str().ok_or(Error::Invalid)?;
+    }
+    if mode == "publish" {
+        return db::publish(path, stdin, options);
+    }
+    let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+        .map_err(|_| Error::Unavailable)?;
+    let reader = Reader::open_manifest(|p| dir.open(p), options.manifest)?;
+    let q: Lookup = decode(stdin)?;
+    emit(&reader.search(&q.text, q.limit, q.fuzzy)?)
+}
+
 fn execute() -> Result<(), Error> {
     let mut args = env::args_os().skip(1);
     let operation = args.next().ok_or(Error::Invalid)?;
@@ -190,6 +220,9 @@ fn execute() -> Result<(), Error> {
         batch.records.reverse();
         return build(Path::new(&dest), &batch);
     }
+    if matches!(mode, "publish" | "colophon") {
+        return static_index(mode, path, args, stdin);
+    }
     if args.next().is_some() {
         return Err(Error::Invalid);
     }
@@ -197,15 +230,7 @@ fn execute() -> Result<(), Error> {
         "init" | "append" | "recent" | "check" | "vacuum" | "squash" => {
             store::execute(mode, path, stdin)
         }
-        "publish" => db::publish(path, stdin),
         "build" => build(path, &decode(stdin)?),
-        "colophon" => {
-            let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
-                .map_err(|_| Error::Unavailable)?;
-            let reader = Reader::open(|p| dir.open(p))?;
-            let q: Lookup = decode(stdin)?;
-            emit(&reader.search(&q.text, q.limit, q.fuzzy)?)
-        }
         "explain" => emit(&index(open(path)?)?.explain(&decode(stdin)?)?),
         "query" => {
             let db = index(open(path)?)?;
@@ -257,8 +282,8 @@ Use already authorised, screened records. No automatic secrets scan.
   db OP DIR [ARGS]  Ranked store. See docs/embedded.md for operations
   db compression DIR   Show the effective codec for the next write
   compact IN OUT    Write the last entry for each namespace and ID
-  publish DIR       Write a Colophon v1 index from public documents
-  colophon DIR      Search a v1 publication with text, limit and optional fuzzy
+  publish DIR [--no-fuzzy] [--manifest NAME]    Publish public v1 documents
+  colophon DIR [--manifest NAME]    Search a v1 publication with text, limit and optional fuzzy
 
 See docs/usage.md for request examples.",
         env!("CARGO_PKG_VERSION")

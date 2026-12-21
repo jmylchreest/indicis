@@ -1,0 +1,77 @@
+== pure ==
+documents 68 Go build 21.994816ms Go publish 118.344244ms Indicis publish 43.744009ms Go open 20.234941ms
+missing snippet bodies 68
+search hits 10 Go 41.999µs Go reopened 42.58µs
+searhc hits 10 Go 58.139µs Go reopened 59.202µs
+build hits 10 Go 44.484µs Go reopened 45.476µs
+theme hits 10 Go 42.06µs Go reopened 43.342µs
+colophon hits 10 Go 44.253µs Go reopened 44.213µs
+manual hits 10 Go 41.699µs Go reopened 42.25µs
+index hits 10 Go 42.63µs Go reopened 43.892µs
+markdown hits 10 Go 39.936µs Go reopened 40.085µs
+version hits 10 Go 42.981µs Go reopened 43.693µs
+site search hits 10 Go 86.113µs Go reopened 87.155µs
+static assets hits 10 Go 78.768µs Go reopened 80.531µs
+absentxyz hits 0 Go 204.866µs Go reopened 207.361µs
+CLI search 1.700733ms
+Go Client.Search 11.329278ms
+golden queries 23
+== native ==
+documents 68 Go build 17.720575ms Go publish 115.978088ms Indicis publish 31.87252ms Go open 20.810275ms
+missing snippet bodies 68
+search hits 10 Go 130.847µs Go reopened 131.268µs
+searhc hits 10 Go 58.741µs Go reopened 59.553µs
+build hits 10 Go 45.035µs Go reopened 45.396µs
+theme hits 10 Go 42.71µs Go reopened 43.482µs
+colophon hits 10 Go 44.264µs Go reopened 44.654µs
+manual hits 10 Go 41.568µs Go reopened 42.169µs
+index hits 10 Go 131.718µs Go reopened 134.173µs
+markdown hits 10 Go 124.925µs Go reopened 124.705µs
+version hits 10 Go 40.987µs Go reopened 41.148µs
+site search hits 10 Go 81.283µs Go reopened 81.544µs
+static assets hits 10 Go 79.64µs Go reopened 80.612µs
+absentxyz hits 0 Go 67.667µs Go reopened 67.828µs
+CLI search 2.379321ms
+Go Client.Search 11.841834ms
+golden queries 23
+native one-shot 8.489279ms
+resident <nil> fuzzy false 188.335µs
+resident simple-1 fuzzy false 6.76922ms
+resident simple-1 fuzzy true 7.552625ms
+resident top hits 0 of 11
+== sorted ==
+documents 68 Go build 30.313593ms Go publish 134.029009ms Indicis publish 63.427308ms Go open 23.336993ms
+missing snippet bodies 68
+search hits 10 Go 36.318µs Go reopened 3.547µs
+searhc hits 10 Go 56.637µs Go reopened 20.82µs
+build hits 10 Go 41.979µs Go reopened 7.665µs
+theme hits 10 Go 39.384µs Go reopened 5.631µs
+colophon hits 10 Go 40.396µs Go reopened 10.049µs
+manual hits 10 Go 121.449µs Go reopened 11.162µs
+index hits 10 Go 39.133µs Go reopened 5.35µs
+markdown hits 10 Go 34.636µs Go reopened 4.779µs
+version hits 10 Go 35.787µs Go reopened 4.388µs
+site search hits 10 Go 79.119µs Go reopened 8.385µs
+static assets hits 10 Go 69.832µs Go reopened 3.557µs
+absentxyz hits 0 Go 65.303µs Go reopened 35.477µs
+CLI search 2.738417ms
+Go Client.Search 11.440497ms
+golden queries 23
+== replay ==
+documents 68 Go build 30.406705ms Go publish 170.878ms Indicis publish 36.424958ms Go open 27.726616ms
+missing snippet bodies 68
+search hits 10 Go 118.011µs Go reopened 10.269µs
+searhc hits 10 Go 59.211µs Go reopened 20.688µs
+build hits 10 Go 49.663µs Go reopened 9.538µs
+theme hits 10 Go 46.667µs Go reopened 6.522µs
+colophon hits 10 Go 46.187µs Go reopened 9.628µs
+manual hits 10 Go 43.09µs Go reopened 3.777µs
+index hits 10 Go 49.213µs Go reopened 6.823µs
+markdown hits 10 Go 41.488µs Go reopened 5.48µs
+version hits 10 Go 41.017µs Go reopened 4.408µs
+site search hits 10 Go 94.056µs Go reopened 9.918µs
+static assets hits 10 Go 79.339µs Go reopened 3.948µs
+absentxyz hits 0 Go 76.954µs Go reopened 42.821µs
+CLI search 2.125481ms
+Go Client.Search 12.238535ms
+golden queries 23

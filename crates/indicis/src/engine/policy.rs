@@ -1,6 +1,6 @@
 //! Client-controlled schema and opt-in ranking preferences.
 use super::{
-    Analyzer, Deserialize, Error, Filter, Kind, Map, Order, Record, Request, Serialize, Weights,
+    Analyser, Deserialize, Error, Filter, Kind, Map, Order, Record, Request, Serialize, Weights,
 };
 
 /// Capabilities of one named field. Searchable string fields also need a positive boost.
@@ -12,7 +12,8 @@ pub struct FieldPolicy {
     pub kind: Kind,
     /// Tokenisation profile. Omit for literal matching.
     #[serde(default)]
-    pub analyzer: Option<Analyzer>,
+    #[serde(rename = "analyzer", alias = "analyser")]
+    pub analyser: Option<Analyser>,
     /// Permit predicates and context preferences on this field.
     #[serde(default)]
     pub filter: bool,
@@ -105,7 +106,7 @@ impl Weights {
                         || name.len() > 256
                         || (name == "text" && f.kind != Kind::Text)
                         || (name == "time" && f.kind != Kind::Timestamp)
-                        || (f.highlight || f.analyzer.is_some()) && !f.kind.string()
+                        || (f.highlight || f.analyser.is_some()) && !f.kind.string()
                         || f.sort && !f.kind.numeric()
                         || f.aggregate && (!f.kind.measure() && !f.kind.labels() || name == "text")
                         || f.project && matches!(f.kind, Kind::Vector(_))
@@ -213,7 +214,7 @@ impl Weights {
             c.validate(self)?;
         }
         if let Some(fields) = &self.policy {
-            if q.analyzer.is_some()
+            if q.analyser.is_some()
                 || !self.allows(&q.filter)
                 || matches!(&q.order, Order::Desc(k) if !fields.get(k).is_some_and(|f| f.sort))
                 || q.group.as_ref().is_some_and(|k| {

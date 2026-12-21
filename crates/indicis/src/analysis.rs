@@ -15,7 +15,7 @@ pub struct Token {
 /// Versioned tokenisation profiles.
 #[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum Analyzer {
+pub enum Analyser {
     /// Colophon simple-1.
     #[default]
     #[serde(rename = "simple-1")]
@@ -61,7 +61,7 @@ fn word(c: char) -> bool {
             | C::OtherNumber
     )
 }
-impl Analyzer {
+impl Analyser {
     /// Produce terms without modifying the source.
     #[must_use]
     pub fn tokens(self, s: &str) -> Vec<Token> {

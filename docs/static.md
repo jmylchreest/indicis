@@ -1,0 +1,63 @@
+# Static search for public documentation
+
+Build once with either the [pure Go package](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three use simple-1, BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
+
+## Publish
+
+```sh
+printf '%s\n' '[{"id":"guide","title":"Deploy","url":"/guide/","body":"Rollback a release"}]' \
+  | indicis publish public-index --manifest preview.json
+printf '%s\n' '{"text":"roll","limit":8,"fuzzy":true}' \
+  | indicis colophon public-index --manifest preview.json
+```
+
+Supply a fresh output directory. The default manifest is `manifest.json`. Use `--no-fuzzy` to omit the trigram index. Rust callers can use `write_colophon_with` and `Reader::open_manifest`. Serve gzip shards as stored bytes so the browser can decompress them once.
+
+**Only publish public material.** Every fragment can expose the first 1,500 Unicode characters of the whitespace-normalised body, plus a short word-aware excerpt and metadata. The browser highlights a matching window when possible. A match outside the available preview can still rank because indexing covers the entire title and body. Old fragments without extended text still work. Avoid embedding secrets in documents, metadata or URLs.
+
+## Go
+
+Import `github.com/jmylchreest/indicis/go/search` from the Go module. The package uses only the standard library. Use a trusted local publication. Open it once per generation and reuse the index.
+
+```go
+idx, err := search.OpenManifest(os.DirFS("public-index"), "preview.json")
+if err != nil {
+    return err
+}
+hits := idx.Search("rollback", 8)
+```
+
+Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors sort the vocabulary once. Concurrent typo searches share one lazily built trigram map. Custom analysers must be concurrency-safe and are for in-memory queries only. Leave the analyser unset for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. The total size of an eager Go index depends on the trusted publication.
+
+## Browser
+
+```js
+import {createReader, snippet} from './search.js';
+const reader = createReader({base: '/public-index/', manifest: 'preview.json'});
+const controller = new AbortController();
+const hits = await reader.query('rollback', 8, {signal: controller.signal});
+const previews = hits.map(h => snippet(h.text || h.excerpt, 'rollback'));
+```
+
+Render segments as text nodes. Abort superseded requests with the controller. The reader caches decoded objects, sorts keys once per accessed shard and requests up to four fragments or trigram shards per batch per query. Concurrent local lookups without cancellation share pending requests. Independently cancellable requests share completed data. Remote sources retain per-site deadlines and URL checks. Multiple readers can be composed with `createMultiReader` or `createHybridReader`. Hybrid retrieval requires a caller-supplied semantic reader.
+
+## Verification
+
+From the repository root, run the following commands. Tests use the [pinned fixtures](../crates/indicis/tests/colophon) and open fresh Rust publications with both readers.
+
+```sh
+cargo build --locked -p indicis-cli
+export INDICIS_BIN="$PWD/target/debug/indicis"
+node --test js/search.test.mjs
+(cd go && CGO_ENABLED=0 go test ./search && go test -race ./search)
+```
+
+The Go package, ES module and format description derive from Colophon search at 24749d2 under Apache-2.0. Colophon can vendor these sources until the Go module is independently available.
+
+## Application data
+
+Today v1 separates the searchable title and body from string-valued display metadata (`meta`). Metadata does not contribute to ranking. Missing and null preview text are accepted. The browser exposes null for missing text, Rust uses `Option<String>` and Go returns the empty string. Use a fallback for empty strings too.
+
+For an application with arbitrary JSON, the fastest existing route is to keep that object in the application and resolve only the returned IDs. Batch lookups and bind them to the same generation as the index. The general ranked store also supports field policies, weights, tags and selected result fields.
+
+A possible static extension would accept explicit index-only keywords and an optional opaque payload in the content-addressed result fragment. Keep the payload out of postings and manifests. Offer an IDs-and-scores query that skips fragments entirely. The application owns rendering and validation. All published objects are accessible regardless of whether a search returns them. Separate keyword weighting would need defined scoring semantics and parity tests across readers. These extensions are proposals.

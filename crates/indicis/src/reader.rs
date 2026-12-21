@@ -1,5 +1,5 @@
 mod writer;
-use crate::{Analyzer, Error, analysis::fuzzy};
+use crate::{Analyser, Error, analysis::fuzzy};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     v: u32,
-    analyzer: String,
+    #[serde(rename = "analyzer")]
+    analyser: String,
     bm25: Params,
     #[serde(rename = "docCount")]
     count: u32,
@@ -47,6 +48,9 @@ pub struct Card {
     pub url: String,
     /// Precomputed snippet.
     pub excerpt: String,
+    /// Optional public body for query-aware snippets, capped by the publisher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     /// Optional attributes.
     #[serde(default)]
     pub meta: Map<String, String>,
@@ -67,6 +71,13 @@ pub struct Reader<F> {
     m: Manifest,
 }
 
+fn valid_manifest(name: &str) -> bool {
+    safe(name)
+        && !name.contains('/')
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
+}
 fn safe(name: &str) -> bool {
     name.len() <= 512
         && name.split('/').all(|p| {
@@ -174,12 +185,18 @@ where
     /// # Errors
     /// Rejects unsupported versions, unsafe object keys and invalid ranges.
     pub fn open(get: F) -> Result<Self, Error> {
-        let m: Manifest = parse(
-            get("manifest.json").map_err(|_| Error::Unavailable)?,
-            &mut (16 << 20),
-        )?;
+        Self::open_manifest(get, "manifest.json")
+    }
+    /// Open a named deployment using the same confined object callback as [`Self::open`].
+    /// # Errors
+    /// Rejects unsafe manifest names and invalid publications.
+    pub fn open_manifest(get: F, name: &str) -> Result<Self, Error> {
+        if !valid_manifest(name) {
+            return Err(Error::Invalid);
+        }
+        let m: Manifest = parse(get(name).map_err(|_| Error::Unavailable)?, &mut (16 << 20))?;
         if m.v != 1
-            || m.analyzer != "simple-1"
+            || m.analyser != "simple-1"
             || m.count as usize != m.docs.len()
             || m.bm25.k1 < 0.0
             || !(0.0..=1.0).contains(&m.bm25.b)
@@ -215,7 +232,7 @@ where
             lex: Map::new(),
             tri: Map::new(),
         };
-        let tokens = Analyzer::Simple.tokens(q);
+        let tokens = Analyser::Simple.tokens(q);
         if tokens.len() > 64 {
             return Err(Error::Limit);
         }

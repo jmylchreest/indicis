@@ -4,9 +4,17 @@
 
 ### Changed
 
+- Rust and Go source APIs now use `Analyser` and `analyser`. Go uses `Analyse` and `SimpleAnalyserID`. JavaScript exports `analyse`. Update source callers when upgrading. Existing `analyzer` and `catalog` wire keys are preserved.
+
 - Ranked indexes now default to LZ4 and [remember compression per generation](docs/pages.md#per-index-configuration). The standard build retains gzip support. Upgrade readers before publishing new manifests. Use `db compression DIR` to inspect the effective writer.
 
 ### Added
+
+- [Optional Rust providers](docs/extraction.md#rust-providers) for ingestion, search, result presentation and object storage. The default provider cache retains nothing. Custom outer codecs use the IPK1 envelope.
+
+- [Binary storage specification](SPEC.md) and independent Python checks for timeline and ranked data interchange.
+
+- [Static v1 search](docs/static.md) in pure Go and JavaScript with sorted prefix lookup, concurrency-safe Go typo lookup and batched browser fetches. Rust publications now include query-aware snippet text by default. The CLI supports named deployments and disabling typo shards.
 
 - [Codec benchmarks](docs/codecs.md) for compression, decompression, allocation traffic and fresh-process CPU time.
 

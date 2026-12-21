@@ -1,5 +1,5 @@
 //! Upstream reference and application contracts.
-use indicis::{Analyzer, Filter, Index, Order, Reader, Record, Request};
+use indicis::{Analyser, Filter, Index, Order, Reader, Record, Request};
 use serde_json::Value;
 use std::fs;
 
@@ -11,7 +11,7 @@ fn reference() {
     for case in cases {
         assert_eq!(
             serde_json::json!(
-                Analyzer::Simple
+                Analyser::Simple
                     .tokens(case["in"].as_str().expect("input"))
                     .iter()
                     .map(|t| &t.term)
@@ -307,8 +307,8 @@ fn replicated_sources() {
 }
 
 #[test]
-fn analyzers_and_weights() {
-    let tokens = Analyzer::Identifier.tokens("HTTPClient_Ünicode42");
+fn analysers_and_weights() {
+    let tokens = Analyser::Identifier.tokens("HTTPClient_Ünicode42");
     assert_eq!(
         tokens.iter().map(|v| v.term.as_str()).collect::<Vec<_>>(),
         ["http", "client", "ünicode42"]
@@ -367,7 +367,7 @@ fn vector_metrics_and_filters() {
         ("c", vec![5., 0.], "red"),
     ] {
         let mut r = Record::new("docs", id, "doc");
-        r.fields.insert("color".into(), k.into());
+        r.fields.insert("colour".into(), k.into());
         r.vectors.insert("v".into(), v);
         db.upsert(r).expect("insert");
     }
@@ -380,9 +380,9 @@ fn vector_metrics_and_filters() {
         });
         req.filter = Filter::All(vec![
             Filter::Exists("v".into()),
-            Filter::Not(Box::new(Filter::Eq("color".into(), "red".into()))),
+            Filter::Not(Box::new(Filter::Eq("colour".into(), "red".into()))),
         ]);
-        req.group = Some("color".into());
+        req.group = Some("colour".into());
         req.limit = 1;
         let page = db.search(&req, |_, _| true).expect("filtered");
         assert_eq!(page.hits[0].id, id);
@@ -397,6 +397,68 @@ fn insensitive_reanalysis() {
     db.upsert(Record::new("n", "a", "HTTPServer::new"))
         .expect("record");
     let mut q = Request::literal("http_server");
-    q.analyzer = Some(Analyzer::Identifier);
+    q.analyser = Some(Analyser::Identifier);
     assert_eq!(db.search(&q, |_, _| true).expect("result").total, 1);
+}
+
+#[test]
+fn public_snippets_and_named_manifests() {
+    use indicis::{Document, PublicationOptions, write_colophon_with};
+    let doc = Document {
+        id: "doc".into(),
+        title: "title".into(),
+        url: "/doc".into(),
+        body: format!("  hello\t  world\n{}", "東".repeat(1600)),
+        meta: std::collections::BTreeMap::default(),
+    };
+    let mut files = std::collections::BTreeMap::new();
+    let opts = PublicationOptions {
+        manifest: "site-1.json",
+        fuzzy: false,
+    };
+    write_colophon_with(std::slice::from_ref(&doc), opts, |path, data| {
+        files.insert(path.to_owned(), data.to_vec());
+        Ok(())
+    })
+    .expect("publish");
+    assert!(
+        !files
+            .keys()
+            .any(|k| k.starts_with("trigram/") || k == "manifest.json")
+    );
+    let reader =
+        Reader::open_manifest(|path| Ok(std::io::Cursor::new(&files[path])), opts.manifest)
+            .expect("open");
+    let found = reader.search("hello", 1, true).expect("query");
+    let card = &found[0].card;
+    assert_eq!(card.excerpt, "hello world…");
+    assert_eq!(
+        card.text,
+        Some(format!("hello world {}", "東".repeat(1488)))
+    );
+    for name in [
+        "../x.json",
+        "nested/m.json",
+        "",
+        "manifest.js",
+        "/file.json",
+    ] {
+        assert!(
+            PublicationOptions {
+                manifest: name,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn optional_preview_text() {
+    for suffix in ["", r#","text":null"#] {
+        let json = format!(r#"{{"url":"/","title":"Guide","excerpt":"Preview"{suffix}}}"#);
+        let card: indicis::Card = serde_json::from_str(&json).expect("optional text");
+        assert_eq!(card.text.as_deref().unwrap_or(&card.excerpt), "Preview");
+    }
 }

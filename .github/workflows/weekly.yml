@@ -25,11 +25,11 @@ jobs:
         with:
           tool: cargo-audit@0.23.0
       - run: cargo audit
-  sanitizer:
+  sanitiser:
     strategy:
       fail-fast: false
       matrix:
-        sanitizer: [address, thread]
+        sanitiser: [address, thread]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,7 +43,7 @@ jobs:
           components: rust-src
       - run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --all-features --tests
         env:
-          RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }} -Zub-checks=yes
+          RUSTFLAGS: -Zsanitizer=${{ matrix.sanitiser }} -Zub-checks=yes
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1
   miri:
