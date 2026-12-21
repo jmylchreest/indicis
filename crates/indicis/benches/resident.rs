@@ -54,6 +54,7 @@ fn collection(profile: &str) -> Resident {
 fn prepare(profile: &str) -> Resident {
     collection(profile)
         .configured(ResidentOptions {
+            trigram_fields: Vec::new(),
             engines: vec![Engine::Trigram],
             prepare: profile == "analysed",
             budget: 64 << 20,

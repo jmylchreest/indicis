@@ -60,6 +60,8 @@ pub fn capabilities() -> [Capability; 3] {
 pub struct ResidentOptions {
     /// Optional accelerators. Scan is always available.
     pub engines: Vec<Engine>,
+    /// Separate grams for these weighted fields. Empty combines all fields.
+    pub trigram_fields: Vec<String>,
     /// Cache policy-defined document analysis and original offsets.
     pub prepare: bool,
     /// Maximum accounted bytes for derived data. Zero disables allocation.
@@ -139,6 +141,7 @@ impl Acceleration {
 // exclude rows under NOT, or to decide final eligibility.
 #[derive(Default)]
 struct Derived {
+    field_count: usize,
     hash: RandomState,
     lists: HashMap<u64, Vec<u16>>,
     prepared: Vec<Vec<Option<Prepared>>>,
@@ -161,9 +164,9 @@ impl Derived {
         }
         Some(())
     }
-    fn grams(&mut self, text: &str, row: u16, left: usize) -> Option<()> {
+    fn grams(&mut self, field: usize, text: &str, row: u16, left: usize) -> Option<()> {
         for gram in text.as_bytes().windows(3) {
-            self.post(self.hash.hash_one(gram), row, left)?;
+            self.post(self.hash.hash_one((field, gram)), row, left)?;
         }
         Some(())
     }
@@ -174,7 +177,10 @@ impl Derived {
         left: usize,
         cancel: &mut impl FnMut() -> bool,
     ) -> Option<Self> {
-        let mut derived = Self::default();
+        let mut derived = Self {
+            field_count: options.trigram_fields.len(),
+            ..Self::default()
+        };
         derived.charge(size_of::<Self>(), left)?;
         let grams = options.engines.contains(&Engine::Trigram);
         for i in 0..c.rows.len() {
@@ -214,6 +220,15 @@ impl Derived {
                     if *weight > 0.
                         && let Some(raw) = raw
                     {
+                        let field = if derived.field_count == 0 {
+                            Some(0)
+                        } else {
+                            options.trigram_fields.iter().position(|v| v == key)
+                        };
+                        // Unindexed values may satisfy any positive term.
+                        if grams && field.is_none() && !raw.is_empty() {
+                            derived.post(derived.hash.hash_one("uncovered"), pos, left)?;
+                        }
                         if let Some(a) = w
                             .policy
                             .as_ref()
@@ -221,17 +236,17 @@ impl Derived {
                             .and_then(|f| f.analyser)
                         {
                             let analysed = Prepared::new(a, raw);
-                            if grams {
+                            if grams && let Some(field) = field {
                                 for token in analysed.tokens() {
-                                    derived.grams(&token.term, pos, left)?;
+                                    derived.grams(field, &token.term, pos, left)?;
                                 }
                             }
                             if options.prepare {
                                 derived.charge(analysed.bytes(), left)?;
                                 data = Some(analysed);
                             }
-                        } else if grams {
-                            derived.grams(raw, pos, left)?;
+                        } else if grams && let Some(field) = field {
+                            derived.grams(field, raw, pos, left)?;
                         }
                     }
                     if options.prepare {
@@ -258,13 +273,34 @@ impl Derived {
                     continue;
                 }
                 let mut alternatives = Vec::new();
+                if self.field_count > 0 {
+                    alternatives.push(Restriction::List(
+                        self.list(self.hash.hash_one("uncovered")),
+                    ));
+                    for field in 0..self.field_count {
+                        for choice in choices {
+                            // Bound planning for long fragments. Verification still checks all bytes.
+                            let grams = choice
+                                .as_bytes()
+                                .windows(3)
+                                .take(16)
+                                .map(|g| {
+                                    Restriction::List(self.list(self.hash.hash_one((field, g))))
+                                })
+                                .collect();
+                            alternatives.push(Restriction::combine(grams, false));
+                        }
+                    }
+                    terms.push(Restriction::combine(alternatives, true));
+                    continue;
+                }
                 for choice in choices {
                     // A rarest gram suffices. Whole terms and positions are
                     // still verified against the original fields.
                     let list = choice
                         .as_bytes()
                         .windows(3)
-                        .map(|g| self.list(self.hash.hash_one(g)))
+                        .map(|g| self.list(self.hash.hash_one((0usize, g))))
                         .min_by_key(|l| l.len())
                         .unwrap_or_default();
                     if !alternatives
@@ -527,6 +563,15 @@ impl Resident {
         cancel: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         validate(&options.engines)?;
+        if !options.trigram_fields.is_empty()
+            && (!options.engines.contains(&Engine::Trigram)
+                || options.trigram_fields.len() > 16
+                || options.trigram_fields.iter().enumerate().any(|(i, f)| {
+                    !self.weights.fields.contains_key(f) || options.trigram_fields[..i].contains(f)
+                }))
+        {
+            return Err(Error::Invalid);
+        }
         let mut options = options;
         options.engines.retain(|engine| *engine != Engine::Scan);
         let cancel = || cancel() || self.lease.as_ref().is_some_and(|l| l.strong_count() == 0);

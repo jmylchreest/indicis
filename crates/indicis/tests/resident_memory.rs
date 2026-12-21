@@ -14,6 +14,7 @@ fn base() -> Resident {
 }
 fn options() -> ResidentOptions {
     ResidentOptions {
+        trigram_fields: Vec::new(),
         engines: vec![Engine::Trigram],
         prepare: false,
         budget: 65536,

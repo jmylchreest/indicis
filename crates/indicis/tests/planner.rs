@@ -7,6 +7,7 @@ use serde_json::{json, to_value};
 
 fn options() -> ResidentOptions {
     ResidentOptions {
+        trigram_fields: Vec::new(),
         engines: vec![Engine::Trigram, Engine::Equality],
         prepare: true,
         budget: 16 << 20,
@@ -421,4 +422,102 @@ fn cancel_preparation_and_posting_traversal() {
         Err(Error::Cancelled)
     ));
     assert_eq!(stats.rows_visited, 0);
+}
+
+#[test]
+fn field_trigrams_verify_uncovered_fields() {
+    let weights: Weights =
+        serde_json::from_value(json!({"fields":{"text":2,"sig":1,"doc":1}})).expect("weights");
+    let mut rows = Vec::new();
+    let count = if std::env::var_os("MEASURE").is_some() {
+        5000
+    } else {
+        128
+    };
+    for i in 0..count {
+        let mut r = Record::new(
+            "n",
+            i.to_string(),
+            if i == 5 {
+                "ContainingSymbol ééé"
+            } else {
+                "GetHTTPClient"
+            },
+        );
+        r.fields.insert(
+            "sig".into(),
+            if i == 6 {
+                "EntriesForAnalysis"
+            } else {
+                "func GetHTTPClient"
+            }
+            .into(),
+        );
+        r.fields.insert(
+            "doc".into(),
+            if i == 5 {
+                "FileReference repairSearch"
+            } else {
+                "ordinary comment"
+            }
+            .into(),
+        );
+        rows.push(r);
+    }
+    let raw = view(rows, weights);
+    for keys in [
+        vec![],
+        vec!["text"],
+        vec!["text", "sig"],
+        vec!["text", "sig", "doc"],
+    ] {
+        let hot = raw
+            .configured(ResidentOptions {
+                trigram_fields: keys.iter().map(ToString::to_string).collect(),
+                engines: vec![Engine::Trigram],
+                ..options()
+            })
+            .expect("view");
+        for s in [
+            "tainingSym",
+            "triesForAna",
+            "ileRefer",
+            "pairSear",
+            "é",
+            "éé",
+            "a",
+            "tt",
+            "Get",
+            "GetHTTPClient",
+            "Get triesForAna",
+            "tainingSym pairSear",
+            "ClientHTTP",
+            "ééé",
+            "GET",
+        ] {
+            let q = Request::literal(s);
+            let mut stats = Diagnostics::default();
+            let got = hot
+                .search_with(&q, &Selection::default(), Some(&mut stats))
+                .expect("hot");
+            assert_eq!(
+                to_value(&got).expect("query result"),
+                to_value(raw.search(&q).expect("query result")).expect("query result"),
+                "{keys:?} {s}"
+            );
+            if std::env::var_os("MEASURE").is_some() {
+                let mut ns = Vec::new();
+                for _ in 0..40 {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(hot.search(&q).expect("query result"));
+                    ns.push(start.elapsed().as_nanos());
+                }
+                ns.sort_unstable();
+                println!(
+                    "{keys:?} {s} {} {} {} {}",
+                    stats.index_bytes, stats.rows_visited, got.total, ns[37]
+                );
+            }
+        }
+    }
 }
