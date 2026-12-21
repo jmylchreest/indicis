@@ -211,6 +211,18 @@ function queryTerms(q, id) {
   return [...new Set(analyse(q, id))];
 }
 
+// A card's match context keeps one group per distinct query term. Strings
+// are prefixes. Arrays contain the exact indexed spellings accepted by ranking.
+const spellings = new WeakMap();
+function matchesTerm(word, term) {
+  if (typeof term === 'string') return word.startsWith(term);
+  // Avoid scanning a large group for every word in a passage directory.
+  // Only cache immutable groups created by the reader.
+  if (term.length <= 8 || !Object.isFrozen(term)) return term.includes(word);
+  if (!spellings.has(term)) spellings.set(term, new Set(term));
+  return spellings.get(term).has(word);
+}
+
 // tokenSpans returns the analyser's tokens with their offsets: [{ term, start, end }] (term
 // lowercased for matching; start/end index the original text for slicing).
 function tokenSpans(text, id = 'simple-1') {
@@ -223,7 +235,7 @@ function tokenSpans(text, id = 'simple-1') {
 }
 
 function isMatch(token, terms) {
-  for (const t of terms) if (token.startsWith(t)) return true; // prefix rule, as in search
+  for (const t of terms) if (matchesTerm(token, t)) return true;
   return false;
 }
 
@@ -244,7 +256,8 @@ function segmentise(text, terms, from, to, spans) {
 
 // highlight segments the whole text, marking tokens that match the query (use for titles).
 export function highlight(text, query, id) {
-  return segmentise(text, queryTerms(query, id), 0, text.length, tokenSpans(text, id));
+  const terms = query.terms ?? queryTerms(query, id);
+  return segmentise(text, terms, 0, text.length, tokenSpans(text, query.analyser ?? id));
 }
 
 let graphemeSegmenter;
@@ -256,7 +269,7 @@ function snippetStrategy(value = 'first') {
 
 function coverage(words, terms) {
   let count = 0;
-  for (const term of terms) if (words.some(word => word.startsWith(term))) count++;
+  for (const term of terms) if (words.some(word => matchesTerm(word, term))) count++;
   return count;
 }
 
@@ -268,7 +281,7 @@ function denseSpan(spans, terms, width, first) {
   for (const span of spans) {
     let matched = false;
     for (const term of terms) {
-      if (span.term.startsWith(term)) {
+      if (matchesTerm(span.term, term)) {
         latest.set(term, span.start);
         matched = true;
       }
@@ -294,9 +307,9 @@ function denseSpan(spans, terms, width, first) {
 export function snippet(text, query, opts = {}) {
   const radius = opts.radius ?? 90;
   const max = opts.max ?? 200;
-  const terms = queryTerms(query, opts.analyser);
+  const terms = query.terms ?? queryTerms(query, opts.analyser);
   const strategy = snippetStrategy(opts.snippetStrategy);
-  const spans = tokenSpans(text, opts.analyser);
+  const spans = tokenSpans(text, query.analyser ?? opts.analyser);
   const first = spans.find(s => isMatch(s.term, terms));
   const width = Math.min(max, radius * 2);
   const anchor = first && strategy === 'density' && terms.length > 1 && terms.length <= 32
@@ -344,9 +357,9 @@ export function snippet(text, query, opts = {}) {
 
 // countMatches counts the tokens in text that match the query (occurrence count for a result).
 export function countMatches(text, query, id) {
-  const terms = queryTerms(query, id);
+  const terms = query.terms ?? queryTerms(query, id);
   let n = 0;
-  for (const s of tokenSpans(text, id)) if (isMatch(s.term, terms)) n++;
+  for (const s of tokenSpans(text, query.analyser ?? id)) if (isMatch(s.term, terms)) n++;
   return n;
 }
 
@@ -551,8 +564,8 @@ export function createReader(opts) {
   const revisions = new WeakMap();
   return {
     rank: (q, limit = 10, {signal} = {}) => run(async (current, token) => {
-      const {manifest, ranked, terms} = await current.rank(q, token);
-      const revision = {manifest, terms};
+      const {manifest, ranked, plan} = await current.rank(q, token);
+      const revision = {manifest, plan};
       return ranked.slice(0, limit > 0 ? limit : undefined).map(([id, score]) => {
         const hit = Object.freeze({id, score});
         revisions.set(hit, revision);
@@ -567,12 +580,12 @@ export function createReader(opts) {
         throw new TypeError('Foreign or stale search hit');
       }
       const rows = hits.map(({id, score}) => [id, score]);
-      return run((current, token) => current.cards(revision.manifest, rows, 0, token, revision.terms), signal);
+      return run((current, token) => current.cards(revision.manifest, rows, 0, token, revision.plan), signal);
     },
     // Charge this source for ranking and refills, excluding time waiting for other sites.
     async [prepare](q, limit, {signal} = {}) {
       const start = performance.now();
-      const {manifest, ranked, terms} = await run((current, token) => current.rank(q, token), signal);
+      const {manifest, ranked, plan} = await run((current, token) => current.rank(q, token), signal);
       let budget = timeout - (performance.now() - start);
       return {
         length: ranked.length,
@@ -580,7 +593,7 @@ export function createReader(opts) {
         async read(indices) {
           const start = performance.now();
           const cards = await run((current, token) =>
-            current.cards(manifest, indices.map(i => ranked[i]), 0, token, terms), signal, budget);
+            current.cards(manifest, indices.map(i => ranked[i]), 0, token, plan), signal, budget);
           budget -= performance.now() - start;
           return cards;
         },
@@ -742,6 +755,40 @@ function openIndex(opts, remote, fetch, strategy) {
     await loadPostings(m, queryTerms(q, m.analyzer), signal);
   }
 
+  // V1 writers sort IDs by scalar value. Verify once per fuzzy posting list
+  // because readers must also accept out-of-order postings from other writers.
+  const postingOrder = new WeakMap();
+  function containsDoc(rows, id) {
+    if (rows.length <= 8) return rows.some(row => row[0] === id);
+    if (!postingOrder.has(rows)) {
+      const sorted = rows.every(([key], i) => !i || compareCodePoints(rows[i - 1][0], key) <= 0);
+      postingOrder.set(rows, sorted ? null : new Set(rows.map(row => row[0])));
+    }
+    const unordered = postingOrder.get(rows);
+    if (unordered) return unordered.has(id);
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (compareCodePoints(rows[mid][0], id) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return rows[lo]?.[0] === id;
+  }
+
+  function resolveMatches(plan, id) {
+    if (!plan.fuzzy) return plan;
+    const terms = plan.terms.map(term => {
+      const alternatives = plan.fuzzy.get(term);
+      if (!alternatives) return term;
+      const words = [];
+      for (const [word, rows] of alternatives) {
+        if (containsDoc(rows, id)) words.push(word);
+      }
+      return Object.freeze(words);
+    });
+    return Object.freeze({analyser: plan.analyser, terms: Object.freeze(terms)});
+  }
+
   async function rank(q, signal) {
     const m = await getManifest(signal);
     const terms = queryTerms(q, m.analyzer);
@@ -753,6 +800,7 @@ function openIndex(opts, remote, fetch, strategy) {
     // finds "wikilinks"). All prefixes of a query term share its first character, hence its shard,
     // so one shard fetch per query term covers the expansion. Score the union of matched terms once
     // each, in sorted order — identical to the Go engine.
+    let fuzzy;
     const matched = new Map(); // index term → postings
     await loadPostings(m, terms, signal);
     for (const term of terms) {
@@ -782,11 +830,19 @@ function openIndex(opts, remote, fetch, strategy) {
       if (!hit && m.trigrams && m.trigrams.length) {
         const candidates = await fuzzyCandidates(m, term, signal);
         await loadPostings(m, candidates, signal);
+        const alternatives = new Map();
         for (const cand of candidates) {
           const cs = shardFor(m.shards, cand);
           if (!cs) continue;
           const cshard = shardCache.get(cs.file);
-          if (cshard[cand]) matched.set(cand, cshard[cand]);
+          if (cshard[cand]) {
+            matched.set(cand, cshard[cand]);
+            alternatives.set(cand, cshard[cand]);
+          }
+        }
+        if (alternatives.size) {
+          fuzzy ??= new Map();
+          fuzzy.set(term, alternatives);
         }
       }
     }
@@ -807,7 +863,9 @@ function openIndex(opts, remote, fetch, strategy) {
       (a, b) => b[1] - a[1] || compareCodePoints(a[0], b[0])
     );
 
-    return {manifest: m, ranked, terms};
+    const plan = {analyser: m.analyzer, terms: Object.freeze(terms)};
+    if (fuzzy) plan.fuzzy = fuzzy;
+    return {manifest: m, ranked, plan: Object.freeze(plan)};
   }
 
   // Optional passage files never participate in scoring. Read one directory
@@ -832,7 +890,9 @@ function openIndex(opts, remote, fetch, strategy) {
     const words = analyse(fallback || frag.excerpt || '', id);
     if (strategy === 'first' && words.some(word => isMatch(word, terms))) return fallback;
     const baseline = strategy === 'first' ? 0 : coverage(words, terms);
-    if (baseline === terms.length) return fallback;
+    // A fuzzy group with no postings for this document cannot improve coverage.
+    const possible = terms.reduce((n, term) => n + (term.length > 0), 0);
+    if (baseline === possible) return fallback;
     try {
       return await withDeadline(async deadline => {
         const token = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -845,7 +905,7 @@ function openIndex(opts, remote, fetch, strategy) {
           if (matches > score) {
             best = entry;
             score = matches;
-            if (score === terms.length) break;
+            if (score === possible) break;
           }
         }
         if (!best) return fallback;
@@ -859,7 +919,7 @@ function openIndex(opts, remote, fetch, strategy) {
     }
   }
 
-  async function cards(m, ranked, limit, signal, terms) {
+  async function cards(m, ranked, limit, signal, plan) {
     if (m !== manifest) throw new Error('Stale search manifest');
     const results = [];
     // Preserve rank order and refill the window if a remote URL is rejected.
@@ -873,12 +933,14 @@ function openIndex(opts, remote, fetch, strategy) {
         const frag = fragments[j];
         const url = remote ? resultURL(frag.url, site) : frag.url;
         if (remote && !url) return null;
+        const match = resolveMatches(plan, docId);
         return {
           id: docId,
           url,
           title: frag.title,
           excerpt: frag.excerpt,
-          text: await preview(frag, terms, signal, m.analyzer),
+          match,
+          text: await preview(frag, match.terms, signal, m.analyzer),
           meta: frag.meta || {},
           score,
         };
@@ -891,8 +953,8 @@ function openIndex(opts, remote, fetch, strategy) {
   }
 
   async function query(q, limit, signal) {
-    const {manifest: m, ranked, terms} = await rank(q, signal);
-    return cards(m, ranked, limit, signal, terms);
+    const {manifest: m, ranked, plan} = await rank(q, signal);
+    return cards(m, ranked, limit, signal, plan);
   }
   return {query, rank, cards, prefetch, get analyser() { return manifest?.analyzer; }, current: m => m === manifest, loadManifest: getManifest};
 }

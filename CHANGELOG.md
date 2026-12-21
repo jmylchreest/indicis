@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Browser results select passages using fuzzy matches. Pass [`hit.match`](docs/static.md#highlight-fuzzy-matches) to the formatting helpers for matching highlights and counts.
+
 ### Added
 
 - The Rust library can be packaged independently for crates.io. CI verifies the extracted crate with all features enabled.

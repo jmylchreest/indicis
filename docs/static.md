@@ -67,7 +67,7 @@ import {createReader, snippet} from './search.js';
 const reader = createReader({base: '/public-index/', manifest: 'preview.json'});
 const controller = new AbortController();
 const hits = await reader.query('rollback', 8, {signal: controller.signal});
-const previews = hits.map(h => snippet(h.text || h.excerpt, 'rollback'));
+const previews = hits.map(h => snippet(h.text || h.excerpt, h.match));
 ```
 
 Render segments as text nodes. Abort superseded requests with the controller. The reader caches decoded objects, sorts keys once per accessed shard and requests up to four files per batch per query. It loads independent postings shards together, fetches trigram shards only for missed terms and loads result cards after ranking. Concurrent local lookups without cancellation share pending requests. Independently cancellable requests share completed data. Remote sources retain per-site deadlines and URL checks. Multiple readers can be composed with `createMultiReader` or `createHybridReader`. Hybrid retrieval requires a caller-supplied semantic reader.
@@ -107,10 +107,25 @@ Choose `snippetStrategy` when creating the reader. The choice affects previews o
 const reader = createReader({base: '/public-index/', snippetStrategy: 'density'});
 const query = 'image fisherman';
 const hits = await reader.query(query, 8);
-const previews = hits.map(hit => reader.snippet(hit.text || hit.excerpt, query));
+const previews = hits.map(hit => reader.snippet(hit.text || hit.excerpt, hit.match));
 ```
 
-If the introduction mentions only `image`, both opt-in strategies look for a passage containing both terms. A tie or failed lookup keeps the preview. Each selected result needs at most one directory and one passage request. Repeated query terms count once. Matching uses token prefixes.
+If the introduction mentions only `image`, both opt-in strategies look for a passage containing both terms. A tie or failed lookup keeps the preview. Each selected result needs at most one directory and one passage request. Repeated query terms count once.
+
+### Highlight fuzzy matches
+
+Each static result card carries a `match` object. Pass it in place of the query string to reuse the analyser and spellings selected during ranking. A search for `grayscale masks` can then highlight `Greyscale masks` with the original spelling. Passing a string still performs prefix matching only.
+
+```js
+const [hit] = await reader.query('grayscale masks', 1);
+if (hit) {
+  const title = reader.highlight(hit.title, hit.match);
+  const preview = reader.snippet(hit.text || hit.excerpt, hit.match);
+  const occurrences = reader.countMatches(hit.text || hit.excerpt, hit.match);
+}
+```
+
+`rank()` still returns IDs and scores. `hydrate()` adds the match information for the selected cards. Multi-reader results keep the originating site's matches. For a custom renderer, `match.analyser` identifies the profile and `match.terms` holds one entry per distinct query term. A string matches a token prefix. An array lists exact indexed spellings for one fuzzy term in this document. Count the group once for coverage and each matching token once for occurrences.
 
 Use `reader.snippet()` to apply the reader’s strategy when formatting. The standalone `snippet(text, query, {snippetStrategy: 'density'})` also works on text you already have, without making requests. With more than 32 distinct terms the reader keeps the preview and anchors on the first match.
 
