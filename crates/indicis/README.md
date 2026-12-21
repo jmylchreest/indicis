@@ -1,7 +1,7 @@
 # Indicis
 
 Search local records in Rust or publish a static BM25 index for a website.
-The static format also has a pure Go publisher and a JavaScript reader.
+The static format also has a Go publisher and a JavaScript reader.
 
 ```rust
 use indicis::{Index, Record, Request};

@@ -2,11 +2,28 @@
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-21
+
+### Added
+
+- Go callers can use `Index.SearchChecked` and `search.AnalyseChecked` to handle binding errors explicitly. Use `errors.Is(err, search.ErrLimit)` to detect search resource limits.
+- Go indexes, readers, segments and history views now support explicit, idempotent `Close`. Both Go packages expose `ErrClosed`, `ErrInvalid`, `ErrLimit` and `ErrUnavailable` for use with `errors.Is`.
+
+### Fixed
+
+- Re-emitting a reopened publication preserves the passage directory and its text windows. Static publication rejects invalid UTF-8 document IDs.
+- Appending a history segment transfers only new groups and the positions of superseded keys. Existing key blocks remain shared until compaction.
+
+### Changed
+
+- Go now [embeds Rust through purego](docs/embedded.md#embedded-rust-with-cgo-disabled) for static search, ranked batches and history candidates. Supported builds use Linux with glibc or macOS on amd64 and arm64, or Windows on amd64. No CGO or build tags are required. Upgrading the static publisher can change content-addressed filenames.
+- The zero-value Go client runs in process. An explicit CLI path retains subprocess cancellation.
+
 ## [0.0.7] - 2026-12-21
 
 ### Added
 
-- Go callers can [stream history candidates in pure Go](docs/segments.md#pure-go-history) with the same prefix, subsequence and execution visibility rules as Rust.
+- Go callers can [stream history candidates in pure Go](docs/segments.md#go-history) with the same prefix, subsequence and execution visibility rules as Rust.
 
 ## [0.0.6] - 2026-12-21
 

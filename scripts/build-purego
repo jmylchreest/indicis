@@ -1,0 +1,29 @@
+#!/bin/sh
+# Build the current host by default, or pass a Rust target with a configured linker.
+set -eu
+cd "$(dirname "$0")/.."
+target=${1:-$(rustc -vV | sed -n 's/^host: //p')}
+case "$target" in
+  x86_64-unknown-linux-gnu) platform=linux_amd64; lib=libindicis_native.so ;;
+  aarch64-unknown-linux-gnu) platform=linux_arm64; lib=libindicis_native.so ;;
+  x86_64-apple-darwin) platform=darwin_amd64; lib=libindicis_native.dylib ;;
+  aarch64-apple-darwin) platform=darwin_arm64; lib=libindicis_native.dylib ;;
+  x86_64-pc-windows-*) platform=windows_amd64; lib=indicis_native.dll ;;
+  *) echo "unsupported target $target" >&2; exit 1 ;;
+esac
+if [ "${INDICIS_ZIG:-0}" = 1 ]; then
+  export INDICIS_TARGET="$target"
+  key=$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')
+  export "CARGO_TARGET_${key}_LINKER=$PWD/scripts/zig-link"
+fi
+# Keep local source paths and the builder's dylib location out of distributed assets.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/indicis --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+case "$platform" in
+  darwin_*) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-install_name,@rpath/libindicis_native.dylib" ;;
+  windows_*) export SOURCE_DATE_EPOCH=0 ;;
+esac
+cargo build --release --locked --target-dir target --target "$target" -p indicis-native
+dest="${INDICIS_LIB_DIR:-go/internal/native/lib}/$platform.gz"
+mkdir -p "$(dirname "$dest")"
+gzip -nc9 "target/$target/release/$lib" > "$dest.new"
+mv "$dest.new" "$dest"

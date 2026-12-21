@@ -6,15 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Versioned local Indicis batch ABI for Go"
+description = "Versioned Indicis ABI for Go bindings"
 
 [lib]
-crate-type = ["staticlib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-indicis = { default-features = false, path = "../indicis", version = "0.0.7" }
+indicis = { default-features = false, path = "../indicis", version = "0.0.8" }
 zeroize.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 
 # The workspace forbids linker symbol exports. Only the bridge exports versioned symbols.
 [lints.rust]

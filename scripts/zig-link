@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Rust supplies platform linker flags. Translate the ones Zig's driver
+# handles itself so the five Go assets can be refreshed on Linux.
+set -eu
+case "$INDICIS_TARGET" in
+  *-unknown-linux-gnu)
+    exec zig cc -target "${INDICIS_TARGET%%-*}-linux-gnu.2.17" "$@" ;;
+  *-apple-darwin)
+    args=()
+    for arg; do
+      # The bridge has no iconv imports. Zig ships only libSystem.
+      [[ $arg = -liconv ]] || args+=("$arg")
+    done
+    exec zig cc -target "${INDICIS_TARGET%%-*}-macos" "${args[@]}" ;;
+  x86_64-pc-windows-gnullvm)
+    args=()
+    for arg; do
+      case "$arg" in
+        -Wl,*.def) args+=("${arg#-Wl,}") ;;
+        -Wl,--nxcompat|-Wl,--out-implib=*|-Wl,--strip-debug|-Wl,-O1) ;;
+        -lmingw*|-lmsvcrt|-lunwind) ;; # Zig supplies CRT and unwind support
+        *) args+=("$arg") ;;
+      esac
+    done
+    exec zig cc -target x86_64-windows-gnu -s -lc -lc++ "${args[@]}" ;;
+  *) echo "unsupported Zig target $INDICIS_TARGET" >&2; exit 1 ;;
+esac

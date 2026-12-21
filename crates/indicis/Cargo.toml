@@ -53,3 +53,7 @@ divan = "=0.1.21"
 [[bench]]
 name = "candidates"
 harness = false
+
+[[bench]]
+name = "publication"
+harness = false

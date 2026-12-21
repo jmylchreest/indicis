@@ -7,6 +7,8 @@ cargo run --locked -p indicis --example search
 cargo test --locked --workspace --all-features
 ```
 
+For changes to the Rust engine or native ABI, [rebuild the embedded libraries](crates/native/README.md#updating-libraries) before testing Go. Run `(cd go && CGO_ENABLED=0 go test ./... && go test -race ./...)`. The Go module ships the five compressed libraries in `go/internal/native/lib`. Run `./scripts/package-purego --check` on the pinned Linux builder before tagging. CI compares all five archives and runs the Go suite on stable and the minimum Go version.
+
 After editing `js/search.js`, run `(cd go && go generate ./search/browser)` and commit the matching embedded copy. For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
 
 ## Git hooks
@@ -33,7 +35,7 @@ Run `cargo publish --dry-run --locked --registry crates-io -p indicis` from a cl
 
 ## Publish a release
 
-Pushing a stable `vX.Y.Z` tag at the tip of `main` starts [the publishing workflow](.github/workflows/publish.yml). It checks the tagged commit against main CI, packages the crate and tests the extracted archive with all features. For a registered crate it then publishes through OIDC. Go tags, pre-releases and tag deletions do not publish. A new crate requires a manual first upload.
+Create `go/vX.Y.Z` and `vX.Y.Z` at the same tested commit and push both together with `git push --atomic origin go/vX.Y.Z vX.Y.Z`. Publication checks that both tags resolve to that commit. Pushing a stable `vX.Y.Z` tag at the tip of `main` starts [the publishing workflow](.github/workflows/publish.yml). It checks the tagged commit against main CI, packages the crate and tests the extracted archive with all features. For a registered crate it then publishes through OIDC. Go tags, pre-releases and tag deletions do not publish. A new crate requires a manual first upload.
 
 For a manual release, dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. By default the release tag must point at the dispatch commit and main CI must have passed for that commit. Restrict the GitHub environment `crates-io` to the `main` branch.
 

@@ -436,19 +436,20 @@ struct Layer {
     visible: Arc<Vec<bool>>,
 }
 impl Layer {
-    fn new(seg: Segment) -> Self {
+    fn new(seg: Arc<Segment>) -> Self {
         let visible = Arc::new(seg.rows.iter().map(|r| r.text != DELETED).collect());
-        Self {
-            seg: Arc::new(seg),
-            visible,
-        }
+        Self { seg, visible }
     }
-    fn hide(&mut self, newer: &Segment) {
+    fn hide(&mut self, newer: &Segment, mut hidden: impl FnMut(u32)) {
         let old = &self.seg;
         for &key in &newer.keys {
             let id = newer.identity(key);
             if let Ok(k) = old.keys.binary_search_by(|&n| old.identity(n).cmp(&id)) {
-                Arc::make_mut(&mut self.visible)[old.keys[k] as usize] = false;
+                let pos = old.keys[k];
+                if self.visible[pos as usize] {
+                    Arc::make_mut(&mut self.visible)[pos as usize] = false;
+                    hidden(pos);
+                }
             }
         }
     }
@@ -522,6 +523,14 @@ impl Segments {
     /// Returns [`Error::Invalid`] for a repeated namespace and ID across layers,
     /// or [`Error::Limit`] for more than 256 layers or a failed key reservation.
     pub fn from_disjoint(segments: impl IntoIterator<Item = Segment>) -> Result<Self, Error> {
+        Self::from_disjoint_shared(segments.into_iter().map(Arc::new))
+    }
+    /// Like [`Self::from_disjoint`] with shared immutable segments.
+    /// # Errors
+    /// The same validation and generation checks apply.
+    pub fn from_disjoint_shared(
+        segments: impl IntoIterator<Item = Arc<Segment>>,
+    ) -> Result<Self, Error> {
         let mut layers = Vec::new();
         for segment in segments {
             if layers.len() == MAX_LAYERS {
@@ -554,12 +563,46 @@ impl Segments {
     /// # Errors
     /// Stale writers or more than 256 layers require a fresh view or compaction.
     pub fn append(&mut self, segment: Segment) -> Result<(), Error> {
+        self.append_shared(Arc::new(segment))
+    }
+    /// Like [`Self::append`] with shared immutable segments.
+    /// # Errors
+    /// The same validation and generation checks apply.
+    pub fn append_shared(&mut self, segment: Arc<Segment>) -> Result<(), Error> {
+        self.append_tracking(segment, None)
+    }
+
+    /// Append and report newly hidden slots in the original flattened execution
+    /// order. Slots include earlier hidden keys and reset on compaction.
+    /// # Errors
+    /// Like [`Self::append_shared`], rejects stale or full views.
+    pub fn append_projected(&mut self, segment: Arc<Segment>) -> Result<Vec<usize>, Error> {
+        let mut hidden = Vec::new();
+        self.append_tracking(segment, Some(&mut hidden))?;
+        Ok(hidden)
+    }
+
+    fn append_tracking(
+        &mut self,
+        segment: Arc<Segment>,
+        mut hidden: Option<&mut Vec<usize>>,
+    ) -> Result<(), Error> {
         if self.layers.len() >= MAX_LAYERS {
             return Err(Error::Limit);
         }
         self.advance()?;
+        let mut base = 0;
         for layer in &mut self.layers {
-            layer.hide(&segment);
+            let seg = Arc::clone(&layer.seg);
+            layer.hide(&segment, |pos| {
+                if let Some(slots) = &mut hidden {
+                    let text = seg.rows[pos as usize].text;
+                    // reindex groups occurrences in increasing row order.
+                    let offset = seg.occurrences(text).partition_point(|&p| p < pos);
+                    slots.push(base + seg.offsets[text as usize] as usize + offset);
+                }
+            });
+            base += seg.positions.len();
         }
         self.layers.push(Layer::new(segment));
         Ok(())
@@ -591,7 +634,7 @@ impl Segments {
         }
         let merged = Segment::build(self.layers.iter().flat_map(Layer::records), [])?;
         self.advance()?;
-        self.layers = vec![Layer::new(merged)];
+        self.layers = vec![Layer::new(Arc::new(merged))];
         Ok(())
     }
     /// The sole segment after compaction, if the view is still current.
@@ -672,6 +715,81 @@ impl Segments {
             }
         })
         .fuse()
+    }
+
+    /// Borrow visible execution keys in the group order used by
+    /// [`Self::candidate_batches`]. A group may be empty after replacement.
+    /// Only use this mapping for the same generation of a pre-authorised view.
+    pub fn execution_groups(&self) -> impl Iterator<Item = impl Iterator<Item = (&str, &str)>> {
+        self.groups_from(0)
+    }
+
+    /// Visible groups added by the most recent append, in scan order.
+    pub fn latest_execution_groups(
+        &self,
+    ) -> impl Iterator<Item = impl Iterator<Item = (&str, &str)>> {
+        self.groups_from(self.layers.len().saturating_sub(1))
+    }
+
+    fn groups_from(
+        &self,
+        start: usize,
+    ) -> impl Iterator<Item = impl Iterator<Item = (&str, &str)>> {
+        self.layers.iter().skip(start).flat_map(|layer| {
+            (0..layer.seg.texts.len()).map(move |i| {
+                let seg = &layer.seg;
+                seg.positions[seg.offsets[i] as usize..seg.offsets[i + 1] as usize]
+                    .iter()
+                    .filter(|&&p| layer.visible[p as usize])
+                    .map(|&p| seg.identity(p))
+            })
+        })
+    }
+
+    /// Match groups in windows of at most 1024 for hosts with costly callback
+    /// crossings. Set one byte per group with an eligible execution. The second
+    /// callback receives a mask of matching groups over that same window.
+    /// Hosts must still check each execution before delivery. Return false to stop.
+    /// # Errors
+    /// A concurrent update invalidates all masks and returns [`Error::Cancelled`].
+    pub fn candidate_batches(
+        &self,
+        query: CandidateQuery<'_>,
+        mut allow: impl FnMut(&mut [u8]) -> bool,
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), Error> {
+        let matches = query.matcher();
+        let mut mask = [0; 1024];
+        'layers: for layer in &self.layers {
+            let texts = &layer.seg.texts;
+            for start in (0..texts.len()).step_by(mask.len()) {
+                if !self.current(self.generation) {
+                    return Err(Error::Cancelled);
+                }
+                let size = mask.len().min(texts.len() - start);
+                let flags = &mut mask[..size];
+                flags.fill(0);
+                if !allow(flags) {
+                    break 'layers;
+                }
+                if !self.current(self.generation) {
+                    return Err(Error::Cancelled);
+                }
+                for (i, flag) in flags.iter_mut().enumerate() {
+                    if *flag != 0 {
+                        *flag = u8::from(matches(texts.get(slot(start + i)?)));
+                    }
+                }
+                if flags.contains(&1) && !emit(flags) {
+                    break 'layers;
+                }
+            }
+        }
+        if self.current(self.generation) {
+            Ok(())
+        } else {
+            Err(Error::Cancelled)
+        }
     }
 
     /// Find literal fragments in the primary text, newest first.

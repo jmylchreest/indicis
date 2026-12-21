@@ -1,26 +1,30 @@
-// Adapted from Colophon search (Apache-2.0). Modified for Indicis.
 package search
 
-import (
-	"strings"
-	"unicode"
+import "github.com/jmylchreest/indicis/go/internal/native"
+
+const (
+	SimpleAnalyserID = "simple-1"
+	Simple2ID        = "simple-2"
+	Simple2FullID    = "simple-2-full"
 )
 
-// SimpleAnalyserID identifies the v1 tokenisation rules. It is recorded in the emitted manifest
-// so a browser reader can refuse an index built by incompatible rules. Bump it whenever the
-// rules change (e.g. when NFC normalisation or stemming is added) — see the static search specification.
-const SimpleAnalyserID = "simple-1"
-
-// Analyse applies Unicode simple lowercase to each code point and splits on
-// runs of non-letters and non-numbers. The shared testdata/analyzer.json vectors
-// guard compatibility with the browser reader and existing simple-1 indexes.
-func Analyse(text string) []string {
-	lower := strings.ToLower(text)
-	return strings.FieldsFunc(lower, isSeparator)
+func builtin(id string) Analyser {
+	switch id {
+	case SimpleAnalyserID, Simple2ID, Simple2FullID:
+		return func(text string) []string {
+			terms, err := native.Analyse(id, text)
+			if err != nil {
+				panic(err)
+			}
+			return terms
+		}
+	}
+	return nil
 }
 
-// isSeparator reports whether r breaks a token: anything that is not a letter or a number. This
-// is the exact rule the JS reader mirrors with /[^\p{L}\p{N}]+/u.
-func isSeparator(r rune) bool {
-	return !unicode.IsLetter(r) && !unicode.IsNumber(r)
-}
+// Analyse tokenises text with the Rust simple-1 analyser. It panics if the
+// binding fails. Use AnalyseChecked to handle errors explicitly.
+func Analyse(text string) []string { return builtin(SimpleAnalyserID)(text) }
+
+// AnalyseChecked applies simple-1 and reports native binding errors.
+func AnalyseChecked(text string) ([]string, error) { return native.Analyse(SimpleAnalyserID, text) }

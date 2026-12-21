@@ -98,7 +98,13 @@ func TestShardExpansionLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = readShard(mapWriter{"oversize.gz": packed}.fsys(), "oversize.gz"); err == nil {
+	files := mapWriter{}
+	m, err := Build([]Doc{{ID: "doc", Body: "term"}}, files, BuildOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files[m.Shards[0].File] = packed
+	if _, err = Open(files.fsys()); err == nil {
 		t.Fatal("accepted oversized decoded shard")
 	}
 }

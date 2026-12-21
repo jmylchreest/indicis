@@ -56,3 +56,49 @@ func BenchmarkCandidates(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkHistoryUpdates includes the key projection excluded from warm scans.
+// Each append starts with a fresh one-layer history and replaces one key.
+func BenchmarkHistoryUpdates(b *testing.B) {
+	records := make([]Record, 100000)
+	for i := range records {
+		records[i] = Record{Namespace: "shell", ID: strconv.Itoa(i), Text: "git status " + strconv.Itoa(i%10000)}
+	}
+	base, err := BuildSegment(records, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	delta, err := BuildSegment([]Record{{Namespace: "shell", ID: "0", Text: "git log"}}, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, step := range []string{"build", "open", "append"} {
+		b.Run(step, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if step == "build" {
+					if _, err := BuildSegment(records, nil); err != nil {
+						b.Fatal(err)
+					}
+					continue
+				}
+				if step == "append" {
+					b.StopTimer()
+				}
+				view, err := FromDisjoint(base)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if step == "append" {
+					b.StartTimer()
+					if err = view.Append(delta); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if view.Count() != len(records) {
+					b.Fatal(view.Count())
+				}
+			}
+		})
+	}
+}

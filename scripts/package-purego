@@ -1,0 +1,22 @@
+#!/bin/sh
+# Canonical five-target release build. Verification never overwrites the inputs.
+set -eu
+cd "$(dirname "$0")/.."
+test "$(rustc --version | cut -d' ' -f2)" = 1.97.1
+test "$(zig version)" = 0.17.1
+case "${1:-}" in
+  --check)
+    INDICIS_LIB_DIR=$(mktemp -d)
+    export INDICIS_LIB_DIR
+    trap 'rm -rf "$INDICIS_LIB_DIR"' EXIT ;;
+  '') unset INDICIS_LIB_DIR ;;
+  *) echo 'usage: scripts/package-purego [--check]' >&2; exit 2 ;;
+esac
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+    x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnullvm
+do
+    INDICIS_ZIG=1 ./scripts/build-purego "$target"
+done
+if [ "${1:-}" = --check ]; then
+    diff -qr go/internal/native/lib "$INDICIS_LIB_DIR"
+fi

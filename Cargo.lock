@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "indicis"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aes-gcm",
  "crc32fast",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "indicis-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -401,9 +401,10 @@ dependencies = [
 
 [[package]]
 name = "indicis-native"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "indicis",
+ "serde",
  "serde_json",
  "zeroize",
 ]

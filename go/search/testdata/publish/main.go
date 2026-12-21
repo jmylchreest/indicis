@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Publish the shared browser test input with the pure Go writer.
+// Publish the shared browser test input with the Go writer.
 package main
 
 import (

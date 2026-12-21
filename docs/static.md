@@ -1,6 +1,6 @@
 # Static search for public documentation
 
-Build once with either the [pure Go package](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three default to simple-1 and use BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
+Build once with either the [Go binding](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three default to simple-1 and use BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
 
 ## Publish
 
@@ -24,26 +24,32 @@ Supply a fresh output directory. The default manifest is `manifest.json`. Use `-
 From your Go module with Go 1.22 or newer, install the reader and builder.
 
 ```sh
-go get github.com/jmylchreest/indicis/go/search@v0.0.7
+go get github.com/jmylchreest/indicis/go/search@v0.0.8
 ```
 
-See the [runnable example](../go/search/example_test.go) to build an index in memory. The package uses only the standard library. Use a trusted local publication. Open it once per generation and reuse the index.
+See the [runnable example](../go/search/example_test.go) to build an index in memory. See the [embedded runtime requirements](embedded.md#embedded-rust-with-cgo-disabled). Use a trusted local publication. Open it once per generation and reuse the index.
 
 ```go
 idx, err := search.OpenManifest(os.DirFS("public-index"), "preview.json")
 if err != nil {
     return err
 }
-hits := idx.Search("rollback", 8)
+defer idx.Close()
+hits, err := idx.SearchChecked("rollback", 8)
+if err != nil {
+    return err
+}
 ```
 
-Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors sort the vocabulary once. Concurrent typo searches share one lazily built trigram map. Custom analysers must be concurrency-safe and are for in-memory queries only. Select a built-in profile with `BuildOptions.AnalyserID` for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. The total size of an eager Go index depends on the trusted publication.
+Use `errors.Is(err, search.ErrLimit)` to detect a resource limit. Built-in analysis accepts queries up to 4096 bytes, 64 tokens and 128 Unicode scalars per token. The original `Index.Search` returns nil on failure. For standalone tokenisation, `search.AnalyseChecked` reports binding errors and `search.Analyse` panics on them.
+
+Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors retain an immutable Rust snapshot and encoded files for re-emission. Custom analysers must be concurrency-safe and are for in-memory queries only. Select a built-in profile with `BuildOptions.AnalyserID` for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. Eager opening allows 256 MiB of decoded shards, cards, passage directories and text windows. It reads every referenced passage so `Emit` can republish to an empty destination after the original filesystem is gone. Use valid UTF-8 document IDs. Close readers and indexes when finished. Rust publication budgets also apply. A body larger than 1 MiB can still supply ranking terms when Go skips its oversized passages.
 
 ## Loading shards
 
 Use `search.OpenLazy(fsys)` for occasional queries. It reads the manifest, then loads postings on demand and opens cards only for the requested hits. Handle the error from `hits, err := reader.Search(query, limit)` because a later read can fail. Use `search.Open(fsys)` to load the index up front for repeated searches.
 
-To choose at runtime, call `search.OpenWithMode(fsys, "manifest.json", mode)` with `search.Lazy` or `search.Eager`. Both modes return a reader with the same error-returning search method. Lazy Go and Rust searches accept up to 4,096 query bytes, 64 tokens and 128 Unicode scalars per token.
+To choose at runtime, call `search.OpenWithMode(fsys, "manifest.json", mode)` with `search.Lazy` or `search.Eager`. Both modes return a reader with the same error-returning search method. Go and Rust readers accept up to 4,096 query bytes, 64 tokens and 128 Unicode scalars per token.
 
 Go’s `reader.PostingFiles(query)` and Rust’s `reader.posting_files(query)` list the initial paths in query order without reading any shards. A host can warm its own filesystem or object cache. Both readers discard decoded lazy shards after each search.
 
@@ -153,6 +159,14 @@ node --test js/search.test.mjs
 ```
 
 The Go package, ES module and format description derive from Colophon search at 24749d2 under Apache-2.0.
+
+### Benchmark static indexing
+
+Run the Rust suite with `cargo bench --locked -p indicis --bench publication`. It times publication with and without fuzzy shards, then measures lazy queries with a reused or reopened reader. Run the Go suite with `(cd go && CGO_ENABLED=0 go test ./search -run '^$' -bench 'Publication|StaticReader' -benchmem)`. Both publishers use 100 synthetic pages with Unicode text, metadata and passages. The reader benchmarks have different datasets and cache policies.
+
+The Go benchmark starts with Go documents and writes to a copying in-memory sink. Timing includes serialization, Rust indexing, compression, callback copies and manifest decoding. Library loading, document preparation, rendering and deployment are excluded. Go allocation figures omit the Rust heap. Compare total emitted bytes using `output-B/op`. Switching from the older Go writer changes object names and can invalidate cached files.
+
+For a local workload, set `INDICIS_BENCH_DOCS` to the absolute path of a JSON array captured by marshaling public `[]search.Doc` immediately before `Build`. Keep the capture outside Git. CI runs only repository-owned synthetic workloads.
 
 ## Application data
 

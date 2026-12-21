@@ -20,7 +20,7 @@ Add Indicis to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-indicis = "0.0.7"
+indicis = "0.0.8"
 ```
 
 ```rust
@@ -43,7 +43,7 @@ The callback decides which records the caller may search. Use the returned IDs t
 
 ## Publish a static index in Go
 
-Install the pure Go package with `go get github.com/jmylchreest/indicis/go/search@v0.0.7`. This program writes an index and the matching browser module to `public/search/`.
+Install the latest released module with `go get github.com/jmylchreest/indicis/go/search`. Since v0.0.8, Go uses the [embedded Rust engine](docs/embedded.md#embedded-rust-with-cgo-disabled). This program writes an index and the matching browser module to `public/search/`.
 
 ```go
 package main
@@ -112,7 +112,7 @@ The [Go benchmark](go/search/reader_test.go) searches 1,000 synthetic pages for 
 | Lazy | 3.96 ms | 2.80 ms |
 | Eager | 15.80 ms | 0.64 ms |
 
-These are medians of five runs on one AMD Ryzen AI 5 340 core with Go 1.27.5 on Linux. They exclude network and disk latency. See the [reproduction steps](docs/benchmarks/provider-benchmarks.md#go-reader-modes).
+These historical measurements predate the migration to Rust. They are medians of five runs on one AMD Ryzen AI 5 340 core with Go 1.27.5 on Linux. They exclude network and disk latency. See the [reproduction steps](docs/benchmarks/provider-benchmarks.md#go-reader-modes).
 
 For local Rust search, an [earlier million-record benchmark](docs/benchmarks/cpu.md#one-million-records) found the ten newest `git` keys in 5.38 ms from a fresh process. Full ranking with counts took 240 ms. The [browser measurements](docs/benchmarks/provider-benchmarks.md#static-readers) cover simulated network latency.
 

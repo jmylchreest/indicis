@@ -1,0 +1,54 @@
+#!/bin/bash
+# Exercise a version-only upgrade without modifying Colophon or populating
+# the user's module cache with an unpublished version.
+set -euo pipefail
+version=${2:-v0.0.8}
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
+site=$(cd "${1:?pass a Colophon checkout}" && pwd)
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/site"
+git -C "$site" archive HEAD | tar -x -C "$work/site"
+git -C "$site" log -1 --format='Testing Colophon %H'
+
+module=github.com/jmylchreest/indicis/go
+proxy="$work/proxy/$module/@v"
+mkdir -p "$proxy"
+cp go/go.mod "$proxy/$version.mod"
+printf '{"Version":"%s","Time":"2026-01-01T00:00:00Z"}\n' "$version" > "$proxy/$version.info"
+# Include working changes, excluding ignored local build products.
+python3 - "$proxy/$version.zip" "$module@$version" <<'PY'
+import pathlib
+import subprocess
+import sys
+import zipfile
+
+files = subprocess.check_output(
+    ["git", "ls-files", "-co", "--exclude-standard", "-z", "go"]
+)
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:
+    for name in files.decode().split("\0"):
+        path = pathlib.Path(name)
+        if path.is_file():
+            archive.write(path, sys.argv[2] + "/" + str(path.relative_to("go")))
+PY
+
+cd "$work/site"
+export GOWORK=off CGO_ENABLED=0
+export GOPROXY="file://$work/proxy,file://$(go env GOMODCACHE)/cache/download,$(go env GOPROXY)"
+export GOMODCACHE="$work/modules" GOFLAGS=-modcacherw
+export GONOSUMDB="$module" GONOPROXY=none
+GOPROXY="file://$work/proxy" go mod download "$module@$version"
+go get "$module@$version"
+test "$(go list -m -f '{{if .Replace}}replaced{{else}}{{.Version}}{{end}}' "$module")" = "$version"
+go test -mod=readonly -count=1 ./...
+for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+    echo "Building $platform"
+    GOOS=${platform%/*} GOARCH=${platform#*/} go build -mod=readonly -trimpath -ldflags '-s -w' -o "$work/colophon" ./cmd/colophon
+    go version -m "$work/colophon" | awk -v mod="$module" -v version="$version" '
+        $1 == "dep" && $2 == mod && $3 == version { print; found = 1 }
+        $1 == "dep" && $2 == "github.com/ebitengine/purego" { native = 1 }
+        END { exit (!found || !native) }
+    '
+done

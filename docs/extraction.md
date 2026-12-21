@@ -78,4 +78,4 @@ For long pages, evaluate section-level documents first. If a section is still to
 
 Compare equal rankings and filters across IDs-only, snippet-only and payload queries. Count fragment reads and decoded bytes, including a test with large inline payloads. Verify that payload changes alone leave postings and scores unchanged. Exercise cancellation, invalid spans, Unicode, repeated headings and matches beyond the initial 1,500 characters.
 
-Measure stripped binary size, index and compressed transfer bytes, ingestion throughput, peak memory and cold and warm p50/p95 latency. Compare a minimal build with each optional feature separately. Include the pure Go publisher and browser reader. Report actual requests and bytes for referenced media separately from search results.
+Measure stripped binary size, index and compressed transfer bytes, ingestion throughput, peak memory and cold and warm p50/p95 latency. Compare a minimal build with each optional feature separately. Include the Go publisher and browser reader. Report actual requests and bytes for referenced media separately from search results.

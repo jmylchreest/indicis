@@ -40,7 +40,7 @@ struct Shard {
     file: String,
 }
 /// V1 result metadata, fetched only for the requested page.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Card {
     /// Display label.
     pub title: String,
@@ -70,7 +70,18 @@ pub struct Reader<F> {
     get: F,
     m: Manifest,
     analyser: Analyser,
+    eager: Option<Box<Loaded>>,
 }
+
+#[derive(Default)]
+struct Loaded {
+    lex: Map<String, Postings>,
+    tri: Map<String, Map<String, Vec<String>>>,
+    cards: Map<String, Card>,
+}
+
+/// An immutable reader that owns all decoded objects.
+pub type LoadedReader = Reader<fn(&str) -> io::Result<io::Empty>>;
 
 fn valid_manifest(name: &str) -> bool {
     safe(name)
@@ -125,6 +136,9 @@ where
         ) else {
             return Ok(None);
         };
+        if let Some(index) = &self.reader.eager {
+            return Ok(index.lex.get(path));
+        }
         if !self.lex.contains_key(path) {
             let data = self.reader.load(path, &mut self.budget)?;
             self.lex.insert(path.into(), data);
@@ -156,12 +170,17 @@ where
             let Some(path) = shard(&self.reader.m.trigrams, gram[0]) else {
                 continue;
             };
-            if !self.tri.contains_key(path) {
+            if self.reader.eager.is_none() && !self.tri.contains_key(path) {
                 let data = self.reader.load(path, &mut self.budget)?;
                 self.tri.insert(path.into(), data);
             }
             let key = Zeroizing::new(gram.iter().collect::<String>());
-            if let Some(terms) = self.tri[path].get(key.as_str()) {
+            let tri = self
+                .reader
+                .eager
+                .as_ref()
+                .map_or(&self.tri, |index| &index.tri);
+            if let Some(terms) = tri[path].get(key.as_str()) {
                 for t in terms {
                     if seen.insert(t.clone()) {
                         if seen.len() > 10_000 {
@@ -213,7 +232,86 @@ where
                 return Err(Error::Invalid);
             }
         }
-        Ok(Self { get, m, analyser })
+        Ok(Self {
+            get,
+            m,
+            analyser,
+            eager: None,
+        })
+    }
+
+    /// Decode all objects and detach from the source filesystem.
+    /// # Errors
+    /// Rejects missing or invalid objects and excessive decoded input.
+    pub fn into_eager(self) -> Result<LoadedReader, Error> {
+        #[derive(Deserialize)]
+        struct Fragment {
+            #[serde(flatten)]
+            card: Card,
+            #[serde(default)]
+            passages: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            file: String,
+        }
+        let mut index = Loaded::default();
+        let mut budget = 256 << 20;
+        for s in &self.m.shards {
+            let data: Postings = self.load(&s.file, &mut budget)?;
+            for (id, n) in data.values().flatten() {
+                if *n == 0 || self.m.docs.get(id).is_none_or(|d| *n > d.len) {
+                    return Err(Error::Invalid);
+                }
+            }
+            index.lex.insert(s.file.clone(), data);
+        }
+        for s in &self.m.trigrams {
+            index
+                .tri
+                .insert(s.file.clone(), self.load(&s.file, &mut budget)?);
+        }
+        // The host caches the bytes for re-publication. Visit each referenced
+        // object once, under the same path and aggregate limits as the cards.
+        let mut directories = Set::new();
+        let mut texts = Set::new();
+        for d in self.m.docs.values() {
+            if !index.cards.contains_key(&d.frag) {
+                let Fragment { card, passages } = parse(
+                    (self.get)(&d.frag).map_err(|_| Error::Unavailable)?,
+                    &mut budget,
+                )?;
+                index.cards.insert(d.frag.clone(), card);
+                if let Some(path) = passages {
+                    if !safe(&path) || !path.starts_with("passage/") {
+                        return Err(Error::Invalid);
+                    }
+                    if directories.insert(path.clone()) {
+                        let entries: Vec<Entry> = parse(
+                            (self.get)(&path).map_err(|_| Error::Unavailable)?,
+                            &mut budget,
+                        )?;
+                        for entry in entries {
+                            if !safe(&entry.file) || !entry.file.starts_with("passage/") {
+                                return Err(Error::Invalid);
+                            }
+                            if texts.insert(entry.file.clone()) {
+                                let _: String = parse(
+                                    (self.get)(&entry.file).map_err(|_| Error::Unavailable)?,
+                                    &mut budget,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Reader {
+            get: |_| Err(io::ErrorKind::NotFound.into()),
+            m: self.m,
+            analyser: self.analyser,
+            eager: Some(Box::new(index)),
+        })
     }
     fn load<T: DeserializeOwned>(&self, path: &str, budget: &mut u64) -> Result<T, Error> {
         let r = (self.get)(path).map_err(|_| Error::Unavailable)?;
@@ -255,6 +353,20 @@ where
     /// Rejects corrupt or missing objects and queries exceeding the read or token budget.
     #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
     pub fn search(&self, q: &str, limit: usize, typos: bool) -> Result<Vec<Match>, Error> {
+        let terms = self.query_tokens(q)?;
+        self.search_terms(terms.iter().map(|t| t.term.as_str()), limit, typos)
+    }
+
+    /// Search with terms supplied by an in-memory host analyser.
+    /// # Errors
+    /// Rejects malformed postings and unavailable objects.
+    #[allow(clippy::suboptimal_flops)]
+    pub fn search_terms<'a>(
+        &self,
+        terms: impl IntoIterator<Item = &'a str>,
+        limit: usize,
+        typos: bool,
+    ) -> Result<Vec<Match>, Error> {
         let mut cache = Cache {
             reader: self,
             budget: 64 << 20,
@@ -262,8 +374,8 @@ where
             tri: Map::new(),
         };
         let mut matched = Set::new();
-        for token in self.query_tokens(q)? {
-            cache.expand(&token.term, typos, &mut matched)?;
+        for term in terms {
+            cache.expand(term, typos, &mut matched)?;
         }
         let mut scores = Map::<String, f64>::new();
         let Params { k1, b } = self.m.bm25;
@@ -299,10 +411,18 @@ where
         }
         rows.into_iter()
             .map(|(id, score)| {
-                let card = parse(
-                    (self.get)(&self.m.docs[&id].frag).map_err(|_| Error::Unavailable)?,
-                    &mut cache.budget,
-                )?;
+                let card = if let Some(index) = &self.eager {
+                    index
+                        .cards
+                        .get(&self.m.docs[&id].frag)
+                        .ok_or(Error::Invalid)?
+                        .clone()
+                } else {
+                    parse(
+                        (self.get)(&self.m.docs[&id].frag).map_err(|_| Error::Unavailable)?,
+                        &mut cache.budget,
+                    )?
+                };
                 Ok(Match { id, score, card })
             })
             .collect()

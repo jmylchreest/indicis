@@ -33,3 +33,10 @@ func TestRankedSpans(t *testing.T) {
 		t.Fatal("invalid evidence")
 	}
 }
+
+func TestEmbeddedDefault(t *testing.T) {
+	got, err := (Client{}).Search(context.Background(), []Record{{Namespace: "a", ID: "1", Text: "git status"}}, Query{Text: "git"})
+	if err != nil || len(got) != 1 || got[0].Total != 1 {
+		t.Fatal(got, err)
+	}
+}

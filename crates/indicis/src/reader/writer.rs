@@ -225,8 +225,69 @@ pub fn publish_static(
     options: PublicationOptions<'_>,
     analyser: Analyser,
     passages: bool,
+    put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    publish_configured(
+        docs,
+        options,
+        analyser,
+        passages,
+        &StaticSettings::default(),
+        put,
+    )
+}
+
+/// Additional settings for hosts building in-memory or public indexes.
+pub struct StaticSettings {
+    /// Term frequency saturation.
+    pub k1: f64,
+    /// Length normalisation.
+    pub b: f64,
+    /// Allow large documents, omitting passages above one MiB.
+    pub allow_large: bool,
+    /// Host-supplied tokens by document ID for private in-memory indexes only.
+    pub tokens: Map<String, Vec<String>>,
+}
+impl Default for StaticSettings {
+    fn default() -> Self {
+        Self {
+            k1: 1.2,
+            b: 0.75,
+            allow_large: false,
+            tokens: Map::new(),
+        }
+    }
+}
+
+impl StaticSettings {
+    fn terms(&self, d: &Document, analyser: Analyser) -> Vec<String> {
+        self.tokens.get(&d.id).map_or_else(
+            || {
+                analyser
+                    .tokens(&format!("{} {}", d.title, d.body))
+                    .into_iter()
+                    .map(|mut t| std::mem::take(&mut t.term))
+                    .collect()
+            },
+            Clone::clone,
+        )
+    }
+}
+
+/// Build a static index with explicit scoring and size settings.
+/// # Errors
+/// Rejects invalid parameters and the same errors as [`publish_static`].
+pub fn publish_configured(
+    docs: &[Document],
+    options: PublicationOptions<'_>,
+    analyser: Analyser,
+    passages: bool,
+    settings: &StaticSettings,
     mut put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    if !settings.k1.is_finite() || settings.k1 < 0.0 || !(0.0..=1.0).contains(&settings.b) {
+        return Err(Error::Invalid);
+    }
     let id = match analyser {
         Analyser::Simple => "simple-1",
         Analyser::Simple2 => "simple-2",
@@ -251,16 +312,16 @@ pub fn publish_static(
     let mut total = 0u32;
     let mut terms_left = 4_000_000usize;
     for (id, d) in sorted {
-        if d.body.len() + d.title.len() > 1 << 20 {
+        if !settings.allow_large && d.body.len() + d.title.len() > 1 << 20 {
             return Err(Error::Limit);
         }
-        let tokens = analyser.tokens(&format!("{} {}", d.title, d.body));
+        let tokens = settings.terms(d, analyser);
         terms_left = terms_left.checked_sub(tokens.len()).ok_or(Error::Limit)?;
         let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
         total = total.checked_add(len).ok_or(Error::Limit)?;
         let mut freq = Map::new();
-        for mut t in tokens {
-            *freq.entry(std::mem::take(&mut t.term)).or_insert(0u32) += 1;
+        for t in tokens {
+            *freq.entry(t).or_insert(0u32) += 1;
         }
         for (term, n) in freq {
             budget = budget
@@ -274,7 +335,13 @@ pub fn publish_static(
                 .or_default()
                 .push((id, n));
         }
-        let frag = fragment(d, analyser, passages, &mut fragments, &mut put)?;
+        let frag = fragment(
+            d,
+            analyser,
+            passages && d.body.len() <= 1 << 20,
+            &mut fragments,
+            &mut put,
+        )?;
         metadata.insert(id.into(), Doc { len, frag });
     }
     let mut grams = Map::<char, Map<String, Vec<&str>>>::new();
@@ -306,7 +373,10 @@ pub fn publish_static(
     let m = Manifest {
         v: 1,
         analyser: id.into(),
-        bm25: Params { k1: 1.2, b: 0.75 },
+        bm25: Params {
+            k1: settings.k1,
+            b: settings.b,
+        },
         count,
         avgdl: f64::from(total) / f64::from(count.max(1)),
         docs: metadata,

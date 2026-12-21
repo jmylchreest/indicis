@@ -103,17 +103,17 @@ The compatibility boundary includes the version 1 JSON batch, the bounded Rust f
 
 ## Go and Colophon
 
-For v1 documentation search, use the [pure Go package or JavaScript reader](static.md). Public fragments include up to 1,500 characters of body text. The general batch API below has different ranking semantics.
+Use [go/search](static.md) for public documentation and [Segments](segments.md#go-history) for previously authorised history. Both use the same Rust library as ranked queries. The [browser reader](../go/search/browser) embeds JavaScript independently.
 
-For [history candidates](segments.md#pure-go-history), use `indicis.Segments` directly in pure Go. For ranked batches, the default [Go client](../go/client.go) uses a subprocess. Build the optional [in-process client](../go/native.go) with a C compiler and the matching static library in the default target directory.
+### Embedded Rust with CGO disabled
 
-```sh
-cargo build --release --locked -p indicis-native -p indicis-cli
-cd go
-INDICIS_BIN="$PWD/../target/release/indicis" go test -tags indicis_native -count=1 ./...
-```
+The Go module includes compressed libraries for Linux with glibc and macOS on amd64 and arm64, and Windows on amd64. Go embeds only the selected target. Consumers can build with `CGO_ENABLED=0` without Cargo, a C compiler, a build tag or a separate library installation. The executable still needs a compatible system loader and runtime. On Unix the first call writes the library to a private temporary directory, loads it and unlinks it. Choose a temporary filesystem that permits executable mappings. Windows keeps a digest-verified DLL in the user cache.
 
-Use `NativeClient{Weights: weights}.Search(ctx, records, queries...)` with cgo and the build tag. The binding copies JSON across two synchronous callbacks using an opaque Go handle. Neither side retains a foreign pointer. Input and output are each limited to 64 MiB. The host checks cancellation before and after the call. Use the process client for interruption during execution. Both batch transports rebuild the in-memory index per call. Use [NativeClient.Open](resident.md) for repeated queries. Native linking was tested on Linux amd64.
+Use `Client{}` or `NativeClient{}` for in-process ranked batches. The engine checks cancellation at call boundaries. Set `Client.Binary` to an absolute CLI path when cancellation must terminate a running query. Use [NativeClient.Open](resident.md) for repeated queries and close the resident snapshot when finished. Ranked input and output are each limited to 64 MiB.
+
+The [bridge](../crates/native/src/bindings.rs) uses synchronous callbacks and numeric handles. The [internal Go binding](../go/internal/native) provides typed operations for static search, history and ranked queries. It owns the native handles and translates callback events and status codes. Ranked requests share their JSON encoding with the CLI.
+
+Rust owns search state. Go retains execution keys for callbacks and encoded static objects for re-emission. Call `Close` on each index, reader, segment, history view and resident snapshot when finished. For static and history handles the last active native call releases a closed object. Repeated closure is safe. Go finalisers provide a fallback for those handles. Use `errors.Is` with `ErrClosed`, `ErrInvalid`, `ErrLimit` or `ErrUnavailable` in either Go package. Errors from caller-owned filesystems and writers retain their original identity. The Go heap metrics exclude Rust allocations. See the [build instructions](../crates/native/README.md) for updating packaged libraries.
 
 `indicis publish DIR` accepts a JSON array of public documents with `id`, `title`, `url`, `body` and optional string `meta`. It emits a fresh Colophon v1 publication with [configurable tokenisation](static.md#unicode-matching) (default `simple-1`), prefix and typo shards, and 200-character excerpts. Rust callers can disable typo shards with `write_colophon`. Each object has a 16 MiB limit. The builder enforces additional term and expansion budgets. Publish only content suitable for disclosure.
 

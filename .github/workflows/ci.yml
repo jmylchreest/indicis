@@ -104,7 +104,6 @@ jobs:
         run: |
           cmp LICENSE crates/indicis/LICENSE
           cmp go/search/UNICODE-LICENSE crates/indicis/UNICODE-LICENSE
-          cmp go/search/unicode17.bin crates/indicis/src/unicode17.bin
           cargo package --locked -p indicis
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "indicis") | .version')
           unpack=$(mktemp -d "$RUNNER_TEMP/indicis.XXXXXXXX")
@@ -134,15 +133,71 @@ jobs:
           cd go
           CGO_ENABLED=0 go test -count=1 ./...
           go test -race -count=1 ./search/...
-      - name: Exercise Go client against the Rust binary
+      - name: Exercise Go bindings against a fresh Rust build
         if: matrix.os != 'windows-latest' && matrix.rust == 'stable'
         run: |
           cargo build --locked -p indicis-cli
-          cargo build --locked --release -p indicis-native
+          ./scripts/build-purego
+          export INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis"
           cd go
-          INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis" go test -count=1 ./...
-          INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis" go test -race -tags indicis_native -count=1 ./...
-          go vet -tags indicis_native ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+          CGO_ENABLED=0 go vet ./...
+          go test -race -count=1 ./...
+      - name: Benchmark Rust and Go search
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cargo bench --locked -p indicis --bench publication --bench candidates
+          cd go
+          CGO_ENABLED=0 go test -run '^$' -bench . -benchmem -benchtime=250ms -count=1 -p 1 ./...
+  verify-go-libraries:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
+        with:
+          toolchain: 1.97.1
+          targets: aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnullvm
+      - name: Rebuild and compare all packaged libraries
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$TMPDIR/zig.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $TMPDIR/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$TMPDIR/zig"
+          tar -xf "$TMPDIR/zig.tar.xz" -C "$TMPDIR/zig" --strip-components=1
+          export PATH="$TMPDIR/zig:/usr/lib/llvm-18/bin:$PATH"
+          ./scripts/package-purego --check
+  packaged-go:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+        go: [stable]
+        include:
+          - os: ubuntu-latest
+            go: '1.22.x'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Exercise packaged Rust without a compiler
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go mod download
+          go mod verify
+          go test -count=1 ./...
   deny:
     runs-on: ubuntu-latest
     permissions:

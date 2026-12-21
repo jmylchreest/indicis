@@ -1,12 +1,12 @@
-//go:build indicis_native && cgo
-
 package indicis
 
 import (
 	"context"
+	"errors"
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -112,4 +112,32 @@ func BenchmarkNativeReuse(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestPublicErrorIdentity(t *testing.T) {
+	if _, err := BuildSegment([]Record{{Namespace: "a", ID: strings.Repeat("a", 1025)}}, nil); !errors.Is(err, ErrLimit) {
+		t.Fatal(err)
+	}
+	if _, err := BuildSegment([]Record{{Namespace: "a"}}, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	c := NativeClient{}
+	ctx := context.Background()
+	records := []Record{{Namespace: "a", ID: "1", Text: "test"}}
+	query := Query{Text: strings.Repeat("q", 4097)}
+	if _, err := c.Search(ctx, records, query); !errors.Is(err, ErrLimit) {
+		t.Fatal(err)
+	}
+	r, err := c.Open(ctx, records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err = r.Search(ctx, query); !errors.Is(err, ErrLimit) {
+		t.Fatal(err)
+	}
+	r.Close()
+	if _, err = r.Search(ctx, query); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
 }

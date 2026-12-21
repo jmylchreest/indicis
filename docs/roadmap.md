@@ -11,6 +11,8 @@ The [guides](README.md) describe the current release. These are open questions a
 
 ## Compatibility
 
+- [ ] Prototype the Rust static reader in WebAssembly behind the existing [browser API](../js/search.js). Run the shared search fixtures and compare compressed download size, startup time, first query latency and repeated searches against JavaScript. Verify that lazy shard loading still works on static hosts.
+
 Run the [static fixtures](static-format.md#12-conformance-test-vectors) in Rust, Go and JavaScript. Keep document order identical and compare scores within 1e-9. Cover dotted I, Greek sigma, decomposed accents, Unicode numbers and changes to Unicode tables. A change to tokenisation needs a new analyser identifier and a rebuild.
 
 Compare current [shard routing](static.md#loading-shards) with wider ranges for small shards and longer prefixes for oversized ones. Measure cold transfer, request count, cache reuse after edits and first-result latency. Verify that short prefixes still reach every matching term in Rust, Go and JavaScript. Measure the benefit of loading Unicode tables separately for sites that only use `simple-1`.

@@ -1,0 +1,412 @@
+//! Shared synchronous host callbacks for static publications and history.
+use indicis::{
+    Analyser, CandidateQuery, Document, Error, Key, LoadedReader, PublicationOptions, Reader,
+    Record, Segment, Segments, StaticSettings, publish_configured,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Mutex},
+};
+use zeroize::Zeroizing;
+
+// The host keeps the request alive until return. Only the file fill and permission operations
+// writes to Rust memory. All other slices are borrowed for one callback.
+type Event = extern "C" fn(usize, usize, *const u8, usize, *mut u8, usize) -> isize;
+struct Host {
+    id: usize,
+    event: Event,
+}
+impl Host {
+    // Empty Rust slices may use address 1. Go stack scanning requires
+    // even zero-length pointer arguments to be null or valid addresses.
+    fn send(&self, op: usize, name: &str, data: &[u8]) -> isize {
+        (self.event)(
+            self.id,
+            op,
+            if name.is_empty() {
+                std::ptr::null()
+            } else {
+                name.as_ptr()
+            },
+            name.len(),
+            if data.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                data.as_ptr().cast_mut()
+            },
+            data.len(),
+        )
+    }
+    fn reply(&self, value: &impl Serialize) -> Result<(), Error> {
+        let data = serde_json::to_vec(value).map_err(|_| Error::Invalid)?;
+        if self.send(0, "", &data) == 0 {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
+    }
+    fn file(&self, name: &str) -> io::Result<io::Cursor<Vec<u8>>> {
+        let len = usize::try_from(self.send(2, name, &[])).map_err(|_| io::ErrorKind::NotFound)?;
+        if len == 0 || len > 16 << 20 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut data = vec![0; len];
+        if (self.event)(
+            self.id,
+            3,
+            if name.is_empty() {
+                std::ptr::null()
+            } else {
+                name.as_ptr()
+            },
+            name.len(),
+            data.as_mut_ptr(),
+            len,
+        ) != 0
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(io::Cursor::new(data))
+    }
+}
+
+enum Object {
+    Index(LoadedReader),
+    Batch(Arc<Segment>),
+    History(Mutex<Segments>),
+}
+static OBJECTS: Mutex<BTreeMap<u64, Arc<Object>>> = Mutex::new(BTreeMap::new());
+fn object(id: u64) -> Result<Arc<Object>, Error> {
+    OBJECTS
+        .lock()
+        .map_err(|_| Error::Unavailable)?
+        .get(&id)
+        .cloned()
+        .ok_or(Error::Invalid)
+}
+fn batch(id: u64) -> Result<Arc<Segment>, Error> {
+    if id == 0 {
+        return Ok(Arc::default());
+    }
+    match &*object(id)? {
+        Object::Batch(seg) => Ok(seg.clone()),
+        _ => Err(Error::Invalid),
+    }
+}
+fn store(host: &Host, obj: Object) -> Result<(), Error> {
+    let id = super::NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    OBJECTS
+        .lock()
+        .map_err(|_| Error::Unavailable)?
+        .insert(id, Arc::new(obj));
+    host.reply(&id)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Request {
+    Analyse {
+        profile: String,
+        text: String,
+    },
+    Publish(Publication),
+    Open {
+        manifest: String,
+        eager: bool,
+    },
+    Search {
+        id: u64,
+        manifest: String,
+        query: String,
+        limit: usize,
+        terms: Option<Vec<String>>,
+    },
+    Routes {
+        manifest: String,
+        query: String,
+    },
+    Batch {
+        records: Vec<(String, String, String)>,
+        deleted: Vec<Key>,
+    },
+    History {
+        ids: Vec<u64>,
+    },
+    Append {
+        id: u64,
+        delta: u64,
+    },
+    Update {
+        id: u64,
+        delta: Option<u64>,
+    },
+    Scan {
+        generation: u64,
+        id: u64,
+        text: String,
+        subsequence: bool,
+    },
+    Drop {
+        id: u64,
+    },
+}
+
+#[derive(Deserialize)]
+struct Publication {
+    docs: Vec<Document>,
+    manifest: String,
+    profile: String,
+    fuzzy: bool,
+    passages: bool,
+    allow_large: bool,
+    k1: f64,
+    b: f64,
+    tokens: Option<BTreeMap<String, Vec<String>>>,
+}
+
+fn publish(host: &Host, settings: Publication) -> Result<(), Error> {
+    let Publication {
+        docs,
+        manifest,
+        profile: name,
+        fuzzy,
+        passages,
+        allow_large,
+        k1,
+        b,
+        tokens,
+    } = settings;
+    let options = PublicationOptions {
+        manifest: &manifest,
+        fuzzy,
+    };
+    let settings = StaticSettings {
+        k1,
+        b,
+        allow_large,
+        tokens: tokens.unwrap_or_default(),
+    };
+    publish_configured(
+        &docs,
+        options,
+        profile(&name)?,
+        passages,
+        &settings,
+        |path, bytes| {
+            if host.send(1, path, bytes) == 0 {
+                Ok(())
+            } else {
+                Err(Error::Unavailable)
+            }
+        },
+    )
+}
+
+// Export only execution identifiers. Text and visibility stay in Rust.
+// A key has two little-endian u16 lengths. A zero namespace starts a group.
+fn export_keys<'a>(
+    host: &Host,
+    groups: impl Iterator<Item = impl Iterator<Item = (&'a str, &'a str)>>,
+) -> Result<(), Error> {
+    let mut packed = Vec::new();
+    for group in groups {
+        packed.extend_from_slice(&[0, 0]);
+        for key in group {
+            for field in <[&str; 2]>::from(key) {
+                let n = u16::try_from(field.len()).map_err(|_| Error::Limit)?;
+                packed.extend_from_slice(&n.to_le_bytes());
+                packed.extend_from_slice(field.as_bytes());
+            }
+            if packed.len() >= 65536 {
+                if host.send(6, "", &packed) != 0 {
+                    return Err(Error::Unavailable);
+                }
+                packed.clear();
+            }
+        }
+    }
+    if !packed.is_empty() && host.send(6, "", &packed) != 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+
+fn scan(host: &Host, id: u64, generation: u64, text: &str, subsequence: bool) -> Result<(), Error> {
+    let obj = object(id)?;
+    let Object::History(history) = &*obj else {
+        return Err(Error::Invalid);
+    };
+    // Callbacks may append or recursively search. Never hold a lock across them.
+    let view = history.lock().map_err(|_| Error::Unavailable)?.clone();
+    let query = if subsequence {
+        CandidateQuery::Subsequence(text)
+    } else {
+        CandidateQuery::Prefix(text)
+    };
+    if view.generation() != generation {
+        return Err(Error::Cancelled);
+    }
+    view.candidate_batches(
+        query,
+        |flags| {
+            (host.event)(
+                host.id,
+                4,
+                std::ptr::null(),
+                0,
+                flags.as_mut_ptr(),
+                flags.len(),
+            ) > 0
+        },
+        |flags| host.send(5, "", flags) > 0,
+    )
+}
+
+fn profile(name: &str) -> Result<Analyser, Error> {
+    Analyser::from_static_id(name).ok_or(Error::Invalid)
+}
+
+fn append(host: &Host, id: u64, delta: u64) -> Result<(), Error> {
+    #[derive(Serialize)]
+    struct Appended {
+        generation: u64,
+        hidden: Vec<usize>,
+    }
+    let obj = object(id)?;
+    let Object::History(history) = &*obj else {
+        return Err(Error::Invalid);
+    };
+    let segment = batch(delta)?;
+    let mut view = history.lock().map_err(|_| Error::Unavailable)?;
+    let hidden = view.append_projected(segment)?;
+    let snapshot = view.clone();
+    drop(view);
+    export_keys(host, snapshot.latest_execution_groups())?;
+    host.reply(&Appended {
+        generation: snapshot.generation(),
+        hidden,
+    })
+}
+
+fn run(host: &Host, request: Request) -> Result<(), Error> {
+    let open = |name: &str| Reader::open_manifest(|path| host.file(path), name);
+    match request {
+        Request::Analyse {
+            profile: name,
+            text,
+        } => {
+            let tokens = profile(&name)?.tokens(&text);
+            host.reply(&tokens.iter().map(|t| &t.term).collect::<Vec<_>>())
+        }
+        Request::Publish(settings) => publish(host, settings),
+        Request::Open { manifest, eager } => {
+            let reader = open(&manifest)?;
+            if eager {
+                store(host, Object::Index(reader.into_eager()?))
+            } else {
+                host.reply(&0)
+            }
+        }
+        Request::Routes { manifest, query } => host.reply(&open(&manifest)?.posting_files(&query)?),
+        Request::Search {
+            id,
+            manifest,
+            query,
+            limit,
+            terms,
+        } => {
+            if id == 0 {
+                return host.reply(&open(&manifest)?.search(&query, limit, true)?);
+            }
+            let obj = object(id)?;
+            let Object::Index(index) = &*obj else {
+                return Err(Error::Invalid);
+            };
+            let hits = if let Some(terms) = terms {
+                index.search_terms(terms.iter().map(String::as_str), limit, true)?
+            } else {
+                index.search(&query, limit, true)?
+            };
+            host.reply(&hits)
+        }
+        Request::Batch { records, deleted } => {
+            let rows = records
+                .into_iter()
+                .map(|(ns, id, text)| Record::new(ns, id, text));
+            store(
+                host,
+                Object::Batch(Arc::new(Segment::build(rows, deleted)?)),
+            )
+        }
+        Request::History { ids } => {
+            let batches = ids.into_iter().map(batch).collect::<Result<Vec<_>, _>>()?;
+            let view = Segments::from_disjoint_shared(batches)?;
+            export_keys(host, view.execution_groups())?;
+            store(host, Object::History(Mutex::new(view)))
+        }
+        Request::Append { id, delta } => append(host, id, delta),
+        Request::Update { id, delta } => {
+            let obj = object(id)?;
+            let Object::History(history) = &*obj else {
+                return Err(Error::Invalid);
+            };
+            let mut view = history.lock().map_err(|_| Error::Unavailable)?;
+            if let Some(seg) = delta {
+                view.append_shared(batch(seg)?)?;
+            } else {
+                view.compact()?;
+            }
+            let generation = view.generation();
+            let snapshot = view.clone();
+            drop(view);
+            export_keys(host, snapshot.execution_groups())?;
+            host.reply(&generation)
+        }
+        Request::Scan {
+            generation,
+            id,
+            text,
+            subsequence,
+        } => scan(host, id, generation, &text, subsequence),
+        Request::Drop { id } => {
+            let old = OBJECTS.lock().map_err(|_| Error::Unavailable)?.remove(&id);
+            drop(old);
+            Ok(())
+        }
+    }
+}
+
+/// Invoke a static or history operation. Callbacks must return normally and
+/// never retain borrowed buffers. A nonzero status invalidates the response.
+// SAFETY: unique versioned symbol, matched by go/internal/native. No host
+// pointer is dereferenced by Rust or retained beyond a synchronous call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn indicis_call_v1(
+    id: usize,
+    len: usize,
+    read: extern "C" fn(usize, *mut u8, usize),
+    event: Event,
+) -> i32 {
+    if len > 512 << 20 {
+        return 3;
+    }
+    if len == 0 {
+        return 1;
+    }
+    std::panic::catch_unwind(|| {
+        let mut input = Zeroizing::new(vec![0; len]);
+        read(id, input.as_mut_ptr(), len);
+        let Ok(request) = serde_json::from_slice(&input) else {
+            return 1;
+        };
+        drop(input);
+        match run(&Host { id, event }, request) {
+            Ok(()) => 0,
+            Err(e) => super::status(e),
+        }
+    })
+    .unwrap_or(4)
+}

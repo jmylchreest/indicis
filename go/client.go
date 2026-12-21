@@ -1,4 +1,4 @@
-// Package indicis streams history candidates in pure Go and offers Rust-backed batch search.
+// Package indicis binds the Rust search engine through purego.
 package indicis
 
 import (
@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 )
 
-// Client runs one process per batch. Binary must be a trusted absolute path.
+// Client uses embedded Rust by default. Set Binary to a trusted absolute CLI path to run a subprocess.
 type Client struct {
 	Binary  string
 	Weights map[string]any
@@ -96,8 +96,11 @@ type Result struct {
 	Hits          []Hit
 }
 
-// Search sends the batch over stdin. A cancelled context stops the CLI.
+// Search checks cancellation at native call boundaries. Cancellation stops an explicit CLI process.
 func (c Client) Search(ctx context.Context, records []Record, queries ...Query) ([]Result, error) {
+	if c.Binary == "" {
+		return (NativeClient{Weights: c.Weights}).Search(ctx, records, queries...)
+	}
 	if !filepath.IsAbs(c.Binary) || len(queries) > 128 {
 		return nil, errors.New("invalid client request")
 	}
@@ -122,7 +125,7 @@ func (c Client) Search(ctx context.Context, records []Record, queries ...Query) 
 
 func encode(weights map[string]any, records []Record, queries []Query) ([]byte, error) {
 	if len(queries) > 128 {
-		return nil, errors.New("invalid batch size")
+		return nil, ErrLimit
 	}
 	if records == nil {
 		records = []Record{}
@@ -130,17 +133,22 @@ func encode(weights map[string]any, records []Record, queries []Query) ([]byte, 
 	if queries == nil {
 		queries = []Query{}
 	}
-	request := map[string]any{"version": 1, "queries": queries, "records": records}
+	request := struct {
+		Queries []Query         `json:"queries"`
+		Records []Record        `json:"records"`
+		Version int             `json:"version"`
+		Weights *map[string]any `json:"weights,omitempty"`
+	}{Queries: queries, Records: records, Version: 1}
 	if weights != nil {
-		request["weights"] = weights
+		request.Weights = &weights
 	}
 	payload, err := json.Marshal(request)
 	if err != nil {
-		return nil, errors.New("invalid request")
+		return nil, ErrInvalid
 	}
 	if len(payload) > 64<<20 {
 		clear(payload)
-		return nil, errors.New("request too large")
+		return nil, ErrLimit
 	}
 	return payload, nil
 }

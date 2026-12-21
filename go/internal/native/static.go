@@ -1,0 +1,113 @@
+package native
+
+// The tagged requests here and in history.go mirror Request in crates/native/src/bindings.rs.
+func Analyse(profile, text string) ([]string, error) {
+	req := struct {
+		Op      string `json:"op"`
+		Profile string `json:"profile"`
+		Text    string `json:"text"`
+	}{"analyse", profile, text}
+	var terms []string
+	err := call(req, nil, &terms)
+	return terms, err
+}
+
+type Document struct {
+	ID    string            `json:"id"`
+	URL   string            `json:"url"`
+	Title string            `json:"title"`
+	Body  string            `json:"body"`
+	Meta  map[string]string `json:"meta,omitempty"`
+}
+
+type Publication struct {
+	Docs       []Document          `json:"docs"`
+	Profile    string              `json:"profile"`
+	Manifest   string              `json:"manifest"`
+	K1         float64             `json:"k1"`
+	B          float64             `json:"b"`
+	Fuzzy      bool                `json:"fuzzy"`
+	Passages   bool                `json:"passages"`
+	AllowLarge bool                `json:"allow_large"`
+	Tokens     map[string][]string `json:"tokens"`
+}
+
+func Publish(p Publication, put func(string, []byte) error) error {
+	req := struct {
+		Op string `json:"op"`
+		Publication
+	}{"publish", p}
+	return call(req, &host{Put: put}, nil)
+}
+
+type Reader struct {
+	snapshot *handle
+	manifest string
+	get      func(string) ([]byte, error)
+}
+
+func Open(manifest string, eager bool, get func(string) ([]byte, error)) (*Reader, error) {
+	req := struct {
+		Op       string `json:"op"`
+		Manifest string `json:"manifest"`
+		Eager    bool   `json:"eager"`
+	}{"open", manifest, eager}
+	var id uint64
+	if err := call(req, &host{Get: get}, &id); err != nil {
+		return nil, err
+	}
+	r := &Reader{manifest: manifest, snapshot: newHandle(id)}
+	if id == 0 {
+		r.get = get
+	}
+	return r, nil
+}
+
+func (r *Reader) Close() { r.snapshot.close() }
+
+func (r *Reader) Closed() bool {
+	r.snapshot.mu.Lock()
+	defer r.snapshot.mu.Unlock()
+	return r.snapshot.closed
+}
+
+func (r *Reader) PostingFiles(query string, manifest []byte) ([]string, error) {
+	if r.Closed() {
+		return nil, ErrClosed
+	}
+	req := struct {
+		Op       string `json:"op"`
+		Manifest string `json:"manifest"`
+		Query    string `json:"query"`
+	}{"routes", r.manifest, query}
+	var paths []string
+	err := call(req, &host{Get: func(string) ([]byte, error) { return manifest, nil }}, &paths)
+	return paths, err
+}
+
+type Hit[Card any] struct {
+	ID    string
+	Score float64
+	Card  Card
+}
+
+// A nil terms slice selects Rust tokenisation. An empty slice is a custom
+// analyser's explicit decision that the query has no terms.
+func Search[Card any](r *Reader, query string, limit int, terms []string) ([]Hit[Card], error) {
+	id, err := r.snapshot.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer r.snapshot.release()
+	req := struct {
+		Op       string   `json:"op"`
+		ID       uint64   `json:"id"`
+		Manifest string   `json:"manifest"`
+		Query    string   `json:"query"`
+		Limit    int      `json:"limit"`
+		Terms    []string `json:"terms"`
+	}{"search", id, r.manifest, query, max(0, limit), terms}
+	var hits []Hit[Card]
+	err = call(req, &host{Get: r.get}, &hits)
+	return hits, err
+}

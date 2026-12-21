@@ -3,6 +3,7 @@ package indicis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"strconv"
@@ -189,5 +190,132 @@ func TestCandidateValidation(t *testing.T) {
 	}
 	if view.Candidates(context.Background(), Subsequence("\xff"), allow, allow) == nil {
 		t.Fatal("invalid query accepted")
+	}
+}
+
+func TestCandidateWindows(t *testing.T) {
+	// Cross both the 1024-group mask and 64 KiB key transfer boundaries.
+	var rows []Record
+	want := map[Key]bool{}
+	for i := 0; i < 2400; i++ {
+		cmd := "go " + strconv.Itoa(i)
+		if i >= 1100 {
+			cmd = "git " + strconv.Itoa(i)
+		}
+		for j := 0; j < 3; j++ {
+			id := strconv.Itoa(i) + "\x00" + strconv.Itoa(j)
+			rows = append(rows, Record{Namespace: "λ", ID: id, Text: cmd})
+			if i >= 1100 && j != 1 {
+				want[Key{"λ", id}] = true
+			}
+		}
+	}
+	segment, err := BuildSegment(rows, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := FromDisjoint(segment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := func(k Key) bool { return !strings.HasSuffix(k.ID, "\x001") }
+	err = view.Candidates(context.Background(), Prefix("git "), allow, func(k Key) bool {
+		if !want[k] {
+			panic("unexpected or duplicate key")
+		}
+		delete(want, k)
+		return true
+	})
+	if err != nil || len(want) != 0 {
+		t.Fatal(err, len(want))
+	}
+}
+
+func TestHistoryClosure(t *testing.T) {
+	base, err := BuildSegment([]Record{{Namespace: "a", ID: "1", Text: "one"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := FromDisjoint(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyBatch := base
+	base.Close()
+	copyBatch.Close()
+	if _, err = FromDisjoint(copyBatch); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	if err = view.Append(base); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	generation := view.Generation()
+	allow := func(Key) bool { return true }
+	seen := 0
+	err = view.Candidates(context.Background(), Prefix("one"), allow, func(Key) bool {
+		seen++
+		view.Close()
+		return true
+	})
+	if !errors.Is(err, ErrClosed) || seen != 1 || view.Current(generation) {
+		t.Fatal(err, seen)
+	}
+	view.Close()
+	if err = view.Compact(); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	if err = view.Candidates(context.Background(), Prefix(""), allow, allow); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestAppendProjection(t *testing.T) {
+	build := func(rows []Record, deletes []Key) Segment {
+		b, err := BuildSegment(rows, deletes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(b.Close)
+		return b
+	}
+	var rows []Record
+	for i := 0; i < 130; i++ {
+		rows = append(rows, Record{Namespace: "a", ID: strconv.Itoa(i), Text: "base"})
+	}
+	v, err := FromDisjoint(build([]Record{{Namespace: "b", ID: "0", Text: "other"}}, nil), build(rows, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	original := v.table
+	for i := 0; i < 4; i++ {
+		if err := v.Append(build([]Record{{Namespace: "a", ID: "99", Text: "replacement"}}, []Key{{"a", "12"}})); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			old, _ := original.Window(0)
+			current, _ := v.table.Window(0)
+			if old != current {
+				t.Fatal("unchanged block was rebuilt")
+			}
+		}
+		if v.Count() != 130 {
+			t.Fatal(v.Count())
+		}
+		var seen []Key
+		err = v.Candidates(context.Background(), Prefix("base"), func(k Key) bool {
+			if k.Namespace == "a" && k.ID == "12" {
+				t.Errorf("hidden key %v", k)
+			}
+			return true
+		}, func(k Key) bool { seen = append(seen, k); return true })
+		if err != nil || len(seen) != 128 || slices.Contains(seen, Key{"a", "99"}) {
+			t.Fatal(len(seen), err)
+		}
+		if i == 1 {
+			if err = v.Compact(); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

@@ -15,5 +15,5 @@ in go/search/LICENSE, js/LICENSE and crates/indicis/tests/colophon/LICENSE.
 The readers and specification have been adapted for Indicis. The patch
 illustrates changes to the original Go reader.
 
-The generated Unicode 17.0 tables in go/search/unicode17.bin and both browser
+The generated Unicode 17.0 tables in crates/indicis/src/unicode17.bin and both browser
 modules use the Unicode License v3. See go/search/UNICODE-LICENSE.

@@ -77,5 +77,5 @@ python3 benches/writes.py --baseline "$BASELINE"
 for mode in shell resident; do
   python3 benches/vectors.py --mode "$mode" --runs 15
 done
-(cd go && INDICIS_BIN="$PWD/../target/release/indicis" go test -tags indicis_native -bench NativeReuse -benchmem -count=1)
+(cd go && INDICIS_BIN="$PWD/../target/release/indicis" CGO_ENABLED=0 go test -bench NativeReuse -benchmem -count=1)
 ```

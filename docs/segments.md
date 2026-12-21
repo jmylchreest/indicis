@@ -31,9 +31,9 @@ The first callback filters visible keys before they reach the caller. The second
 
 The iterator scans distinct texts once per layer and visits the occurrence lists for matches. It requires no extra index. Run `cargo bench -p indicis --bench candidates` for median times over 21 complete iterations on 100,000 unique commands and 1,000,000 executions of 10,000 commands. The timer excludes startup, construction, opening, decryption and ranking.
 
-### Pure Go history
+### Go history
 
-The root Go package implements in-memory candidate search with the standard library. It works with `CGO_ENABLED=0` and needs no CLI. Build segments from already authorised records. The index retains only namespace, ID and primary text. It does not read Rust segment files.
+The root Go package uses the [embedded Rust engine](embedded.md#embedded-rust-with-cgo-disabled). It works with `CGO_ENABLED=0` and needs no CLI. Build segments from already authorised records. The index retains only namespace, ID and primary text. It does not read Rust segment files.
 
 ```go
 import (
@@ -46,10 +46,12 @@ func countGit(ctx context.Context, records []indicis.Record, writer string) (int
     if err != nil {
         return 0, err
     }
+    defer base.Close()
     view, err := indicis.FromDisjoint(base)
     if err != nil {
         return 0, err
     }
+    defer view.Close()
     count := 0
     err = view.Candidates(ctx, indicis.Prefix("git "),
         func(k indicis.Key) bool { return k.Namespace == writer },
@@ -64,11 +66,27 @@ func countGit(ctx context.Context, records []indicis.Record, writer string) (int
 }
 ```
 
-Reuse the view for subsequent queries. Use `indicis.Subsequence("gst")` for the same conservative narrowing as Rust. The second callback receives each eligible matching key. Return `false` to stop early. Callbacks run synchronously and may start another query.
+Reuse the view for subsequent queries. Use `indicis.Subsequence("gst")` for the same conservative narrowing as Rust. The second callback receives each eligible matching key. Return `false` to stop early. Callbacks run synchronously and may start another query. Keep eligibility stable for the scan. Go checks permissions for up to 1,024 groups before Rust matches their texts. An append transfers new keys and the positions that Rust hid. Scans share immutable key blocks across generations. A replacement copies a visibility bitset. Compaction rebuilds the key table and discards hidden slots.
+
+Closing a segment releases all copies of its handle. Views already built from it retain their references. Closing a view invalidates its scans with `indicis.ErrClosed`, including when called from a callback.
 
 Use `view.Append(delta)` for overlapping writes and deletions. Pass deleted keys as the second argument to `BuildSegment`. Call `view.Compact()` to combine layers before exceeding 256. Updates invalidate active scans. Discard partial results on context errors or `indicis.ErrStaleGeneration`. Before publishing asynchronous results, check `view.Current(generation)` with the token from `view.Generation()` captured before the scan.
 
 Rust and Go exercise the [same candidate cases](../go/testdata/candidates.json). For the Go benchmark, run `CGO_ENABLED=0 go test -bench '^BenchmarkCandidates$' -benchtime=21x -benchmem .` from `go/`. Go reports the mean time per complete scan.
+
+#### Go binding measurements
+
+The table shows median time per complete warm scan across five runs of `go test -run '^$' -bench '^BenchmarkCandidates$' -cpu=1 -benchtime=300ms -benchmem` in each Go module. The comparison alternated execution order on Linux amd64 with Go 1.27.5, CGO disabled and an AMD Ryzen AI 5 340. The 100,000-row fixture uses unique commands. The million-row fixture repeats 10,000 distinct commands. These are local measurements and exclude index construction and updates.
+
+| Query | 100K Go v0.0.7 | 100K Rust via purego | 1M Go v0.0.7 | 1M Rust via purego |
+| --- | ---: | ---: | ---: | ---: |
+| Common prefix | 1.86 ms | 0.96 ms | 706 µs | 659 µs |
+| Specific prefix | 1.84 ms | 0.79 ms | 181 µs | 91 µs |
+| Subsequence `gst` | 4.71 ms | 2.03 ms | 1.09 ms | 784 µs |
+| Subsequence `g` | 3.09 ms | 1.59 ms | 7.94 ms | 6.04 ms |
+| Missing `xyz` | 5.45 ms | 2.06 ms | 419 µs | 217 µs |
+
+The new binding uses about 13 KiB of Go allocations per million-result scan in this fixture. The previous implementation reported zero. Run `go test -run '^$' -bench '^BenchmarkHistoryUpdates$' -benchmem` to measure building, opening and replacing a single record in a separate 100,000-row fixture. Native allocations are outside Go's heap counters.
 
 ## Index text files
 
