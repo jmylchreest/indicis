@@ -16,11 +16,11 @@ It prints `deploy`. The query `prod ctl` matches `kubectl logs -n production` be
 
 ## Use it in Rust
 
-Add Indicis to your application's `Cargo.toml` from the Git tag.
+Add Indicis to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-indicis = { git = "https://github.com/jmylchreest/indicis", tag = "v0.0.4" }
+indicis = "0.0.5"
 ```
 
 ```rust
@@ -43,7 +43,7 @@ The callback decides which records the caller may search. Use the returned IDs t
 
 ## Publish a static index in Go
 
-Install the pure Go package with `go get github.com/jmylchreest/indicis/go/search@v0.0.4`. This program writes an index and the matching browser module to `public/search/`.
+Install the pure Go package with `go get github.com/jmylchreest/indicis/go/search@v0.0.5`. This program writes an index and the matching browser module to `public/search/`.
 
 ```go
 package main

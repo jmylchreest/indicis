@@ -33,13 +33,15 @@ Run `cargo publish --dry-run --locked --registry crates-io -p indicis` from a cl
 
 ## Publish a release
 
-Dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. By default the release tag must point at the dispatch commit and main CI must have passed for that commit. Restrict the GitHub environment `crates-io` to the `main` branch.
+Pushing a stable `vX.Y.Z` tag at the tip of `main` starts [the publishing workflow](.github/workflows/publish.yml). It checks the tagged commit against main CI, packages the crate and tests the extracted archive with all features. For a registered crate it then publishes through OIDC. Go tags, pre-releases and tag deletions do not publish. A new crate requires a manual first upload.
+
+For a manual release, dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. By default the release tag must point at the dispatch commit and main CI must have passed for that commit. Restrict the GitHub environment `crates-io` to the `main` branch.
 
 To publish a skipped release after `main` has advanced, select `historical` and enter its version. The workflow resolves the tag once and uses the same commit for verification and upload. It requires a commit on the history of `main`, a successful main CI run for that commit and a manifest that permits crates.io publication. Tags through 0.0.4 are ineligible. Keep existing tags intact. An [already published version](https://doc.rust-lang.org/cargo/reference/publishing.html) cannot be overwritten.
 
 For the first upload, choose a new version and select `first_upload`. Only this job uses the `CRATE_IO_API_INDICIS` environment secret. Keep personal credentials out of GitHub Actions.
 
-Once the crate exists, add a [trusted publisher](https://crates.io/docs/trusted-publishing) in its settings. Select GitHub, owner `jmylchreest`, repository `indicis`, workflow filename `publish.yml` and environment `crates-io`. Remove the initial environment secret and revoke its token after switching. Leave `first_upload` unchecked for subsequent releases. The default job uses OIDC and stops if authentication fails.
+Once the crate exists, add a [trusted publisher](https://crates.io/docs/trusted-publishing) in its settings. Select GitHub, owner `jmylchreest`, repository `indicis`, workflow filename `publish.yml` and environment `crates-io-trusted`. Restrict that separate, secret-free environment to the `main` branch and `v*` tags. Remove the initial environment secret and revoke its token after switching. Leave `first_upload` unchecked for subsequent releases. The default job uses OIDC and stops if authentication fails.
 
 The Go module uses a separate `go/vX.Y.Z` tag on the release commit. Verify it from outside the checkout with `GOPROXY=https://proxy.golang.org go list -m github.com/jmylchreest/indicis/go@vX.Y.Z`. No Go registry token is needed.
 
