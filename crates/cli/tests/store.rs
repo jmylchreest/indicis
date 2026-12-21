@@ -248,5 +248,5 @@ fn many_checks_every_partition_and_keeps_newer_deltas() {
     std::fs::write(b.join("manifest-2"), b"broken").expect("corrupt");
     let result = run("recent-many", &[&a, &b], query);
     assert!(!result.status.success());
-    assert!(result.stdout.is_empty());
+    assert_eq!(result.stdout, b"");
 }

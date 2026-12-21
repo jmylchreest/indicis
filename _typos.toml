@@ -1,7 +1,13 @@
-# Historical CLI candidate in the registry survey.
+# Deliberately misspelt queries exercise fuzzy matching.
 [default.extend-words]
-recommand = "recommand"
+searhc = "searhc"
+clent = "clent"
+objet = "objet"
 
 [files]
-# Reference queries deliberately exercise spelling mistakes. Object names are hashes.
-extend-exclude = ["crates/indicis/tests/colophon/**"]
+# Pinned fixture data, generated profiles and embedded profiler scripts.
+extend-exclude = [
+    "crates/indicis/tests/colophon/**",
+    "docs/flames.html",
+    "benches/flames.html.in",
+]

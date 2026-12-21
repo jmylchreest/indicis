@@ -69,13 +69,13 @@ func TestEmitIsDeterministic(t *testing.T) {
 	if len(a) != len(b) {
 		t.Fatalf("file counts differ: %d vs %d", len(a), len(b))
 	}
-	for name, ba := range a {
-		bb, ok := b[name]
+	for name, first := range a {
+		second, ok := b[name]
 		if !ok {
 			t.Errorf("file %q only in first emit", name)
 			continue
 		}
-		if string(ba) != string(bb) {
+		if string(first) != string(second) {
 			t.Errorf("file %q differs between emits (not byte-deterministic)", name)
 		}
 	}

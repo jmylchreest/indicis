@@ -108,6 +108,11 @@ jobs:
           done
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.os != 'windows-latest' && matrix.rust == 'stable'
+        with:
+          go-version: stable
+          cache: false
       - name: Check binary interchange and static readers against Rust
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
