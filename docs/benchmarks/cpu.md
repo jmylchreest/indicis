@@ -1,8 +1,8 @@
 # Cold and resident search profiles
 
-Measured commit `b8ce606` on Linux x86-64. [Open the interactive flame graphs](flames.html) locally in a browser. Select a profile, zoom with a click or highlight a function. The default view collapses intermediate calls. Full stacks show the sampled frames including inlined functions. [Raw benchmark results](cpu.jsonl) include both 100k and 1M rows.
+Measured commit `b8ce606` on Linux x86-64. [Open the interactive flame graphs](../../benches/results/flames.html) locally in a browser. Select a profile, zoom with a click or highlight a function. The default view collapses intermediate calls. Full stacks show the sampled frames including inlined functions. [Raw benchmark results](../../benches/results/cpu.jsonl) include both 100k and 1M rows.
 
-See the [IRB5 follow-up](pages.md) for the changes and paired measurements after this profile.
+See the [IRB5 follow-up](../pages.md) for the changes and paired measurements after this profile.
 
 ## Where to invest
 
@@ -39,7 +39,7 @@ For 31 exact L2 queries at 10k rows and 16 dimensions, the fresh CLI median was 
 
 ## Paired compression experiment
 
-The [compression benchmark](../benches/block_sizes.py) compacts two independent copies, collects obsolete blocks and alternates between copies using the same release executable. It compares full JSON results. Medians exclude the first call and use eleven timed processes per configuration.
+The [compression benchmark](../../benches/block_sizes.py) compacts two independent copies, collects obsolete blocks and alternates between copies using the same release executable. It compares full JSON results. Medians exclude the first call and use eleven timed processes per configuration.
 
 | Measurement | Gzip level 1 | Raw blocks |
 | --- | ---: | ---: |
@@ -53,7 +53,7 @@ Raw blocks increased storage fivefold for a 17% median improvement on newest git
 
 ## Reproduction
 
-Run from the repository root with a private TMPDIR on a local filesystem. Use the [benchmark dependencies](comparison.md) plus SQLite CLI, GNU binutils, gperftools and Python 3.12. The [CPU harness](../benches/cpu.py) uses 64-bit Linux gperftools on the explicit benchmark child only. It requests 1,000 Hz sampling. Resident lifecycle covers open, one query and teardown. Warm samples start after one checked response and stop before EOF. The profiling build adds debug information. Timings use the ordinary release build. The saved synthetic stores, binaries and unredacted profiler files stay local.
+Run from the repository root with a private TMPDIR on a local filesystem. Use the [benchmark dependencies](comparison.md) plus SQLite CLI, GNU binutils, gperftools and Python 3.12. The [CPU harness](../../benches/cpu.py) uses 64-bit Linux gperftools on the explicit benchmark child only. It requests 1,000 Hz sampling. Resident lifecycle covers open, one query and teardown. Warm samples start after one checked response and stop before EOF. The profiling build adds debug information. Timings use the ordinary release build. The saved synthetic stores, binaries and unredacted profiler files stay local.
 
 ```sh
 cargo build --release --offline --locked --workspace

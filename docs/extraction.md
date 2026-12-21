@@ -14,7 +14,7 @@ Select extractors at build time. Each implements the same ingestion contract. Ap
 
 ## Rust providers
 
-See the [benchmark comparison](provider-benchmarks.md) for the storage and query costs of exact term filters and the pass-through cache.
+See the [benchmark comparison](benchmarks/provider-benchmarks.md) for the storage and query costs of exact term filters and the pass-through cache.
 
 Enable the `providers` Cargo feature on `indicis`. It has no new dependencies. The [integration tests](../crates/indicis/tests/extensions.rs) exercise the pipeline with a multi-record extractor, a model supplied by the application, an authorised database search, reranking, a JSON card resolver and a custom codec.
 

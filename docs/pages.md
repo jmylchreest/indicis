@@ -14,13 +14,13 @@ Upgrade readers before writers. The reader accepts IRB2 through IRB5 and legacy 
 
 Use Rust `Database::search_all` only when the caller may read every record. CLI `db query` and `db shell` assume this access. For restricted callers use `Database::search` with a predicate. Global counts never answer scoped requests.
 
-The shortcut covers direct primary-text recent order, an empty query or one catalogued literal of up to four bytes, and offset plus limit up to 10,000. Filters, distinct output, projections, syntax and other unsupported options use the ordinary evaluator. For keys only, [db recent](fresh.md) works independently of the catalogue.
+The shortcut covers direct primary-text recent order, an empty query or one catalogued literal of up to four bytes, and offset plus limit up to 10,000. Filters, distinct output, projections, syntax and other unsupported options use the ordinary evaluator. For keys only, [db recent](benchmarks/fresh.md) works independently of the catalogue.
 
 [Resident views](resident.md) are optional. They precompute total and distinct cardinalities after authorisation and borrow single-fragment bitmaps. Construction skips interning IDs, samples text repetition before interning, and skips the frequency map when the entire collection has unique texts.
 
 ## Compression
 
-See the [codec measurements](codecs.md) for throughput, heap traffic and end-to-end query timings.
+See the [codec measurements](benchmarks/codecs.md) for throughput, heap traffic and end-to-end query timings.
 
 New ranked stores use **LZ4**. The standard CLI and library enable both `lz4` and `gzip`. Add `zstd` for Zstandard level 1. Each compressed format includes its own header. LZ4 and Zstandard include a decoded length bounded at 64 MiB. All builds support raw blocks.
 
@@ -71,7 +71,7 @@ python3 benches/block_sizes.py "$DATA/old/db" --codecs --runs 7
 
 ## Measurements
 
-Linux x86-64, one million synthetic rows, newest ten results. The [paired benchmark](../benches/paired.py) alternates builds and checks complete JSON equality for each operation. Times include process startup and JSON for fresh queries. The OS file cache was uncontrolled. The machine was heavily loaded, so interpret the two runs together. Resident first response is a single observation per build and includes opening the view. Resident medians reuse the open process. The [raw results](pages.json) give milliseconds in baseline and IRB5 order for paired operations.
+Linux x86-64, one million synthetic rows, newest ten results. The [paired benchmark](../benches/paired.py) alternates builds and checks complete JSON equality for each operation. Times include process startup and JSON for fresh queries. The OS file cache was uncontrolled. The machine was heavily loaded, so interpret the two runs together. Resident first response is a single observation per build and includes opening the view. Resident medians reuse the open process. The [raw results](../benches/results/pages.json) give milliseconds in baseline and IRB5 order for paired operations.
 
 | Operation | IRB4 run 1 | IRB5 run 1 | IRB4 run 2 | IRB5 run 2 |
 | --- | ---: | ---: | ---: | ---: |

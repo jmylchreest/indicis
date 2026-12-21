@@ -38,7 +38,7 @@ See [the paired measurements](pages.md) for fresh processes, memory and startup.
 
 ## Historical measurements at 5bdbf5c
 
-Synthetic data on Linux amd64 under variable load. [Raw results](resident.jsonl) include median and p95 in milliseconds over nine timed repetitions after the first request. Each request checks the ordered ten IDs against the expected result. The first request includes process startup and reading the store with filesystem caches uncontrolled. RSS is sampled from the resident CLI after its first response.
+Synthetic data on Linux amd64 under variable load. [Raw results](../benches/results/resident.jsonl) include median and p95 in milliseconds over nine timed repetitions after the first request. Each request checks the ordered ten IDs against the expected result. The first request includes process startup and reading the store with filesystem caches uncontrolled. RSS is sampled from the resident CLI after its first response.
 
 | Rows | First git ms | Warm git ms | RSS MiB |
 | ---: | ---: | ---: | ---: |
@@ -55,7 +55,7 @@ Synthetic data on Linux amd64 under variable load. [Raw results](resident.jsonl)
 | SQLite FTS5 | 0.440 | 0.046 | 0.044 |
 | Tantivy | 9.702 | 0.066 | 0.063 |
 
-The [comparison](comparison.md) uses different transports and search contracts. The other engines use token search. Indicis also returns exact totals and text frequencies. Every row contains git and a word beginning with row. The resident median was 0.045 ms for row, 0.049 ms for git row and 0.019 ms for git canary. These cases benefit from complete postings or a single rare hit.
+The [comparison](benchmarks/comparison.md) uses different transports and search contracts. The other engines use token search. Indicis also returns exact totals and text frequencies. Every row contains git and a word beginning with row. The resident median was 0.045 ms for row, 0.049 ms for git row and 0.019 ms for git canary. These cases benefit from complete postings or a single rare hit.
 
 A separate resident run during higher machine load measured 1.18 ms for `row1234`, 98.43 ms for `row9` and 153.52 ms for `it`. The first two expand to 111 and 111,111 different words. The two-byte fragment scans the vocabulary. In that same run `git` took 0.042 ms and startup took 4.56 seconds. These measurements make partial fragments and startup priorities for further work.
 
@@ -65,7 +65,7 @@ Against commit `381a9bc`, five alternating 200k-row runs reduced new block bytes
 
 ## Reproduction
 
-Build the matching CLI and native library first. See [comparison dependencies](comparison.md). Pass the path to the previous release executable as BASELINE.
+Build the matching CLI and native library first. See [comparison dependencies](benchmarks/comparison.md). Pass the path to the previous release executable as BASELINE.
 
 ```sh
 cargo build --release --locked --workspace

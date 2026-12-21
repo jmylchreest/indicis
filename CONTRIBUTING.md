@@ -9,6 +9,14 @@ cargo test --locked --workspace --all-features
 
 For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
 
+## Git hooks
+
+`cargo test --locked -p indicis-cli --no-run` builds the development dependency `husky-rs` and sets this checkout’s Git hooks path to `.husky`. If you build outside the checkout, run `git config --local core.hooksPath .husky` instead. Install Gitleaks, rustfmt and Clippy before committing.
+
+The pre-commit hook exports and stages [Aide decisions](.aide/shared/decisions/DECISIONS.md), scans the staged changes for secrets and checks Rust formatting and lints. **Decisions become public when pushed.** Keep sensitive details out of them. Memories and local databases stay private.
+
+After initial Aide setup, run `./scripts/aide-share import` once. Branch changes, merges and rebases repeat the import. Without Aide the sharing steps are skipped. Set `AIDE_HOOKS=0` to skip sharing for one command while keeping the other checks.
+
 ## Before review
 
 - Use a focused branch, imperative Conventional Commits and a squash pull request against an up-to-date main. Include the motivation and test results.

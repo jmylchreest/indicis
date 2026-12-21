@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Changed
-
 - The static browser reader loads up to four independent postings shards together so multi-term searches need fewer network round trips.
+- Added [Husky hooks](CONTRIBUTING.md#git-hooks) for Aide decisions, secret scanning and Rust checks.
+- Grouped benchmark reports under `docs/benchmarks/` and moved raw data and flame graphs to `benches/results/`.
 
 ## [0.0.1] - 2026-12-21
 
@@ -25,21 +25,21 @@
 
 - [Static v1 search](docs/static.md) in pure Go and JavaScript with sorted prefix lookup, concurrency-safe Go typo lookup and batched browser fetches. Rust publications now include query-aware snippet text by default. The CLI supports named deployments and disabling typo shards.
 
-- [Codec benchmarks](docs/codecs.md) for compression, decompression, allocation traffic and fresh-process CPU time.
+- [Codec benchmarks](docs/benchmarks/codecs.md) for compression, decompression, allocation traffic and fresh-process CPU time.
 
 - [IRB5 storage](docs/pages.md) with independently compressed recent pages, adaptive prefix postings, generation-wide text frequencies for unrestricted recent queries, and configurable LZ4, gzip and Zstandard. Upgrade readers before writing.
 - Resident views precompute bitmap counts and avoid redundant string lookups. A paired benchmark checks complete responses between builds.
 
-- [Cold and resident CPU profiles](docs/cpu.md), interactive flame graphs and a paired block compression benchmark.
+- [Cold and resident CPU profiles](docs/benchmarks/cpu.md), interactive flame graphs and a paired block compression benchmark.
 
-- [One-shot newest keys](docs/fresh.md) with time pruning, persistent frequent fragment bitmaps and direct exact vector retrieval. New IRB4 blocks require a current reader.
+- [One-shot newest keys](docs/benchmarks/fresh.md) with time pruning, persistent frequent fragment bitmaps and direct exact vector retrieval. New IRB4 blocks require a current reader.
 - Compact per-block resident strings, incremental refresh for Rust database views and four-lane exact vector scoring.
 
 - [Resident ranked search](docs/resident.md) in Rust, the CLI and native Go, with newest-first postings and exact dense vector search.
 - IRB3 term postings and binary vectors, block reuse within changed buckets and a write amplification benchmark. Use a current reader before writing or compacting a store.
 
 - Binary ranked blocks, sparse page postings, direct literal ranking, streaming facet counts and lazy projection. Compaction upgrades old stores. Older binaries cannot read upgraded manifests.
-- Optional authenticated Rust storage, cancellation for durable and batched searches, parser fuzzing and [comparative benchmarks](docs/comparison.md).
+- Optional authenticated Rust storage, cancellation for durable and batched searches, parser fuzzing and [comparative benchmarks](docs/benchmarks/comparison.md).
 
 - [Embedded ranked stores](docs/embedded.md) with immutable blocks, atomic generation commits, rollback, recovery, retention, migration and interactive queries.
 - Multivalued attributes, null and missing filters, policy-controlled projection, facets, nested grouping and shared batch execution.

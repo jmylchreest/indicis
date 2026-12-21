@@ -2,13 +2,13 @@
 
 See the [IRB4 rerun and CPU profiles](cpu.md) for one-shot keys, ranked reads, resident searches and the compression experiment. Earlier measurements follow.
 
-Choose the [paged timeline](segments.md) for newest-first history with an exact limit. Use [ranked storage](embedded.md) for scoring, projected attributes, frequencies and totals. The public document reader has its own BM25 contract.
+Choose the [paged timeline](../segments.md) for newest-first history with an exact limit. Use [ranked storage](../embedded.md) for scoring, projected attributes, frequencies and totals. The public document reader has its own BM25 contract.
 
 ## Top ten newest commands
 
-[The harness](../benches/compare.py) creates unique synthetic commands with ascending integer timestamps. Each contains the token `git`. Only the newest contains `canary`. None contains `absent`. Every warm-up and timed call must return the expected IDs in order. Atuin prints the selected page in reverse display order, which the harness normalises. Matching a single token here says little about punctuation, arbitrary infixes or relevance.
+[The harness](../../benches/compare.py) creates unique synthetic commands with ascending integer timestamps. Each contains the token `git`. Only the newest contains `canary`. None contains `absent`. Every warm-up and timed call must return the expected IDs in order. Atuin prints the selected page in reverse display order, which the harness normalises. Matching a single token here says little about punctuation, arbitrary infixes or relevance.
 
-These Linux amd64 measurements are exploratory. The machine was under varying load. Fresh processes benefit from the OS cache. Session measurements use a persistent CLI over pipes or an embedded library. Meilisearch uses a running local server with HTTP, explicit descending sort and typo tolerance disabled. Query medians use one warm-up and five, seven and three repetitions at 10k, 100k and 1M respectively. Timeline runs use five at each size. The [sample data](comparison.jsonl) includes the nearest-rank p95, which is the maximum with these small sample sizes.
+These Linux amd64 measurements are exploratory. The machine was under varying load. Fresh processes benefit from the OS cache. Session measurements use a persistent CLI over pipes or an embedded library. Meilisearch uses a running local server with HTTP, explicit descending sort and typo tolerance disabled. Query medians use one warm-up and five, seven and three repetitions at 10k, 100k and 1M respectively. Timeline runs use five at each size. The [sample data](../../benches/results/comparison.jsonl) includes the nearest-rank p95, which is the maximum with these small sample sizes.
 
 ### Fresh-process medians in milliseconds
 
@@ -43,8 +43,8 @@ The SQLite row ID doubles as the sort key. Tantivy sorts a fast field. Both engi
 
 ## Separate workloads
 
-- [Colophon](../benches/colophon.go) generated a 10k publication and compared the top ten IDs and scores to within 1e-9. For the common query a resident Go index took 10.29 ms and a new Rust CLI reading files took 29.94 ms. For the rare term they took 0.97 and 19.51 ms. These include different startup and I/O costs.
-- [Exact vector retrieval](../benches/vectors.py) checked five deterministic 16-dimensional L2 queries over 10k vectors against a NumPy exhaustive scan. Both returned the expected ordered ten. USearch exact in-memory median was 0.67 ms. The durable Indicis CLI session took 134.85 ms, including JSON transport and the general record path. See the subsequent [resident comparison](resident.md) for binary vectors and steady-state measurements.
+- [Colophon](../../benches/colophon.go) generated a 10k publication and compared the top ten IDs and scores to within 1e-9. For the common query a resident Go index took 10.29 ms and a new Rust CLI reading files took 29.94 ms. For the rare term they took 0.97 and 19.51 ms. These include different startup and I/O costs.
+- [Exact vector retrieval](../../benches/vectors.py) checked five deterministic 16-dimensional L2 queries over 10k vectors against a NumPy exhaustive scan. Both returned the expected ordered ten. USearch exact in-memory median was 0.67 ms. The durable Indicis CLI session took 134.85 ms, including JSON transport and the general record path. See the subsequent [resident comparison](../resident.md) for binary vectors and steady-state measurements.
 
 ## Reproduce
 

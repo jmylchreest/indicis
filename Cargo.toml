@@ -11,6 +11,7 @@ repository = "https://github.com/jmylchreest/indicis"
 publish = false
 
 [workspace.dependencies]
+husky-rs = "0.4.1"
 lz4_flex = {version = "=0.13.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"]}
 zstd = {version = "=0.13.3", default-features = false}
 aes-gcm = {version="0.10.3", default-features=false, features=["aes","zeroize"]}

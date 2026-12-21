@@ -73,8 +73,7 @@ fn reference() {
 }
 #[test]
 fn history() {
-    let data: Value =
-        serde_json::from_str(include_str!("../../../history-cases.json")).expect("history");
+    let data: Value = serde_json::from_str(include_str!("history-cases.json")).expect("history");
     let mut index = Index::default();
     let mut records = Vec::new();
     for row in data["events"].as_array().expect("events") {
