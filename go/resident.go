@@ -1,0 +1,100 @@
+package indicis
+
+import (
+	"context"
+
+	"github.com/jmylchreest/indicis/go/internal/native"
+)
+
+// Engine identifies a compiled resident retrieval strategy.
+type Engine = native.Engine
+
+const (
+	Scan     = native.Scan
+	Trigram  = native.Trigram
+	Equality = native.Equality
+)
+
+// Capability describes one compiled strategy and its index schema.
+type Capability = native.Capability
+
+// ResidentOptions controls optional postings and policy analysis. Budget is
+// the maximum derived data charge in bytes. Zero disables derived data.
+type ResidentOptions = native.ResidentOptions
+
+// Selection defaults to automatic planning. Union combines candidate sets
+// before verification. Explicit unavailable engines return ErrUnavailable.
+type Selection = native.Selection
+
+// Diagnostics contains only counts, plan metadata and durations in nanoseconds.
+type Diagnostics = native.Diagnostics
+
+// Capabilities lists the engines available in the embedded Rust module.
+func Capabilities() ([]Capability, error) { return native.Capabilities() }
+
+// Configure atomically replaces this collection's configuration. Active queries
+// finish on their original snapshot. Cancellation is checked before building.
+func (r *Resident) Configure(ctx context.Context, options ResidentOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil || r.state == nil {
+		return ErrClosed
+	}
+	return r.state.Configure(options)
+}
+
+// SearchWith executes one query with an optional plan override and diagnostics.
+func (r *Resident) SearchWith(ctx context.Context, q Query, s Selection, diagnostics bool) (Result, *Diagnostics, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, nil, err
+	}
+	if r == nil || r.state == nil {
+		return Result{}, nil, ErrClosed
+	}
+	result, stats, err := native.SearchWith[Query, Result](r.state, q, s, diagnostics)
+	if ctx.Err() != nil {
+		return Result{}, nil, ctx.Err()
+	}
+	return result, stats, err
+}
+
+// LoadStats includes transferred frame bytes and phase durations in nanoseconds.
+type LoadStats = native.LoadStats
+
+// Transport selects the chunk encoding for OpenChunked.
+type Transport uint8
+
+const (
+	ChunkedJSON Transport = iota
+	// BinaryV1 packs primary fields and retains JSON for sparse attributes.
+	BinaryV1
+)
+
+// OpenChunked stages bounded frames and publishes only a complete snapshot.
+// Close the returned resident when its authorisation or data changes.
+func (c NativeClient) OpenChunked(ctx context.Context, rows []Record, format Transport) (*Resident, LoadStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, LoadStats{}, err
+	}
+	if format > BinaryV1 {
+		return nil, LoadStats{}, ErrInvalid
+	}
+	state, stats, err := native.OpenChunked(ctx, c.Weights, len(rows), func(i int) native.LoadRow { return native.LoadRow(rows[i]) }, format == BinaryV1)
+	if err != nil {
+		return nil, LoadStats{}, err
+	}
+	return &Resident{state: state}, stats, nil
+}
+
+// Explain selects a plan without scoring records. Pass the returned generation
+// in Selection to reject a stale view with ErrStaleGeneration.
+func (r *Resident) Explain(ctx context.Context, q Query, s Selection) (Diagnostics, error) {
+	if err := ctx.Err(); err != nil {
+		return Diagnostics{}, err
+	}
+	if r == nil || r.state == nil {
+		return Diagnostics{}, ErrClosed
+	}
+	return native.Explain(r.state, q, s)
+}

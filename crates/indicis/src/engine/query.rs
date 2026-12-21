@@ -42,12 +42,16 @@ impl Filter {
         self.accepts_text(r, &r.text)
     }
     pub(super) fn accepts_text(&self, r: &Record, text: &str) -> bool {
+        self.accepts_row(super::Row { text, ..r.into() })
+    }
+    pub(super) fn accepts_row(&self, row: super::Row<'_>) -> bool {
+        let r = row.attrs;
         match self {
             Self::AnyRecord => true,
-            Self::Range(k, a, b) => r.measurements(k).any(|x| (*a..=*b).contains(&x)),
+            Self::Range(k, a, b) => row.measurements(k).any(|x| (*a..=*b).contains(&x)),
             Self::Eq(k, v) => {
                 if k == "text" {
-                    text == v
+                    row.text == v
                 } else {
                     r.fields.get(k) == Some(v) || r.tags.get(k).is_some_and(|t| t.contains(v))
                 }
@@ -55,9 +59,9 @@ impl Filter {
             Self::Exists(k) => r.present(k),
             Self::Missing(k) => !r.present(k),
             Self::Null(k) => r.nulls.contains(k),
-            Self::All(v) => v.iter().all(|f| f.accepts_text(r, text)),
-            Self::Any(v) => v.iter().any(|f| f.accepts_text(r, text)),
-            Self::Not(f) => !f.accepts_text(r, text),
+            Self::All(v) => v.iter().all(|f| f.accepts_row(row)),
+            Self::Any(v) => v.iter().any(|f| f.accepts_row(row)),
+            Self::Not(f) => !f.accepts_row(row),
         }
     }
 }
@@ -248,12 +252,26 @@ impl Drop for Request {
 }
 #[derive(Default)]
 struct Term {
+    variants: Vec<Variant>,
     value: String,
     negative: bool,
     start: bool,
     end: bool,
 }
-pub(super) struct Plan(Vec<Vec<Term>>);
+struct Variant {
+    analyser: Analyser,
+    needle: Zeroizing<String>,
+    parts: Vec<crate::Token>,
+}
+pub(super) struct Plan(Vec<Vec<Term>>, Option<std::cell::Cell<(usize, usize)>>);
+impl Plan {
+    pub(super) fn track(&mut self) {
+        self.1 = Some(std::cell::Cell::default());
+    }
+    pub(super) fn counts(&self) -> (usize, usize) {
+        self.1.as_ref().map_or((0, 0), std::cell::Cell::get)
+    }
+}
 impl Request {
     pub(super) fn has_output(&self) -> bool {
         !self.select.is_empty() || !self.facets.is_empty() || self.aggregate.is_some()
@@ -328,8 +346,36 @@ impl Request {
                 f.analyser.is_some() && weights.fields.get(name).is_some_and(|w| *w > 0.)
             })
         });
-        let plan = self.compile(analysed)?;
+        let mut plan = self.compile(analysed)?;
         weights.check_query(self)?;
+        if let Some(policy) = &weights.policy {
+            for (key, weight) in &weights.fields {
+                let Some(a) = policy.get(key).and_then(|p| p.analyser) else {
+                    continue;
+                };
+                if *weight == 0. {
+                    continue;
+                }
+                for t in plan.0.iter_mut().flatten() {
+                    if !t.variants.iter().any(|v| v.analyser == a) {
+                        let parts = if self.syntax {
+                            Vec::new()
+                        } else {
+                            a.tokens(&t.value)
+                        };
+                        t.variants.push(Variant {
+                            analyser: a,
+                            needle: Zeroizing::new(if a.unicode17() {
+                                a.normalise(&t.value)
+                            } else {
+                                fold(&t.value)
+                            }),
+                            parts,
+                        });
+                    }
+                }
+            }
+        }
         Ok(plan)
     }
     fn compile(&self, analysed: bool) -> Result<Plan, Error> {
@@ -390,7 +436,7 @@ impl Request {
         if self.vector.is_some() && sets.iter().flatten().any(|t| t.negative) {
             return Err(Error::Invalid);
         }
-        Ok(Plan(sets))
+        Ok(Plan(sets, None))
     }
 }
 /// Half-open UTF-8 byte range in a caller-owned original field.
@@ -404,18 +450,56 @@ pub struct Span {
     pub end: usize,
 }
 
+pub(super) struct Prepared {
+    folded: Zeroizing<String>,
+    tokens: Vec<crate::Token>,
+}
+impl Prepared {
+    pub(super) fn new(a: Analyser, raw: &str) -> Self {
+        let tokens = a.tokens(raw);
+        let folded = if a.unicode17() {
+            let mut value = String::with_capacity(raw.len());
+            let mut cursor = 0;
+            for token in &tokens {
+                value.push_str(&raw[cursor..token.start]);
+                value.push_str(&token.term);
+                cursor = token.end;
+            }
+            value.push_str(&raw[cursor..]);
+            value
+        } else {
+            fold(raw)
+        };
+        Self {
+            tokens,
+            folded: Zeroizing::new(folded),
+        }
+    }
+    pub(super) fn bytes(&self) -> usize {
+        self.folded.capacity()
+            + self.tokens.capacity() * size_of::<crate::Token>()
+            + self.tokens.iter().map(|t| t.term.capacity()).sum::<usize>()
+    }
+    pub(super) fn tokens(&self) -> &[crate::Token] {
+        &self.tokens
+    }
+}
+
 struct Field<'a> {
     name: &'a str,
     raw: &'a str,
     weight: f64,
-    folded: Option<Zeroizing<String>>,
-    tokens: Option<Vec<crate::Token>>,
+    cached: Option<&'a Prepared>,
+    local: Option<Prepared>,
     analyser: Option<Analyser>,
     visible: bool,
 }
 impl Field<'_> {
+    fn data(&self) -> Option<&Prepared> {
+        self.cached.or(self.local.as_ref())
+    }
     fn value(&self) -> &str {
-        self.folded.as_ref().map_or(self.raw, |s| s.as_str())
+        self.data().map_or(self.raw, |p| p.folded.as_str())
     }
 
     // Simple folding emits exactly one scalar per input scalar. Its UTF-8
@@ -425,7 +509,7 @@ impl Field<'_> {
         // match inside a normalised word highlights its complete source span.
         if self.analyser.is_some_and(Analyser::unicode17) {
             let (mut raw, mut folded) = (0, 0);
-            for token in self.tokens.iter().flatten() {
+            for token in self.data().into_iter().flat_map(|p| &p.tokens) {
                 let start = folded + token.start - raw;
                 if offset <= start {
                     return raw + offset - folded;
@@ -438,7 +522,7 @@ impl Field<'_> {
             }
             return (raw + offset - folded).min(self.raw.len());
         }
-        if self.folded.is_none() {
+        if self.data().is_none() {
             return offset;
         }
         let n = self.value()[..offset].chars().count();
@@ -453,7 +537,7 @@ impl Field<'_> {
         if !t.start
             && !t.end
             && !needle.contains(char::is_whitespace)
-            && let Some(tokens) = &self.tokens
+            && let Some(tokens) = self.data().map(Prepared::tokens)
         {
             if let Some(tok) = tokens.iter().find(|v| v.term.starts_with(needle)) {
                 if self.analyser.is_some_and(Analyser::unicode17) {
@@ -472,7 +556,11 @@ impl Field<'_> {
             }
             // An identifier fragment such as HTTPClient can span two tokens.
             if q.analyser.is_none() && !q.syntax {
-                let parts = self.analyser?.tokens(&t.value);
+                let parts = &t
+                    .variants
+                    .iter()
+                    .find(|v| Some(v.analyser) == self.analyser)?
+                    .parts;
                 if parts.len() < 2 || parts.len() > 64 {
                     return None;
                 }
@@ -513,58 +601,72 @@ impl Plan {
     pub(super) fn evaluate(
         &self,
         q: &Request,
-        r: &Record,
+        r: super::Row<'_>,
         w: &Weights,
         highlight: bool,
     ) -> Option<Evidence> {
         if q.text.trim().is_empty() {
             return q.vector.is_none().then(Evidence::default);
         }
-        let fields: Vec<_> = w
+        let mut fields = w
             .fields
             .iter()
-            .filter_map(|(key, &weight)| {
+            .enumerate()
+            .filter_map(|(i, (key, &weight))| {
                 if weight == 0. {
                     return None;
                 }
                 let raw = if key == "text" {
-                    &r.text
+                    r.text
                 } else {
-                    r.fields.get(key)?
+                    r.attrs.fields.get(key)?.as_str()
                 };
                 let rule = w.policy.as_ref().and_then(|map| map.get(key));
                 let analyser = rule.map_or(q.analyser, |f| f.analyser);
-                let tokens = analyser.map(|a| a.tokens(raw));
-                let folded = analyser.map(|a| {
-                    if !a.unicode17() {
-                        return Zeroizing::new(fold(raw));
-                    }
-                    // Keep separators byte-identical for original() and avoid folding twice.
-                    let mut value = Zeroizing::new(String::with_capacity(raw.len()));
-                    let mut cursor = 0;
-                    for token in tokens.iter().flatten() {
-                        value.push_str(&raw[cursor..token.start]);
-                        value.push_str(&token.term);
-                        cursor = token.end;
-                    }
-                    value.push_str(&raw[cursor..]);
-                    value
-                });
+                let cached = r.prepared.and_then(|entries| entries[i].as_ref());
+                let local = if cached.is_none() {
+                    analyser.map(|a| Prepared::new(a, raw))
+                } else {
+                    None
+                };
+                if let Some(counter) = &self.1 {
+                    let (local_count, cached_count) = counter.get();
+                    counter.set((
+                        local_count + usize::from(local.is_some()),
+                        cached_count + usize::from(cached.is_some()),
+                    ));
+                }
                 Some(Field {
                     name: key,
                     raw,
                     weight,
                     analyser,
                     visible: rule.is_none_or(|f| f.highlight),
-                    folded,
-                    tokens,
+                    cached,
+                    local,
                 })
-            })
-            .collect();
-        self.0
-            .iter()
-            .filter_map(|group| Self::group(group, &fields, q, w, highlight))
-            .max_by(|a, b| a.score.total_cmp(&b.score))
+            });
+        let evaluate = |values: &[Field<'_>]| {
+            self.0
+                .iter()
+                .filter_map(|group| Self::group(group, values, q, w, highlight))
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+        };
+        // Avoid a heap allocation per verified row for narrow profiles.
+        // Empty fields still participate in negative-only queries.
+        if w.fields.len() > 3 {
+            return evaluate(&fields.collect::<Vec<_>>());
+        }
+        let Some(first) = fields.next() else {
+            return evaluate(&[]);
+        };
+        let Some(second) = fields.next() else {
+            return evaluate(&[first]);
+        };
+        match fields.next() {
+            Some(third) => evaluate(&[first, second, third]),
+            None => evaluate(&[first, second]),
+        }
     }
 
     #[allow(clippy::cast_precision_loss)] // Gaps are bounded by the 1 MiB field limit.
@@ -578,18 +680,13 @@ impl Plan {
         let mut result = Evidence::default();
         let mut previous = None;
         for term in group {
-            let lower = w.policy.as_ref().map(|_| Zeroizing::new(fold(&term.value)));
             let mut best = None;
             for field in fields {
-                let normal;
-                let needle = match field.analyser {
-                    Some(a) if a.unicode17() && w.policy.is_some() => {
-                        normal = Zeroizing::new(a.normalise(&term.value));
-                        normal.as_str()
-                    }
-                    Some(_) => lower.as_ref().map_or(term.value.as_str(), |s| s.as_str()),
-                    None => &term.value,
-                };
+                let needle = term
+                    .variants
+                    .iter()
+                    .find(|v| Some(v.analyser) == field.analyser)
+                    .map_or(term.value.as_str(), |v| v.needle.as_str());
                 let Some((start, end)) = field.locate(term, needle, q) else {
                     continue;
                 };
@@ -649,7 +746,7 @@ impl Plan {
         {
             return self.0[0].iter().all(|t| r.text.contains(&t.value));
         }
-        self.evaluate(q, r, w, false).is_some()
+        self.evaluate(q, r.into(), w, false).is_some()
     }
 }
 impl Drop for Filter {
@@ -662,5 +759,44 @@ impl Drop for Filter {
             }
             _ => {}
         }
+    }
+}
+
+// Each positive term must occur in some field. Include every spelling the
+// evaluator can accept, including each required part of a split identifier.
+// An empty group admits every row. Negative clauses stay with the verifier.
+impl Plan {
+    pub(super) fn restrictions(&self) -> Vec<Vec<Vec<&str>>> {
+        self.0
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|t| !t.negative)
+                    .flat_map(|t| {
+                        // Each spelling must match either a whole token prefix
+                        // or every component. Repeat whole alternatives for each
+                        // component so mixed field policies remain lossless.
+                        let count = t
+                            .variants
+                            .iter()
+                            .map(|v| v.parts.len())
+                            .max()
+                            .unwrap_or(0)
+                            .max(1);
+                        (0..count).map(move |i| {
+                            let mut choices = vec![t.value.as_str()];
+                            for variant in &t.variants {
+                                choices.push(variant.needle.as_str());
+                                if variant.parts.len() > 1 {
+                                    choices.push(&variant.parts[i % variant.parts.len()].term);
+                                }
+                            }
+                            choices
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }

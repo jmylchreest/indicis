@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Rust and Go resident collections support engine discovery, per-query plan selection, explanations, optional diagnostics and budgeted trigram, equality and analysed-field indexes.
+- Go `NativeClient.OpenChunked` loads collections above 64 MiB in bounded frames with a final publication check.
+
+### Changed
+
+- Resident ranking borrows pooled rows and sparse attributes. Refresh reuses prepared analysis and postings for unchanged authorised chunks.
+
+### Fixed
+
+- Windows amd64 now registers native buffer callbacks with the return type required by the Go runtime.
+
 ## [0.0.8] - 2026-12-21
 
 ### Added

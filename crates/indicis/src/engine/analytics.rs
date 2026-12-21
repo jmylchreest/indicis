@@ -107,11 +107,6 @@ impl Record {
             .map(String::as_str)
             .collect()
     }
-    pub(super) fn measurements(&self, key: &str) -> impl Iterator<Item = i64> + '_ {
-        self.number(key)
-            .into_iter()
-            .chain(self.metrics.get(key).into_iter().flatten().copied())
-    }
     fn selected(&self, k: &str) -> Option<Value> {
         if self.nulls.contains(k) {
             return Some(Value::Null);
@@ -130,9 +125,22 @@ impl Record {
         q: &Request,
         budget: &mut usize,
     ) -> Result<Map<String, Value>, Error> {
+        self.project_row(self.into(), q, budget)
+    }
+    pub(super) fn project_row(
+        &self,
+        row: super::Row<'_>,
+        q: &Request,
+        budget: &mut usize,
+    ) -> Result<Map<String, Value>, Error> {
         let mut fields = Map::new();
         for k in &q.select {
-            if let Some(value) = self.selected(k) {
+            let value = match k.as_str() {
+                "text" if !self.nulls.contains(k) => Some(Value::Text(row.text.into())),
+                "time" if !self.nulls.contains(k) => Some(Value::Integer(row.time)),
+                _ => self.selected(k),
+            };
+            if let Some(value) = value {
                 let size = match &value {
                     Value::Text(s) => s.len(),
                     Value::Keywords(v) => v.iter().map(|s| s.len() + 24).sum(),
@@ -156,7 +164,7 @@ fn charge(budget: &mut usize, size: usize) -> Result<(), Error> {
 impl Bucket {
     fn add(
         &mut self,
-        r: &Record,
+        r: super::Row<'_>,
         dims: &[String],
         metric: Option<&str>,
         budget: &mut usize,
@@ -173,7 +181,7 @@ impl Bucket {
             }
         }
         if let Some((field, rest)) = dims.split_first() {
-            for label in r.labels(field) {
+            for label in r.attrs.labels(field) {
                 if !self.children.contains_key(label) {
                     charge(budget, label.len() + 128)?;
                 }
@@ -202,8 +210,11 @@ impl Accumulator {
         }
     }
     pub fn add(&mut self, r: &Record, q: &Request) -> Result<(), Error> {
+        self.add_row(r.into(), q)
+    }
+    fn add_row(&mut self, r: super::Row<'_>, q: &Request) -> Result<(), Error> {
         for (name, counts) in &mut self.facets {
-            for v in r.labels(name) {
+            for v in r.attrs.labels(name) {
                 if !counts.contains_key(v) {
                     charge(&mut self.budget, v.len() + 64)?;
                 }
@@ -223,7 +234,7 @@ pub(super) fn compute(
     let mut acc = Accumulator::new(q);
     if !q.facets.is_empty() || q.aggregate.is_some() {
         for c in rows {
-            acc.add(c.r, q)?;
+            acc.add_row(c.r, q)?;
         }
     }
     Ok((acc.facets, acc.root))

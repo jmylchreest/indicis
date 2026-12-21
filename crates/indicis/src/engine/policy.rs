@@ -274,7 +274,7 @@ impl Context {
     #[allow(clippy::cast_precision_loss)] // Context bonuses use approximate metrics only.
     pub(super) fn contributions(
         &self,
-        r: &Record,
+        r: super::Row<'_>,
         n: usize,
         half_life: f64,
         proximity: f64,
@@ -286,13 +286,13 @@ impl Context {
             proximity: self.proximity * proximity,
             namespace: self
                 .namespaces
-                .get(&r.namespace)
+                .get(r.namespace)
                 .copied()
                 .unwrap_or_default(),
             preferences: self
                 .preferences
                 .iter()
-                .filter(|p| p.filter.accepts(r))
+                .filter(|p| p.filter.accepts_row(r))
                 .map(|p| p.weight)
                 .sum(),
         }

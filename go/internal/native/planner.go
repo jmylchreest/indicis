@@ -1,0 +1,127 @@
+package native
+
+type Engine string
+
+const (
+	Scan     Engine = "scan"
+	Trigram  Engine = "trigram"
+	Equality Engine = "equality"
+)
+
+type Capability struct {
+	Engine            Engine
+	Fields, Operators string
+	Exact             bool
+	Version           uint8
+}
+
+type ResidentOptions struct {
+	Engines []Engine `json:"engines,omitempty"`
+	Prepare bool     `json:"prepare"`
+	Budget  uint64   `json:"budget"`
+}
+
+type Selection struct {
+	Generation *uint64  `json:"generation,omitempty"`
+	Engines    []Engine `json:"engines,omitempty"`
+	Union      bool     `json:"union"`
+}
+
+type Timing struct {
+	MarshalNS, CallNS, CopyNS, UnmarshalNS int64
+}
+
+type Diagnostics struct {
+	ChunksReused        int `json:"chunks_reused"`
+	Engines             []Engine
+	Fallback            []string
+	Generation          uint64
+	IndexBytes          uint64 `json:"index_bytes"`
+	ChunksSkipped       int    `json:"chunks_skipped"`
+	RowsVisited         int    `json:"rows_visited"`
+	RecordsMaterialised int    `json:"records_materialised"`
+	FieldsTokenised     int    `json:"fields_tokenised"`
+	PreparedFields      int    `json:"prepared_fields"`
+	PostingsRead        int    `json:"postings_read"`
+	CandidatesScored    int    `json:"candidates_scored"`
+	HitsReturned        int    `json:"hits_returned"`
+	SelectionNS         uint64 `json:"selection_ns"`
+	MatchingNS          uint64 `json:"matching_ns"`
+	RankingNS           uint64 `json:"ranking_ns"`
+	EncodeNS            uint64 `json:"encode_ns"`
+	Timing
+}
+
+type operation struct {
+	Op     string `json:"op"`
+	Action string `json:"action"`
+	ID     uint64 `json:"id,omitempty"`
+}
+
+func Capabilities() ([]Capability, error) {
+	var out []Capability
+	err := call(operation{"ranked", "capabilities", 0}, nil, &out)
+	return out, err
+}
+
+func (r *Resident) Configure(options ResidentOptions) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.id == 0 {
+		return ErrClosed
+	}
+	return call(struct {
+		operation
+		Options ResidentOptions `json:"options"`
+	}{operation{"ranked", "configure", r.id}, options}, nil, nil)
+}
+
+func SearchWith[Q, R any](r *Resident, query Q, selection Selection, diagnostics bool) (R, *Diagnostics, error) {
+	var zero R
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.id == 0 {
+		return zero, nil, ErrClosed
+	}
+	req := struct {
+		operation
+		Query       Q         `json:"query"`
+		Selection   Selection `json:"selection"`
+		Diagnostics bool      `json:"diagnostics"`
+	}{operation{"ranked", "search", r.id}, query, selection, diagnostics}
+	var out struct {
+		Result      R
+		Diagnostics *Diagnostics
+		EncodeNS    uint64 `json:"encode_ns"`
+	}
+	h := &host{sensitive: true}
+	if diagnostics {
+		h.timing = new(Timing)
+	}
+	if err := call(req, h, &out); err != nil {
+		return zero, nil, err
+	}
+	if diagnostics {
+		if out.Diagnostics == nil {
+			return zero, nil, ErrInvalid
+		}
+		out.Diagnostics.Timing = *h.timing
+		out.Diagnostics.EncodeNS = out.EncodeNS
+	}
+	return out.Result, out.Diagnostics, nil
+}
+
+func Explain[Q any](r *Resident, query Q, selection Selection) (Diagnostics, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var d Diagnostics
+	if r.id == 0 {
+		return d, ErrClosed
+	}
+	err := call(struct {
+		operation
+		Query     Q         `json:"query"`
+		Selection Selection `json:"selection"`
+	}{operation{"ranked", "explain", r.id}, query, selection}, nil, &d)
+	return d, err
+}

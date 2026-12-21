@@ -26,3 +26,19 @@ For release builds use Linux amd64 with Rust 1.97.1, the Rust standard libraries
 The first command updates the packaged libraries. The second rebuilds into a separate directory and fails on any missing, extra or different file. A host-only development build can change the packaged bytes. Regenerate with the pinned tools before committing.
 
 Run `(cd go && CGO_ENABLED=0 go test -count=1 ./...)`. See [runtime requirements](../../docs/embedded.md#embedded-rust-with-cgo-disabled) and [benchmark instructions](../../docs/static.md#benchmark-static-indexing).
+
+## Resident frames
+
+`indicis_call_v1` accepts `op=ranked` with actions `capabilities`, `configure`, `explain`, `search` and `load`. Existing batch and resident symbols keep their wire formats. Load supplies the row count, optional weights and a binary flag. Rust requests decimal frame numbers from zero through the synchronous size and fill callbacks. All integers are little endian.
+
+| Component | Encoding |
+| --- | --- |
+| Header | Four bytes `IRJ1` or `IRB1`, u32 sequence, u32 payload byte length |
+| JSON payload | One nonempty array of complete v1 records |
+| Binary payload | One or more rows, each with namespace, ID and text as u32 byte length plus UTF-8, i64 time and a u32-length JSON attribute block |
+| Attribute block | Empty for simple rows. Otherwise a v1 record with empty primary strings and omitted time. The binary primary fields take precedence. |
+| Publication | After exactly the declared row count and a successful build, Rust requests `publish` and requires the six bytes `commit` |
+
+Frames cannot split rows. The maximum is 16 MiB including the header, 512 MiB for all frames and four million rows. No pointer crosses a callback lifetime. Go clears the completed transfer buffer and Rust zeroises its frame after decoding. Decoded records remain owned by Rust until failure or closure. Publication failure discards the staged view. Both languages exercise the [same frame vectors](../../go/internal/native/testdata/resident-frames.json).
+
+Use a dedicated release toolchain with the same installed components as the verification job. Installing Rust sources can change embedded standard library paths and consequently the compiled bytes. On a mismatch, CI retains the rebuilt libraries for one day. Verify the workflow revision and artifact digest before inspecting them. Only use artifacts produced from reviewed source and require a fresh successful comparison before merging.

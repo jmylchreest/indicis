@@ -17,7 +17,7 @@ pub use ranked_codec::RankedCodec;
 mod direct;
 mod fragments;
 mod resident;
-pub use resident::Resident;
+pub use resident::*;
 #[cfg(feature = "encrypted")]
 mod encrypted;
 pub use backend::{FileStore, Storage};
