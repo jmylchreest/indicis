@@ -26,13 +26,59 @@ defer index.Close()
 results, err := index.Search(ctx, indicis.Query{Text: "git", Order: "recent", Limit: 10})
 ```
 
-Go loads caller-supplied records, with a 64 MiB bridge limit. Calls share the Rust index and copy only query and response JSON. Close waits for searches and releases the index for all copies. Cancellation is checked at call boundaries. Open a new handle after changes to records or authorisation. There is no background process or result cache. See [memory limitations](privacy.md).
+`Open` accepts up to 64 MiB of request JSON. For larger collections use `OpenChunked` below. Calls share the Rust index and copy only query and response JSON. Close waits for searches and releases the index for all copies. Cancellation is checked at call boundaries. Open a new handle after changes to records or authorisation. There is no background process or result cache. See [memory limitations](privacy.md).
+
+## Optional retrieval engines
+
+`indicis::capabilities()` in Rust and `indicis.Capabilities()` in Go list stable engine names, supported fields and operators, exactness and the in-memory schema version. `scan` is always available. Trigram and equality indexes are opt-in and independent per collection. Existing `Search` calls use the configured snapshot. Without configuration the existing recent literal and dense vector shortcuts stay active.
+
+```go
+opts := indicis.ResidentOptions{
+    Engines: []indicis.Engine{indicis.Trigram, indicis.Equality},
+    Prepare: true,
+    Budget: 64 << 20,
+}
+if err := index.Configure(ctx, opts); err != nil {
+    return err
+}
+query := indicis.Query{Text: "client", Limit: 20}
+plan, err := index.Explain(ctx, query, indicis.Selection{})
+if err != nil {
+    return err
+}
+selection := indicis.Selection{Generation: &plan.Generation}
+result, stats, err := index.SearchWith(ctx, query, selection, true)
+```
+
+Rust callers use `let next = view.configured(options)?` and publish the completed view by replacing their shared `Arc<Resident>` under a short write lock. Readers should clone the Arc before releasing the read lock. Go's `Configure` does this internally. Concurrent replacement can return `ErrStaleGeneration`. Searches already holding a snapshot finish against it. A generation identifies data within a collection and can stay the same through reconfiguration. It does not identify an authorisation scope. Stop readers and discard **all** snapshots when permissions change.
+
+- Pass an empty selection for automatic planning. `scan` alone bypasses all optional data. Use `Engines` to require one or both indexes. Unsupported explicit selections fail with `Error::Unavailable` or `ErrUnavailable`. Malformed or duplicate selections fail validation.
+- Trigrams cover weighted literals and policy token prefixes. Each mandatory term can occur in a different field. OR branches combine by union. Negated terms remain with the verifier. Short terms, unsupported analysis and hybrid vector queries can require a scan.
+- Equality postings cover primary text, keyword fields and tags. All arms of an OR must be covered before restricting it. An AND can use any mandatory covered clause. Combining engines intersects candidates by default. `Union` broadens the candidate set. Every candidate still passes the same filter, matcher and ranker. Hash collisions can only add work.
+- `Prepare` retains analysed tokens, normalised text and original offsets for weighted fields with a versioned policy analyser. A query-level analyser without a field policy stays uncached. Changing the configuration rebuilds derived data. `db.refresh` reuses complete unchanged authorised chunks with identical weights, policy and options. A changed analyser or field policy requires a new collection.
+- `Budget` limits the per-view charge for retained derived data. Zero disables storage. If a chunk exceeds the remaining charge, automatic queries scan it. The charge estimates posting storage and counts prepared capacities. It excludes the base collection, temporary allocations, allocator overhead and other live snapshots. Configure an empty set of options to release derived data after existing readers finish. No on-disk format changes are required.
+
+`explain` selects a plan without scoring. `search_with` accepts an optional mutable `Diagnostics`. Go `SearchWith` returns nil diagnostics when the last argument is false. Diagnostics report engine IDs, fallback codes, generation, charged bytes, reused or skipped chunks, rows visited, owned records reconstructed, postings read, document fields analysed or reused, candidates and hits. Field counts include highlighting. Timings are nanoseconds. Go `CallNS` includes native work and callbacks, so avoid adding it to the phase times. Diagnostics contain no search text, values or IDs.
+
+## Chunked Go ingestion
+
+```go
+index, load, err := client.OpenChunked(ctx, records, indicis.ChunkedJSON)
+if err != nil {
+    return err
+}
+defer index.Close()
+```
+
+This is a synchronous call. Keep the input slice and its maps unchanged until return. Go sends whole rows in frames targeting 1 MiB, capped at 16 MiB each and 512 MiB total, with at most four million input rows. Duplicate keys retain the final value. Rust stages decoded rows in memory, builds the snapshot and requests a final commit before publishing the handle. Failure discards staging. Cancellation is checked between rows, at publication and on return. It cannot interrupt a Rust build already in progress. A cancelled return closes any newly created handle. The caller's input and decoded rows can coexist. This API bounds transfer sizes, not total resident memory.
+
+`ChunkedJSON` is the default chunk encoding. `BinaryV1` packs primary fields and uses JSON for sparse attributes. Both use the same JSON query and response ABI. See the [frame contract](../../crates/native/README.md#resident-frames).
 
 ## Query execution
 
 The resident view loads [IRB4 and IRB5 bitmaps](pages.md) from immutable blocks and checks content identifiers. Use `db verify` for full recomputation of derived metadata. Filtered blocks, older formats and Go batches build their own authorised bitmaps. A single indexed fragment borrows its bitmap and reuses counts computed for this authorised view. Each chunk pools strings and stores offsets, with extra attributes only for records that have them. Construction accepts at most four million records and 512 MiB of decoded durable input. These limits do not bound process RSS.
 
-Recent unfiltered literal searches intersect exact fragment bitmaps and count first occurrences of each distinct text. Unindexed fragments require substring checks. Syntax, filters, analytics and hybrid ranking can materialise candidate records. Dense vector tiles group four rows at a time and preserve dimension order. Queries still score every eligible vector.
+Recent unfiltered literal searches intersect exact fragment bitmaps and count first occurrences of each distinct text. Unindexed fragments require substring checks. Verification and ranking borrow pooled text and sparse attributes. Only requested output fields, labels, spans and hit identities are copied. Dense vector tiles group four rows at a time and preserve dimension order. Queries still score every eligible vector.
 
 See [the paired measurements](pages.md) for fresh processes, memory and startup.
 

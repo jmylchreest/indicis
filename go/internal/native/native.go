@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -24,11 +25,13 @@ type exchange struct {
 	panicValue    any
 }
 type host struct {
-	Get   func(string) ([]byte, error)
-	Put   func(string, []byte) error
-	Keys  func(string)
-	Allow func([]byte) bool
-	Emit  func([]byte) bool
+	timing    *Timing
+	sensitive bool
+	Get       func(string) ([]byte, error)
+	Put       func(string, []byte) error
+	Keys      func(string)
+	Allow     func([]byte) bool
+	Emit      func([]byte) bool
 }
 type nativeABI struct {
 	batch, call        func(uintptr, uintptr, uintptr, uintptr) int32
@@ -96,14 +99,25 @@ func register(x *exchange) uintptr {
 	return id
 }
 
+func (x *exchange) copyBytes(dst, src []byte) {
+	if x.host == nil || x.host.timing == nil {
+		copy(dst, src)
+		return
+	}
+	start := time.Now()
+	copy(dst, src)
+	x.host.timing.CopyNS += time.Since(start).Nanoseconds()
+}
+
 func readBytes(id uintptr, p *byte, n uintptr) {
 	value, ok := calls.Load(id)
 	if !ok || p == nil {
 		return
 	}
-	input := value.(*exchange).Input
+	x := value.(*exchange)
+	input := x.Input
 	if n == uintptr(len(input)) {
-		copy(unsafe.Slice(p, n), input)
+		x.copyBytes(unsafe.Slice(p, n), input)
 	}
 }
 
@@ -159,7 +173,13 @@ func event(id, op uintptr, key *byte, k uintptr, p *byte, n uintptr) (status int
 	data := unsafe.Slice(p, n)
 	switch op {
 	case 0:
-		x.Output = bytes.Clone(data)
+		if x.host != nil && x.host.timing != nil {
+			start := time.Now()
+			x.Output = bytes.Clone(data)
+			x.host.timing.CopyNS += time.Since(start).Nanoseconds()
+		} else {
+			x.Output = bytes.Clone(data)
+		}
 	case 1:
 		x.err = x.host.Put(name, bytes.Clone(data))
 	case 2:
@@ -171,7 +191,10 @@ func event(id, op uintptr, key *byte, k uintptr, p *byte, n uintptr) (status int
 		if len(x.pending) != len(data) {
 			return -1
 		}
-		copy(data, x.pending)
+		x.copyBytes(data, x.pending)
+		if x.host.sensitive {
+			clear(x.pending)
+		}
 		x.pending = nil
 	case 6:
 		x.host.Keys(string(data))
@@ -203,7 +226,14 @@ func call(request any, host *host, out any) error {
 	if err != nil {
 		return err
 	}
+	var start time.Time
+	if host != nil && host.timing != nil {
+		start = time.Now()
+	}
 	input, err := json.Marshal(request)
+	if !start.IsZero() {
+		host.timing.MarshalNS = time.Since(start).Nanoseconds()
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
@@ -211,7 +241,17 @@ func call(request any, host *host, out any) error {
 	x := &exchange{Input: input, host: host}
 	id := register(x)
 	defer calls.Delete(id)
+	if !start.IsZero() {
+		start = time.Now()
+	}
 	status := abi.call(id, uintptr(len(input)), abi.read, abi.event)
+	if !start.IsZero() {
+		host.timing.CallNS = time.Since(start).Nanoseconds()
+	}
+	if host != nil && host.sensitive {
+		defer clear(x.Output)
+		defer clear(x.pending)
+	}
 	if x.panicValue != nil {
 		panic(x.panicValue)
 	}
@@ -222,7 +262,14 @@ func call(request any, host *host, out any) error {
 		return statusError(status)
 	}
 	if out != nil {
-		return json.Unmarshal(x.Output, out)
+		if !start.IsZero() {
+			start = time.Now()
+		}
+		err = json.Unmarshal(x.Output, out)
+		if !start.IsZero() {
+			host.timing.UnmarshalNS = time.Since(start).Nanoseconds()
+		}
+		return err
 	}
 	return nil
 }

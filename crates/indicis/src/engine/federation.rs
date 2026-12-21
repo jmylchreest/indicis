@@ -174,11 +174,26 @@ impl<'a> Candidate<'a> {
         w: &super::Weights,
         plan: &super::query::Plan,
     ) -> Result<(), Error> {
-        if !q.filter.accepts(r) {
+        Self::append_row(rows, r.into(), q, w, plan)
+    }
+
+    pub(super) fn append_row(
+        rows: &mut Vec<Self>,
+        r: super::Row<'a>,
+        q: &Request,
+        w: &super::Weights,
+        plan: &super::query::Plan,
+    ) -> Result<(), Error> {
+        if !q.filter.accepts_row(r) {
             return Ok(());
         }
         let evidence = plan.evaluate(q, r, w, false);
-        let similarity = q.vector.as_ref().map(|v| v.score(r)).transpose()?.flatten();
+        let similarity = q
+            .vector
+            .as_ref()
+            .map(|v| v.score(r.attrs))
+            .transpose()?
+            .flatten();
         if evidence.is_some() || similarity.is_some() {
             rows.push(Self {
                 r,

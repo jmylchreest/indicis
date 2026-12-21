@@ -1,4 +1,5 @@
 //! Shared synchronous host callbacks for static publications and history.
+mod ranked;
 use indicis::{
     Analyser, CandidateQuery, Document, Error, Key, LoadedReader, PublicationOptions, Reader,
     Record, Segment, Segments, StaticSettings, publish_configured,
@@ -107,6 +108,7 @@ fn store(host: &Host, obj: Object) -> Result<(), Error> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    Ranked(ranked::Action),
     Analyse {
         profile: String,
         text: String,
@@ -293,6 +295,7 @@ fn append(host: &Host, id: u64, delta: u64) -> Result<(), Error> {
 fn run(host: &Host, request: Request) -> Result<(), Error> {
     let open = |name: &str| Reader::open_manifest(|path| host.file(path), name);
     match request {
+        Request::Ranked(action) => ranked::run(host, action),
         Request::Analyse {
             profile: name,
             text,

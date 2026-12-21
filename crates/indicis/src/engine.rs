@@ -368,8 +368,45 @@ impl Index {
     }
 }
 
+// Namespace, text and time can live outside the sparse attribute record.
+// Keep the projection borrowed through ranking, including highlight generation.
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    namespace: &'a str,
+    id: &'a str,
+    text: &'a str,
+    time: i64,
+    attrs: &'a Record,
+    prepared: Option<&'a [Option<query::Prepared>]>,
+}
+impl<'a> From<&'a Record> for Row<'a> {
+    fn from(r: &'a Record) -> Self {
+        Self {
+            namespace: &r.namespace,
+            id: &r.id,
+            text: &r.text,
+            time: r.time,
+            attrs: r,
+            prepared: None,
+        }
+    }
+}
+impl Row<'_> {
+    fn number(self, key: &str) -> Option<i64> {
+        if key == "time" {
+            Some(self.time)
+        } else {
+            self.attrs.number(key)
+        }
+    }
+    fn measurements(&self, key: &str) -> impl Iterator<Item = i64> + '_ {
+        self.number(key)
+            .into_iter()
+            .chain(self.attrs.metrics.get(key).into_iter().flatten().copied())
+    }
+}
 struct Candidate<'a> {
-    r: &'a Record,
+    r: Row<'a>,
     proximity: f64,
     lexical: Option<f64>,
     similarity: Option<f64>,
@@ -385,7 +422,7 @@ impl Candidate<'_> {
         budget: &mut usize,
     ) -> Result<Hit, Error> {
         Ok(Hit {
-            fields: self.r.project(q, budget)?,
+            fields: self.r.attrs.project_row(self.r, q, budget)?,
             spans: if q.highlight && self.lexical.is_some() {
                 plan.evaluate(q, self.r, w, true)
                     .map_or_else(Vec::new, |e| e.spans)
@@ -395,8 +432,8 @@ impl Candidate<'_> {
             context: w
                 .ranking(q)
                 .map(|ctx| ctx.contributions(self.r, self.frequency, w.half_life, self.proximity)),
-            namespace: self.r.namespace.clone(),
-            id: self.r.id.clone(),
+            namespace: self.r.namespace.into(),
+            id: self.r.id.into(),
             frequency: self.frequency,
             score: self.score,
             lexical: self.lexical,
@@ -449,8 +486,8 @@ impl Hit {
 }
 fn tie(a: &Candidate<'_>, b: &Candidate<'_>) -> std::cmp::Ordering {
     a.r.namespace
-        .cmp(&b.r.namespace)
-        .then_with(|| a.r.id.cmp(&b.r.id))
+        .cmp(b.r.namespace)
+        .then_with(|| a.r.id.cmp(b.r.id))
 }
 fn rank(rows: &mut [Candidate<'_>], weight: f64, k: f64, value: fn(&Candidate<'_>) -> Option<f64>) {
     rows.sort_unstable_by(|a, b| {
@@ -509,7 +546,7 @@ fn finish(
     let mut values = zeroize::Zeroizing::new(Vec::new());
     for c in &rows {
         let pair = counts
-            .entry(c.r.text.as_str())
+            .entry(c.r.text)
             .or_insert((0usize, 0., None::<usize>));
         pair.0 += 1;
         if let Order::Frecency(now) = q.order {
@@ -521,7 +558,7 @@ fn finish(
                 return Err(Error::Limit);
             }
         }
-        if let Some(v) = q.group.as_ref().and_then(|s| c.r.fields.get(s)) {
+        if let Some(v) = q.group.as_ref().and_then(|s| c.r.attrs.fields.get(s)) {
             *groups.entry(v.clone()).or_default() += 1;
         }
     }
@@ -531,7 +568,7 @@ fn finish(
         rank(&mut rows, w.vector, w.fusion, |c| c.similarity);
     }
     for c in &mut rows {
-        let (n, decay, _) = counts[c.r.text.as_str()];
+        let (n, decay, _) = counts[c.r.text];
         c.frequency = n;
         c.score = match &q.order {
             Order::Relevance if hybrid => c.score,
@@ -564,7 +601,7 @@ fn finish(
         // Compact in place. Every retained position is at or before the read cursor.
         let mut kept = 0;
         for i in 0..total {
-            let Some((_, _, best)) = counts.get_mut(rows[i].r.text.as_str()) else {
+            let Some((_, _, best)) = counts.get_mut(rows[i].r.text) else {
                 continue;
             };
             if let Some(existing) = *best {

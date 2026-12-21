@@ -11,6 +11,9 @@ use std::{
     collections::{BinaryHeap, HashMap, HashSet},
     sync::Weak,
 };
+mod planner;
+use super::super::Row;
+pub use planner::*;
 const MAX: usize = 4_000_000;
 
 #[derive(Clone, Copy)]
@@ -132,6 +135,18 @@ impl Chunk {
         let r = &self.rows[i];
         (Reverse(r.time), r.ns.get(&self.pool), r.id.get(&self.pool))
     }
+    fn row(&self, i: usize) -> Row<'_> {
+        static EMPTY: std::sync::LazyLock<Record> = std::sync::LazyLock::new(Record::default);
+        let r = &self.rows[i];
+        Row {
+            namespace: r.ns.get(&self.pool),
+            id: r.id.get(&self.pool),
+            text: r.text.get(&self.pool),
+            time: r.time,
+            attrs: self.extra.get(&i).unwrap_or(&EMPTY),
+            prepared: None,
+        }
+    }
     fn record(&self, i: usize) -> Record {
         let row = &self.rows[i];
         let mut r = self.extra.get(&i).cloned().unwrap_or_default();
@@ -155,10 +170,12 @@ struct Part {
     freq: Vec<usize>,
 }
 /// Bound to the records authorised at creation. Drop before locking.
+#[derive(Clone)]
 pub struct Resident {
     lease: Option<Weak<()>>,
     owner: Weak<()>,
-    parts: Vec<Part>,
+    parts: Arc<Vec<Part>>,
+    acceleration: Arc<planner::Acceleration>,
     weights: Weights,
     generation: u64,
     total: usize,
@@ -181,7 +198,8 @@ impl<S: Storage> Database<S> {
         allow: impl Fn(&str, &str) -> bool,
     ) -> Result<usize, Error> {
         view.lease = Some(Weak::new());
-        let (updated, reused) = self.load_view(Some(view), allow)?;
+        let (mut updated, reused) = self.load_view(Some(view), allow)?;
+        updated.rebuild(view);
         *view = updated;
         Ok(reused)
     }
@@ -199,7 +217,7 @@ impl<S: Storage> Database<S> {
             .filter(|v| {
                 v.owner.ptr_eq(&Arc::downgrade(&self.owner)) && v.weights == self.head.weights
             })
-            .flat_map(|v| &v.parts)
+            .flat_map(|v| v.parts.iter())
             .filter_map(|p| Some((p.chunk.source.as_ref()?.name.as_str(), &p.chunk)))
             .collect();
         for (key, blocks) in &self.head.blocks {
@@ -339,7 +357,8 @@ impl Resident {
             owner: Weak::new(),
             weights,
             generation,
-            parts,
+            parts: Arc::new(parts),
+            acceleration: Arc::default(),
             total,
             unique,
         })
@@ -408,6 +427,9 @@ impl Resident {
         if !q.minimum_revisions.is_empty() {
             return Err(Error::Unavailable);
         }
+        if self.acceleration.enabled() {
+            return self.execute(q, &plan, &Selection::default(), None, &cancel);
+        }
         let simple = matches!(q.filter, Filter::AnyRecord)
             && q.namespaces.is_none()
             && !q.distinct
@@ -426,20 +448,18 @@ impl Resident {
         {
             return self.nearest(q, v, &cancel);
         }
-        let primary = self.primary(q);
-        let terms: Vec<_> = if primary {
-            q.text.split_whitespace().collect()
-        } else {
-            Vec::new()
-        };
-        let fast = simple && primary && q.order == Order::Recent;
-        let (records, freq, total, unique) = self.select(q, &terms, primary, fast, &cancel)?;
+        if !self.primary(q) {
+            return self.execute(q, &plan, &Selection::default(), None, &cancel);
+        }
+        let terms: Vec<_> = q.text.split_whitespace().collect();
+        let fast = simple && q.order == Order::Recent;
+        let (records, freq, total, unique) = self.select(q, &terms, fast, &cancel)?;
         let mut candidates = Vec::new();
         for r in &records {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            Candidate::append(&mut candidates, r, q, &self.weights, &plan)?;
+            Candidate::append_row(&mut candidates, *r, q, &self.weights, &plan)?;
         }
         let mut result = finish(
             candidates,
@@ -670,16 +690,15 @@ impl Part {
     }
 }
 
-type Selection = (Vec<Record>, Vec<usize>, usize, usize);
+type Selected<'a> = (Vec<Row<'a>>, Vec<usize>, usize, usize);
 impl Resident {
     fn select(
         &self,
         q: &Request,
         terms: &[&str],
-        primary: bool,
         fast: bool,
         cancel: &impl Fn() -> bool,
-    ) -> Result<Selection, Error> {
+    ) -> Result<Selected<'_>, Error> {
         let mut records = Vec::new();
         let mut best = BinaryHeap::new();
         let mut total = 0;
@@ -690,10 +709,9 @@ impl Resident {
                 return Err(Error::Cancelled);
             }
             let c = &part.chunk;
-            if primary
-                && c.source
-                    .as_ref()
-                    .is_some_and(|b| !b.possible(q, &self.weights))
+            if c.source
+                .as_ref()
+                .is_some_and(|b| !b.possible(q, &self.weights))
             {
                 continue;
             }
@@ -717,7 +735,7 @@ impl Resident {
                         }
                         best.push((key, p, i));
                     } else if q.namespaces.as_ref().is_none_or(|s| s.contains(key.1)) {
-                        records.push(c.record(i));
+                        records.push(c.row(i));
                     }
                 }
             }
@@ -725,11 +743,11 @@ impl Resident {
         let mut freq = Vec::new();
         if fast {
             for (_, p, i) in best.into_sorted_vec().into_iter().skip(q.offset) {
-                records.push(self.parts[p].chunk.record(i));
+                records.push(self.parts[p].chunk.row(i));
                 freq.push(self.parts[p].freq.get(i).copied().unwrap_or(1));
             }
         } else {
-            records.sort_unstable_by(|a, b| (&a.namespace, &a.id).cmp(&(&b.namespace, &b.id)));
+            records.sort_unstable_by(|a, b| (a.namespace, a.id).cmp(&(b.namespace, b.id)));
         }
 
         Ok((records, freq, total, unique))

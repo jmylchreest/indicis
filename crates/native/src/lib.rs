@@ -120,15 +120,7 @@ fn resident(
             let batch = serde_json::from_slice(&input).map_err(|_| Error::Invalid)?;
             drop(input);
             let index = indicis::Resident::from_batch(batch)?;
-            #[allow(deprecated, reason = "Rust 1.89 lacks AtomicU64::try_update")]
-            let key = NEXT
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .map_err(|_| Error::Limit)?;
-            INDEXES
-                .lock()
-                .map_err(|_| Error::Unavailable)?
-                .insert(key, Arc::new(index));
-            Ok(key)
+            register(index)
         } else {
             let index = INDEXES
                 .lock()
@@ -144,3 +136,15 @@ fn resident(
     .unwrap_or(Err(Error::Unavailable))
 }
 mod bindings;
+
+fn register(index: indicis::Resident) -> Result<u64, Error> {
+    #[allow(deprecated, reason = "Rust 1.89 lacks AtomicU64::try_update")]
+    let key = NEXT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| Error::Limit)?;
+    INDEXES
+        .lock()
+        .map_err(|_| Error::Unavailable)?
+        .insert(key, Arc::new(index));
+    Ok(key)
+}
