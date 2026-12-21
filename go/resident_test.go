@@ -34,7 +34,7 @@ func symbolClient(analysed bool) NativeClient {
 func TestResidentPlans(t *testing.T) {
 	ctx := context.Background()
 	caps, err := Capabilities()
-	if err != nil || len(caps) != 3 || caps[0].Engine != Scan || !caps[1].Exact {
+	if err != nil || len(caps) != 4 || caps[0].Engine != Scan || !caps[1].Exact {
 		t.Fatal(caps, err)
 	}
 	rows := symbolRows(200)
@@ -138,7 +138,7 @@ func TestExplainCollections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	q := Query{Text: "Client"}
+	q := Query{Text: "00002"}
 	if err = a.Configure(ctx, ResidentOptions{Engines: []Engine{Trigram}, Budget: 1 << 20}); err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +146,9 @@ func TestExplainCollections(t *testing.T) {
 		d, err := r.Explain(ctx, q, Selection{})
 		if err != nil || len(d.Engines) != 1 || d.Engines[0] != want || d.RowsVisited != 0 {
 			t.Fatal(d, err)
+		}
+		if want == Trigram && (d.Strategy != "sparse" || d.EstimatedRows != 1 || d.MaskPositionsExamined != 0) {
+			t.Fatal(d)
 		}
 		d.Generation++
 		if _, _, err = r.SearchWith(ctx, q, Selection{Generation: &d.Generation}, false); !errors.Is(err, ErrStaleGeneration) {
@@ -170,6 +173,31 @@ func TestChunkedResultsOutliveClose(t *testing.T) {
 		r.Close()
 		if err != nil || d != nil || got.Total != 1 || got.Hits[0].ID != "a" || len(got.Hits[0].Spans) == 0 {
 			t.Fatal(got, d, err)
+		}
+	}
+}
+
+func TestTermAndFieldPlans(t *testing.T) {
+	ctx := context.Background()
+	r, err := symbolClient(true).Open(ctx, symbolRows(200))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err = r.Configure(ctx, ResidentOptions{Engines: []Engine{Terms, Trigram}, TrigramFields: []string{"text", "signature"}, Budget: 8 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"service001", "HTTPClient", "service001 Client"} {
+		q := Query{Text: text}
+		want, _, err := r.SearchWith(ctx, q, Selection{Engines: []Engine{Scan}}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range []Engine{Terms, Trigram} {
+			got, _, err := r.SearchWith(ctx, q, Selection{Engines: []Engine{e}}, true)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatal(text, e, err)
+			}
 		}
 	}
 }

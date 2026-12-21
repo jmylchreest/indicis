@@ -7,6 +7,7 @@ use serde_json::{json, to_value};
 
 fn options() -> ResidentOptions {
     ResidentOptions {
+        trigram_fields: Vec::new(),
         engines: vec![Engine::Trigram, Engine::Equality],
         prepare: true,
         budget: 16 << 20,
@@ -134,7 +135,10 @@ fn mixed_fields_match_owned_scan() {
         rows.push(r);
     }
     let hot = view(rows, weights)
-        .configured(options())
+        .configured(ResidentOptions {
+            engines: vec![Engine::Terms, Engine::Trigram, Engine::Equality],
+            ..options()
+        })
         .expect("configured");
     for i in 0..90 {
         let mut q = match i % 6 {
@@ -211,7 +215,11 @@ fn refresh_retains_unchanged_analysis() {
     let mut hot = db
         .resident(|_, _| true)
         .expect("view")
-        .configured(options())
+        .configured(ResidentOptions {
+            trigram_fields: vec!["text".into()],
+            engines: vec![Engine::Trigram, Engine::Terms],
+            ..options()
+        })
         .expect("configure");
     let prior = hot.clone();
     db.commit(
@@ -237,6 +245,16 @@ fn refresh_retains_unchanged_analysis() {
     assert_eq!(
         hot.search(&Request::literal("HTTPClient"))
             .expect("search")
+            .total,
+        4498
+    );
+    db.compact(2).expect("compact");
+    db.refresh(&mut hot, |_, id| id != "3")
+        .expect("refresh compact");
+    assert_eq!(hot.search(&q).expect("new").total, 1);
+    assert_eq!(
+        hot.search(&Request::literal("HTTPClient"))
+            .expect("old")
             .total,
         4498
     );
@@ -299,5 +317,363 @@ fn literal_or_and_exclusions_cover_wide_profiles() {
             assert!(stats.rows_visited < 32);
             assert_eq!(stats.engines, options().engines);
         }
+    }
+}
+
+#[test]
+fn adaptive_chunks_match_exhaustive_results() {
+    let weights = Weights::default();
+    let mut oracle = Index::new(weights.clone()).expect("oracle");
+    let rows = (0..256)
+        .map(|i| {
+            let mut r = Record::new(
+                "n",
+                i.to_string(),
+                match i {
+                    0 => "common rare",
+                    1..=100 => "common medium",
+                    _ => "common",
+                },
+            );
+            r.fields
+                .insert("lang".into(), if i == 1 { "go" } else { "rs" }.into());
+            r.vectors.insert("v".into(), vec![1., 2.]);
+            oracle.upsert(r.clone()).expect("row");
+            r
+        })
+        .collect();
+    let hot = view(rows, weights)
+        .configured(options())
+        .expect("configure");
+    for (query, strategy, visited) in [
+        (json!({"text":"rare"}), "sparse", 1),
+        (json!({"text":"missing"}), "sparse", 0),
+        (json!({"text":"medium"}), "dense", 100),
+        (json!({"text":"common"}), "scan", 256),
+        (json!({"text":"id"}), "scan", 256),
+        (json!({"text":"rare | missing","syntax":true}), "sparse", 1),
+        (
+            json!({"text":"common","filter":{"eq":["lang","go"]}}),
+            "sparse",
+            1,
+        ),
+        (
+            json!({"text":"rare","vector":{"field":"v","values":[1,2],"metric":"dot"}}),
+            "scan",
+            256,
+        ),
+    ] {
+        let q: Request = serde_json::from_value(query.clone()).expect("query");
+        let expected = to_value(oracle.search(&q, |_, _| true).expect("oracle")).expect("json");
+        let mut stats = Diagnostics::default();
+        let auto = Selection::default();
+        let got = hot
+            .search_with(&q, &auto, Some(&mut stats))
+            .expect("search");
+        assert_eq!(to_value(got).expect("json"), expected, "{query}");
+        assert_eq!(stats.rows_visited, visited, "{query}");
+        let actual = to_value(stats).expect("stats");
+        let explain = to_value(hot.explain(&q, &auto).expect("plan")).expect("stats");
+        assert_eq!(actual["strategy"], strategy, "{query}");
+        assert_eq!(explain["strategy"], strategy);
+        assert_eq!(explain["estimated_rows"], visited);
+        assert_eq!(
+            actual["mask_positions_examined"],
+            if strategy == "dense" { 256 } else { 0 }
+        );
+        if query == json!({"text":"common"}) {
+            assert_eq!(actual["postings_read"], 0);
+            assert!(
+                actual["fallback"]
+                    .as_array()
+                    .expect("reasons")
+                    .contains(&json!("broad"))
+            );
+            let mut forced = Diagnostics::default();
+            let result = hot
+                .search_with(
+                    &q,
+                    &Selection {
+                        engines: vec![Engine::Trigram],
+                        ..Selection::default()
+                    },
+                    Some(&mut forced),
+                )
+                .expect("forced");
+            assert_eq!(to_value(result).expect("result"), expected);
+            assert_eq!(forced.postings_read, 256);
+        }
+    }
+}
+
+#[test]
+fn cancel_preparation_and_posting_traversal() {
+    let raw = view(
+        (0..200)
+            .map(|i| Record::new("ns", i.to_string(), "alpha"))
+            .collect(),
+        Weights::default(),
+    );
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 4
+    };
+    assert!(matches!(
+        raw.configured_until(options(), stop),
+        Err(Error::Cancelled)
+    ));
+    let hot = raw.configured(options()).expect("retry");
+    polls.set(0);
+    let mut stats = Diagnostics::default();
+    assert!(matches!(
+        hot.search_with_until(
+            &Request::literal("alpha"),
+            &Selection {
+                engines: vec![Engine::Trigram],
+                ..Selection::default()
+            },
+            Some(&mut stats),
+            stop
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(stats.rows_visited, 0);
+}
+
+#[test]
+fn field_trigrams_verify_uncovered_fields() {
+    let weights: Weights =
+        serde_json::from_value(json!({"fields":{"text":2,"sig":1,"doc":1}})).expect("weights");
+    let mut rows = Vec::new();
+    let count = if std::env::var_os("MEASURE").is_some() {
+        5000
+    } else {
+        128
+    };
+    for i in 0..count {
+        let mut r = Record::new(
+            "n",
+            i.to_string(),
+            if i == 5 {
+                "ContainingSymbol ééé"
+            } else {
+                "GetHTTPClient"
+            },
+        );
+        r.fields.insert(
+            "sig".into(),
+            if i == 6 {
+                "EntriesForAnalysis"
+            } else {
+                "func GetHTTPClient"
+            }
+            .into(),
+        );
+        r.fields.insert(
+            "doc".into(),
+            if i == 5 {
+                "FileReference repairSearch"
+            } else {
+                "ordinary comment"
+            }
+            .into(),
+        );
+        rows.push(r);
+    }
+    let raw = view(rows, weights);
+    for keys in [
+        vec![],
+        vec!["text"],
+        vec!["text", "sig"],
+        vec!["text", "sig", "doc"],
+    ] {
+        let hot = raw
+            .configured(ResidentOptions {
+                trigram_fields: keys.iter().map(ToString::to_string).collect(),
+                engines: vec![Engine::Trigram],
+                ..options()
+            })
+            .expect("view");
+        for s in [
+            "tainingSym",
+            "triesForAna",
+            "ileRefer",
+            "pairSear",
+            "é",
+            "éé",
+            "a",
+            "tt",
+            "Get",
+            "GetHTTPClient",
+            "Get triesForAna",
+            "tainingSym pairSear",
+            "ClientHTTP",
+            "ééé",
+            "GET",
+        ] {
+            let q = Request::literal(s);
+            let mut stats = Diagnostics::default();
+            let got = hot
+                .search_with(&q, &Selection::default(), Some(&mut stats))
+                .expect("hot");
+            assert_eq!(
+                to_value(&got).expect("query result"),
+                to_value(raw.search(&q).expect("query result")).expect("query result"),
+                "{keys:?} {s}"
+            );
+            if std::env::var_os("MEASURE").is_some() {
+                let mut ns = Vec::new();
+                for _ in 0..40 {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(hot.search(&q).expect("query result"));
+                    ns.push(start.elapsed().as_nanos());
+                }
+                ns.sort_unstable();
+                println!(
+                    "{keys:?} {s} {} {} {} {}",
+                    stats.index_bytes, stats.rows_visited, got.total, ns[37]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn token_postings_preserve_results() {
+    let w=serde_json::from_value(json!({"fields":{"text":2,"sig":1,"doc":1},"policy":{"text":{"kind":"text","analyzer":"identifier-1"},"sig":{"kind":"text","analyzer":"identifier-1"},"doc":{"kind":"text"}}})).expect("weights");
+    let mut rows = vec![];
+    for i in 0..400 {
+        let mut r = Record::new(
+            "n",
+            i.to_string(),
+            if i == 1 { "GetHTTPClient" } else { "Ordinary" },
+        );
+        if i == 2 {
+            r.fields.insert("sig".into(), "get_client client".into());
+        }
+        if i == 3 {
+            r.fields.insert("doc".into(), "xclient".into());
+        }
+        rows.push(r);
+    }
+    let base = view(rows, w);
+    let hot = base
+        .configured(ResidentOptions {
+            engines: vec![Engine::Terms],
+            ..options()
+        })
+        .expect("configured");
+    for text in [
+        "client",
+        "HTTPCl",
+        "client client",
+        "get client",
+        "xcl",
+        "missing",
+        "or",
+        "GET",
+    ] {
+        let q = Request::literal(text);
+        let mut d = Diagnostics::default();
+        let r = hot
+            .search_with(&q, &Selection::default(), Some(&mut d))
+            .expect("hot");
+        assert_eq!(
+            to_value(r).expect("result"),
+            to_value(base.search(&q).expect("scan")).expect("result")
+        );
+        if text == "client" {
+            assert_eq!(d.rows_visited, 3);
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual postings cost report"]
+fn posting_cost() {
+    let w = serde_json::from_value(
+        json!({"policy":{"text":{"kind":"text","analyzer":"identifier-1"}}}),
+    )
+    .expect("weights");
+    let raw = view(
+        (0..5000)
+            .map(|i| {
+                Record::new(
+                    "n",
+                    i.to_string(),
+                    if i == 0 {
+                        "common medium rare"
+                    } else if i % 10 == 0 {
+                        "common medium"
+                    } else {
+                        "common"
+                    },
+                )
+            })
+            .collect(),
+        w,
+    );
+    let t = std::time::Instant::now();
+    let hot = raw
+        .configured(ResidentOptions {
+            engines: vec![Engine::Terms],
+            prepare: false,
+            ..options()
+        })
+        .expect("build");
+    println!(
+        "build_us {} postings {}",
+        t.elapsed().as_micros(),
+        hot.memory().postings
+    );
+    for (word, step) in [("rare", 5000), ("medium", 10), ("common", 1)] {
+        let q = Request::literal(word);
+        let mut stats = Diagnostics::default();
+        let result = hot
+            .search_with(&q, &Selection::default(), Some(&mut stats))
+            .expect("search");
+        assert_eq!(
+            to_value(result).expect("result"),
+            to_value(raw.search(&q).expect("scan")).expect("result")
+        );
+        let ids: Vec<u16> = (0..5000).step_by(step).collect();
+        let gaps: Vec<u8> = ids
+            .iter()
+            .scan(0, |old, &id| {
+                let gap = id - *old;
+                *old = id;
+                u8::try_from(gap).ok()
+            })
+            .collect();
+        assert_eq!(ids.len(), gaps.len());
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(
+                std::hint::black_box(&ids)
+                    .iter()
+                    .copied()
+                    .fold(0, u16::wrapping_add),
+            );
+        }
+        let raw_ns = t.elapsed().as_nanos() / 1000;
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(
+                std::hint::black_box(&gaps)
+                    .iter()
+                    .scan(0u16, |id, &gap| {
+                        *id += u16::from(gap);
+                        Some(*id)
+                    })
+                    .fold(0, u16::wrapping_add),
+            );
+        }
+        println!(
+            "{word} {} {} {raw_ns} {}",
+            stats.rows_visited,
+            ids.len(),
+            t.elapsed().as_nanos() / 1000
+        );
     }
 }
