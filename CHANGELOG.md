@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-21
+
+### Added
+
+- Rust callers can use [`Segments::candidates`](docs/segments.md#rank-shell-history) to stream every eligible execution for literal prefixes or narrow ordered subsequence searches before ranking.
+
 ## [0.0.5] - 2026-12-21
 
 ### Fixed

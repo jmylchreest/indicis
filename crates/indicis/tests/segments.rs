@@ -665,3 +665,96 @@ fn disjoint_checks_tombstones_namespaces_and_limit() {
         Err(Error::Limit)
     ));
 }
+
+#[test]
+fn history_candidates_match_visible_executions() -> Result<(), Error> {
+    use indicis::CandidateQuery::{Prefix, Subsequence};
+    let commands = [
+        "git status",
+        "Git Status",
+        "git  status",
+        "λGit",
+        "git status",
+        "echo",
+    ];
+    let mut db = Segments::from_disjoint([
+        Segment::build(
+            commands
+                .iter()
+                .enumerate()
+                .map(|(i, text)| Record::new("a", i.to_string(), *text)),
+            [],
+        )?,
+        Segment::build([Record::new("b", "0", "git status")], [])?,
+    ])?;
+    let collect = |view: &Segments, query: indicis::CandidateQuery<'_>| {
+        let mut result = view
+            .candidates(query, |ns, id| (ns, id) != ("a", "2"), || false)
+            .map(|key| key.map(|(ns, id)| format!("{ns}{id}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        result.sort();
+        Ok::<_, Error>(result)
+    };
+    assert_eq!(collect(&db, Prefix("git "))?, ["a0", "a4", "b0"]);
+    assert_eq!(collect(&db, Prefix("git  "))?, Vec::<String>::new());
+    assert_eq!(collect(&db, Prefix("λ"))?, ["a3"]);
+    assert_eq!(
+        collect(&db, Prefix(""))?,
+        ["a0", "a1", "a3", "a4", "a5", "b0"]
+    );
+    for needle in ["gst", "g", "G", "λ", "λg", "tt", "tsg", ""] {
+        let actual = collect(&db, Subsequence(needle))?;
+        for (i, text) in commands.iter().enumerate().filter(|(i, _)| *i != 2) {
+            let mut chars = text.chars();
+            let matches = needle
+                .chars()
+                .all(|c| chars.any(|x| x.eq_ignore_ascii_case(&c)));
+            assert!(!matches || actual.contains(&format!("a{i}")));
+            if text.is_ascii() && needle.is_ascii() {
+                assert_eq!(actual.contains(&format!("a{i}")), matches);
+            }
+        }
+    }
+    db.append(Segment::build(
+        [Record::new("a", "0", "echo")],
+        [Key {
+            namespace: "b".into(),
+            id: "0".into(),
+        }],
+    )?)?;
+    assert_eq!(collect(&db, Prefix("git "))?, ["a4"]);
+    Ok(())
+}
+
+#[test]
+fn history_candidates_stop_once_on_cancellation_or_update() -> Result<(), Error> {
+    use indicis::CandidateQuery::Prefix;
+    let mut db = Segments::from_disjoint([Segment::build(
+        (0..2000).map(|i| Record::new("a", i.to_string(), "git")),
+        [],
+    )?])?;
+    let view = db.clone();
+    let stream = || view.candidates(Prefix("g"), |_, _| true, || false);
+    assert_eq!(stream().collect::<Result<Vec<_>, _>>()?.len(), 2000);
+    let mut checked = 0;
+    let mut filtered = view.candidates(
+        Prefix("g"),
+        |_, _| {
+            checked += 1;
+            checked > 1
+        },
+        || false,
+    );
+    assert!(matches!(filtered.next(), Some(Ok(_))));
+    drop(filtered);
+    assert_eq!(checked, 2);
+    let mut pending = stream();
+    assert!(matches!(pending.next(), Some(Ok(_))));
+    db.append(Segment::default())?;
+    assert!(matches!(pending.next(), Some(Err(Error::Cancelled))));
+    assert!(pending.next().is_none());
+    let mut cancelled = db.candidates(Prefix("miss"), |_, _| true, || true);
+    assert!(matches!(cancelled.next(), Some(Err(Error::Cancelled))));
+    assert!(cancelled.next().is_none());
+    Ok(())
+}

@@ -353,6 +353,10 @@ impl Segment {
         }
         Ok(())
     }
+    fn occurrences(&self, text: u32) -> &[u32] {
+        let n = text as usize;
+        &self.positions[self.offsets[n] as usize..self.offsets[n + 1] as usize]
+    }
     fn build_postings(&mut self) -> Result<(), Error> {
         // Keep the first gram in each slot hot. Collisions use the full-key map.
         let size = if self.texts.len() >= 1024 { 4096 } else { 64 };
@@ -397,8 +401,7 @@ impl Segment {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            let n = text as usize;
-            let positions = &self.positions[self.offsets[n] as usize..self.offsets[n + 1] as usize];
+            let positions = self.occurrences(text);
             if ids.len() + positions.len() > self.rows.len() / 4 {
                 return Ok(all);
             }
@@ -474,6 +477,33 @@ impl Layer {
             })
     }
 }
+/// Unranked matching against the complete primary text. Empty queries match all rows.
+#[derive(Clone, Copy, Debug)]
+pub enum CandidateQuery<'a> {
+    /// Literal, case-sensitive prefix, preserving whitespace.
+    Prefix(&'a str),
+    /// Ordered ASCII subsequence ignoring case. Pass through non-ASCII inputs
+    /// so the caller's Unicode folding and smart-case rules cannot lose matches.
+    Subsequence(&'a str),
+}
+
+impl CandidateQuery<'_> {
+    fn matcher(self) -> impl Fn(&str) -> bool {
+        let unicode_query = matches!(self, Self::Subsequence(q) if !q.is_ascii());
+        move |text| match self {
+            Self::Prefix(prefix) => text.starts_with(prefix),
+            Self::Subsequence(query) => {
+                let mut bytes = text.bytes();
+                unicode_query
+                    || !text.is_ascii()
+                    || query
+                        .bytes()
+                        .all(|q| bytes.any(|b| b.eq_ignore_ascii_case(&q)))
+            }
+        }
+    }
+}
+
 /// Compact newest-first reader over caller-authorised immutable segments.
 /// Append in publication order. Replacing or compacting invalidates older clones.
 #[derive(Clone, Default)]
@@ -586,6 +616,64 @@ impl Segments {
             .map(|l| l.visible.iter().filter(|&&v| v).count())
             .sum())
     }
+    /// Stream borrowed (namespace, ID) pairs in unspecified order, without paging
+    /// or collapsing repeated text. Only visible keys accepted by `allow` are yielded.
+    /// Recheck subsequence matches before ranking. Discard partial results on
+    /// [`Error::Cancelled`], yielded once if cancelled or the generation changes.
+    /// For asynchronous use, check [`Self::current`] before publishing results.
+    pub fn candidates<'a>(
+        &'a self,
+        query: CandidateQuery<'a>,
+        mut allow: impl FnMut(&str, &str) -> bool + 'a,
+        mut cancel: impl FnMut() -> bool + 'a,
+    ) -> impl Iterator<Item = Result<(&'a str, &'a str), Error>> + 'a {
+        // Match each distinct text once per layer, then expand its execution list.
+        let matches = query.matcher();
+        let mut layers = self.layers.iter().peekable();
+        let mut text = 0_u32;
+        let mut positions = std::slice::Iter::default();
+        let mut verified = false;
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            loop {
+                if cancel() || !self.current(self.generation) {
+                    done = true;
+                    return Some(Err(Error::Cancelled));
+                }
+                let layer = *layers.peek()?;
+                let seg = &layer.seg;
+                if let Some(&pos) = positions.next() {
+                    if layer.visible[pos as usize] {
+                        let (ns, id) = seg.identity(pos);
+                        if !allow(ns, id) {
+                            continue;
+                        }
+                        // Defer reading the shared text until an execution is eligible.
+                        if !verified {
+                            if !matches(seg.texts.get(seg.rows[pos as usize].text)) {
+                                positions = std::slice::Iter::default();
+                                continue;
+                            }
+                            verified = true;
+                        }
+                        return Some(Ok((ns, id)));
+                    }
+                } else if text as usize == seg.texts.len() {
+                    layers.next();
+                    text = 0;
+                } else {
+                    verified = false;
+                    positions = seg.occurrences(text).iter();
+                    text += 1;
+                }
+            }
+        })
+        .fuse()
+    }
+
     /// Find literal fragments in the primary text, newest first.
     /// # Errors
     /// Rejects other query profiles, revision requirements, stale views and cancellation.
