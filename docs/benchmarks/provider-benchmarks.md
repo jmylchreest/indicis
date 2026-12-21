@@ -43,3 +43,27 @@ The [paired Go driver](../../benches/colophon_v1/paired/main.go) opens one Rust 
 Opening sorts the vocabulary. Queries reuse it for binary prefix lookup. All 68 fragments had preview text and the 23 golden queries passed.
 
 A separate Node simulation used six alternating fresh readers per query on a local Colophon publication, limiting results to eight and adding 20 ms to every fetch. The eight IDs and scores agreed. Median completion fell from 259 to 118 ms for search and from 480 to 190 ms for searhc. These timings illustrate request batching under simulated latency. They do not predict real network performance.
+
+## Go reader modes
+
+[BenchmarkStaticReader](../../go/search/reader_test.go) builds a 1,000-page publication with `simple-2` and typo support. Every page has a unique title and the same body. The prefix `roll` matches all pages. Both modes rank them and return five cards. The first measurement includes opening the reader for each operation. The repeat measurement opens once before starting the timer. Both use an in-memory filesystem with real gzip and JSON decoding.
+
+Run from the repository root with an available logical CPU in place of 4.
+
+```sh
+cd go
+for run in 1 2 3 4 5; do
+    CGO_ENABLED=0 taskset -c 4 go test ./search -run '^$' -bench '^BenchmarkStaticReader$' -cpu=1 -benchtime=500ms -count=1
+done
+```
+
+Go 1.27.5 on Linux amd64, AMD Ryzen AI 5 340. Values are milliseconds per operation, rounded to three decimal places. Each column is one run of the four cases in order.
+
+| Mode | 1 | 2 | 3 | 4 | 5 | Median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager open and search | 20.244 | 13.540 | 16.928 | 15.795 | 13.763 | 15.795 |
+| Eager repeat | 0.820 | 0.613 | 0.583 | 0.641 | 0.770 | 0.641 |
+| Lazy open and search | 3.735 | 4.320 | 3.958 | 3.843 | 4.017 | 3.958 |
+| Lazy repeat | 2.624 | 3.227 | 2.797 | 2.803 | 3.311 | 2.803 |
+
+Repeated lazy queries decode the selected shards again. A different distribution of first letters, more selective queries or remote storage can change the balance.

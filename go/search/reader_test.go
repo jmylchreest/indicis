@@ -2,6 +2,7 @@
 package search
 
 import (
+	"fmt"
 	"io/fs"
 	"reflect"
 	"testing"
@@ -89,6 +90,48 @@ func TestInvalidRoutes(t *testing.T) {
 			if _, err := OpenWithMode(files.fsys(), "manifest.json", mode); err == nil {
 				t.Fatal("invalid route accepted", routes)
 			}
+		}
+	}
+}
+
+// BenchmarkStaticReader isolates manifest parsing, decompression and ranking
+// from network and disk latency. Both modes read the same emitted bytes.
+func BenchmarkStaticReader(b *testing.B) {
+	docs := make([]Doc, 1000)
+	for i := range docs {
+		id := fmt.Sprintf("page%04d", i)
+		docs[i] = Doc{ID: id, URL: "/" + id, Title: id, Body: "Deploy a release with rollback and monitoring"}
+	}
+	files := mapWriter{}
+	if _, err := Build(docs, files, BuildOptions{AnalyserID: Simple2ID, Fuzzy: true}); err != nil {
+		b.Fatal(err)
+	}
+	mem := files.fsys()
+	for _, tc := range []struct {
+		name string
+		mode OpenMode
+	}{{"eager", Eager}, {"lazy", Lazy}} {
+		for _, phase := range []string{"first", "repeat"} {
+			b.Run(tc.name+"/"+phase, func(b *testing.B) {
+				open := func() *Reader {
+					r, err := OpenWithMode(mem, "manifest.json", tc.mode)
+					if err != nil {
+						b.Fatal(err)
+					}
+					return r
+				}
+				reader := open()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if phase == "first" {
+						reader = open()
+					}
+					hits, err := reader.Search("roll", 5)
+					if err != nil || len(hits) != 5 || hits[0].ID != "page0000" {
+						b.Fatal("unexpected result", err)
+					}
+				}
+			})
 		}
 	}
 }

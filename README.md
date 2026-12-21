@@ -41,6 +41,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The callback decides which records the caller may search. Use the returned IDs to fetch the original content.
 
+## Publish a static index in Go
+
+Install the pure Go package with `go get github.com/jmylchreest/indicis/go/search@v0.0.3`. This program writes an index and the matching browser module to `public/search/`.
+
+```go
+package main
+
+import (
+    "log"
+
+    "github.com/jmylchreest/indicis/go/search"
+    "github.com/jmylchreest/indicis/go/search/browser"
+)
+
+func main() {
+    docs := []search.Doc{
+        {ID: "deploy", URL: "/deploy/", Title: "Deployment guide", Body: "Rollback a release"},
+    }
+    dst := search.DirWriter("public/search")
+    opts := search.BuildOptions{AnalyserID: search.Simple2ID}
+    if _, err := search.Build(docs, dst, opts); err != nil {
+        log.Fatal(err)
+    }
+    if err := dst.Put("search.js", browser.Bytes()); err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+Only publish public content. Distribute the [browser licence](go/search/LICENSE) with the module. Go can also [query the index](docs/static.md#loading-shards) with `search.OpenLazy` or `search.Open`.
+
+### Read the index in Rust
+
+Run this from the directory containing `public/`. The reader opens the manifest and fetches the files it needs for the prefix `roll`.
+
+```rust
+use indicis::Reader;
+use std::{fs::File, path::Path};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Path::new("public/search");
+    let reader = Reader::open(|file| File::open(root.join(file)))?;
+    for hit in reader.search("roll", 5, false)? {
+        println!("{}", hit.card.title);
+    }
+    Ok(())
+}
+```
+
+### Search in JavaScript
+
+Serve `public/` as your site root. Run this in a browser module. Both readers print `Deployment guide`.
+
+```js
+import { createReader } from '/search/search.js';
+
+const reader = createReader({ base: '/search/' });
+for (const hit of await reader.query('roll', 5)) {
+  console.log(hit.title);
+}
+```
+
+## Benchmarks
+
+The [Go benchmark](go/search/reader_test.go) searches 1,000 synthetic pages for `roll` and returns five hits. Both readers use the same files in memory. Lazy opening saves work on the first search. The eager reader reuses decoded postings for later queries.
+
+| Go static reader | Open and search | Search again |
+| --- | ---: | ---: |
+| Lazy | 3.96 ms | 2.80 ms |
+| Eager | 15.80 ms | 0.64 ms |
+
+These are medians of five runs on one AMD Ryzen AI 5 340 core with Go 1.27.5 on Linux. They exclude network and disk latency. See the [reproduction steps](docs/benchmarks/provider-benchmarks.md#go-reader-modes).
+
+For local Rust search, an [earlier million-record benchmark](docs/benchmarks/cpu.md#one-million-records) found the ten newest `git` keys in 5.38 ms from a fresh process. Full ranking with counts took 240 ms. The [browser measurements](docs/benchmarks/provider-benchmarks.md#static-readers) cover simulated network latency.
+
 ## Choose a guide
 
 | I want to… | Start here |
