@@ -7,6 +7,10 @@ on:
         description: Exact release version without the v prefix
         type: string
         required: true
+      first_upload:
+        description: Use the Indicis environment token for the first crates.io upload
+        type: boolean
+        default: false
 
 permissions: {}
 concurrency:
@@ -38,7 +42,26 @@ jobs:
           test "$result" = success
       - run: cargo publish --locked --dry-run --registry crates-io -p indicis
 
+  first-upload:
+    if: inputs.first_upload
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the first version
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATE_IO_API_INDICIS }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN"
+          cargo publish --locked --registry crates-io -p indicis
+
   publish:
+    if: ${{ !inputs.first_upload }}
     needs: verify
     runs-on: ubuntu-latest
     environment: crates-io
