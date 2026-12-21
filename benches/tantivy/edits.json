@@ -1,0 +1,26 @@
+[
+  {
+    "label": "initial",
+    "put": {"mock": "searchsymbols symbolset", "store": "searchsymbols draft symbolset"},
+    "delete": [],
+    "want": {"searchsymbols":["mock","store"], "resolvesymbols":[], "draft":["store"], "saved":[], "symbolset":["mock","store"]}
+  },
+  {
+    "label": "save",
+    "put": {"store": "searchsymbols saved symbolset"},
+    "delete": [],
+    "want": {"searchsymbols":["mock","store"], "resolvesymbols":[], "draft":[], "saved":["store"], "symbolset":["mock","store"]}
+  },
+  {
+    "label": "rename",
+    "put": {"renamed": "resolvesymbols saved symbolset"},
+    "delete": ["store"],
+    "want": {"searchsymbols":["mock"], "resolvesymbols":["renamed"], "draft":[], "saved":["renamed"], "symbolset":["mock","renamed"]}
+  },
+  {
+    "label": "delete",
+    "put": {},
+    "delete": ["renamed"],
+    "want": {"searchsymbols":["mock"], "resolvesymbols":[], "draft":[], "saved":[], "symbolset":["mock"]}
+  }
+]

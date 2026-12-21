@@ -82,4 +82,34 @@ candidate count from 4,096 to 93. Tantivy uses default TEXT tokens and
 a disjunction of field-boosted BM25 clauses. It lacks identifier splitting
 and arbitrary infix matching here. Its scores are a separate judgement.
 It ran in Rust without Go or Bolt, so there is no paired latency claim.
-A matching three-engine edit trace remains to be measured.
+
+## Definition edit parity
+
+Run both tests here with the Rust toolchain above and Go 1.27.5.
+
+```sh
+cargo test --release --locked --test edits
+(cd bleve && go test -count=1 -run '^TestEditTrace$' .)
+```
+
+The [shared synthetic trace](edits.json) keeps a mock definition live while
+a store definition is saved under its original ID, renamed with an ID change
+and deleted. The names are lowercase single tokens to remove identifier
+splitting and infix differences from this visibility check. After each
+commit, five queries check exact totals and sorted IDs at depth 20. The
+`symbolset` probe covers the complete live set. A dash means zero hits.
+
+| Commit | searchsymbols | resolvesymbols | draft | saved | symbolset |
+| --- | --- | --- | --- | --- | --- |
+| Initial | mock, store | — | store | — | mock, store |
+| Save | mock, store | — | — | store | mock, store |
+| Rename | mock | renamed | — | renamed | mock, renamed |
+| Delete | mock | — | — | — | mock |
+
+All 20 probes passed independently for Indicis scan, literal trigrams and
+prepared identifier trigrams, Tantivy 0.27.0 and Bleve 2.6.4. Indicis
+refreshes each durable resident after commit. Tantivy deletes old keys
+before insertion and reloads the reader. Bleve applies each change in
+one disk-backed batch. This trace measures visibility only. It runs
+outside AIDE, excludes Bolt and transport overhead, and makes no ordering
+or latency comparison. The Go dependencies live in the nested test module.

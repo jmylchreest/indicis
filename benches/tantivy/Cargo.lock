@@ -459,6 +459,7 @@ name = "indicis-tantivy-reference"
 version = "0.1.0"
 dependencies = [
  "indicis",
+ "serde",
  "serde_json",
  "tantivy",
  "tempfile",
