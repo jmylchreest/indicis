@@ -23,7 +23,7 @@ pub use federation::*;
 pub use policy::*;
 mod segments;
 pub use query::*;
-pub use segments::{Segment, Segments};
+pub use segments::{CandidateQuery, Segment, Segments};
 
 /// A single occurrence. Keys and attribute names must be non-secret.
 #[derive(Clone, Default, Serialize, Deserialize)]

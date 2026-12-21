@@ -46,3 +46,10 @@ zeroize.workspace = true
 [[example]]
 name = "provider_probe"
 required-features = ["providers"]
+
+[dev-dependencies]
+divan = "=0.1.21"
+
+[[bench]]
+name = "candidates"
+harness = false

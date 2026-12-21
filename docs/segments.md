@@ -8,6 +8,29 @@ Use `Segments::from_disjoint(blocks)?` for up to 256 segments whose `(namespace,
 
 For updates, deletions or overlapping journals use `append` in order. You can also append to a disjoint view after opening it. To compare both paths, run `cargo run --release -p indicis --example disjoint`. The timer excludes segment construction.
 
+## Rank shell history
+
+Use `Segments::candidates` when the caller needs to count executions or rank matches before taking a page. Each item borrows a namespace and ID. Order is unspecified. Repeated commands with different keys yield separate items. Replacements and tombstones follow the same visibility rules as `recent`.
+
+```rust
+use indicis::{CandidateQuery, Error, Segments};
+
+fn count_git(view: &Segments, writer: &str) -> Result<usize, Error> {
+    view.candidates(
+        CandidateQuery::Prefix("git "),
+        |namespace, _| namespace == writer,
+        || false,
+    )
+    .try_fold(0, |count, key| key.map(|_| count + 1))
+}
+```
+
+`Prefix` matches the start of the primary text exactly, including case and whitespace. `Subsequence("gst")` admits `git status`. For ASCII inputs it requires the characters in order, ignoring case. Non-ASCII commands always pass the subsequence check, and a non-ASCII query admits every eligible key. Apply the caller's Unicode and smart-case rules before scoring. Both modes accept an empty query.
+
+The first callback filters visible keys before they reach the caller. The second requests cancellation. Cancellation or a stale view yields `Err(Error::Cancelled)` once and ends iteration. Discard partial counts or rankings on error. For asynchronous results, capture `view.generation()` before searching and check `view.current(generation)` before displaying them.
+
+The iterator scans distinct texts once per layer and visits the occurrence lists for matches. It requires no extra index. Run `cargo bench -p indicis --bench candidates` for median times over 21 complete iterations on 100,000 unique commands and 1,000,000 executions of 10,000 commands. The timer excludes startup, construction, opening, decryption and ranking.
+
 ## Index text files
 
 Use a stable document ID. Each invocation reads one UTF-8 document of up to 1 MiB, including newlines. A NUL byte or invalid UTF-8 fails the write. The ID is stored in the `files` namespace with the current Unix timestamp in seconds. Reusing it replaces the previous document. Equal timestamps use namespace and ID order. The CLI treats an ID as a label and never opens that path.
