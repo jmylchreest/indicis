@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build !indicis_no_native && !android && !ios && (linux || darwin) && (amd64 || arm64)
 
 package native
 

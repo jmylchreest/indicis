@@ -1,3 +1,5 @@
+//go:build !indicis_no_native && !android && !ios && (amd64 || arm64)
+
 package native
 
 import (

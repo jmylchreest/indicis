@@ -1,3 +1,5 @@
+//go:build !indicis_no_native && !android && !ios
+
 package native
 
 import _ "embed"
