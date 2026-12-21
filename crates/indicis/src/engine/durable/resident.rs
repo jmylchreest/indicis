@@ -199,7 +199,7 @@ impl<S: Storage> Database<S> {
     ) -> Result<usize, Error> {
         view.lease = Some(Weak::new());
         let (mut updated, reused) = self.load_view(Some(view), allow)?;
-        updated.rebuild(view);
+        updated.rebuild(view)?;
         *view = updated;
         Ok(reused)
     }

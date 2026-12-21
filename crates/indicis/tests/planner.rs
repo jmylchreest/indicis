@@ -301,3 +301,35 @@ fn literal_or_and_exclusions_cover_wide_profiles() {
         }
     }
 }
+
+#[test]
+fn cancel_preparation_and_posting_traversal() {
+    let raw = view(
+        (0..200)
+            .map(|i| Record::new("ns", i.to_string(), "alpha"))
+            .collect(),
+        Weights::default(),
+    );
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 4
+    };
+    assert!(matches!(
+        raw.configured_until(options(), stop),
+        Err(Error::Cancelled)
+    ));
+    let hot = raw.configured(options()).expect("retry");
+    polls.set(0);
+    let mut stats = Diagnostics::default();
+    assert!(matches!(
+        hot.search_with_until(
+            &Request::literal("alpha"),
+            &Selection::default(),
+            Some(&mut stats),
+            stop
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(stats.rows_visited, 0);
+}

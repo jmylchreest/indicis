@@ -157,11 +157,20 @@ impl Derived {
         }
         Some(())
     }
-    fn build(c: &Chunk, w: &Weights, options: &ResidentOptions, left: usize) -> Option<Self> {
+    fn build(
+        c: &Chunk,
+        w: &Weights,
+        options: &ResidentOptions,
+        left: usize,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Option<Self> {
         let mut derived = Self::default();
         derived.charge(size_of::<Self>(), left)?;
         let grams = options.engines.contains(&Engine::Trigram);
         for i in 0..c.rows.len() {
+            if i % 64 == 0 && cancel() {
+                return None;
+            }
             let row = c.row(i);
             let pos = u16::try_from(i).ok()?;
             if options.engines.contains(&Engine::Equality) {
@@ -226,17 +235,32 @@ impl Derived {
         }
         Some(derived)
     }
-    fn list(&self, key: u64, n: usize, reads: &mut usize) -> Vec<bool> {
+    fn list(
+        &self,
+        key: u64,
+        n: usize,
+        reads: &mut usize,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Vec<bool>, Error> {
         let mut mask = vec![false; n];
         if let Some(list) = self.lists.get(&key) {
             *reads += list.len();
-            for &i in list {
+            for (offset, &i) in list.iter().enumerate() {
+                if offset % 64 == 0 && cancel() {
+                    return Err(Error::Cancelled);
+                }
                 mask[usize::from(i)] = true;
             }
         }
-        mask
+        Ok(mask)
     }
-    fn lexical(&self, groups: &[Vec<Vec<&str>>], n: usize, reads: &mut usize) -> Vec<bool> {
+    fn lexical(
+        &self,
+        groups: &[Vec<Vec<&str>>],
+        n: usize,
+        reads: &mut usize,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Vec<bool>, Error> {
         let mut any = vec![false; n];
         for group in groups {
             let mut all = vec![true; n];
@@ -254,34 +278,43 @@ impl Derived {
                         .map(|g| self.hash.hash_one(g))
                         .min_by_key(|k| self.lists.get(k).map_or(0, Vec::len))
                     {
-                        combine(&mut alternatives, &self.list(key, n, reads), true);
+                        combine(&mut alternatives, &self.list(key, n, reads, cancel)?, true);
                     }
                 }
                 combine(&mut all, &alternatives, false);
             }
             combine(&mut any, &all, true);
         }
-        any
+        Ok(any)
     }
-    fn filter(&self, f: &Filter, n: usize, reads: &mut usize) -> Option<Vec<bool>> {
-        match f {
-            Filter::Eq(k, v) => {
-                Some(self.list(self.hash.hash_one((k.as_str(), v.as_str())), n, reads))
-            }
+    fn filter(
+        &self,
+        f: &Filter,
+        n: usize,
+        reads: &mut usize,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Option<Vec<bool>>, Error> {
+        Ok(match f {
+            Filter::Eq(k, v) => Some(self.list(
+                self.hash.hash_one((k.as_str(), v.as_str())),
+                n,
+                reads,
+                cancel,
+            )?),
             Filter::All(fs) | Filter::Any(fs) => {
                 let union = matches!(f, Filter::Any(_));
                 let mut mask = None;
                 for sub in fs {
-                    if let Some(bits) = self.filter(sub, n, reads) {
+                    if let Some(bits) = self.filter(sub, n, reads, cancel)? {
                         combine(mask.get_or_insert_with(|| vec![!union; n]), &bits, union);
                     } else if union {
-                        return None;
+                        return Ok(None);
                     }
                 }
                 mask
             }
             _ => None,
-        }
+        })
     }
 }
 fn combine(a: &mut [bool], b: &[bool], union: bool) {
@@ -308,20 +341,36 @@ impl Resident {
     /// # Errors
     /// Rejects invalid engine sets and expired views.
     pub fn configured(&self, options: ResidentOptions) -> Result<Self, Error> {
+        self.configured_until(options, || false)
+    }
+    /// Prepare a replacement, polling before work, during builds and before return.
+    /// # Errors
+    /// Invalid options, an expired lease or cancellation discard the replacement.
+    pub fn configured_until(
+        &self,
+        options: ResidentOptions,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Self, Error> {
         validate(&options.engines)?;
         let mut options = options;
         options.engines.retain(|engine| *engine != Engine::Scan);
-        if self.lease.as_ref().is_some_and(|l| l.strong_count() == 0) {
+        let cancel = || cancel() || self.lease.as_ref().is_some_and(|l| l.strong_count() == 0);
+        if cancel() {
             return Err(Error::Cancelled);
         }
         let mut next = self.clone();
-        next.build_acceleration(self, options);
+        next.build_acceleration(self, options, &cancel)?;
         Ok(next)
     }
-    pub(super) fn rebuild(&mut self, prior: &Self) {
-        self.build_acceleration(prior, prior.acceleration.options.clone());
+    pub(super) fn rebuild(&mut self, prior: &Self) -> Result<(), Error> {
+        self.build_acceleration(prior, prior.acceleration.options.clone(), &|| false)
     }
-    fn build_acceleration(&mut self, prior: &Self, options: ResidentOptions) {
+    fn build_acceleration(
+        &mut self,
+        prior: &Self,
+        options: ResidentOptions,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
         let old = &prior.acceleration;
         let mut next = Acceleration {
             options,
@@ -338,6 +387,7 @@ impl Resident {
             }
             for part in self.parts.iter() {
                 let left = next.options.budget - next.bytes;
+                let mut aborted = false;
                 let data = reuse
                     .get(&Arc::as_ptr(&part.chunk))
                     .filter(|d| d.bytes <= left)
@@ -346,16 +396,27 @@ impl Resident {
                         Arc::clone(d)
                     })
                     .or_else(|| {
-                        Derived::build(&part.chunk, &self.weights, &next.options, left)
-                            .map(Arc::new)
+                        // A budget miss permits scan fallback. Cancellation aborts the whole build.
+                        Derived::build(&part.chunk, &self.weights, &next.options, left, &mut || {
+                            aborted = cancel();
+                            aborted
+                        })
+                        .map(Arc::new)
                     });
+                if aborted {
+                    return Err(Error::Cancelled);
+                }
                 if let Some(d) = &data {
                     next.bytes += d.bytes;
                 }
                 next.chunks.push(data);
             }
         }
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
         self.acceleration = Arc::new(next);
+        Ok(())
     }
 }
 
@@ -547,10 +608,10 @@ impl Resident {
             if let Some(d) = data {
                 for engine in &engines {
                     let bits = match engine {
-                        Engine::Trigram => d.lexical(&groups, n, &mut reads),
-                        Engine::Equality => {
-                            d.filter(&q.filter, n, &mut reads).ok_or(Error::Invalid)?
-                        }
+                        Engine::Trigram => d.lexical(&groups, n, &mut reads, cancel)?,
+                        Engine::Equality => d
+                            .filter(&q.filter, n, &mut reads, cancel)?
+                            .ok_or(Error::Invalid)?,
                         Engine::Scan => continue,
                     };
                     combine(

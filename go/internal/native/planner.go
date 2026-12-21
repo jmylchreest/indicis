@@ -1,5 +1,7 @@
 package native
 
+import "context"
+
 type Engine string
 
 const (
@@ -64,7 +66,7 @@ func Capabilities() ([]Capability, error) {
 	return out, err
 }
 
-func (r *Resident) Configure(options ResidentOptions) error {
+func (r *Resident) Configure(ctx context.Context, options ResidentOptions) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.id == 0 {
@@ -72,11 +74,12 @@ func (r *Resident) Configure(options ResidentOptions) error {
 	}
 	return call(struct {
 		operation
-		Options ResidentOptions `json:"options"`
-	}{operation{"ranked", "configure", r.id}, options}, nil, nil)
+		Options     ResidentOptions `json:"options"`
+		Cancellable bool            `json:"cancellable,omitempty"`
+	}{operation{"ranked", "configure", r.id}, options, ctx.Done() != nil}, &host{ctx: ctx}, nil)
 }
 
-func SearchWith[Q, R any](r *Resident, query Q, selection Selection, diagnostics bool) (R, *Diagnostics, error) {
+func SearchWith[Q, R any](ctx context.Context, r *Resident, query Q, selection Selection, diagnostics bool) (R, *Diagnostics, error) {
 	var zero R
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -88,13 +91,14 @@ func SearchWith[Q, R any](r *Resident, query Q, selection Selection, diagnostics
 		Query       Q         `json:"query"`
 		Selection   Selection `json:"selection"`
 		Diagnostics bool      `json:"diagnostics"`
-	}{operation{"ranked", "search", r.id}, query, selection, diagnostics}
+		Cancellable bool      `json:"cancellable,omitempty"`
+	}{operation{"ranked", "search", r.id}, query, selection, diagnostics, ctx.Done() != nil}
 	var out struct {
 		Result      R
 		Diagnostics *Diagnostics
 		EncodeNS    uint64 `json:"encode_ns"`
 	}
-	h := &host{sensitive: true}
+	h := &host{ctx: ctx, sensitive: true}
 	if diagnostics {
 		h.timing = new(Timing)
 	}

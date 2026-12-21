@@ -11,6 +11,8 @@ pub(super) enum Action {
     Configure {
         id: u64,
         options: ResidentOptions,
+        #[serde(default)]
+        cancellable: bool,
     },
     Explain {
         id: u64,
@@ -22,6 +24,8 @@ pub(super) enum Action {
         query: Box<indicis::Request>,
         selection: Selection,
         diagnostics: bool,
+        #[serde(default)]
+        cancellable: bool,
     },
     Load {
         #[serde(default)]
@@ -43,9 +47,15 @@ fn snapshot(id: u64) -> Result<Arc<Resident>, Error> {
 pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     match action {
         Action::Capabilities => host.reply(&indicis::capabilities()),
-        Action::Configure { id, options } => {
+        Action::Configure {
+            id,
+            options,
+            cancellable,
+        } => {
             let old = snapshot(id)?;
-            let next = Arc::new(old.configured(options)?);
+            let next = Arc::new(
+                old.configured_until(options, || cancellable && host.send(7, "", &[]) != 0)?,
+            );
             let mut indexes = INDEXES.lock().map_err(|_| Error::Unavailable)?;
             let slot = indexes.get_mut(&id).ok_or(Error::Invalid)?;
             if !Arc::ptr_eq(slot, &old) {
@@ -65,9 +75,23 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             query,
             selection,
             diagnostics,
+            cancellable,
         } => {
             let mut stats = diagnostics.then(Diagnostics::default);
-            let result = snapshot(id)?.search_with(&query, &selection, stats.as_mut())?;
+            // Amortise the foreign callback across row-level checkpoints.
+            let checks = std::cell::Cell::new(0_u32);
+            let result =
+                snapshot(id)?.search_with_until(&query, &selection, stats.as_mut(), || {
+                    if !cancellable {
+                        return false;
+                    }
+                    let count = checks.get();
+                    checks.set(count.wrapping_add(1));
+                    count.is_multiple_of(64) && host.send(7, "", &[]) != 0
+                })?;
+            if cancellable && host.send(7, "", &[]) != 0 {
+                return Err(Error::Cancelled);
+            }
             let start = diagnostics.then(Instant::now);
             let mut output = Zeroizing::new(b"{\"result\":".to_vec());
             serde_json::to_writer(&mut *output, &result).map_err(|_| Error::Invalid)?;
