@@ -1,0 +1,35 @@
+{
+  "records": [
+    {"namespace":"a","id":"1","text":"git status"},
+    {"namespace":"a","id":"2","text":"git status"},
+    {"namespace":"a","id":"3","text":"Git Status"},
+    {"namespace":"a","id":"4","text":"git  stash"},
+    {"namespace":"a","id":"5","text":"λGit"},
+    {"namespace":"a","id":"6","text":"git status"},
+    {"namespace":"a","id":"7","text":"echo"},
+    {"namespace":"a","id":"8","text":"git status"},
+    {"namespace":"a","id":"8","text":"other"},
+    {"namespace":"a","id":"9","text":"git status"},
+    {"namespace":"b","id":"1","text":"git status"}
+  ],
+  "updates": [
+    {"namespace":"a","id":"7","text":"git status"},
+    {"namespace":"a","id":"9","text":"git status"}
+  ],
+  "deletes": [{"namespace":"a","id":"9"},{"namespace":"b","id":"1"}],
+  "deny": {"namespace":"a","id":"6"},
+  "cases": [
+    {"mode":"prefix","text":"git s","want":["1","2","7"]},
+    {"mode":"prefix","text":"git  ","want":["4"]},
+    {"mode":"prefix","text":"G","want":["3"]},
+    {"mode":"prefix","text":"λ","want":["5"]},
+    {"mode":"prefix","text":"","want":["1","2","3","4","5","7","8"]},
+    {"mode":"subsequence","text":"gSt","want":["1","2","3","4","5","7"]},
+    {"mode":"subsequence","text":"tt","want":["1","2","3","4","5","7"]},
+    {"mode":"subsequence","text":"sss","want":["5"]},
+    {"mode":"subsequence","text":"tsg","want":["5"]},
+    {"mode":"subsequence","text":"o","want":["5","8"]},
+    {"mode":"subsequence","text":"λ","want":["1","2","3","4","5","7","8"]},
+    {"mode":"subsequence","text":"","want":["1","2","3","4","5","7","8"]}
+  ]
+}

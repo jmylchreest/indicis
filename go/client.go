@@ -1,4 +1,4 @@
-// Package indicis runs bounded batches through the local Rust CLI or optional native bridge.
+// Package indicis streams history candidates in pure Go and offers Rust-backed batch search.
 package indicis
 
 import (
