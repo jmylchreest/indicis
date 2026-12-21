@@ -2,6 +2,12 @@
 
 Use `Segment` for a batch of already authorised records and `Segments` for a newest-first view across batches. This path supports literal fragments, record filters, namespaces, paging and optional collapse by primary text. The general `Index` handles scoring, query syntax, vector search, replicated revision requirements and analytics. The compact path rejects these options explicitly.
 
+## Reopen independent blocks
+
+Use `Segments::from_disjoint(blocks)?` for up to 256 segments whose `(namespace, id)` pairs never overlap. Supply blocks in publication order. A temporary hash set checks keys once, including tombstones. It borrows the strings and uses memory proportional to the number of keys. Repeated command text and equal timestamps are fine. A duplicate key across layers fails with `Error::Invalid`.
+
+For updates, deletions or overlapping journals use `append` in order. You can also append to a disjoint view after opening it. To compare both paths, run `cargo run --release -p indicis --example disjoint`. The timer excludes segment construction.
+
 ## Index text files
 
 Use a stable document ID. Each invocation reads one UTF-8 document of up to 1 MiB, including newlines. A NUL byte or invalid UTF-8 fails the write. The ID is stored in the `files` namespace with the current Unix timestamp in seconds. Reusing it replaces the previous document. Equal timestamps use namespace and ID order. The CLI treats an ID as a label and never opens that path.

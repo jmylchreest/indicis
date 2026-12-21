@@ -572,3 +572,96 @@ fn filter_uses_interned_text_and_extra_attributes() {
         1
     );
 }
+
+#[test]
+fn disjoint_layers_match_append_and_accept_later_updates() {
+    let layers = || {
+        (0..6).map(|n| {
+            Segment::build(
+                (0..40).map(|i| {
+                    let mut r = row(40 * n + i);
+                    r.time = i % 3;
+                    r.text = format!("git log {}", i % 5);
+                    r
+                }),
+                [],
+            )
+            .expect("build")
+        })
+    };
+    let mut bulk = Segments::from_disjoint(layers()).expect("disjoint");
+    let mut ordinary = Segments::default();
+    for layer in layers() {
+        ordinary.append(layer).expect("append");
+    }
+    let mut stale = bulk.clone();
+    for updated in [false, true] {
+        if updated {
+            for view in [&mut bulk, &mut ordinary] {
+                view.append(
+                    Segment::build(
+                        [row(1)],
+                        [Key {
+                            namespace: "w2".into(),
+                            id: "2".into(),
+                        }],
+                    )
+                    .expect("build"),
+                )
+                .expect("replace");
+            }
+            assert!(matches!(stale.count(), Err(Error::Cancelled)));
+            assert!(matches!(
+                stale.append(Segment::build([], []).expect("empty")),
+                Err(Error::Cancelled)
+            ));
+        }
+        assert_eq!(bulk.generation(), ordinary.generation());
+        for distinct in [true, false] {
+            let mut q = Request::literal("git");
+            q.order = Order::Recent;
+            q.limit = 100;
+            q.distinct = distinct;
+            q.filter = Filter::Range("exit".into(), 1, 3);
+            let allow = |_: &str, id: &str| !id.ends_with('8');
+            assert_eq!(
+                keys(bulk.recent(&q, allow, || false).expect("bulk")),
+                keys(ordinary.recent(&q, allow, || false).expect("append"))
+            );
+        }
+    }
+}
+
+#[test]
+fn disjoint_checks_tombstones_namespaces_and_limit() {
+    let layer = |ns| Segment::build([Record::new(ns, "1", "abc")], []).expect("build");
+    let deleted = || {
+        Segment::build(
+            [],
+            [Key {
+                namespace: "a".into(),
+                id: "1".into(),
+            }],
+        )
+        .expect("delete")
+    };
+    assert!(matches!(
+        Segments::from_disjoint([layer("a"), layer("a")]),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        Segments::from_disjoint([deleted(), layer("a")]),
+        Err(Error::Invalid)
+    ));
+    assert_eq!(
+        Segments::from_disjoint([deleted(), layer("b")])
+            .expect("open")
+            .count()
+            .expect("count"),
+        1
+    );
+    assert!(matches!(
+        Segments::from_disjoint((0..257).map(|_| Segment::build([], []).expect("empty"))),
+        Err(Error::Limit)
+    ));
+}

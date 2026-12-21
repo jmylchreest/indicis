@@ -482,12 +482,49 @@ pub struct Segments {
     epoch: Arc<AtomicU64>,
     generation: u64,
 }
+const MAX_LAYERS: usize = 256;
+
 impl Segments {
+    /// Open independent layers in publication order, checking each key once.
+    /// Keys include tombstones. For overlapping updates use [`Self::append`].
+    /// The temporary set borrows identifiers and is discarded before returning.
+    /// # Errors
+    /// Returns [`Error::Invalid`] for a repeated namespace and ID across layers,
+    /// or [`Error::Limit`] for more than 256 layers or a failed key reservation.
+    pub fn from_disjoint(segments: impl IntoIterator<Item = Segment>) -> Result<Self, Error> {
+        let mut layers = Vec::new();
+        for segment in segments {
+            if layers.len() == MAX_LAYERS {
+                return Err(Error::Limit);
+            }
+            layers.push(Layer::new(segment));
+        }
+        let size = layers.iter().try_fold(0usize, |n, layer| {
+            n.checked_add(layer.seg.keys.len()).ok_or(Error::Limit)
+        })?;
+        let mut seen = HashSet::new();
+        seen.try_reserve(size).map_err(|_| Error::Limit)?;
+        for layer in &layers {
+            for &key in &layer.seg.keys {
+                if !seen.insert(layer.seg.identity(key)) {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+        drop(seen);
+        let generation = layers.len() as u64;
+        Ok(Self {
+            layers,
+            epoch: Arc::new(AtomicU64::new(generation)),
+            generation,
+        })
+    }
+
     /// Add a delta, hiding any replaced keys regardless of event timestamp.
     /// # Errors
     /// Stale writers or more than 256 layers require a fresh view or compaction.
     pub fn append(&mut self, segment: Segment) -> Result<(), Error> {
-        if self.layers.len() >= 256 {
+        if self.layers.len() >= MAX_LAYERS {
             return Err(Error::Limit);
         }
         self.advance()?;
