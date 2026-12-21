@@ -9,6 +9,10 @@
 
 - Browser snippets keep the matching word when a long unbroken suffix leaves no space after it in the preview window.
 
+### Changed
+
+- The static browser reader loads up to four independent postings shards together so multi-term searches need fewer network round trips.
+
 ## [0.0.1] - 2026-12-21
 
 ### Changed

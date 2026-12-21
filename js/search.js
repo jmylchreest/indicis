@@ -394,6 +394,21 @@ function openIndex(opts, remote, fetch) {
     return out;
   }
 
+  // A term's first code point determines its postings file before scoring.
+  // Deduplicate within the query even when the caller supplies its own signal.
+  async function loadPostings(m, terms, signal) {
+    const files = new Set();
+    for (const term of terms) {
+      const shard = shardFor(m.shards, term);
+      if (shard && !shardCache.has(shard.file)) files.add(shard.file);
+    }
+    const pendingFiles = [...files];
+    for (let i = 0; i < pendingFiles.length; i += batchSize) {
+      const group = pendingFiles.slice(i, i + batchSize);
+      await Promise.all(group.map(file => loadShard(file, signal)));
+    }
+  }
+
   function loadShard(file, signal) {
     signal?.throwIfAborted();
     if (shardCache.has(file)) return shardCache.get(file);
@@ -438,11 +453,12 @@ function openIndex(opts, remote, fetch) {
     // so one shard fetch per query term covers the expansion. Score the union of matched terms once
     // each, in sorted order — identical to the Go engine.
     const matched = new Map(); // index term → postings
+    await loadPostings(m, terms, signal);
     for (const term of terms) {
       const s = shardFor(m.shards, term);
       let hit = false;
       if (s) {
-        const shard = await loadShard(s.file, signal);
+        const shard = shardCache.get(s.file);
         // UTF-16 ordering is consistent for lower bound and startsWith.
         // Score accumulation and final tie-breaking still use code point order.
         let list = vocabularies.get(shard);
@@ -463,10 +479,12 @@ function openIndex(opts, remote, fetch) {
       }
       // Fuzzy fallback: only when the token had no exact/prefix match and the index has trigrams.
       if (!hit && m.trigrams && m.trigrams.length) {
-        for (const cand of await fuzzyCandidates(m, term, signal)) {
+        const candidates = await fuzzyCandidates(m, term, signal);
+        await loadPostings(m, candidates, signal);
+        for (const cand of candidates) {
           const cs = shardFor(m.shards, cand);
           if (!cs) continue;
-          const cshard = await loadShard(cs.file, signal);
+          const cshard = shardCache.get(cs.file);
           if (cshard[cand]) matched.set(cand, cshard[cand]);
         }
       }
