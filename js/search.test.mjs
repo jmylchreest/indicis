@@ -317,6 +317,55 @@ test('concurrent local queries coalesce requests, preserve rank order and bound 
   assert.ok(peak > 1 && peak <= 4);
 });
 
+test('query loads only the required files in bounded parallel batches', async () => {
+  const calls = [];
+  const peak = {};
+  const active = {};
+  const reader = createReader({base: fixtureRoot, fetch: async url => {
+    const path = url.slice(fixtureRoot.length + 1);
+    const kind = path.split('/')[0];
+    calls.push(path);
+    active[kind] = (active[kind] || 0) + 1;
+    peak[kind] = Math.max(peak[kind] || 0, active[kind]);
+    await new Promise(resolve => setImmediate(resolve));
+    active[kind]--;
+    return new Response(readFileSync(url));
+  }});
+  const query = 'go great bread rust wiki tigris search';
+  const hits = await reader.query(query, 5);
+  assert.equal(hits.length, 5);
+  assert.equal(peak.index, 4);
+  assert.equal(peak.fragment, 4);
+  assert.equal(peak.trigram, undefined);
+  assert.equal(calls.filter(p => p.startsWith('index/')).length, 6);
+  assert.equal(calls.filter(p => p.startsWith('fragment/')).length, 5);
+  assert.equal(new Set(calls).size, calls.length);
+  const before = calls.length;
+  assert.deepEqual(await reader.query(query, 5), hits);
+  assert.equal(calls.length, before);
+
+  assert.equal((await reader.query('tigirs', 1))[0].id, '/tigris/');
+  assert.ok(peak.trigram > 1 && peak.trigram <= 4);
+  assert.equal(new Set(calls).size, calls.length);
+});
+
+test('a failed shard batch can be retried before fetching result cards', async () => {
+  let fail = true;
+  let cards = 0;
+  const reader = createReader({base: fixtureRoot, fetch: async url => {
+    if (url.includes('/fragment/')) cards++;
+    if (fail && url.includes('/index/')) {
+      fail = false;
+      throw new Error('offline');
+    }
+    return new Response(readFileSync(url));
+  }});
+  await assert.rejects(reader.query('go bread', 2), /offline/);
+  assert.equal(cards, 0);
+  assert.equal((await reader.query('go bread', 2)).length, 2);
+  assert.equal(cards, 2);
+});
+
 test('cancelled query can be retried and does not cancel independent lookups', async () => {
   const controller = new AbortController();
   const reader = createReader({base: fixtureRoot, fetch: async (url, opts) => {

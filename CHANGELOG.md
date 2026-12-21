@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The static browser reader loads up to four independent postings shards together so multi-term searches need fewer network round trips.
+
 ## [0.0.1] - 2026-12-21
 
 ### Changed
