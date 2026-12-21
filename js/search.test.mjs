@@ -697,3 +697,28 @@ test('prefetch warms only initial postings and honours cancellation', async () =
   assert.equal(calls.length, 3);
   assert.match(calls[2], /^fragment\//);
 });
+
+test('oversized Go bodies still rank without disabling other pages’ passages',
+  {skip: !process.env.INDICIS_BIN}, async t => {
+  const {execFileSync} = await import('node:child_process');
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const base = mkdtempSync(join(tmpdir(), 'indicis-oversize-'));
+  t.after(() => rmSync(base, {recursive:true, force:true}));
+  const body = 'intro '.repeat(300);
+  const input = JSON.stringify([
+    {id:'large', url:'/large', body:body + ' '.repeat(1 << 20) + 'lateword'},
+    {id:'normal', url:'/normal', body:body + 'lateword'},
+  ]);
+  execFileSync('go', ['run','./search/testdata/publish',base], {input,
+    cwd:fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'}});
+  const reader = createReader({base,fetch:async url => new Response(readFileSync(url))});
+  const hits = await reader.query('lateword');
+  assert.deepEqual(hits.map(h => h.id), ['large','normal']);
+  assert.ok(hits[0].text.startsWith('intro') && !hits[0].text.includes('lateword'));
+  assert.ok(hits[1].text.includes('lateword'));
+  const rust = JSON.parse(execFileSync(process.env.INDICIS_BIN, ['colophon',base],
+    {input:JSON.stringify({text:'lateword',limit:10,fuzzy:false})}));
+  assert.deepEqual(rust.map(h => h.id), hits.map(h => h.id));
+  rust.forEach((hit, i) => assert.ok(Math.abs(hit.score - hits[i].score) < 1e-9));
+});

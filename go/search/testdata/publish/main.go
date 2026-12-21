@@ -15,7 +15,7 @@ func main() {
 	if err := json.NewDecoder(os.Stdin).Decode(&docs); err != nil {
 		log.Fatal(err)
 	}
-	opts := search.BuildOptions{Passages: true}
+	opts := search.BuildOptions{Passages: true, SkipOversizedPassages: true}
 	if len(os.Args) > 2 {
 		opts.AnalyserID = os.Args[2]
 	}

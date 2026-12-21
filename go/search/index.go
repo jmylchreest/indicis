@@ -52,6 +52,9 @@ type BuildOptions struct {
 	// Passages publishes the rest of long bodies for query-aware snippets.
 	// Enable only when every document is public.
 	Passages bool
+	// SkipOversizedPassages keeps the preview and full ranking input for
+	// bodies over 1 MiB instead of rejecting the build. Ignored unless Passages is enabled.
+	SkipOversizedPassages bool
 }
 
 func (o BuildOptions) withDefaults() BuildOptions {
@@ -136,10 +139,11 @@ func NewIndex(docs []Doc, opts BuildOptions) (*Index, error) {
 		})
 
 		if opts.Passages && len(d.Body) > snippetTextCap {
-			if len(d.Body) > 1<<20 {
+			if len(d.Body) <= 1<<20 {
+				ix.docs[n].passageBody = d.Body
+			} else if !opts.SkipOversizedPassages {
 				return nil, fmt.Errorf("search: passage input exceeds 1 MiB")
 			}
-			ix.docs[n].passageBody = d.Body
 		}
 		tokens := opts.Analyser(d.Title + " " + d.Body)
 		ix.docLen = append(ix.docLen, len(tokens))

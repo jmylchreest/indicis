@@ -89,6 +89,8 @@ You can reorder or filter the hits. Copies, hits from other readers and hits fro
 
 **Enabling passages publishes the full normalised body.** Only use this for public text. Set `search.BuildOptions{Passages: true}` in Go, use `write_colophon_with_passages` in Rust or run `indicis publish DIR --passages`. Deploy the generated `passage/` directory alongside the fragments. Leave the option off for the original publication layout.
 
+Go rejects a body larger than 1 MiB when passages are enabled. To keep indexing the entire body and publish only its preview, use `search.BuildOptions{Passages: true, SkipOversizedPassages: true}`. Other pages still get passages. The limit counts UTF-8 bytes before whitespace normalisation. This setting does not redact indexed terms. Rust retains its separate 1 MiB limit on the combined title and body.
+
 By default the browser uses the short preview first. If no query prefix matches, it may fetch a [passage directory](static-format.md#optional-passage-directory) and one matching passage. It returns the selected text in `hit.text`. A missing file or unsupported query falls back to the preview. Cancellation still ends the query. The reader limits lookup to 32 distinct terms, 1,024 directory entries and a 750 ms budget per card, subject to the source deadline.
 
 ### Multi-term snippets

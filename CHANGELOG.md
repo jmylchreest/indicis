@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Go publishers can set [`SkipOversizedPassages`](docs/static.md#matches-beyond-the-preview) alongside `Passages` to keep full ranking and a preview for bodies over 1 MiB. Other pages retain their passages.
+
 ## [0.0.3] - 2026-12-21
 
 ### Added
