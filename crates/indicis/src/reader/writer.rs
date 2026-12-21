@@ -47,7 +47,7 @@ fn shards<T: Serialize>(
             if bytes.len() > MAX {
                 return Err(Error::Limit);
             }
-            let file = format!("{dir}/{:x}.json.gz", Sha256::digest(&bytes));
+            let file = crate::digest_path(&format!("{dir}/"), &Sha256::digest(&bytes), ".json.gz");
             put(&file, &bytes)?;
             Ok(Shard { lo: c, hi: c, file })
         })
@@ -163,7 +163,7 @@ fn object(
     seen: &mut Set<String>,
     put: &mut Sink<'_>,
 ) -> Result<String, Error> {
-    let path = format!("{dir}/{:x}.json", Sha256::digest(bytes));
+    let path = crate::digest_path(&format!("{dir}/"), &Sha256::digest(bytes), ".json");
     if seen.insert(path.clone()) {
         put(&path, bytes)?;
     }

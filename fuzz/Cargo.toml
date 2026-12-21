@@ -4,7 +4,7 @@ version = "0.0.0"
 license = "MIT"
 publish = false
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [package.metadata]
 cargo-fuzz = true

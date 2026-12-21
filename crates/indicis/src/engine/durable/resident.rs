@@ -414,18 +414,17 @@ impl Resident {
             && q.group.is_none()
             && q.stats.is_none()
             && !q.has_output();
-        if let Some(v) = &q.vector {
-            if simple
-                && q.text.trim().is_empty()
-                && q.order == Order::Relevance
-                && self.weights.ranking(q).is_none()
-                && self
-                    .parts
-                    .iter()
-                    .all(|p| p.chunk.dense.as_ref().is_some_and(|d| d.name == v.field))
-            {
-                return self.nearest(q, v, &cancel);
-            }
+        if let Some(v) = &q.vector
+            && simple
+            && q.text.trim().is_empty()
+            && q.order == Order::Relevance
+            && self.weights.ranking(q).is_none()
+            && self
+                .parts
+                .iter()
+                .all(|p| p.chunk.dense.as_ref().is_some_and(|d| d.name == v.field))
+        {
+            return self.nearest(q, v, &cancel);
         }
         let primary = self.primary(q);
         let terms: Vec<_> = if primary {
@@ -636,16 +635,16 @@ impl Part {
         unique: &mut usize,
     ) -> Cow<'_, [u64]> {
         let c = &self.chunk;
-        if let [term] = terms {
-            if term.len() <= 4 {
-                let k = super::fragments::key(term.as_bytes());
-                if let Ok(i) = c.fragments.lists.binary_search_by_key(&k, |v| v.0) {
-                    if fast {
-                        *total += self.sizes[i].0;
-                        *unique += self.sizes[i].1;
-                    }
-                    return Cow::Borrowed(&c.fragments.lists[i].1);
+        if let [term] = terms
+            && term.len() <= 4
+        {
+            let k = super::fragments::key(term.as_bytes());
+            if let Ok(i) = c.fragments.lists.binary_search_by_key(&k, |v| v.0) {
+                if fast {
+                    *total += self.sizes[i].0;
+                    *unique += self.sizes[i].1;
                 }
+                return Cow::Borrowed(&c.fragments.lists[i].1);
             }
         }
         let (mut bits, exact) = c.fragments.restrict(terms, c.rows.len());

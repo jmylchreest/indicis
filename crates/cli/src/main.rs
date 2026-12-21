@@ -188,17 +188,17 @@ fn dispatch(
     }
     let name = args.next().ok_or(Error::Invalid)?;
     let path = Path::new(&name);
-    if matches!(mode, "init" | "append") {
-        if let Some(flag) = args.next() {
-            if flag != "--text" || args.len() != 1 {
-                return Err(Error::Invalid);
-            }
-            let id = args
-                .next()
-                .and_then(|v| v.into_string().ok())
-                .ok_or(Error::Invalid)?;
-            return store::text(mode, path, id, stdin);
+    if matches!(mode, "init" | "append")
+        && let Some(flag) = args.next()
+    {
+        if flag != "--text" || args.len() != 1 {
+            return Err(Error::Invalid);
         }
+        let id = args
+            .next()
+            .and_then(|v| v.into_string().ok())
+            .ok_or(Error::Invalid)?;
+        return store::text(mode, path, id, stdin);
     }
     if mode == "prune" {
         let apply = match args.next() {

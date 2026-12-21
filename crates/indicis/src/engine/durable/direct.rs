@@ -46,10 +46,10 @@ impl Eq for Ranked<'_> {}
 fn retain<'a>(top: &mut BinaryHeap<Ranked<'a>>, row: Ranked<'a>, k: usize) {
     if top.len() < k {
         top.push(row);
-    } else if let Some(mut worst) = top.peek_mut() {
-        if row < *worst {
-            *worst = row;
-        }
+    } else if let Some(mut worst) = top.peek_mut()
+        && row < *worst
+    {
+        *worst = row;
     }
 }
 impl<S: Storage> Database<S> {

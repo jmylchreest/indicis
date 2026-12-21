@@ -1,7 +1,7 @@
 //! Authenticated, name-bound storage. Applications own key wrapping and freshness.
 use super::{Error, LIMIT, Storage, Zeroizing};
-use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInPlace};
-use hmac::{Hmac, Mac};
+use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit};
+use hkdf::hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 const HEADER: &[u8] = b"ISE1";
@@ -36,9 +36,9 @@ impl<S: Storage> Storage for Encrypted<S> {
         self.inner.clear_cache();
     }
     fn block_id(&self, bytes: &[u8]) -> String {
-        let mut mac = <Hmac<Sha256> as Mac>::new((&*self.names).into());
+        let mut mac = <Hmac<Sha256> as KeyInit>::new((&*self.names).into());
         mac.update(bytes);
-        format!("block-{:x}", mac.finalize().into_bytes())
+        crate::digest_path("block-", &mac.finalize().into_bytes(), "")
     }
     fn list(&self) -> Result<Vec<String>, Error> {
         self.inner.list()
@@ -52,7 +52,12 @@ impl<S: Storage> Storage for Encrypted<S> {
         let (ciphertext, tag) = body.split_at(body.len() - 16);
         let mut out = Zeroizing::new(ciphertext.to_vec());
         Aes256Gcm::new((&*self.key).into())
-            .decrypt_in_place_detached(head[4..].into(), name.as_bytes(), &mut out, tag.into())
+            .decrypt_inout_detached(
+                head[4..].try_into().map_err(|_| Error::Invalid)?,
+                name.as_bytes(),
+                out.as_mut_slice().into(),
+                tag.try_into().map_err(|_| Error::Invalid)?,
+            )
             .map_err(|_| Error::Invalid)?;
         Ok(out)
     }
@@ -67,7 +72,7 @@ impl<S: Storage> Storage for Encrypted<S> {
         out.extend(nonce);
         out.extend(bytes);
         let tag = Aes256Gcm::new((&*self.key).into())
-            .encrypt_in_place_detached((&nonce).into(), name.as_bytes(), &mut out[16..])
+            .encrypt_inout_detached((&nonce).into(), name.as_bytes(), (&mut out[16..]).into())
             .map_err(|_| Error::Invalid)?;
         out.extend_from_slice(&tag);
         self.inner.create(name, &out)

@@ -6,6 +6,10 @@ The [provider interface](../crates/indicis/src/secrets.rs) is behind the optiona
 
 The adapter accepts a borrowed field and bytes. Map Gitleaks rule IDs and TruffleHog detector names to static labels with optional byte spans. Do not retain raw matches, verification payloads or input. The remaining sections describe future evaluation.
 
+## Adapter dependency audit
+
+Kingfisher 5.0.2 depends on `kingfisher-rules`, which uses `liquid-core` 0.26.11. Its `anymap2` dependency is [unmaintained](https://rustsec.org/advisories/RUSTSEC-2026-0319.html). The advisory has no patched release. Track the [upstream replacement](https://github.com/cobalt-org/liquid-rust/pull/647) and rerun `cargo deny --manifest-path adapters/kingfisher/Cargo.toml --all-features check advisories` when updating the adapter. The core workspace does not include this dependency.
+
 ## Rust candidates reviewed on 20 December 2026
 
 | Candidate | Relationship | Decision |

@@ -153,10 +153,10 @@ impl<S: Storage> Database<S> {
             if !ids.is_empty() {
                 let bytes = codec::encode(ids, self.compression())?;
                 let name = self.store.block_id(&bytes);
-                if let Err(e) = self.store.create(&name, &bytes) {
-                    if e != Error::AlreadyExists || self.store.get(&name)? != bytes {
-                        return Err(e);
-                    }
+                if let Err(e) = self.store.create(&name, &bytes)
+                    && (e != Error::AlreadyExists || self.store.get(&name)? != bytes)
+                {
+                    return Err(e);
                 }
                 catalogue.ids = Some(name);
             }

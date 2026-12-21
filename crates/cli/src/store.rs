@@ -311,10 +311,10 @@ pub fn prune(root: &Path, apply: bool) -> Result<(), Error> {
             return Err(Error::Cancelled);
         }
         for file in &files {
-            if let Err(err) = dir.remove_file(file) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(Error::Unavailable);
-                }
+            if let Err(err) = dir.remove_file(file)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(Error::Unavailable);
             }
         }
         for name in &old {

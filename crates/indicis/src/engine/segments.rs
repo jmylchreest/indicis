@@ -73,7 +73,7 @@ impl Strings {
         let (block, range) = self.entries[id as usize];
         range.get(&self.blocks[block as usize])
     }
-    fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         self.entries.len()
     }
     fn iter(&self) -> impl Iterator<Item = &str> {

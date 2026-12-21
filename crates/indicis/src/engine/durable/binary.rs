@@ -361,10 +361,10 @@ impl<'a> Page<'a> {
         {
             return Err(Error::Invalid);
         }
-        if let Some(bytes) = self.terms {
-            if dictionary(self.rows.iter().map(|r| r.text))?.as_slice() != bytes {
-                return Err(Error::Invalid);
-            }
+        if let Some(bytes) = self.terms
+            && dictionary(self.rows.iter().map(|r| r.text))?.as_slice() != bytes
+        {
+            return Err(Error::Invalid);
         }
         self.materialise()
     }

@@ -123,7 +123,7 @@ impl Fragments {
     }
     pub fn decode(bytes: &[u8], count: usize) -> Result<Self, Error> {
         let stride = (1 + count.div_ceil(64)) * 8;
-        if bytes.len() % stride != 0 || bytes.len() / stride > 48 {
+        if !bytes.len().is_multiple_of(stride) || bytes.len() / stride > 48 {
             return Err(Error::Invalid);
         }
         let mut lists = Vec::new();
@@ -133,7 +133,7 @@ impl Fragments {
                 .map(|v| u64::from_le_bytes(v.try_into().expect("eight bytes")));
             let k = words.next().ok_or(Error::Invalid)?;
             let bits: Vec<_> = words.collect();
-            if count % 64 != 0 && bits.last().is_some_and(|v| v >> (count % 64) != 0) {
+            if !count.is_multiple_of(64) && bits.last().is_some_and(|v| v >> (count % 64) != 0) {
                 return Err(Error::Invalid);
             }
             if lists.last().is_some_and(|(prior, _)| *prior >= k) {
@@ -145,7 +145,7 @@ impl Fragments {
     }
     pub fn restrict(&self, terms: &[&str], count: usize) -> (Vec<u64>, bool) {
         let mut mask = vec![u64::MAX; count.div_ceil(64)];
-        if count % 64 != 0 {
+        if !count.is_multiple_of(64) {
             mask[count / 64] = (1 << (count % 64)) - 1;
         }
         let mut exact = true;

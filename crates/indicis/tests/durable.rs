@@ -211,6 +211,27 @@ fn binary_pages_match_scan_before_and_after_compaction() {
 
 #[cfg(feature = "encrypted")]
 #[test]
+fn encrypted_store_reads_v002_object() {
+    // Generated with v0.0.2 using a synthetic key and the original ISE1 writer.
+    let name = "block-e9889c0076099581abdc2e7fb5c7be53eb63eebbfdd8aa3b8ea5a2fe298ff95e";
+    let bytes: &[u8] = &[
+        73, 83, 69, 49, 86, 90, 25, 136, 61, 164, 207, 17, 5, 148, 117, 140, 246, 53, 159, 73, 143,
+        106, 127, 1, 2, 89, 86, 178, 219, 217, 26, 68, 48, 98, 170, 111, 214, 186, 152, 214, 249,
+        228, 72, 255, 236, 149,
+    ];
+    let dir = tempfile::tempdir().expect("private");
+    std::fs::write(dir.path().join(name), bytes).expect("fixture");
+    let store = indicis::Encrypted::new(FileStore::open(dir.path()).expect("lease"), &[42; 32])
+        .expect("keys");
+    assert_eq!(store.block_id(b"indicis v0.0.2"), name);
+    assert_eq!(
+        store.get(name).expect("decrypt").as_slice(),
+        b"indicis v0.0.2"
+    );
+}
+
+#[cfg(feature = "encrypted")]
+#[test]
 fn sealed_store_authenticates_names_content_and_key() {
     use indicis::Encrypted;
     let tmp = tempfile::tempdir().expect("dir");

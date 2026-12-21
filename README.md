@@ -6,7 +6,7 @@ For a static site, build the index in Rust or Go and serve it alongside your pag
 
 ## Try it
 
-From a checkout with Rust 1.85 or newer, run the [search example](crates/indicis/examples/search.rs).
+From a checkout with Rust 1.89 or newer, run the [search example](crates/indicis/examples/search.rs).
 
 ```sh
 cargo run --locked -p indicis --example search

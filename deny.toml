@@ -4,6 +4,13 @@ yanked = "deny"
 [licenses]
 allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib", "Apache-2.0 WITH LLVM-exception"]
 
+# The optional Zstandard bindings and bundled C library use BSD licences.
+exceptions = [
+    { crate = "zstd", allow = ["BSD-3-Clause"] },
+    { crate = "zstd-safe", allow = ["BSD-3-Clause"] },
+    { crate = "zstd-sys", allow = ["BSD-2-Clause", "BSD-3-Clause"] },
+]
+
 [licenses.private]
 ignore = true
 

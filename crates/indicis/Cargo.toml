@@ -18,20 +18,17 @@ secrets = []
 providers = []
 lz4 = ["dep:lz4_flex"]
 zstd = ["dep:zstd"]
-encrypted = ["dep:aes-gcm","dep:aes","dep:hkdf","dep:hmac","dep:getrandom"]
+encrypted = ["dep:aes-gcm","dep:hkdf","sha2/zeroize","dep:getrandom"]
 
 [dependencies]
 lz4_flex = {workspace=true,optional=true}
 zstd = {workspace=true,optional=true}
 aes-gcm = {workspace=true,optional=true}
-aes = {workspace=true,optional=true}
 hkdf = {workspace=true,optional=true}
-hmac = {workspace=true,optional=true}
 getrandom = {workspace=true,optional=true}
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
-fs2.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 crc32fast.workspace = true

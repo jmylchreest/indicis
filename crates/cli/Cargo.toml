@@ -34,3 +34,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 husky-rs.workspace = true
+
+# The build script installs the repository hooks. There is no Rust API to call.
+[package.metadata.cargo-machete]
+ignored = ["husky-rs"]

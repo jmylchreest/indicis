@@ -99,8 +99,8 @@ impl Kind {
 
 impl Weights {
     pub(super) fn validate_policy(&self) -> Result<(), Error> {
-        if let Some(fields) = &self.policy {
-            if fields.len() > 258
+        if let Some(fields) = &self.policy
+            && (fields.len() > 258
                 || fields.iter().any(|(name, f)| {
                     name.is_empty()
                         || name.len() > 256
@@ -116,10 +116,9 @@ impl Weights {
                 || self
                     .fields
                     .keys()
-                    .any(|name| !fields.get(name).is_some_and(|f| f.kind.string()))
-            {
-                return Err(Error::Invalid);
-            }
+                    .any(|name| !fields.get(name).is_some_and(|f| f.kind.string())))
+        {
+            return Err(Error::Invalid);
         }
         if let Some(c) = &self.context {
             c.validate(self)?;
@@ -129,8 +128,8 @@ impl Weights {
 
     pub(super) fn check_record(&self, r: &Record) -> Result<(), Error> {
         r.validate()?;
-        if let Some(fields) = &self.policy {
-            if !r
+        if let Some(fields) = &self.policy
+            && (!r
                 .fields
                 .keys()
                 .all(|name| fields.get(name).is_some_and(|f| f.kind.string()))
@@ -152,10 +151,9 @@ impl Weights {
                     fields
                         .get(name)
                         .is_some_and(|f| f.kind == Kind::Vector(v.len()))
-                })
-            {
-                return Err(Error::Invalid);
-            }
+                }))
+        {
+            return Err(Error::Invalid);
         }
         Ok(())
     }
@@ -213,8 +211,8 @@ impl Weights {
             }
             c.validate(self)?;
         }
-        if let Some(fields) = &self.policy {
-            if q.analyser.is_some()
+        if let Some(fields) = &self.policy
+            && (q.analyser.is_some()
                 || !self.allows(&q.filter)
                 || matches!(&q.order, Order::Desc(k) if !fields.get(k).is_some_and(|f| f.sort))
                 || q.group.as_ref().is_some_and(|k| {
@@ -231,10 +229,9 @@ impl Weights {
                     !fields
                         .get(&v.field)
                         .is_some_and(|f| f.similarity && f.kind == Kind::Vector(v.values.len()))
-                })
-            {
-                return Err(Error::Invalid);
-            }
+                }))
+        {
+            return Err(Error::Invalid);
         }
         Ok(())
     }

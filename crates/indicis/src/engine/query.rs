@@ -433,39 +433,41 @@ impl Field<'_> {
 
     fn locate(&self, t: &Term, needle: &str, q: &Request) -> Option<(usize, usize)> {
         let value = self.value();
-        if !t.start && !t.end && !needle.contains(char::is_whitespace) {
-            if let Some(tokens) = &self.tokens {
-                if let Some(tok) = tokens.iter().find(|v| v.term.starts_with(needle)) {
-                    let end = self.raw[tok.start..tok.end]
-                        .char_indices()
-                        .nth(needle.chars().count())
-                        .map_or(tok.end, |(n, _)| tok.start + n);
-                    return Some((tok.start, end));
-                }
-                if q.fuzzy {
-                    if let Some(tok) = tokens.iter().find(|v| fuzzy(needle, &v.term)) {
-                        return Some((tok.start, tok.end));
-                    }
-                }
-                // An identifier fragment such as HTTPClient can span two tokens.
-                if q.analyser.is_none() && !q.syntax {
-                    let parts = self.analyser?.tokens(&t.value);
-                    if parts.len() < 2 || parts.len() > 64 {
-                        return None;
-                    }
-                    let mut first = usize::MAX;
-                    let mut last = 0;
-                    for part in parts {
-                        let tok = tokens
-                            .iter()
-                            .find(|v| v.start >= last && v.term.starts_with(&part.term))?;
-                        first = first.min(tok.start);
-                        last = tok.end;
-                    }
-                    return Some((first, last));
-                }
-                return None;
+        if !t.start
+            && !t.end
+            && !needle.contains(char::is_whitespace)
+            && let Some(tokens) = &self.tokens
+        {
+            if let Some(tok) = tokens.iter().find(|v| v.term.starts_with(needle)) {
+                let end = self.raw[tok.start..tok.end]
+                    .char_indices()
+                    .nth(needle.chars().count())
+                    .map_or(tok.end, |(n, _)| tok.start + n);
+                return Some((tok.start, end));
             }
+            if q.fuzzy
+                && let Some(tok) = tokens.iter().find(|v| fuzzy(needle, &v.term))
+            {
+                return Some((tok.start, tok.end));
+            }
+            // An identifier fragment such as HTTPClient can span two tokens.
+            if q.analyser.is_none() && !q.syntax {
+                let parts = self.analyser?.tokens(&t.value);
+                if parts.len() < 2 || parts.len() > 64 {
+                    return None;
+                }
+                let mut first = usize::MAX;
+                let mut last = 0;
+                for part in parts {
+                    let tok = tokens
+                        .iter()
+                        .find(|v| v.start >= last && v.term.starts_with(&part.term))?;
+                    first = first.min(tok.start);
+                    last = tok.end;
+                }
+                return Some((first, last));
+            }
+            return None;
         }
         let start = match (t.start, t.end) {
             (true, true) => (value == needle).then_some(0)?,
@@ -565,10 +567,11 @@ impl Plan {
             }
             let (score, field, start, end) = best?;
             result.score += score;
-            if let Some((name, last)) = previous {
-                if name == field.name && start >= last {
-                    result.proximity += 1. / (1 + start - last) as f64;
-                }
+            if let Some((name, last)) = previous
+                && name == field.name
+                && start >= last
+            {
+                result.proximity += 1. / (1 + start - last) as f64;
             }
             previous = Some((field.name, end));
             if highlight && field.visible {

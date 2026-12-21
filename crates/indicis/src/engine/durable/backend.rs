@@ -58,7 +58,7 @@ impl FileStore {
             .write(true)
             .open(root.join(".indicis-lock"))
             .map_err(io)?;
-        fs2::FileExt::try_lock_exclusive(&lease).map_err(|_| Error::Cancelled)?;
+        lease.try_lock().map_err(|_| Error::Cancelled)?;
         Ok(Self {
             root,
             _lease: lease,

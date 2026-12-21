@@ -163,7 +163,7 @@ fn bucket(ns: &str, id: &str) -> u8 {
     hasher.finalize()[0] & 31
 }
 fn object(data: &[u8]) -> String {
-    format!("block-{:x}", Sha256::digest(data))
+    crate::digest_path("block-", &Sha256::digest(data), "")
 }
 fn valid_block(name: &str) -> bool {
     name.strip_prefix("block-").is_some_and(|v| {
@@ -564,10 +564,10 @@ impl<S: Storage> Database<S> {
             return Err(Error::Limit);
         }
         let name = self.store.block_id(&data);
-        if let Err(err) = self.store.create(&name, &data) {
-            if err != Error::AlreadyExists || self.store.get(&name)?.as_slice() != data.as_slice() {
-                return Err(err);
-            }
+        if let Err(err) = self.store.create(&name, &data)
+            && (err != Error::AlreadyExists || self.store.get(&name)?.as_slice() != data.as_slice())
+        {
+            return Err(err);
         }
         Ok(Block {
             latest: rows.first().map(|r| r.time),

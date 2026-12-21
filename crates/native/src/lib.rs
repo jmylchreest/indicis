@@ -71,7 +71,7 @@ pub extern "C" fn indicis_resident_v1(
             let batch = serde_json::from_slice(&input).ok()?;
             drop(input);
             let index = indicis::Resident::from_batch(batch).ok()?;
-            #[allow(deprecated, reason = "Rust 1.85 lacks AtomicU64::try_update")]
+            #[allow(deprecated, reason = "Rust 1.89 lacks AtomicU64::try_update")]
             let key = NEXT
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .ok()?;

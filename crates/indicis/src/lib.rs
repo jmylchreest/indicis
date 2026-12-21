@@ -30,6 +30,19 @@ pub use analysis::{Analyser, Token};
 pub use engine::*;
 pub use reader::*;
 
+// Keep lower-case content-addressed paths stable across digest crate versions.
+fn digest_path(prefix: &str, digest: &[u8], suffix: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::with_capacity(prefix.len() + digest.len() * 2 + suffix.len());
+    name.push_str(prefix);
+    for &byte in digest {
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    name.push_str(suffix);
+    name
+}
+
 /// Errors intentionally carry no user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
