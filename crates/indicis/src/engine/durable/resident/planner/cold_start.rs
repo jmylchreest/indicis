@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, fs, hash::BuildHasher, io::Write, path::Path};
 fn options() -> ResidentOptions {
     ResidentOptions {
         engines: vec![Engine::Trigram],
+        trigram_fields: Vec::new(),
         prepare: false,
         budget: 128 << 20,
     }
@@ -111,7 +112,7 @@ fn restore(data: &[u8], c: &Chunk, w: &Weights, scope: &str) -> Option<Derived> 
             return None;
         }
         let (bytes, tail) = rest.split_at_checked(2 * n)?;
-        let key = out.hash.hash_one(&header[..3]);
+        let key = out.hash.hash_one((0usize, &header[..3]));
         let mut ids = Vec::with_capacity(n);
         for &pair in bytes.as_chunks::<2>().0 {
             let id = u16::from_le_bytes(pair);
