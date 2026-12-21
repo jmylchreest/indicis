@@ -1,0 +1,892 @@
+//! Copy-on-write ranked index. Each generation names a complete set of blocks.
+use super::{
+    Arc, Deserialize, Error, Index, Key, Map, Record, Request, Results, Serialize, Set, Weights,
+};
+
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use zeroize::Zeroizing;
+mod backend;
+mod binary;
+mod catalog;
+mod codec;
+mod direct;
+mod fragments;
+mod resident;
+pub use resident::Resident;
+#[cfg(feature = "encrypted")]
+mod encrypted;
+pub use backend::{FileStore, Storage};
+#[cfg(feature = "encrypted")]
+pub use encrypted::Encrypted;
+
+const LIMIT: u64 = 64 << 20;
+const CHUNK: usize = 1 << 20;
+type Rows = Vec<Arc<Record>>;
+
+/// Persistence settings. Zero cache entries disables record retention.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Options {
+    /// AUTO follows the index preference. Zero stores raw blocks, 1–9 select gzip.
+    /// An explicit codec becomes the preference on the next commit or compaction.
+    #[serde(
+        deserialize_with = "codec::setting",
+        skip_serializing_if = "codec::automatic"
+    )]
+    pub compression: u32,
+    /// Maximum decoded blocks retained across searches.
+    pub cache_blocks: usize,
+}
+impl Options {
+    /// Follow the committed setting, falling back to the build default.
+    pub const AUTO: u32 = codec::AUTO;
+    /// Default for new indexes and manifests without a preference.
+    pub const DEFAULT_COMPRESSION: u32 = codec::DEFAULT;
+    /// Validate an explicit codec and cache size before creating a store.
+    /// # Errors
+    /// Returns Unavailable for missing codec features and Invalid for bad settings.
+    pub const fn validate(self) -> Result<(), Error> {
+        if self.cache_blocks > 1024 {
+            return Err(Error::Invalid);
+        }
+        if self.compression == Self::AUTO {
+            Ok(())
+        } else {
+            codec::check(self.compression)
+        }
+    }
+    /// LZ4 blocks. Requires the lz4 feature.
+    pub const LZ4: u32 = codec::LZ4;
+    /// Zstandard level one. Requires the zstd feature.
+    pub const ZSTD: u32 = codec::ZSTD;
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            compression: Self::AUTO,
+            cache_blocks: 0,
+        }
+    }
+}
+/// Atomic batch. Last upsert wins, then deletions take precedence.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Changes {
+    /// Complete replacement records.
+    pub records: Vec<Record>,
+    /// Keys to remove.
+    pub delete: Vec<Key>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Block {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest: Option<i64>,
+    name: String,
+    compressed: bool,
+    // Older blocks identify their codec only in the object itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codec: Option<u32>,
+    #[serde(default)]
+    binary: bool,
+    // A missing bit proves absence. A positive result still needs exact scoring.
+    grams: Vec<u64>,
+    count: usize,
+}
+fn gram(w: &[u8]) -> usize {
+    w.iter().fold(0usize, |h, &b| h * 257 + usize::from(b)) % 16384
+}
+fn fingerprint<'a>(rows: impl Iterator<Item = &'a Record>, weights: &Weights) -> Vec<u64> {
+    let mut bits = vec![0; 256];
+    for row in rows {
+        for key in weights.fields.keys() {
+            if let Some(value) = if key == "text" {
+                Some(&row.text)
+            } else {
+                row.fields.get(key)
+            } {
+                for w in value.as_bytes().windows(3) {
+                    let bit = gram(w);
+                    bits[bit / 64] |= 1 << (bit % 64);
+                }
+            }
+        }
+    }
+    bits
+}
+impl Block {
+    fn possible(&self, q: &Request, w: &Weights) -> bool {
+        if q.syntax
+            || q.vector.is_some()
+            || q.analyzer.is_some()
+            || w.policy
+                .as_ref()
+                .is_some_and(|p| p.values().any(|f| f.analyzer.is_some()))
+        {
+            return true;
+        }
+        q.text
+            .split_whitespace()
+            .flat_map(|s| s.as_bytes().windows(3))
+            .all(|s| {
+                let bit = gram(s);
+                self.grams[bit / 64] & (1 << (bit % 64)) != 0
+            })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compression: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog: Option<catalog::Catalog>,
+    version: u8,
+    generation: u64,
+    weights: Weights,
+    blocks: Map<u8, Vec<Block>>,
+}
+
+fn bucket(ns: &str, id: &str) -> u8 {
+    let mut hasher = Sha256::new();
+    hasher.update((ns.len() as u64).to_le_bytes());
+    hasher.update(ns.as_bytes());
+    hasher.update(id.as_bytes());
+    hasher.finalize()[0] & 31
+}
+fn object(data: &[u8]) -> String {
+    format!("block-{:x}", Sha256::digest(data))
+}
+fn valid_block(name: &str) -> bool {
+    name.strip_prefix("block-").is_some_and(|v| {
+        v.len() == 64
+            && v.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+fn generation(n: u64) -> String {
+    format!("commit-{n}")
+}
+fn versions(store: &impl Storage) -> Result<Vec<u64>, Error> {
+    let mut out = Vec::new();
+    for name in store.list()? {
+        if let Some(v) = name.strip_prefix("commit-") {
+            let n = v.parse::<u64>().map_err(|_| Error::Invalid)?;
+            if n == 0 || generation(n) != name {
+                return Err(Error::Invalid);
+            }
+            out.push(n);
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
+    let bytes = store.get(&generation(n))?;
+    let (hash, data) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
+    if Sha256::digest(data)[..] != *hash {
+        return Err(Error::Invalid);
+    }
+    let m: Manifest = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
+    if m.version != 1
+        || m.generation != n
+        || m.blocks
+            .values()
+            .flatten()
+            .any(|b| !valid_block(&b.name) || b.grams.len() != 256 || b.count == 0)
+    {
+        return Err(Error::Invalid);
+    }
+    if let Some(level) = m.compression {
+        codec::check(level)?;
+    }
+    for b in m.blocks.values().flatten() {
+        if let Some(level) = b.codec {
+            codec::check(level)?;
+            if b.compressed != (level != 0) {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    if let Some(c) = &m.catalog {
+        c.validate(&m)?;
+    }
+    Index::new(m.weights.clone())?;
+    Ok(m)
+}
+fn publish(store: &mut impl Storage, m: &Manifest) -> Result<(), Error> {
+    let mut bytes = Zeroizing::new(vec![0; 32]);
+    serde_json::to_writer(&mut *bytes, m).map_err(|_| Error::Invalid)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(Error::Limit);
+    }
+    let hash = Sha256::digest(&bytes[32..]);
+    bytes[..32].copy_from_slice(&hash);
+    store.create(&generation(m.generation), &bytes)
+}
+
+fn read_block(store: &impl Storage, block: &Block) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let data = store.get(&block.name)?;
+    if store.block_id(&data) != block.name {
+        return Err(Error::Invalid);
+    }
+    if block.compressed {
+        codec::decode(&data)
+    } else {
+        Ok(data)
+    }
+}
+fn decode(raw: &[u8], block: &Block) -> Result<Rows, Error> {
+    let records: Vec<Record> = if block.binary {
+        binary::Page::open(raw, block.count)?.records()?
+    } else {
+        serde_json::from_slice(raw).map_err(|_| Error::Invalid)?
+    };
+    if records.len() != block.count {
+        return Err(Error::Invalid);
+    }
+    Ok(records.into_iter().map(Arc::new).collect())
+}
+
+/// Ranked snapshot backed by immutable objects. Keep the storage lease exclusive.
+pub struct Database<S: Storage> {
+    store: S,
+    head: Manifest,
+    options: Options,
+    cache: Cache,
+    lease: Arc<()>,
+    owner: Arc<()>,
+}
+impl<S: Storage> Database<S> {
+    /// Effective codec for the next write, including any open-time override.
+    #[must_use]
+    pub const fn compression(&self) -> u32 {
+        if self.options.compression == Options::AUTO {
+            match self.head.compression {
+                Some(level) => level,
+                None => codec::DEFAULT,
+            }
+        } else {
+            self.options.compression
+        }
+    }
+    /// Initialise an empty store at generation one.
+    /// # Errors
+    /// Rejects existing commits, invalid settings or publication failure.
+    pub fn create(store: S, weights: Weights, options: Options) -> Result<Self, Error> {
+        Self::import(store, weights, options, Vec::new())
+    }
+    /// Publish initial records in a single generation.
+    /// # Errors
+    /// Fails before publication on invalid records or an existing store.
+    pub fn import(
+        store: S,
+        weights: Weights,
+        options: Options,
+        records: Vec<Record>,
+    ) -> Result<Self, Error> {
+        options.validate()?;
+        if !versions(&store)?.is_empty() {
+            return Err(Error::Cancelled);
+        }
+        Index::new(weights.clone())?;
+        let head = Manifest {
+            compression: None,
+            catalog: None,
+            version: 1,
+            generation: 0,
+            weights,
+            blocks: Map::new(),
+        };
+        let mut db = Self {
+            store,
+            head,
+            options,
+            cache: Cache::default(),
+            lease: Arc::new(()),
+            owner: Arc::new(()),
+        };
+        db.apply(Changes {
+            records,
+            delete: Vec::new(),
+        })?;
+        Ok(db)
+    }
+    /// Open the latest committed generation. Unpublished objects are ignored.
+    /// # Errors
+    /// Rejects invalid or missing manifests. Never silently rolls back.
+    pub fn open(store: S, options: Options) -> Result<Self, Error> {
+        options.validate()?;
+        let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
+        let head = manifest(&store, latest)?;
+        Ok(Self {
+            store,
+            head,
+            options,
+            cache: Cache::default(),
+            lease: Arc::new(()),
+            owner: Arc::new(()),
+        })
+    }
+    /// Republish a verified retained snapshot even if the latest manifest is
+    /// damaged. The caller must authorise both generation numbers.
+    /// # Errors
+    /// Rejects an unexpected head, newer targets and incomplete snapshots.
+    pub fn recover(store: S, options: Options, expected: u64, target: u64) -> Result<Self, Error> {
+        options.validate()?;
+        if versions(&store)?.last() != Some(&expected) || target >= expected {
+            return Err(Error::Cancelled);
+        }
+        let prior = manifest(&store, target)?;
+        let mut db = Self {
+            store,
+            head: prior.clone(),
+            options,
+            cache: Cache::default(),
+            lease: Arc::new(()),
+            owner: Arc::new(()),
+        };
+        db.view(&prior, &[])?;
+        db.head.generation = expected;
+        db.advance(prior)?;
+        Ok(db)
+    }
+    /// Current durable generation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.head.generation
+    }
+    /// List committed generation numbers.
+    /// # Errors
+    /// Fails on an incomplete or invalid listing.
+    pub fn snapshots(&self) -> Result<Vec<u64>, Error> {
+        versions(&self.store)
+    }
+    /// Release all cached record references.
+    pub fn clear_cache(&mut self) {
+        self.cache = Cache::default();
+    }
+    fn check(&self, expected: u64) -> Result<(), Error> {
+        if self.generation() != expected || self.snapshots()?.last() != Some(&expected) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+    fn load(&mut self, b: &Block) -> Result<Rows, Error> {
+        let raw = self.cache.get(&self.store, b, self.options.cache_blocks)?;
+        decode(&raw, b)
+    }
+    fn view(&mut self, m: &Manifest, queries: &[Request]) -> Result<Index, Error> {
+        self.view_until(m, queries, &|| false)
+    }
+    fn view_until(
+        &mut self,
+        m: &Manifest,
+        queries: &[Request],
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Index, Error> {
+        let mut index = Index::new(m.weights.clone())?;
+        let mut remaining = 4_000_000usize;
+        let mut bytes_left = 512usize << 20;
+        for q in queries {
+            q.plan_for(&m.weights)?;
+        }
+        for (slot, blocks) in &m.blocks {
+            for b in blocks {
+                if !queries.is_empty() && !queries.iter().any(|q| b.possible(q, &m.weights)) {
+                    continue;
+                }
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                remaining = remaining.checked_sub(b.count).ok_or(Error::Limit)?;
+                let raw = self.cache.get(&self.store, b, self.options.cache_blocks)?;
+                if !queries.is_empty() {
+                    bytes_left = bytes_left.checked_sub(raw.len()).ok_or(Error::Limit)?;
+                }
+                let rows = decode(&raw, b)?;
+                if b.latest
+                    .is_some_and(|t| rows.iter().map(|r| r.time).max() != Some(t))
+                    || fingerprint(rows.iter().map(AsRef::as_ref), &m.weights) != b.grams
+                {
+                    return Err(Error::Invalid);
+                }
+                for r in rows {
+                    m.weights.check_record(&r)?;
+                    // This private view runs ranked queries only. Avoid building
+                    // a second, time-ordered index for each read.
+                    if bucket(&r.namespace, &r.id) != *slot
+                        || Arc::make_mut(&mut index.data)
+                            .entry(r.namespace.clone())
+                            .or_default()
+                            .insert(r.id.clone(), r)
+                            .is_some()
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
+            }
+        }
+        if queries.is_empty() {
+            self.check_catalog(m)?;
+        }
+        index.generation = m.generation;
+        index.epoch.store(m.generation, super::Ordering::Release);
+        Ok(index)
+    }
+    /// Search the current generation with application access checks.
+    /// # Errors
+    /// Rejects unavailable candidate blocks and invalid requests.
+    pub fn search(
+        &mut self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<Results, Error> {
+        self.search_until(q, allow, || false)
+    }
+    /// Cancel before reading another block or returning a result.
+    /// # Errors
+    /// Returns Cancelled or any underlying search error.
+    pub fn search_until(
+        &mut self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Results, Error> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        if self.direct(q) {
+            return self.literal(q, allow, cancel);
+        }
+        self.view_until(&self.head.clone(), std::slice::from_ref(q), &cancel)?
+            .search_until(q, allow, cancel)
+    }
+    /// Inspect the number of candidate blocks without loading any records.
+    /// # Errors
+    /// Rejects invalid queries and unsupported replication floors.
+    pub fn explain(&self, q: &Request) -> Result<StoragePlan, Error> {
+        let mut index = Index::new(self.head.weights.clone())?;
+        index.generation = self.generation();
+        index
+            .epoch
+            .store(index.generation, super::Ordering::Release);
+        let query = index.explain(q)?;
+        let blocks = self.head.blocks.values().flatten();
+        Ok(StoragePlan {
+            query,
+            direct: self.direct(q),
+            blocks: blocks.clone().count(),
+            candidates: blocks.filter(|b| b.possible(q, &self.head.weights)).count(),
+        })
+    }
+    /// Share candidate block reads and row access checks across requests.
+    /// # Errors
+    /// Rejects invalid batches and unreadable candidate blocks.
+    pub fn search_batch(
+        &mut self,
+        queries: &[Request],
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<Vec<Results>, Error> {
+        self.search_batch_until(queries, allow, || false)
+    }
+    /// Execute a batch with cooperative cancellation. No partial results escape.
+    /// # Errors
+    /// Returns the same errors as `search_batch`, including `Error::Cancelled`.
+    pub fn search_batch_until(
+        &mut self,
+        queries: &[Request],
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Vec<Results>, Error> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        super::validate_batch(queries)?;
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.view_until(&self.head.clone(), queries, &cancel)?
+            .search_batch_until(queries, allow, cancel)
+    }
+    /// Query a retained generation without changing the head.
+    /// # Errors
+    /// Rejects missing, corrupt or retired snapshots.
+    pub fn search_at(
+        &mut self,
+        n: u64,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<Results, Error> {
+        let m = manifest(&self.store, n)?;
+        self.view(&m, std::slice::from_ref(q))?.search(q, allow)
+    }
+    /// Validate all referenced blocks, bypassing the cache.
+    /// # Errors
+    /// Rejects damaged data or inconsistent metadata.
+    pub fn verify(&mut self) -> Result<usize, Error> {
+        self.clear_cache();
+        let latest = manifest(&self.store, self.generation())?;
+        Ok(self.view(&latest, &[])?.data.values().map(Map::len).sum())
+    }
+    /// Export the current live data and settings to an authorised caller.
+    /// # Errors
+    /// Fails if any block cannot be verified.
+    pub fn export(&mut self) -> Result<(Weights, Vec<Record>), Error> {
+        let index = self.view(&self.head.clone(), &[])?;
+        Ok((
+            index.weights,
+            index
+                .data
+                .values()
+                .flat_map(Map::values)
+                .map(|r| (**r).clone())
+                .collect(),
+        ))
+    }
+    fn write_chunk(&mut self, rows: &[&Record]) -> Result<Block, Error> {
+        let raw = binary::encode(rows)?;
+        if raw.len() as u64 > LIMIT {
+            return Err(Error::Limit);
+        }
+        let level = self.compression();
+        let data = codec::encode(raw, level)?;
+        if data.len() as u64 > LIMIT {
+            return Err(Error::Limit);
+        }
+        let name = self.store.block_id(&data);
+        if let Err(err) = self.store.create(&name, &data) {
+            if err != Error::AlreadyExists || self.store.get(&name)?.as_slice() != data.as_slice() {
+                return Err(err);
+            }
+        }
+        Ok(Block {
+            latest: rows.first().map(|r| r.time),
+            name,
+            count: rows.len(),
+            compressed: level != 0,
+            codec: Some(level),
+            binary: true,
+            grams: fingerprint(rows.iter().copied(), &self.head.weights),
+        })
+    }
+
+    fn rewrite(&mut self, slot: u8, changes: Changes) -> Result<Vec<Block>, Error> {
+        let mut live = Map::new();
+        let mut chunks = Vec::new();
+        let blocks = self.head.blocks.get(&slot).cloned().unwrap_or_default();
+        let mut pending = Set::new();
+        if !blocks.is_empty() {
+            pending.extend(
+                changes
+                    .records
+                    .iter()
+                    .map(|r| (r.namespace.clone(), r.id.clone())),
+            );
+            pending.extend(
+                changes
+                    .delete
+                    .iter()
+                    .map(|k| (k.namespace.clone(), k.id.clone())),
+            );
+        }
+        let compact = pending.is_empty();
+        for (i, b) in blocks.iter().enumerate() {
+            let rows = self.load(b)?;
+            let mut rewrite = compact;
+            let keys: Vec<_> = rows
+                .iter()
+                .map(|r| (r.namespace.clone(), r.id.clone()))
+                .collect();
+            for key in &keys {
+                rewrite |= pending.remove(key);
+            }
+            // Pack inserts into the tail to avoid one new block per small commit.
+            rewrite |= i + 1 == blocks.len() && !pending.is_empty() && !changes.records.is_empty();
+            if !rewrite {
+                chunks.push(b.clone());
+            }
+            for (r, key) in rows.into_iter().zip(keys) {
+                self.head.weights.check_record(&r)?;
+                if bucket(&r.namespace, &r.id) != slot
+                    || live.insert(key, rewrite.then_some(r)).is_some()
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+        drop(pending);
+        for r in changes.records {
+            live.insert((r.namespace.clone(), r.id.clone()), Some(Arc::new(r)));
+        }
+        for k in changes.delete {
+            live.remove(&(k.namespace, k.id));
+        }
+        // The newest page is an independent authenticated object. Older pages
+        // stay large to preserve compression and bound directory growth.
+        let mut sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
+        sorted.sort_unstable_by(|a, b| {
+            b.time
+                .cmp(&a.time)
+                .then_with(|| a.namespace.cmp(&b.namespace))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut capacity = if sorted.len() >= 512
+            && (compact || blocks.is_empty() || sorted.len() >= binary::ROWS)
+        {
+            64
+        } else {
+            binary::ROWS
+        };
+        let mut part = Vec::new();
+        let mut size = 2;
+        for row in sorted {
+            let length = binary::estimated_size(row);
+            if !part.is_empty() && (size + length >= CHUNK || part.len() >= capacity) {
+                chunks.push(self.write_chunk(&part)?);
+                capacity = binary::ROWS;
+                part.clear();
+                size = 2;
+            }
+            part.push(row);
+            size += length;
+        }
+        if !part.is_empty() {
+            chunks.push(self.write_chunk(&part)?);
+        }
+        Ok(chunks)
+    }
+    fn advance(&mut self, mut next: Manifest) -> Result<u64, Error> {
+        next.generation = self.generation().checked_add(1).ok_or(Error::Limit)?;
+        // An ambiguous publication must also invalidate previously issued views.
+        self.lease = Arc::new(());
+        publish(&mut self.store, &next)?;
+        self.head = next;
+        self.clear_cache();
+        Ok(self.generation())
+    }
+
+    /// Atomically publish all edits against an expected generation.
+    /// # Errors
+    /// Rejects stale writes and invalid records. Reopen after uncertain I/O.
+    pub fn commit(&mut self, expected: u64, changes: Changes) -> Result<u64, Error> {
+        self.check(expected)?;
+        self.apply(changes)
+    }
+    fn apply(&mut self, changes: Changes) -> Result<u64, Error> {
+        let inserted = changes.records.len();
+        let mut touched = Map::<u8, Changes>::new();
+        for r in changes.records {
+            self.head.weights.check_record(&r)?;
+            touched
+                .entry(bucket(&r.namespace, &r.id))
+                .or_default()
+                .records
+                .push(r);
+        }
+        for key in changes.delete {
+            if key.namespace.is_empty()
+                || key.id.is_empty()
+                || key.namespace.len() > 256
+                || key.id.len() > 1024
+            {
+                return Err(Error::Invalid);
+            }
+            touched
+                .entry(bucket(&key.namespace, &key.id))
+                .or_default()
+                .delete
+                .push(key);
+        }
+        let mut next = self.head.clone();
+        next.compression = Some(self.compression());
+        for (slot, delta) in touched {
+            let blocks = self.rewrite(slot, delta)?;
+            if blocks.is_empty() {
+                next.blocks.remove(&slot);
+            } else {
+                next.blocks.insert(slot, blocks);
+            }
+        }
+        let total = next
+            .blocks
+            .values()
+            .flatten()
+            .map(|b| b.count)
+            .sum::<usize>();
+        if total > 4_000_000 {
+            return Err(Error::Limit);
+        }
+        next.catalog = None;
+        if inserted >= 1024 && inserted >= total / 8 {
+            self.summarize(&mut next)?;
+        }
+        self.advance(next)
+    }
+    /// Rewrite all live buckets with the selected compression.
+    /// # Errors
+    /// Rejects stale generations and damaged blocks.
+    pub fn compact(&mut self, expected: u64) -> Result<u64, Error> {
+        self.check(expected)?;
+        let mut next = self.head.clone();
+        next.compression = Some(self.compression());
+        for (slot, blocks) in &mut next.blocks {
+            *blocks = self.rewrite(*slot, Changes::default())?;
+        }
+        self.summarize(&mut next)?;
+        self.advance(next)
+    }
+    /// Validate and republish a retained snapshot as a new generation.
+    /// # Errors
+    /// Rejects unavailable snapshots and stale writes.
+    pub fn rollback(&mut self, expected: u64, target: u64) -> Result<u64, Error> {
+        self.check(expected)?;
+        let prior = manifest(&self.store, target)?;
+        self.clear_cache();
+        self.view(&prior, &[])?;
+        self.advance(prior)
+    }
+    /// Count or explicitly remove old manifests and unreachable data, keeping
+    /// at least the latest generation. Retirement precedes object deletion.
+    /// # Errors
+    /// Refuses zero retention, stale writes and malformed retained manifests.
+    pub fn collect(&mut self, expected: u64, keep: usize, apply: bool) -> Result<usize, Error> {
+        self.check(expected)?;
+        if keep == 0 {
+            return Err(Error::Invalid);
+        }
+        let versions = self.snapshots()?;
+        let (old, retained) = versions.split_at(versions.len().saturating_sub(keep));
+        let mut live = Set::new();
+        for &n in retained {
+            let m = manifest(&self.store, n)?;
+            if apply {
+                self.clear_cache();
+                self.view(&m, &[])?;
+            }
+            if let Some(name) = m.catalog.and_then(|c| c.ids) {
+                live.insert(name);
+            }
+            live.extend(m.blocks.into_values().flatten().map(|b| b.name));
+        }
+        let unused: Vec<_> = self
+            .store
+            .list()?
+            .into_iter()
+            .filter(|name| valid_block(name) && !live.contains(name))
+            .collect();
+        if apply {
+            for &n in old {
+                self.store.remove(&generation(n))?;
+            }
+            for name in &unused {
+                self.store.remove(name)?;
+            }
+            self.clear_cache();
+        }
+        Ok(old.len() + unused.len())
+    }
+}
+
+/// Block pruning estimate and ranking strategy for one snapshot.
+#[derive(Serialize)]
+pub struct StoragePlan {
+    /// Direct primary-column ranking is available.
+    pub direct: bool,
+    /// Query strategy.
+    pub query: super::QueryPlan,
+    /// Total blocks.
+    pub blocks: usize,
+    /// Blocks requiring exact matching.
+    pub candidates: usize,
+}
+
+type Bytes = Arc<Zeroizing<Vec<u8>>>;
+#[derive(Default)]
+struct Cache {
+    blocks: VecDeque<(String, Bytes)>,
+    size: usize,
+}
+impl Cache {
+    fn get(&mut self, store: &impl Storage, b: &Block, limit: usize) -> Result<Bytes, Error> {
+        if let Some((_, raw)) = self.blocks.iter().find(|(name, _)| name == &b.name) {
+            return Ok(raw.clone());
+        }
+        let bytes = Arc::new(read_block(store, b)?);
+        if limit != 0 {
+            while self.blocks.len() >= limit || self.size + bytes.len() > 256 << 20 {
+                let (_, old) = self.blocks.pop_front().ok_or(Error::Limit)?;
+                self.size -= old.len();
+            }
+            self.size += bytes.len();
+            self.blocks.push_back((b.name.clone(), bytes.clone()));
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod legacy {
+    use super::*;
+    #[test]
+    fn deleting_one_row_preserves_unaffected_block() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let rows: Vec<_> = (0..)
+            .map(|i| format!("{i:08}"))
+            .filter(|id| bucket("a", id) == 0)
+            .take(binary::ROWS + 10)
+            .map(|id| Record::new("a", id, "cmd"))
+            .collect();
+        let id = rows[0].id.clone();
+        let mut db = Database::import(
+            FileStore::open(tmp.path()).expect("lease"),
+            Weights::default(),
+            Options::default(),
+            rows,
+        )
+        .expect("create");
+        let last = db.head.blocks[&0][1].name.clone();
+        db.commit(
+            1,
+            Changes {
+                records: vec![],
+                delete: vec![Key {
+                    namespace: "a".into(),
+                    id,
+                }],
+            },
+        )
+        .expect("commit");
+        assert!(db.head.blocks[&0].iter().any(|b| b.name == last));
+        assert_eq!(db.verify().expect("verify"), binary::ROWS + 9);
+    }
+    #[test]
+    fn read_and_upgrade_original_json() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let mut store = FileStore::open(tmp.path()).expect("lease");
+        let r = Record::new("a", "b", "cmd");
+        let raw = serde_json::to_vec(&[&r]).expect("json");
+        let name = object(&raw);
+        store.create(&name, &raw).expect("object");
+        let weights = Weights::default();
+        let mut data = serde_json::to_vec(&serde_json::json!({
+            "version":1,"generation":1,"weights":weights,
+            "blocks":{bucket("a","b").to_string():[{"name":name,"compressed":false,
+            "grams":fingerprint(std::iter::once(&r),&weights),"count":1}]}
+        }))
+        .expect("manifest");
+        let mut bytes = Sha256::digest(&data).to_vec();
+        bytes.append(&mut data);
+        store.create("commit-1", &bytes).expect("publish");
+        let mut db = Database::open(store, Options::default()).expect("legacy");
+        let q = Request::literal("cmd");
+        assert!(!db.explain(&q).expect("plan").direct);
+        assert_eq!(db.search(&q, |_, _| true).expect("old").total, 1);
+        db.compact(1).expect("upgrade");
+        assert!(db.explain(&q).expect("plan").direct);
+        assert_eq!(db.search_at(1, &q, |_, _| true).expect("old").total, 1);
+    }
+}

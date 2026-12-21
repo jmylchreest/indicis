@@ -8,7 +8,7 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
-indicis = { path = "../../crates/indicis", features = ["secrets"] }
+indicis = { default-features = false, path = "../../crates/indicis", features = ["secrets"] }
 kingfisher-scanner = { version = "=5.0.2", default-features = false, optional = true }
 
 [features]

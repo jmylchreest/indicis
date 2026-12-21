@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use unicode_general_category::{GeneralCategory as C, get_general_category};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A normalised term and its original UTF-8 byte interval.
 pub struct Token {
@@ -147,8 +147,8 @@ impl Analyzer {
 pub fn fuzzy(q: &str, t: &str) -> bool {
     let m = q.chars().count();
     let k = if m <= 4 { 1 } else { 2 };
-    let b: Vec<_> = t.chars().take(m + k).collect();
-    let mut row: Vec<_> = (0..=b.len()).collect();
+    let b = Zeroizing::new(t.chars().take(m + k).collect::<Vec<_>>());
+    let mut row = Zeroizing::new((0..=b.len()).collect::<Vec<_>>());
     for (i, a) in q.chars().enumerate() {
         let mut diag = row[0];
         row[0] = i + 1;
@@ -160,7 +160,7 @@ pub fn fuzzy(q: &str, t: &str) -> bool {
             row[j + 1] = next;
         }
     }
-    row.into_iter().any(|x| x <= k)
+    row.iter().any(|&x| x <= k)
 }
 impl Drop for Token {
     fn drop(&mut self) {

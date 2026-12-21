@@ -1,0 +1,738 @@
+//! Authorised immutable chunks. Only cross-chunk counts are snapshot-specific.
+use super::super::{Candidate, finish};
+use super::{
+    Arc, Block, Database, Error, Index, Map, Record, Request, Results, Storage, Weights, Zeroizing,
+    binary::Page, bucket, fragments::Fragments, read_block,
+};
+use crate::{Batch, Filter, Order};
+use std::{
+    borrow::Cow,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+    sync::Weak,
+};
+const MAX: usize = 4_000_000;
+
+#[derive(Clone, Copy)]
+struct Span(u32, u32);
+impl Span {
+    fn get(self, pool: &str) -> &str {
+        &pool[self.0 as usize..self.1 as usize]
+    }
+}
+fn intern<'a>(
+    value: &'a str,
+    pool: &mut String,
+    map: &mut HashMap<&'a str, Span>,
+) -> Result<Span, Error> {
+    if let Some(span) = map.get(value) {
+        return Ok(*span);
+    }
+    let span = append(value, pool)?;
+    map.insert(value, span);
+    Ok(span)
+}
+fn append(value: &str, pool: &mut String) -> Result<Span, Error> {
+    let start = u32::try_from(pool.len()).map_err(|_| Error::Limit)?;
+    pool.push_str(value);
+    Ok(Span(
+        start,
+        u32::try_from(pool.len()).map_err(|_| Error::Limit)?,
+    ))
+}
+struct Entry {
+    ns: Span,
+    id: Span,
+    text: Span,
+    time: i64,
+}
+struct Chunk {
+    source: Option<Block>,
+    bytes: usize,
+    pool: Zeroizing<String>,
+    rows: Vec<Entry>,
+    extra: HashMap<usize, Record>,
+    fragments: Fragments,
+    dense: Option<Dense>,
+}
+impl Chunk {
+    fn new(
+        mut rows: Vec<Record>,
+        loaded: Option<(Block, Fragments)>,
+        bytes: usize,
+    ) -> Result<Self, Error> {
+        if loaded.is_none() {
+            rows.sort_unstable_by(newest);
+        }
+        let dense = Dense::build(&rows);
+        let (source, fragments) = if let Some((block, fragments)) = loaded {
+            (Some(block), fragments)
+        } else {
+            (
+                None,
+                Fragments::build(&rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()),
+            )
+        };
+        // Unique keys rarely share storage. Only intern text when the sample
+        // shows repetition. This choice never changes equality semantics.
+        let sample = rows.len().min(64);
+        let pool_text = rows
+            .iter()
+            .take(sample)
+            .map(|r| r.text.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+            < sample;
+        let size = rows
+            .iter()
+            .map(|r| r.namespace.len() + r.id.len() + r.text.len())
+            .sum();
+        let mut pool = Zeroizing::new(String::with_capacity(size));
+        let mut names = HashMap::new();
+        let mut entries = Vec::with_capacity(rows.len());
+        for r in &rows {
+            entries.push(Entry {
+                ns: intern(&r.namespace, &mut pool, &mut names)?,
+                id: append(&r.id, &mut pool)?,
+                text: if pool_text {
+                    intern(&r.text, &mut pool, &mut names)?
+                } else {
+                    append(&r.text, &mut pool)?
+                },
+                time: r.time,
+            });
+        }
+        drop(names);
+        let mut extra = HashMap::new();
+        for (i, mut r) in rows.into_iter().enumerate() {
+            if !(r.fields.is_empty()
+                && r.numbers.is_empty()
+                && r.tags.is_empty()
+                && r.metrics.is_empty()
+                && r.nulls.is_empty()
+                && r.vectors.is_empty())
+            {
+                r.namespace = String::new();
+                r.id = String::new();
+                drop(Zeroizing::new(std::mem::take(&mut r.text)));
+                extra.insert(i, r);
+            }
+        }
+        Ok(Self {
+            source,
+            bytes,
+            pool,
+            rows: entries,
+            extra,
+            fragments,
+            dense,
+        })
+    }
+    fn key(&self, i: usize) -> (Reverse<i64>, &str, &str) {
+        let r = &self.rows[i];
+        (Reverse(r.time), r.ns.get(&self.pool), r.id.get(&self.pool))
+    }
+    fn record(&self, i: usize) -> Record {
+        let row = &self.rows[i];
+        let mut r = self.extra.get(&i).cloned().unwrap_or_default();
+        r.namespace = row.ns.get(&self.pool).into();
+        r.id = row.id.get(&self.pool).into();
+        r.text = row.text.get(&self.pool).into();
+        r.time = row.time;
+        r
+    }
+}
+fn newest(a: &Record, b: &Record) -> std::cmp::Ordering {
+    b.time
+        .cmp(&a.time)
+        .then_with(|| a.namespace.cmp(&b.namespace))
+        .then_with(|| a.id.cmp(&b.id))
+}
+struct Part {
+    chunk: Arc<Chunk>,
+    first: Vec<u64>,
+    sizes: Vec<(usize, usize)>,
+    freq: Vec<usize>,
+}
+/// Bound to the records authorised at creation. Drop before locking.
+pub struct Resident {
+    lease: Option<Weak<()>>,
+    owner: Weak<()>,
+    parts: Vec<Part>,
+    weights: Weights,
+    generation: u64,
+    total: usize,
+    unique: usize,
+}
+impl<S: Storage> Database<S> {
+    /// Load one generation for an authorised scope.
+    /// # Errors
+    /// Fails on an unreadable block, invalid data or resource limits.
+    pub fn resident(&self, allow: impl Fn(&str, &str) -> bool) -> Result<Resident, Error> {
+        Ok(self.load_view(None, allow)?.0)
+    }
+    /// Replace a view, rechecking authorisation and retaining unchanged complete chunks.
+    /// Returns the number reused. A failed refresh leaves the view invalid.
+    /// # Errors
+    /// Returns the same errors as resident construction.
+    pub fn refresh(
+        &self,
+        view: &mut Resident,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<usize, Error> {
+        view.lease = Some(Weak::new());
+        let (updated, reused) = self.load_view(Some(view), allow)?;
+        *view = updated;
+        Ok(reused)
+    }
+    fn load_view(
+        &self,
+        prior: Option<&Resident>,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<(Resident, usize), Error> {
+        let mut chunks = Vec::new();
+        let mut reused = 0;
+        let mut remaining = 512usize << 20;
+        let mut rows_left = MAX;
+        let old: HashMap<_, _> = prior
+            .into_iter()
+            .filter(|v| {
+                v.owner.ptr_eq(&Arc::downgrade(&self.owner)) && v.weights == self.head.weights
+            })
+            .flat_map(|v| &v.parts)
+            .filter_map(|p| Some((p.chunk.source.as_ref()?.name.as_str(), &p.chunk)))
+            .collect();
+        for (key, blocks) in &self.head.blocks {
+            for b in blocks {
+                rows_left = rows_left.checked_sub(b.count).ok_or(Error::Limit)?;
+                if let Some(c) = old.get(b.name.as_str()) {
+                    if c.rows.len() != b.count {
+                        return Err(Error::Invalid);
+                    }
+                    remaining = remaining.checked_sub(c.bytes).ok_or(Error::Limit)?;
+                    let allowed: Vec<_> = c
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| allow(r.ns.get(&c.pool), r.id.get(&c.pool)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if allowed.len() == c.rows.len() {
+                        chunks.push(Arc::clone(c));
+                        reused += 1;
+                    } else if !allowed.is_empty() {
+                        let records = allowed.into_iter().map(|i| c.record(i)).collect();
+                        chunks.push(Arc::new(Chunk::new(records, None, c.bytes)?));
+                    }
+                    continue;
+                }
+                let data = read_block(&self.store, b)?;
+                remaining = remaining.checked_sub(data.len()).ok_or(Error::Limit)?;
+                let (mut records, loaded) = if b.binary {
+                    let page = Page::open(&data, b.count)?;
+                    (
+                        page.materialize()?,
+                        page.ordered.then(|| (b.clone(), page.fragments)),
+                    )
+                } else {
+                    (
+                        serde_json::from_slice(&data).map_err(|_| Error::Invalid)?,
+                        None,
+                    )
+                };
+                if records.len() != b.count {
+                    return Err(Error::Invalid);
+                }
+                for r in &records {
+                    self.head.weights.check_record(r)?;
+                    if bucket(&r.namespace, &r.id) != *key {
+                        return Err(Error::Invalid);
+                    }
+                }
+                records.retain(|r| allow(&r.namespace, &r.id));
+                let loaded = loaded.filter(|_| records.len() == b.count);
+                if !records.is_empty() {
+                    chunks.push(Arc::new(Chunk::new(records, loaded, data.len())?));
+                }
+            }
+        }
+        let unique = self
+            .head
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.ids.is_none());
+        let mut view = Resident::assemble(
+            &chunks,
+            self.head.weights.clone(),
+            self.generation(),
+            unique,
+        )?;
+        view.lease = Some(Arc::downgrade(&self.lease));
+        view.owner = Arc::downgrade(&self.owner);
+        Ok((view, reused))
+    }
+}
+impl Resident {
+    fn assemble(
+        chunks: &[Arc<Chunk>],
+        weights: Weights,
+        generation: u64,
+        unique_texts: bool,
+    ) -> Result<Self, Error> {
+        let total = chunks.iter().map(|c| c.rows.len()).sum::<usize>();
+        if total > MAX {
+            return Err(Error::Limit);
+        }
+        let mut counts = HashMap::with_capacity(if unique_texts { 0 } else { total });
+        let mut keys = HashSet::with_capacity(total);
+        let mut parts = Vec::with_capacity(chunks.len());
+        for c in chunks {
+            let mut first = vec![0; c.rows.len().div_ceil(64)];
+            for (i, r) in c.rows.iter().enumerate() {
+                if !keys.insert((r.ns.get(&c.pool), r.id.get(&c.pool))) {
+                    return Err(Error::Invalid);
+                }
+                if unique_texts {
+                    first[i / 64] |= 1 << (i % 64);
+                    continue;
+                }
+                let n = counts.entry(r.text.get(&c.pool)).or_insert(0usize);
+                if *n == 0 {
+                    first[i / 64] |= 1 << (i % 64);
+                }
+                *n += 1;
+            }
+            let sizes = c
+                .fragments
+                .lists
+                .iter()
+                .map(|(_, bits)| {
+                    let n = bits.iter().map(|v| v.count_ones() as usize).sum();
+                    let distinct = if unique_texts {
+                        n
+                    } else {
+                        bits.iter()
+                            .zip(&first)
+                            .map(|(v, f)| (v & f).count_ones() as usize)
+                            .sum()
+                    };
+                    (n, distinct)
+                })
+                .collect();
+            parts.push(Part {
+                sizes,
+                chunk: Arc::clone(c),
+                first,
+                freq: Vec::new(),
+            });
+        }
+        drop(keys);
+        let unique = if unique_texts { total } else { counts.len() };
+        if unique != total {
+            for part in &mut parts {
+                let c = &part.chunk;
+                part.freq = c.rows.iter().map(|r| counts[r.text.get(&c.pool)]).collect();
+            }
+        }
+        Ok(Self {
+            lease: None,
+            owner: Weak::new(),
+            weights,
+            generation,
+            parts,
+            total,
+            unique,
+        })
+    }
+    /// Build from pre-authorised records. Duplicate keys keep the last record.
+    /// # Errors
+    /// Rejects unsupported batches, embedded queries and invalid records.
+    pub fn from_batch(batch: Batch) -> Result<Self, Error> {
+        if batch.version != 1 || !batch.queries.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Index::new(batch.weights.clone())?;
+        let generation = batch.records.len() as u64;
+        let mut live = Map::new();
+        for r in batch.records {
+            batch.weights.check_record(&r)?;
+            live.insert((r.namespace.clone(), r.id.clone()), r);
+        }
+        if live.len() > MAX {
+            return Err(Error::Limit);
+        }
+        let mut chunks = Vec::new();
+        let mut rows = live.into_values();
+        while rows.len() != 0 {
+            chunks.push(Arc::new(Chunk::new(
+                rows.by_ref().take(super::binary::ROWS).collect(),
+                None,
+                0,
+            )?));
+        }
+        Self::assemble(&chunks, batch.weights, generation, false)
+    }
+    /// Evaluate a bounded set of requests with independent posting selection.
+    /// # Errors
+    /// Rejects invalid batches without partial results.
+    pub fn search_batch(&self, queries: &[Request]) -> Result<Vec<Results>, Error> {
+        super::super::validate_batch(queries)?;
+        queries.iter().map(|q| self.search(q)).collect()
+    }
+    /// Search the fixed authorised snapshot.
+    /// # Errors
+    /// Rejects invalid requests, unsupported source floors and resource exhaustion.
+    pub fn search(&self, q: &Request) -> Result<Results, Error> {
+        self.search_until(q, || false)
+    }
+    fn primary(&self, q: &Request) -> bool {
+        let w = &self.weights;
+        !q.syntax
+            && q.analyzer.is_none()
+            && q.vector.is_none()
+            && w.fields.len() == 1
+            && w.fields.get("text").is_some_and(|v| *v > 0.)
+            && w.policy
+                .as_ref()
+                .is_none_or(|p| p.get("text").is_none_or(|f| f.analyzer.is_none()))
+    }
+    /// Search with cooperative cancellation and no partial results.
+    /// # Errors
+    /// Fails if the scope expired, the request is invalid or execution is cancelled.
+    pub fn search_until(&self, q: &Request, cancel: impl Fn() -> bool) -> Result<Results, Error> {
+        let cancel = || cancel() || self.lease.as_ref().is_some_and(|w| w.strong_count() == 0);
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let plan = q.plan_for(&self.weights)?;
+        if !q.minimum_revisions.is_empty() {
+            return Err(Error::Unavailable);
+        }
+        let simple = matches!(q.filter, Filter::AnyRecord)
+            && q.namespaces.is_none()
+            && !q.distinct
+            && q.group.is_none()
+            && q.stats.is_none()
+            && !q.has_output();
+        if let Some(v) = &q.vector {
+            if simple
+                && q.text.trim().is_empty()
+                && q.order == Order::Relevance
+                && self.weights.ranking(q).is_none()
+                && self
+                    .parts
+                    .iter()
+                    .all(|p| p.chunk.dense.as_ref().is_some_and(|d| d.name == v.field))
+            {
+                return self.nearest(q, v, &cancel);
+            }
+        }
+        let primary = self.primary(q);
+        let terms: Vec<_> = if primary {
+            q.text.split_whitespace().collect()
+        } else {
+            Vec::new()
+        };
+        let fast = simple && primary && q.order == Order::Recent;
+        let (records, freq, total, unique) = self.select(q, &terms, primary, fast, &cancel)?;
+        let mut candidates = Vec::new();
+        for r in &records {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            Candidate::append(&mut candidates, r, q, &self.weights, &plan)?;
+        }
+        let mut result = finish(
+            candidates,
+            q,
+            &self.weights,
+            self.generation,
+            if fast { 0 } else { q.offset },
+            &plan,
+        )?;
+        if fast {
+            result.total = total;
+            result.unique = unique;
+            for (hit, n) in result.hits.iter_mut().zip(freq) {
+                hit.frequency = n;
+            }
+        }
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        Ok(result)
+    }
+}
+// Keep only a homogeneous, complete vector column. Sparse and mixed collections
+// retain the general evaluator and its per-record eligibility checks.
+struct Dense {
+    name: String,
+    width: usize,
+    values: Zeroizing<Vec<[f32; 4]>>,
+    len: usize,
+}
+impl Dense {
+    fn build(rows: &[Record]) -> Option<Self> {
+        let (name, first) = rows.first()?.vectors.first_key_value()?;
+        let width = first.len();
+        let n = width.checked_mul(rows.len())?;
+        if n > 64 << 20 {
+            return None;
+        }
+        let mut values = Zeroizing::new(vec![[0.; 4]; rows.len().div_ceil(4) * width]);
+        for (i, r) in rows.iter().enumerate() {
+            let v = r.vectors.get(name)?;
+            if v.len() != width {
+                return None;
+            }
+            for (j, &x) in v.iter().enumerate() {
+                values[i / 4 * width + j][i % 4] = x;
+            }
+        }
+        Some(Self {
+            name: name.clone(),
+            width,
+            values,
+            len: rows.len(),
+        })
+    }
+
+    // Vectorise across rows so each dot product retains scalar addition order.
+    // A binary32 product fits exactly in binary64. L2 still needs fused adds.
+    #[allow(clippy::suboptimal_flops)] // f32 products are exact in f64 and permit packed multiply.
+    fn score(
+        &self,
+        vector: &crate::Vector,
+        cancel: &impl Fn() -> bool,
+        mut push: impl FnMut(usize, f64),
+    ) -> Result<(), Error> {
+        use crate::Metric;
+        if vector.values.len() != self.width {
+            return Err(Error::Invalid);
+        }
+        let norm = if matches!(vector.metric, Metric::Cosine) {
+            vector
+                .values
+                .iter()
+                .map(|&x| f64::from(x))
+                .fold(0., |s, x| x.mul_add(x, s))
+        } else {
+            0.
+        };
+        for (i, tile) in self.values.chunks_exact(self.width).enumerate() {
+            if i % 64 == 0 && cancel() {
+                return Err(Error::Cancelled);
+            }
+            let mut sums = [0f64; 4];
+            let mut norms = [0f64; 4];
+            match vector.metric {
+                Metric::L2 => {
+                    for (&x, ys) in vector.values.iter().zip(tile) {
+                        for lane in 0..4 {
+                            let d = f64::from(x) - f64::from(ys[lane]);
+                            sums[lane] = d.mul_add(d, sums[lane]);
+                        }
+                    }
+                }
+                _ => {
+                    for (&x, ys) in vector.values.iter().zip(tile) {
+                        for lane in 0..4 {
+                            let y = f64::from(ys[lane]);
+                            sums[lane] += f64::from(x) * y;
+                            if matches!(vector.metric, Metric::Cosine) {
+                                norms[lane] += y * y;
+                            }
+                        }
+                    }
+                }
+            }
+            for lane in 0..4.min(self.len - 4 * i) {
+                let s = match vector.metric {
+                    Metric::Dot => sums[lane],
+                    Metric::L2 => -sums[lane].sqrt(),
+                    Metric::Cosine if norm * norms[lane] > 0. => {
+                        sums[lane] / (norm * norms[lane]).sqrt()
+                    }
+                    Metric::Cosine => return Err(Error::Invalid),
+                };
+                push(4 * i + lane, s);
+            }
+        }
+        Ok(())
+    }
+}
+impl Resident {
+    fn nearest(
+        &self,
+        q: &Request,
+        vector: &crate::Vector,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Results, Error> {
+        let k = q.limit.saturating_add(q.offset).min(self.total);
+        let compare = |&(a, i, x): &(usize, usize, f64), &(b, j, y): &(usize, usize, f64)| {
+            let w = self.weights.vector;
+            y.mul_add(w, 0.)
+                .total_cmp(&x.mul_add(w, 0.))
+                .then_with(|| self.parts[a].chunk.key(i).cmp(&self.parts[b].chunk.key(j)))
+        };
+        let mut best = Vec::with_capacity(k.min(10000) + 1024);
+        for (p, part) in self.parts.iter().enumerate() {
+            let dense = part.chunk.dense.as_ref().ok_or(Error::Invalid)?;
+            dense.score(vector, cancel, |i, similarity| {
+                best.push((p, i, similarity));
+                if best.len() >= k.saturating_mul(2).max(1024) {
+                    best.select_nth_unstable_by(k, compare);
+                    best.truncate(k);
+                }
+            })?;
+        }
+        if best.len() > k {
+            best.select_nth_unstable_by(k, compare);
+            best.truncate(k);
+        }
+        best.sort_unstable_by(compare);
+        let hits = best
+            .into_iter()
+            .skip(q.offset)
+            .map(|(p, i, s)| {
+                let part = &self.parts[p];
+                let (_, ns, id) = part.chunk.key(i);
+                crate::Hit {
+                    fields: Map::new(),
+                    spans: Vec::new(),
+                    context: None,
+                    namespace: ns.into(),
+                    id: id.into(),
+                    score: s.mul_add(self.weights.vector, 0.),
+                    lexical: None,
+                    similarity: Some(s),
+                    frequency: part.freq.get(i).copied().unwrap_or(1),
+                }
+            })
+            .collect();
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        Ok(Results {
+            facets: Map::new(),
+            aggregate: None,
+            generations: Vec::new(),
+            generation: self.generation,
+            total: self.total,
+            unique: self.unique,
+            hits,
+            summary: None,
+            groups: Map::new(),
+        })
+    }
+}
+
+impl Part {
+    fn matches(
+        &self,
+        terms: &[&str],
+        fast: bool,
+        total: &mut usize,
+        unique: &mut usize,
+    ) -> Cow<'_, [u64]> {
+        let c = &self.chunk;
+        if let [term] = terms {
+            if term.len() <= 4 {
+                let k = super::fragments::key(term.as_bytes());
+                if let Ok(i) = c.fragments.lists.binary_search_by_key(&k, |v| v.0) {
+                    if fast {
+                        *total += self.sizes[i].0;
+                        *unique += self.sizes[i].1;
+                    }
+                    return Cow::Borrowed(&c.fragments.lists[i].1);
+                }
+            }
+        }
+        let (mut bits, exact) = c.fragments.restrict(terms, c.rows.len());
+        for (j, mask) in bits.iter_mut().enumerate() {
+            if !exact {
+                let mut pending = *mask;
+                while pending != 0 {
+                    let bit = pending.trailing_zeros() as usize;
+                    let text = c.rows[j * 64 + bit].text.get(&c.pool);
+                    if !terms.iter().all(|t| text.contains(t)) {
+                        *mask &= !(1 << bit);
+                    }
+                    pending &= pending - 1;
+                }
+            }
+            if fast {
+                *total += mask.count_ones() as usize;
+                *unique += (*mask & self.first[j]).count_ones() as usize;
+            }
+        }
+
+        Cow::Owned(bits)
+    }
+}
+
+type Selection = (Vec<Record>, Vec<usize>, usize, usize);
+impl Resident {
+    fn select(
+        &self,
+        q: &Request,
+        terms: &[&str],
+        primary: bool,
+        fast: bool,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Selection, Error> {
+        let mut records = Vec::new();
+        let mut best = BinaryHeap::new();
+        let mut total = 0;
+        let mut unique = 0;
+        let k = q.offset.saturating_add(q.limit);
+        for (p, part) in self.parts.iter().enumerate() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let c = &part.chunk;
+            if primary
+                && c.source
+                    .as_ref()
+                    .is_some_and(|b| !b.possible(q, &self.weights))
+            {
+                continue;
+            }
+            let bits = part.matches(terms, fast, &mut total, &mut unique);
+            'rows: for (j, mut mask) in bits.iter().copied().enumerate() {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                while mask != 0 {
+                    let i = j * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let key = c.key(i);
+                    if fast {
+                        if k == 0
+                            || best.len() == k && best.peek().is_some_and(|v| *v <= (key, p, i))
+                        {
+                            break 'rows;
+                        }
+                        if best.len() == k {
+                            best.pop();
+                        }
+                        best.push((key, p, i));
+                    } else if q.namespaces.as_ref().is_none_or(|s| s.contains(key.1)) {
+                        records.push(c.record(i));
+                    }
+                }
+            }
+        }
+        let mut freq = Vec::new();
+        if fast {
+            for (_, p, i) in best.into_sorted_vec().into_iter().skip(q.offset) {
+                records.push(self.parts[p].chunk.record(i));
+                freq.push(self.parts[p].freq.get(i).copied().unwrap_or(1));
+            }
+        } else {
+            records.sort_unstable_by(|a, b| (&a.namespace, &a.id).cmp(&(&b.namespace, &b.id)));
+        }
+
+        Ok((records, freq, total, unique))
+    }
+}

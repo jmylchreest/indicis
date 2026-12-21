@@ -33,6 +33,19 @@ fn read_block(input: &mut impl Read, tag: u8) -> Result<Buffer, Error> {
     decode_block(input, tag, true)
 }
 fn decode_block(input: &mut impl Read, tag: u8, inflate: bool) -> Result<Buffer, Error> {
+    decode_limited(input, tag, inflate, MAX)
+}
+
+fn bounded_block(input: &mut impl Read, tag: u8, limit: usize) -> Result<Buffer, Error> {
+    decode_limited(input, tag, true, limit)
+}
+
+fn decode_limited(
+    input: &mut impl Read,
+    tag: u8,
+    inflate: bool,
+    limit: usize,
+) -> Result<Buffer, Error> {
     let mut head = [0; 13];
     input.read_exact(&mut head).map_err(|_| Error::Invalid)?;
     let mut data = &head[..];
@@ -42,10 +55,11 @@ fn decode_block(input: &mut impl Read, tag: u8, inflate: bool) -> Result<Buffer,
     let plain = number(&mut data)? as usize;
     let packed = number(&mut data)? as usize;
     let expected = number(&mut data)?;
-    if plain > MAX || packed > MAX {
+    if plain > limit || packed > MAX.min(limit + 1024) {
         return Err(Error::Limit);
     }
-    let mut bytes = Buffer::default();
+    // Reserve for ordinary pages without trusting large lengths from disk.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(packed.min(65536)));
     input
         .take(packed as u64)
         .read_to_end(&mut bytes)
@@ -59,7 +73,7 @@ fn decode_block(input: &mut impl Read, tag: u8, inflate: bool) -> Result<Buffer,
     if !inflate {
         return Ok(Buffer::default());
     }
-    let mut raw = Buffer::default();
+    let mut raw = Zeroizing::new(Vec::with_capacity((plain + 1).min(65536)));
     let mut decoder = DeflateDecoder::new(bytes.as_slice());
     (&mut decoder)
         .take(plain as u64 + 1)
@@ -113,6 +127,9 @@ fn read_directory(input: &mut impl Read, expected: [u8; 8]) -> Result<Buffer, Er
     if magic != expected {
         return Err(Error::Invalid);
     }
+    directory_body(input)
+}
+fn directory_body(input: &mut impl Read) -> Result<Buffer, Error> {
     let directory = read_block(input, 0)?;
     if directory.len() % 3 != 0
         || directory
@@ -271,7 +288,12 @@ impl Segment {
                 r.id.push_str(name);
                 r.namespace.push_str(self.names.get(ns));
                 r.validate()?;
-                if self.texts.get(text).len() + r.fields.values().map(String::len).sum::<usize>()
+                if self.texts.get(text).len()
+                    + r.fields
+                        .values()
+                        .chain(r.tags.values().flatten())
+                        .map(String::len)
+                        .sum::<usize>()
                     > 1 << 20
                 {
                     return Err(Error::Limit);

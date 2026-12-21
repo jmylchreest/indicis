@@ -1,0 +1,230 @@
+//! Typed output, facet counts and bounded nested summaries.
+use super::{Candidate, Deserialize, Error, Map, Record, Request, Serialize, Set};
+use zeroize::Zeroize;
+
+/// Projected data has an explicit allowlist and is absent by default.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Value {
+    /// A string.
+    Text(String),
+    /// An integer.
+    Integer(i64),
+    /// Multiple labels.
+    Keywords(Vec<String>),
+    /// Multiple measurements.
+    Integers(Vec<i64>),
+    /// Explicit null.
+    Null,
+}
+impl Drop for Value {
+    fn drop(&mut self) {
+        match self {
+            Self::Text(s) => s.zeroize(),
+            Self::Integer(n) => n.zeroize(),
+            Self::Keywords(v) => v.zeroize(),
+            Self::Integers(v) => v.zeroize(),
+            Self::Null => {}
+        }
+    }
+}
+
+/// Hierarchical grouping, evaluated before deduplication and pagination.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Aggregate {
+    /// Up to four successive keyword dimensions.
+    pub by: Vec<String>,
+    /// Optional measurement field.
+    pub metric: Option<String>,
+}
+
+/// A record can contribute to several siblings, once per unique label.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Bucket {
+    /// Eligible occurrences.
+    pub count: usize,
+    /// Number of observations.
+    pub observations: usize,
+    /// Sum of all observations.
+    pub sum: i128,
+    /// Minimum, absent for no observations.
+    pub min: Option<i64>,
+    /// Maximum, absent for no observations.
+    pub max: Option<i64>,
+    /// Groups one level deeper.
+    pub children: Map<String, Self>,
+}
+
+impl Record {
+    pub(super) fn validate_arrays(&self) -> Result<(), Error> {
+        let mut names = Set::new();
+        for name in self
+            .fields
+            .keys()
+            .chain(self.numbers.keys())
+            .chain(self.vectors.keys())
+            .chain(self.tags.keys())
+            .chain(self.metrics.keys())
+            .chain(&self.nulls)
+        {
+            if name.is_empty()
+                || name.len() > 256
+                || name == "text"
+                || name == "time"
+                || !names.insert(name)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        if names.len() > 256
+            || self.tags.values().map(Vec::len).sum::<usize>()
+                + self.metrics.values().map(Vec::len).sum::<usize>()
+                > 4096
+            || self.text.len()
+                + self.fields.values().map(String::len).sum::<usize>()
+                + self.tags.values().flatten().map(String::len).sum::<usize>()
+                > 1 << 20
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    pub(super) fn present(&self, k: &str) -> bool {
+        k == "text"
+            || self.fields.contains_key(k)
+            || self.number(k).is_some()
+            || self.vectors.contains_key(k)
+            || self.tags.contains_key(k)
+            || self.metrics.contains_key(k)
+            || self.nulls.contains(k)
+    }
+    fn labels(&self, key: &str) -> Set<&str> {
+        self.fields
+            .get(key)
+            .into_iter()
+            .chain(self.tags.get(key).into_iter().flatten())
+            .map(String::as_str)
+            .collect()
+    }
+    pub(super) fn measurements(&self, key: &str) -> impl Iterator<Item = i64> + '_ {
+        self.number(key)
+            .into_iter()
+            .chain(self.metrics.get(key).into_iter().flatten().copied())
+    }
+    fn selected(&self, k: &str) -> Option<Value> {
+        if self.nulls.contains(k) {
+            return Some(Value::Null);
+        }
+        if k == "text" {
+            return Some(Value::Text(self.text.clone()));
+        }
+        self.number(k)
+            .map(Value::Integer)
+            .or_else(|| self.fields.get(k).cloned().map(Value::Text))
+            .or_else(|| self.tags.get(k).cloned().map(Value::Keywords))
+            .or_else(|| self.metrics.get(k).cloned().map(Value::Integers))
+    }
+    pub(super) fn project(
+        &self,
+        q: &Request,
+        budget: &mut usize,
+    ) -> Result<Map<String, Value>, Error> {
+        let mut fields = Map::new();
+        for k in &q.select {
+            if let Some(value) = self.selected(k) {
+                let size = match &value {
+                    Value::Text(s) => s.len(),
+                    Value::Keywords(v) => v.iter().map(|s| s.len() + 24).sum(),
+                    Value::Integers(v) => v.len() * 8,
+                    Value::Null | Value::Integer(_) => 8,
+                };
+                *budget = budget
+                    .checked_sub(size + k.len() + 32)
+                    .ok_or(Error::Limit)?;
+                fields.insert(k.clone(), value);
+            }
+        }
+        Ok(fields)
+    }
+}
+
+fn charge(budget: &mut usize, size: usize) -> Result<(), Error> {
+    *budget = budget.checked_sub(size).ok_or(Error::Limit)?;
+    Ok(())
+}
+impl Bucket {
+    fn add(
+        &mut self,
+        r: &Record,
+        dims: &[String],
+        metric: Option<&str>,
+        budget: &mut usize,
+    ) -> Result<(), Error> {
+        charge(budget, 1)?;
+        self.count += 1;
+        if let Some(k) = metric {
+            for n in r.measurements(k) {
+                charge(budget, 1)?;
+                self.observations += 1;
+                self.sum += i128::from(n);
+                self.min = Some(self.min.map_or(n, |v| v.min(n)));
+                self.max = Some(self.max.map_or(n, |v| v.max(n)));
+            }
+        }
+        if let Some((field, rest)) = dims.split_first() {
+            for label in r.labels(field) {
+                if !self.children.contains_key(label) {
+                    charge(budget, label.len() + 128)?;
+                }
+                self.children
+                    .entry(label.into())
+                    .or_default()
+                    .add(r, rest, metric, budget)?;
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) type Facets = Map<String, Map<String, usize>>;
+
+pub(super) struct Accumulator {
+    budget: usize,
+    pub facets: Facets,
+    pub root: Option<Bucket>,
+}
+impl Accumulator {
+    pub fn new(q: &Request) -> Self {
+        Self {
+            budget: 32 << 20,
+            facets: q.facets.iter().map(|k| (k.clone(), Map::new())).collect(),
+            root: q.aggregate.as_ref().map(|_| Bucket::default()),
+        }
+    }
+    pub fn add(&mut self, r: &Record, q: &Request) -> Result<(), Error> {
+        for (name, counts) in &mut self.facets {
+            for v in r.labels(name) {
+                if !counts.contains_key(v) {
+                    charge(&mut self.budget, v.len() + 64)?;
+                }
+                *counts.entry(v.into()).or_default() += 1;
+            }
+        }
+        if let (Some(a), Some(root)) = (&q.aggregate, &mut self.root) {
+            root.add(r, &a.by, a.metric.as_deref(), &mut self.budget)?;
+        }
+        Ok(())
+    }
+}
+pub(super) fn compute(
+    rows: &[Candidate<'_>],
+    q: &Request,
+) -> Result<(Facets, Option<Bucket>), Error> {
+    let mut acc = Accumulator::new(q);
+    if !q.facets.is_empty() || q.aggregate.is_some() {
+        for c in rows {
+            acc.add(c.r, q)?;
+        }
+    }
+    Ok((acc.facets, acc.root))
+}

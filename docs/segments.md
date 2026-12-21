@@ -33,6 +33,18 @@ echo '{"expected_generation":2,"delete":[{"namespace":"b","id":"2"}]}' | "$cli" 
 
 The first page contains only writer b's ID 2. After deleting it and compacting, the same query returns writer a's ID 1. Check reports generation 4, one active segment and one live occurrence. The CLI trusts the local store and returns IDs. Use the library when each occurrence requires an access check.
 
+## Search several independent stores
+
+```sh
+echo '{"text":"logs","order":"recent","distinct":true,"limit":20}' | indicis recent-many laptop workstation
+```
+
+Pass authorised paged store directories, most recent first when convenient. Time ranges can overlap. Keep each (namespace, ID) and all replacements and tombstones for it in one store. The caller owns this partitioning invariant. Independent stores cannot hide one another's stale keys. Use a single base with deltas for a replicated update stream.
+
+The CLI opens all supplied stores and checks their generations again before emitting results. Missing, duplicate or changed directories fail the request. There is no cross-store transaction. The CLI keeps all deltas resident, so compact large delta chains first. In Rust, pass pairs of borrowed delta views and seekable base readers to `Segments::recent_many`, with the same request, access predicate and cancellation callback as `recent_seekable`. Keep inputs immutable and check permissions before opening readers.
+
+The merge orders eligible hits by descending time, then ascending namespace and ID. It retains at most offset + limit winners (10,000 maximum) across up to 256 partitions and accounts for distinct text copies against a 32 MiB budget. Pagination follows global deduplication. Once the page is full, a strictly older base can be skipped. Equal timestamps still require comparing keys. Deltas are searched even when the base is excluded.
+
 ## Embedded operation
 
 1. Pass an iterator of records and an iterator of deletion keys to `Segment::build`. Resolve duplicates in input order. The last write for a namespace and ID wins, then deletions take precedence. A replacement can carry an older event timestamp.
@@ -40,7 +52,7 @@ The first page contains only writer b's ID 2. After deleting it and compacting, 
 3. Call `Segments::append` in publication order. Older rows shadowed by a new key are masked regardless of the query. A later deletion cannot expose an older copy of the same key. Clones share immutable data. Mutating a view invalidates prior clones. Check `current` using the captured generation before displaying asynchronous results.
 4. Use `Segments::recent` with a literal request, `Order::Recent`, an access predicate and a cancellation callback. Use `compact` then `single` to write a replacement base. Rebuild from trusted live inputs if permissions change. Drop obsolete snapshots to release their buffers.
 
-For a cold reader, write the oldest layer with `Segment::write_paged` and use `Segments::recent_paged` on the newer deltas. A paged base may discard deletions because it has nothing older to mask. Always encode subsequent deltas with `write_to`. To reduce delta count, `merged_delta` preserves tombstones across the merge. The reader merges the matching deltas and base in chronological order. It checks newer keys before returning a base row, even when a replacement has different text or an older timestamp.
+For a cold reader, write the oldest layer with `Segment::write_paged` and use `Segments::recent_paged` for streams or `Segments::recent_seekable` for trusted seekable files on the newer deltas. A paged base may discard deletions because it has nothing older to mask. Always encode subsequent deltas with `write_to`. To reduce delta count, `merged_delta` preserves tombstones across the merge. The reader merges the matching deltas and base in chronological order. It checks newer keys before returning a base row, even when a replacement has different text or an older timestamp.
 
 The library interns namespaces and text in fixed-capacity blocks. Occurrences refer to pooled IDs and text ordinals. The sorted key permutation supports replacement lookup. Optional attributes are stored separately from the common row layout. Search chooses the shortest posting list for a three-byte window across all fragments. An initial run of consecutive text ordinals is implicit. Subsequent ordinals are delta encoded. Occurrence offsets map each text to a contiguous slice of row positions.
 
@@ -59,9 +71,19 @@ The experimental v1 delta segment starts with `INDS`, byte 1 and three zero byte
 
 `Segment::might_match` reads only the header and directory. A negative answer for **every** active segment rules out a request. A positive answer requires the normal lookup across all layers because even an apparently irrelevant segment may contain a replacement or deletion. This probe does not check unread bytes. Full opening checks section checksums, bounds, ordering, references and trailing bytes. CRC32 detects accidental corruption. It offers no protection against malicious edits.
 
-New CLI stores and full compactions write a paged `INDP` version 1 base. The manifest marks it with `paged`. Missing flags select the existing `INDS` reader. Use `vacuum` to upgrade. Older binaries will reject the new manifest. Keep a backup when migrating.
+New CLI stores and full compactions write a paged `INDP` version 4 base. The reader also accepts paged v1 through v3 and unpaged `INDS` stores. The manifest's `paged` flag selects the paged reader. Use `vacuum` to upgrade an existing store. Older binaries cannot read v4 bases. Keep a backup when migrating.
 
-The paged base uses the same checked frames with a trigram directory (tag 0), live row count (4) and successive text (5) and attribute (6) pairs. Each page closes at 1,024 rows or after its raw contents reach 1 MiB, so a single large record can exceed the target. A query can reject the whole base from the directory. Otherwise it reads sequential pages and stops when enough results have been merged. A byte search in each text page skips attribute decompression on a miss. The reader still checks the compressed frame checksum. Only matching rows that need structured filtering require JSON attribute decoding. `check` reads all blocks. A partial query cannot vouch for unread pages.
+Version 4 follows the eight-byte magic with the newest live timestamp (little-endian i64, minimum i64 for an empty base) and its little-endian CRC32. Full validation recomputes the maximum. All versions then use a trigram directory (tag 0) and live row count (4). Version 1 follows with text (5) and attribute (6) pairs. Version 2 inserts a checked summary (7) before each pair. Version 3 adds a little-endian u32 to the end of that summary containing the total encoded byte length of the following two frames, including their headers. The summary checksum covers this distance.
+
+Version 4 groups up to 16 of those 2,056-byte entries in a single checked directory frame (tag 8), followed by the corresponding text and attribute pairs in entry order. The first page gets its own directory. Later groups also close after the compressed payload reaches 1 MiB. A reader can combine consecutive rejected entries into one seek without decompressing another summary per page.
+
+The writer closes the first page after 128 rows to bound startup work and subsequent pages after 1,024 rows. A page also closes when its raw data reaches 1 MiB. A single large record can exceed this target.
+
+Each inflated summary stores 2,048 bytes of bits followed by a little-endian u32 row count. For every four-byte window within a single text, set bit `i % 8` in byte `i / 8`. Four ASCII digits map to their decimal value. For other windows, start at zero, multiply by 11 and add each unsigned byte in turn, then take the remainder modulo 6,384 and add 10,000. Hash collisions only add candidate pages. Short terms cannot exclude pages using this filter.
+
+The reader first probes the global directory. When a required window is missing, the streaming path checksums both compressed frames without inflating them. The CLI and seekable reader jump over those frames on v3 and v4 bases. They still read the last rejected page to catch truncation. A seek can succeed beyond EOF. Skipped payloads receive no integrity check during a seek. Validate imported files with `check` before searching and keep them immutable. A checksum cannot authenticate input.
+
+For a candidate page the reader verifies all fragments against individual texts before inflating attributes. Only structured filters require decoding JSON attributes. `check` recomputes every summary. A partial query cannot vouch for unread pages. High-entropy text can saturate the filter and a selective query can still read the entire compressed stream.
 
 A CLI directory contains immutable segment objects and numbered manifests. A manifest uses `INDM`, version byte 1, JSON generation and ordered filenames followed by a little-endian CRC32. The CLI syncs the new segment before publishing the next manifest using a no-overwrite operation. Concurrent writers starting at the same generation cannot both claim its successor. Retry from the current generation on conflict. Unix builds sync the store directory around publication. Crash durability depends on filesystem guarantees. Unpublished objects are ignored. A malformed newest manifest fails closed. This mechanism provides neither authenticated rollback protection nor coordination across synchronised machines.
 
@@ -103,6 +125,80 @@ A subsequent run alternated the old and final release binaries for nine trials p
 | Rust source | 591 → 9.1 ms | 477 → 34.2 ms | 8.0 → 6.5 ms |
 | Documentation | 399 → 8.0 ms | 440 → 63.0 ms | 10.1 → 9.7 ms |
 | Metadata | 831 → 10.7 ms | 496 → 17.4 ms | 7.2 → 7.2 ms |
+
+### Page filters and concurrent readers
+
+The Linux comparison below alternated release binaries from `b372be3` and the v2 reader. Each used its own freshly built stores. Every result had to agree with a scan of the synthetic input. Each CLI process started fresh with the OS cache enabled. For each 100k dataset we measured 101 single-reader trials and 26 batches of four simultaneous readers (104 observations per query and version). The table shows milliseconds before → after.
+
+| Dataset | Common p50 | Rare p50 | Rare p95 with four readers | Missing p50 |
+| --- | ---: | ---: | ---: | ---: |
+| History | 0.99 → 1.03 | 5.53 → 3.43 | 14.55 → 9.22 | 0.68 → 1.00 |
+| Rust source | 1.06 → 0.83 | 6.76 → 2.88 | 19.06 → 7.19 | 0.73 → 0.84 |
+| Documentation | 2.30 → 1.46 | 22.09 → 5.37 | 63.63 → 18.54 | 0.85 → 0.88 |
+| Metadata | 2.04 → 1.49 | 5.71 → 3.49 | 11.36 → 6.68 | 0.92 → 0.97 |
+| Rare word | 1.22 → 0.94 | 5.10 → 3.23 | 7.93 → 4.47 | 1.07 → 1.06 |
+
+The rare word fixture inserts “nightingale” every 8,192 records. The other rare queries contain digits. Index sizes increased by 1.6–5.2%. Building also requires computing and compressing a filter per page. Misses still rely on the same global directory. These measurements do not establish consistent sub-millisecond latency or a bound on scheduler delays.
+
+[The partition benchmark](../benches/scale.py) builds independent, disjoint chronological ranges of one million history records each. Each range is compacted, pruned and checked. A Python driver starts a CLI process for each visited range and collapses duplicate texts using the synthetic generator. The oracle scans the latest full cycle of 12,345 texts. Common requests fill the page in the newest partition. Rare matches and misses visit every partition. These are end-to-end medians of 21 trials including process startup and the driver.
+
+| Events | Common p50 | Rare p50 | Rare p95 | Missing p50 |
+| --- | ---: | ---: | ---: | ---: |
+| 1M | 0.91 → 0.74 ms | 48.21 → 24.39 ms | 52.12 → 28.42 ms | 0.90 → 0.98 ms |
+| 10M | 1.49 → 1.31 ms | 511.99 → 281.86 ms | 626.94 → 343.33 ms | 9.18 → 8.62 ms |
+
+The ten stores grew from 88,050,638 to 92,524,011 bytes. This benchmark uses ordered partitions with no updates across partitions. It does not measure a single 10M segment or general distributed merging.
+
+To reproduce, set `old` to a trusted baseline release binary and `root` to an empty private directory. Allow at least 1 GiB free disk and 2 GiB available RAM for these fixtures. The CLI limits apply per batch and per partition.
+
+```sh
+cli=target/release/indicis
+python3 -B benches/cold.py "$cli" "$root/solo" --baseline "$old" --runs 101 --kinds history code docs metadata words
+python3 -B benches/cold.py "$cli" "$root/load" --baseline "$old" --runs 26 --workers 4 --kinds history code docs metadata words
+python3 -B benches/scale.py "$old" "$root/old" --build-only
+python3 -B benches/scale.py "$cli" "$root/new" --build-only
+python3 -B benches/scale.py "$cli" "$root/new" --baseline "$old" "$root/old" --runs 21
+```
+
+### Direct page seeking
+
+The paired Linux run used `58df519` as the v2 baseline. Use the commands above with 51 trials for 100k history, docs and words, and 21 trials for partitioned history. The table gives fresh-process medians with the OS cache enabled. A separate metered 10k-row test for `zone-7234` read 13,815 of 65,610 encoded bytes. This counts bytes returned by the reader, independent of filesystem read-ahead.
+
+| Dataset | Rare p50 v2 → v3 | Common p50 v2 → v3 | Miss p50 v2 → v3 |
+| --- | ---: | ---: | ---: |
+| History 100k | 4.78 → 3.99 ms | 1.65 → 1.69 ms | 1.57 → 1.61 ms |
+| Docs 100k | 4.97 → 4.82 ms | 1.13 → 1.06 ms | 1.06 → 1.06 ms |
+| Rare word 100k | 3.46 → 2.98 ms | 1.17 → 1.06 ms | 0.98 → 1.00 ms |
+| History 1M | 24.12 → 22.53 ms | 0.94 → 1.13 ms | 0.96 → 0.88 ms |
+| History 10M | 286.64 → 266.76 ms | 1.26 → 1.31 ms | 9.28 → 9.88 ms |
+
+The ten v3 stores were rebuilt from checked v2 partitions using `recover` and validated with `check`. Total storage grew by 35,734 bytes to 92,559,745 bytes. Each rejection still requires reading a summary. Shared-host timings varied, particularly for writes. One 100k history build took 10.39 seconds. Three repeats took 75–78 ms for v3 and 74–77 ms for v2. Common queries and misses showed no consistent benefit.
+
+### Grouped pages and native search
+
+The Linux baseline at `4179ee4` ran one v3 CLI process per visited partition. The v4 candidate used one `recent-many` process. Ten synthetic stores each contained one million events across eight namespaces and no deltas. All ten were rebuilt from the baseline using `recover` and validated with `check`. Ordered keys had to match the generator's scan oracle. Runs alternated with the OS cache enabled. The single-reader comparison used 101 trials per query, the concurrent comparison used 26 batches of four readers (104 samples). Times include process startup. Tail percentiles here describe the sampled machine, with only about one observation above p99.
+
+| History workload | Single p50 v3 → v4 | Single p95 v3 → v4 | Single p99 v3 → v4 | Four readers p95 v3 → v4 | Four readers p99 v3 → v4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1M common | 0.83 → 0.91 ms | 1.42 → 1.50 ms | 1.56 → 1.73 ms | 2.26 → 1.94 ms | 2.54 → 2.29 ms |
+| 1M rare | 22.21 → 17.38 ms | 27.48 → 22.15 ms | 32.52 → 23.30 ms | 43.65 → 40.25 ms | 55.37 → 44.18 ms |
+| 1M absent | 0.90 → 0.70 ms | 1.33 → 1.36 ms | 1.45 → 1.54 ms | 1.36 → 1.35 ms | 1.42 → 1.45 ms |
+| 10M common | 1.22 → 1.15 ms | 1.91 → 2.58 ms | 3.03 → 3.21 ms | 1.52 → 1.86 ms | 1.64 → 1.93 ms |
+| 10M rare | 233.33 → 162.79 ms | 263.01 → 183.98 ms | 310.87 → 229.90 ms | 349.76 → 264.19 ms | 389.43 → 279.23 ms |
+| 10M absent | 8.77 → 1.32 ms | 10.62 → 2.15 ms | 12.02 → 2.95 ms | 11.19 → 1.98 ms | 11.47 → 2.18 ms |
+
+The baseline driver assumes chronological ranges and can stop after one store on a common hit. Native search checks every supplied generation, even when time bounds exclude older bases. This changes the work done on common hits. A separate early comparison using the same Python driver for both formats reduced the 10M rare median from 244 to 199 ms with grouped summaries alone. The 40k-row seek test previously took 39 seeks and now requires at most six.
+
+Total storage fell from 92,559,745 to 89,182,365 bytes. The release CLI grew from 1,959,080 to 2,045,464 bytes. A Linux process high-water sample for a rare query measured 3,852 KiB for one v3 partition, 4,008 KiB for one v4 partition and 4,088 KiB for the ten-partition v4 merge. Resident deltas and larger result windows can increase this considerably.
+
+A separate 401-trial 100k history rerun compared single-store `recent` and measured rare p99 at 8.85 → 7.30 ms. An earlier 51-trial sample had a 20.28 ms v4 maximum. Builds also varied, with two v4 history builds at 83 ms and 3.42 s versus 78 and 86 ms for v3. The measurements do not establish a build speedup or fixed latency guarantee.
+
+To repeat, build both sets of stores as in the partition benchmark above using the v3 and v4 release binaries. Then run
+
+```sh
+python3 -B benches/scale.py "$cli" "$root/new" --native --baseline "$old" "$root/old" --runs 101
+python3 -B benches/scale.py "$cli" "$root/new" --native --baseline "$old" "$root/old" --runs 26 --workers 4
+```
 
 ## Warm in-memory measurements
 

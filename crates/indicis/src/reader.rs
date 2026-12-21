@@ -1,3 +1,4 @@
+mod writer;
 use crate::{Analyzer, Error, analysis::fuzzy};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -5,9 +6,10 @@ use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
     io::{self, Read},
 };
+pub use writer::*;
 use zeroize::Zeroizing;
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Manifest {
     v: u32,
     analyzer: String,
@@ -20,17 +22,17 @@ struct Manifest {
     #[serde(default)]
     trigrams: Vec<Shard>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Params {
     k1: f64,
     b: f64,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Doc {
     len: u32,
     frag: String,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Shard {
     lo: char,
     hi: char,
@@ -121,7 +123,7 @@ where
         let mut found = false;
         if let Some(terms) = self.terms(q)? {
             for (t, _) in terms
-                .range(q.to_owned()..)
+                .range::<str, _>((std::ops::Bound::Included(q), std::ops::Bound::Unbounded))
                 .take_while(|(t, _)| t.starts_with(q))
             {
                 matched.insert(t.clone());
@@ -131,7 +133,12 @@ where
         if found || !typos || self.reader.m.trigrams.is_empty() {
             return Ok(());
         }
-        let padded: Vec<_> = format!("${q}$").chars().collect();
+        let padded = Zeroizing::new(
+            std::iter::once('$')
+                .chain(q.chars())
+                .chain(['$'])
+                .collect::<Vec<_>>(),
+        );
         let mut seen = Set::new();
         for gram in padded.windows(3) {
             let Some(path) = shard(&self.reader.m.trigrams, gram[0]) else {
@@ -141,7 +148,8 @@ where
                 let data = self.reader.load(path, &mut self.budget)?;
                 self.tri.insert(path.into(), data);
             }
-            if let Some(terms) = self.tri[path].get(&gram.iter().collect::<String>()) {
+            let key = Zeroizing::new(gram.iter().collect::<String>());
+            if let Some(terms) = self.tri[path].get(key.as_str()) {
                 for t in terms {
                     if seen.insert(t.clone()) {
                         if seen.len() > 10_000 {

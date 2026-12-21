@@ -2,7 +2,37 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Ranked indexes now default to LZ4 and [remember compression per generation](docs/pages.md#per-index-configuration). The standard build retains gzip support. Upgrade readers before publishing new manifests. Use `db compression DIR` to inspect the effective writer.
+
 ### Added
+
+- [Codec benchmarks](docs/codecs.md) for compression, decompression, allocation traffic and fresh-process CPU time.
+
+- [IRB5 storage](docs/pages.md) with independently compressed recent pages, adaptive prefix postings, generation-wide text frequencies for unrestricted recent queries, and configurable LZ4, gzip and Zstandard. Upgrade readers before writing.
+- Resident views precompute bitmap counts and avoid redundant string lookups. A paired benchmark checks complete responses between builds.
+
+- [Cold and resident CPU profiles](docs/cpu.md), interactive flame graphs and a paired block compression benchmark.
+
+- [One-shot newest keys](docs/fresh.md) with time pruning, persistent frequent fragment bitmaps and direct exact vector retrieval. New IRB4 blocks require a current reader.
+- Compact per-block resident strings, incremental refresh for Rust database views and four-lane exact vector scoring.
+
+- [Resident ranked search](docs/resident.md) in Rust, the CLI and native Go, with newest-first postings and exact dense vector search.
+- IRB3 term postings and binary vectors, block reuse within changed buckets and a write amplification benchmark. Use a current reader before writing or compacting a store.
+
+- Binary ranked blocks, sparse page postings, direct literal ranking, streaming facet counts and lazy projection. Compaction upgrades old stores. Older binaries cannot read upgraded manifests.
+- Optional authenticated Rust storage, cancellation for durable and batched searches, parser fuzzing and [comparative benchmarks](docs/comparison.md).
+
+- [Embedded ranked stores](docs/embedded.md) with immutable blocks, atomic generation commits, rollback, recovery, retention, migration and interactive queries.
+- Multivalued attributes, null and missing filters, policy-controlled projection, facets, nested grouping and shared batch execution.
+- Colophon v1 publication and an optional native Go batch binding.
+
+- Optional strict field policies, per-field analysers, original UTF-8 spans and borrowed highlight slices.
+- Global ranked search across compatible indexes, `query-many` diagnostics and snapshot-bound Rust cursors.
+- Context bonuses for frequency, age, proximity, sources and predicates, with per-request overrides and numeric explanations. The Go batch wrapper accepts context and highlights.
+
+- `recent-many` and `Segments::recent_many` merge independent paged timelines with global ordering, distinct text and pagination. Use `benches/scale.py --native` to measure a single CLI process across multiple partitions.
 
 - UTF-8 file input, paged cold search, selective delta compaction, explicit generation recovery, cleanup previews and fresh-process benchmarks.
 
@@ -15,6 +45,16 @@
 - Example history queries and expected ordering for the planned search library.
 
 ### Changed
+
+- `explain FILE` returns a redacted plan. Use `query FILE` to retrieve hits. Record attributes now reject reserved and duplicate names across types.
+
+- Clear additional query, posting, statistics and subprocess buffers on drop. See [privacy limits](docs/privacy.md).
+- Rust callers using exhaustive struct literals or error matches should account for new fields and the `Error::Expired` and `Error::AlreadyExists` variants. Existing JSON queries retain their defaults.
+
+- CLI searches and `Segments::recent_seekable` skip irrelevant v3 and v4 page payloads. Run `check` to verify all frames. Streaming searches retain checksum checks on rejected pages.
+
+- Paged stores now write v4 with grouped directories, newest-time bounds, checked seek distances, per-page fragment filters and a smaller first page. Existing v1 through v3 stores remain readable. Use `vacuum` to upgrade. Older clients cannot read upgraded bases.
+- Cold benchmarks now support paired release binaries, concurrent readers and partitioned million-record history fixtures.
 
 - General ranked queries select the requested prefix before sorting and retain the best occurrence per distinct text.
 

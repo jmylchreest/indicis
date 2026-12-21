@@ -1,0 +1,462 @@
+{
+  "paired": {
+    "query git": [
+      1637.6346,
+      18.6451
+    ],
+    "query it": [
+      584.6763,
+      7.3817
+    ],
+    "query row9": [
+      271.1617,
+      14.2387
+    ],
+    "query row1234": [
+      42.8882,
+      57.5383
+    ],
+    "query canary": [
+      6.7075,
+      5.4236
+    ],
+    "query absent": [
+      4.9965,
+      5.7488
+    ],
+    "query git row": [
+      337.1386,
+      465.7865
+    ],
+    "recent git": [
+      10.1262,
+      4.7041
+    ],
+    "recent it": [
+      8.2903,
+      4.1238
+    ],
+    "recent row9": [
+      8.365,
+      3.8563
+    ],
+    "recent row1234": [
+      23.6506,
+      30.9445
+    ],
+    "recent canary": [
+      2.8929,
+      2.9735
+    ],
+    "recent absent": [
+      2.3253,
+      2.6805
+    ],
+    "recent git row": [
+      5.9872,
+      3.5479
+    ],
+    "first resident": [
+      1070.8426,
+      691.5268
+    ],
+    "resident git": [
+      0.3742,
+      0.1387
+    ],
+    "resident it": [
+      0.2155,
+      0.1122
+    ],
+    "resident row9": [
+      5.1627,
+      0.5463
+    ],
+    "resident row1234": [
+      2.9176,
+      1.1922
+    ],
+    "resident canary": [
+      0.1442,
+      0.0565
+    ],
+    "resident absent": [
+      0.0255,
+      0.0274
+    ],
+    "resident git row": [
+      0.2122,
+      0.4807
+    ]
+  },
+  "repeat": {
+    "query git": [
+      701.329,
+      7.4263
+    ],
+    "query it": [
+      779.5505,
+      8.8799
+    ],
+    "query row9": [
+      143.8544,
+      10.1465
+    ],
+    "query row1234": [
+      37.3263,
+      52.0324
+    ],
+    "query canary": [
+      8.8314,
+      9.6186
+    ],
+    "query absent": [
+      8.5063,
+      9.3859
+    ],
+    "query git row": [
+      481.2105,
+      470.0116
+    ],
+    "recent git": [
+      8.1134,
+      5.1696
+    ],
+    "recent it": [
+      8.4068,
+      5.4446
+    ],
+    "recent row9": [
+      8.1802,
+      4.6122
+    ],
+    "recent row1234": [
+      30.9086,
+      43.6916
+    ],
+    "recent canary": [
+      4.1072,
+      4.1566
+    ],
+    "recent absent": [
+      2.8341,
+      4.1033
+    ],
+    "recent git row": [
+      8.2377,
+      3.9733
+    ],
+    "first resident": [
+      1626.835,
+      721.4731
+    ],
+    "resident git": [
+      0.2149,
+      0.1384
+    ],
+    "resident it": [
+      0.2465,
+      0.0958
+    ],
+    "resident row9": [
+      3.6589,
+      0.4561
+    ],
+    "resident row1234": [
+      1.8304,
+      0.801
+    ],
+    "resident canary": [
+      0.0911,
+      0.0268
+    ],
+    "resident absent": [
+      0.0161,
+      0.016
+    ],
+    "resident git row": [
+      0.2038,
+      0.1952
+    ]
+  },
+  "matrix": {
+    "1": {
+      "compact_ms": 6708.446,
+      "bytes": 11182031,
+      "recent git": 7.9133,
+      "recent row9": 9.4911,
+      "recent row1234": 45.2647,
+      "recent canary": 8.2928,
+      "recent absent": 13.4081,
+      "recent git row": 13.7349,
+      "query git": 12.9378,
+      "query row9": 9.0154,
+      "query row1234": 182.0553,
+      "query canary": 24.6575,
+      "query absent": 12.7193,
+      "query git row": 1386.7814
+    },
+    "0": {
+      "compact_ms": 18337.149,
+      "bytes": 58777158,
+      "recent git": 8.3391,
+      "recent row9": 10.75,
+      "recent row1234": 22.8779,
+      "recent canary": 6.9249,
+      "recent absent": 8.8049,
+      "recent git row": 18.0504,
+      "query git": 11.347,
+      "query row9": 10.5983,
+      "query row1234": 115.6322,
+      "query canary": 19.8931,
+      "query absent": 14.4205,
+      "query git row": 1236.7513
+    },
+    "lz4": {
+      "compact_ms": 10718.134,
+      "bytes": 16251950,
+      "recent git": 8.7782,
+      "recent row9": 10.3062,
+      "recent row1234": 29.3764,
+      "recent canary": 8.9892,
+      "recent absent": 10.8833,
+      "recent git row": 12.7886,
+      "query git": 11.0155,
+      "query row9": 12.6529,
+      "query row1234": 112.8633,
+      "query canary": 16.3749,
+      "query absent": 12.8336,
+      "query git row": 1088.9932
+    },
+    "zstd": {
+      "compact_ms": 16545.989,
+      "bytes": 9568258,
+      "recent git": 9.9516,
+      "recent row9": 8.1848,
+      "recent row1234": 26.5676,
+      "recent canary": 7.7761,
+      "recent absent": 8.2558,
+      "recent git row": 17.2576,
+      "query git": 13.9833,
+      "query row9": 8.911,
+      "query row1234": 132.1802,
+      "query canary": 19.4184,
+      "query absent": 12.7409,
+      "query git row": 1275.2614
+    }
+  },
+  "before": {
+    "engine": "full",
+    "n": 1000000,
+    "build_ms": 6850.27,
+    "bytes": 11380592,
+    "process": {
+      "git": [
+        259.0922,
+        281.1522
+      ],
+      "canary": [
+        2.7454,
+        5.7269
+      ],
+      "absent": [
+        1.9785,
+        2.6303
+      ],
+      "row9": [
+        63.3387,
+        83.6672
+      ],
+      "it": [
+        248.956,
+        290.4671
+      ],
+      "row1234": [
+        19.1152,
+        22.7777
+      ]
+    },
+    "process_first_ms": 278.5083,
+    "keys": {
+      "git": [
+        6.7056,
+        10.9165
+      ],
+      "canary": [
+        2.4245,
+        5.2632
+      ],
+      "absent": [
+        1.7374,
+        1.9085
+      ],
+      "row9": [
+        5.5855,
+        9.3025
+      ],
+      "it": [
+        6.2814,
+        10.1794
+      ],
+      "row1234": [
+        20.2015,
+        28.3328
+      ]
+    },
+    "keys_first_ms": 9.3831,
+    "resident": {
+      "git": [
+        0.1122,
+        0.2618
+      ],
+      "canary": [
+        0.1694,
+        0.2047
+      ],
+      "absent": [
+        0.0264,
+        0.0768
+      ],
+      "row9": [
+        2.5283,
+        7.2059
+      ],
+      "it": [
+        0.1485,
+        0.2452
+      ],
+      "row1234": [
+        1.1628,
+        3.3071
+      ],
+      "row": [
+        0.0912,
+        0.1197
+      ],
+      "git canary": [
+        0.0537,
+        0.057
+      ],
+      "git row": [
+        0.1039,
+        0.1251
+      ]
+    },
+    "resident_rss_kib": 64028,
+    "resident_first_ms": 715.7189,
+    "peak_kib_linux": 432964
+  },
+  "final": {
+    "engine": "full",
+    "n": 1000000,
+    "build_ms": 29760.0,
+    "bytes": 11274671,
+    "process": {
+      "git": [
+        6.7886,
+        10.0864
+      ],
+      "canary": [
+        13.8564,
+        16.9485
+      ],
+      "absent": [
+        8.7076,
+        10.5259
+      ],
+      "row9": [
+        7.5593,
+        13.3564
+      ],
+      "it": [
+        6.6487,
+        8.3411
+      ],
+      "row1234": [
+        59.7907,
+        78.681
+      ]
+    },
+    "process_first_ms": 12.1284,
+    "keys": {
+      "git": [
+        5.5747,
+        7.8041
+      ],
+      "canary": [
+        7.9,
+        9.1491
+      ],
+      "absent": [
+        5.4468,
+        8.1551
+      ],
+      "row9": [
+        15.0206,
+        26.7984
+      ],
+      "it": [
+        7.7008,
+        8.2096
+      ],
+      "row1234": [
+        59.7304,
+        77.5319
+      ]
+    },
+    "keys_first_ms": 4.4137,
+    "resident": {
+      "git": [
+        0.6703,
+        1.9245
+      ],
+      "canary": [
+        0.0446,
+        0.1102
+      ],
+      "absent": [
+        0.0445,
+        0.7002
+      ],
+      "row9": [
+        1.4087,
+        2.9547
+      ],
+      "it": [
+        0.3554,
+        2.0261
+      ],
+      "row1234": [
+        3.1818,
+        4.7223
+      ],
+      "row": [
+        0.9361,
+        2.6241
+      ],
+      "git canary": [
+        0.1606,
+        1.4407
+      ],
+      "git row": [
+        1.8249,
+        3.114
+      ]
+    },
+    "resident_rss_kib": 62680,
+    "resident_first_ms": 2305.9233,
+    "peak_kib_linux": 569348
+  },
+  "binary_bytes": {
+    "base": 3408632,
+    "default": 3547432,
+    "lz4": 3559040,
+    "zstd": 4275336,
+    "lz4,zstd": 4288640
+  },
+  "writes": [
+    "median import_ms store_bytes delete_ms new_blocks new_block_bytes",
+    "baseline 11786.688 2378334 193.734 1 47503",
+    "binary 13066.977 2387189 23.587 1 27396"
+  ]
+}

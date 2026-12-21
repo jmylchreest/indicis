@@ -58,4 +58,23 @@ jobs:
         with:
           toolchain: nightly
           components: miri
-      - run: cargo miri test --locked -p indicis --all-features --lib --test provider
+      - run: cargo miri test --locked -p indicis --all-features --lib --test provider -- --skip read_and_upgrade_original_json
+  fuzz:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
+        with:
+          toolchain: nightly
+      - name: Exercise public parsers with coverage feedback
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: >-
+            -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4
+            -Cllvm-args=-sanitizer-coverage-inline-8bit-counters
+            -Cllvm-args=-sanitizer-coverage-pc-table
+            -Cllvm-args=-sanitizer-coverage-trace-compares
+        run: cargo run --locked --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu --bin inputs -- -runs=20000 -max_len=4096 fuzz/corpus/inputs

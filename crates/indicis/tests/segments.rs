@@ -323,3 +323,252 @@ fn paged_overlay_matches_scan() {
         assert!(Segment::read_paged(&bad[..]).is_err());
     }
 }
+
+#[test]
+fn paged_selectivity_and_legacy() {
+    let mut bytes = Vec::new();
+    let segment = Segment::build(
+        (0..5000).map(|n| {
+            let mut r = Record::new("a", n.to_string(), format!("λ lookup_{n}"));
+            r.time = n;
+            r
+        }),
+        [],
+    )
+    .expect("build");
+    segment.write_paged(&mut bytes).expect("write");
+    assert_eq!(&bytes[..5], b"INDP\x04");
+    let mut legacy = bytes[..8].to_vec();
+    legacy[4] = 1;
+    let mut offset = 20;
+    let mut first = true;
+    let mut damaged = bytes.clone();
+    while offset < bytes.len() {
+        let size =
+            u32::from_le_bytes(bytes[offset + 5..offset + 9].try_into().expect("length")) as usize;
+        let end = offset + 13 + size;
+        if bytes[offset] != 8 {
+            legacy.extend(&bytes[offset..end]);
+        }
+        if bytes[offset] == 8 && first {
+            damaged[offset + 13] ^= 1;
+            first = false;
+        }
+        offset = end;
+    }
+    assert!(!first);
+    assert!(Segment::read_paged(&damaged[..]).is_err());
+    Segment::read_paged(&legacy[..]).expect("legacy");
+    Segment::read_paged(&bytes[..]).expect("current");
+    let mut db = Segments::default();
+    db.append(segment).expect("append");
+    for text in ["lookup_1234", "λ loo", "up_4", "λ 1234", "lookup_44444", ""] {
+        let mut q = Request::literal(text);
+        q.order = Order::Recent;
+        let expected = keys(db.recent(&q, |_, _| true, || false).expect("reference"));
+        for input in [&legacy, &bytes] {
+            let got = Segments::default()
+                .recent_paged(&input[..], &q, |_, _| true, || false)
+                .expect("query");
+            assert_eq!(keys(got), expected);
+            let direct = Segments::default()
+                .recent_seekable(std::io::Cursor::new(input), &q, |_, _| true, || false)
+                .expect("seek");
+            assert_eq!(keys(direct), expected);
+        }
+    }
+}
+
+#[test]
+fn direct_reads_skip_irrelevant_payloads() {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    struct Meter(Cursor<Vec<u8>>, usize);
+    impl Read for Meter {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(out)?;
+            self.1 += n;
+            Ok(n)
+        }
+    }
+    impl Seek for Meter {
+        fn seek(&mut self, goal: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(goal)
+        }
+    }
+    let mut bytes = Vec::new();
+    Segment::build(
+        (0..10000).map(|i| {
+            let mut r = Record::new("host", i.to_string(), format!("deploy zone-{i}"));
+            r.time = i;
+            r
+        }),
+        [],
+    )
+    .expect("build")
+    .write_paged(&mut bytes)
+    .expect("write");
+    let db = Segments::default();
+    let mut q = Request::literal("zone-7234");
+    q.order = Order::Recent;
+    let want = db
+        .recent_paged(&bytes[..], &q, |_, _| true, || false)
+        .expect("stream");
+    assert_eq!(want.len(), 1);
+    let size = bytes.len();
+    let mut meter = Meter(Cursor::new(bytes), 0);
+    let got = db
+        .recent_seekable(&mut meter, &q, |_, _| true, || false)
+        .expect("direct");
+    assert_eq!(keys(got), keys(want));
+    assert!(meter.1 < size / 2);
+
+    let mut bytes = meter.0.into_inner();
+    bytes.pop();
+    assert!(
+        db.recent_seekable(Cursor::new(bytes), &q, |_, _| true, || false)
+            .is_err()
+    );
+}
+
+#[test]
+fn grouped_search_skips_runs() {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    struct Count(Cursor<Vec<u8>>, usize);
+    impl Read for Count {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(bytes)
+        }
+    }
+    impl Seek for Count {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.1 += 1;
+            self.0.seek(to)
+        }
+    }
+    let records = (0..40000).map(|i| {
+        let mut r = Record::new("a", i.to_string(), if i == 1 { "needle" } else { "common" });
+        r.time = i;
+        r
+    });
+    let mut data = Vec::new();
+    Segment::build(records, [])
+        .expect("build")
+        .write_paged(&mut data)
+        .expect("write");
+    Segment::read_paged(data.as_slice()).expect("full check");
+    let mut input = Count(Cursor::new(data), 0);
+    let mut q = Request::literal("needle");
+    q.order = Order::Recent;
+    let got = Segments::default()
+        .recent_seekable(&mut input, &q, |_, _| true, || false)
+        .expect("search");
+    assert_eq!(keys(got), [("a".to_owned(), "1".to_owned())]);
+    assert!((1..=6).contains(&input.1), "{} seeks", input.1);
+}
+
+#[test]
+fn independent_partitions_match_combined_scan() {
+    use std::io::Cursor;
+    let mut scan = Index::default();
+    let mut parts = Vec::new();
+    for part in 0..3 {
+        let ids = (part..4500).step_by(3);
+        let mut data = Vec::new();
+        Segment::build(ids.clone().map(row), [])
+            .expect("build")
+            .write_paged(&mut data)
+            .expect("base");
+        for id in ids {
+            scan.upsert(row(id)).expect("record");
+        }
+        let mut deltas = Segments::default();
+        let deletion = Key {
+            namespace: format!("w{part}"),
+            id: part.to_string(),
+        };
+        scan.purge(&deletion.namespace, &deletion.id);
+        let replacement = || Record::new(format!("w{part}"), (part + 3).to_string(), "edited");
+        scan.upsert(replacement()).expect("replace");
+        deltas
+            .append(Segment::build([replacement()], [deletion]).expect("delta"))
+            .expect("append");
+        parts.push((deltas, data));
+    }
+    let allow = |_: &str, id: &str| !id.ends_with('8');
+    for distinct in [true, false] {
+        for text in ["", "git", "since=10", "edited", "missing"] {
+            let mut q = Request::literal(text);
+            q.order = Order::Recent;
+            q.distinct = distinct;
+            q.offset = usize::from(text != "edited") * 7;
+            q.limit = 17;
+            let expected = keys(scan.recent(&q, allow, || false).expect("scan"));
+            let readers = parts
+                .iter()
+                .rev()
+                .map(|(db, bytes)| (db, Cursor::new(bytes)));
+            let got = Segments::recent_many(readers, &q, allow, || false).expect("merge");
+            assert_eq!(keys(got), expected);
+        }
+    }
+}
+
+#[test]
+fn partition_ties_and_invalidations() {
+    use std::io::Cursor;
+    let store = |name: &str| {
+        let mut bytes = Vec::new();
+        Segment::build([Record::new(name, "1", "match")], [])
+            .expect("build")
+            .write_paged(&mut bytes)
+            .expect("write");
+        bytes
+    };
+    let mut db = Segments::default();
+    let first = store("z");
+    let mut second = store("a");
+    let mut q = Request::literal("match");
+    q.order = Order::Recent;
+    q.limit = 1;
+    q.distinct = true;
+    let readers = [(&db, Cursor::new(&first)), (&db, Cursor::new(&second))];
+    let hits = Segments::recent_many(readers, &q, |_, _| true, || false).expect("tie");
+    assert_eq!(keys(hits), [("a".to_owned(), "1".to_owned())]);
+    let old = db.clone();
+    db.append(Segment::build([row(3)], []).expect("delta"))
+        .expect("change");
+    assert!(matches!(
+        Segments::recent_many([(&old, Cursor::new(&first))], &q, |_, _| true, || false),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        Segments::recent_many([(&db, Cursor::new(&first))], &q, |_, _| true, || true),
+        Err(Error::Cancelled)
+    ));
+    let false_time = (-1_i64).to_le_bytes();
+    second[8..16].copy_from_slice(&false_time);
+    second[16..20].copy_from_slice(&crc32fast::hash(&false_time).to_le_bytes());
+    assert!(Segment::read_paged(second.as_slice()).is_err());
+}
+
+#[test]
+fn filter_uses_interned_text_and_extra_attributes() {
+    let mut r = Record::new("a", "1", "git");
+    r.tags.insert("kind".into(), vec!["command".into()]);
+    r.nulls.insert("path".into());
+    let mut db = Segments::default();
+    let mut bytes = Vec::new();
+    Segment::build([r], [])
+        .expect("segment")
+        .write_to(&mut bytes)
+        .expect("encode");
+    db.append(Segment::read_from(bytes.as_slice()).expect("decode"))
+        .expect("append");
+    let q:Request=serde_json::from_str(r#"{"order":"recent","filter":{"all":[{"eq":["text","git"]},{"eq":["kind","command"]},{"null":"path"}]}}"#).expect("query");
+    assert_eq!(
+        db.recent(&q, |_, _| true, || false)
+            .expect("filtered")
+            .len(),
+        1
+    );
+}

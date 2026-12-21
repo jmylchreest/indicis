@@ -23,18 +23,50 @@ fn reference() {
     for name in ["fixture", "unicode", "casing"] {
         let dir = root.join(name);
         let reader = Reader::open(|p| fs::File::open(dir.join(p))).expect("manifest");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("read"))
+                .expect("manifest");
+        let docs: Vec<_> = manifest["docs"]
+            .as_object()
+            .expect("docs")
+            .iter()
+            .map(|(id, doc)| {
+                let card: indicis::Card = serde_json::from_slice(
+                    &fs::read(dir.join(doc["frag"].as_str().expect("file"))).expect("read"),
+                )
+                .expect("card");
+                indicis::Document {
+                    id: id.clone(),
+                    title: card.title,
+                    url: card.url,
+                    body: card.excerpt,
+                    meta: card.meta,
+                }
+            })
+            .collect();
+        let mut objects = std::collections::BTreeMap::new();
+        indicis::write_colophon(&docs, true, |name, data| {
+            assert!(objects.insert(name.to_owned(), data.to_vec()).is_none());
+            Ok(())
+        })
+        .expect("publish");
+        let rebuilt = Reader::open(|p| Ok(objects[p].as_slice())).expect("reopen");
         let queries: Value =
             serde_json::from_reader(fs::File::open(dir.join("expected.json")).expect("fixture"))
                 .expect("json");
         for (q, want) in queries.as_object().expect("queries") {
-            let hits = reader.search(q, 100, true).expect("search");
-            let expected = want.as_array().expect("array");
-            assert_eq!(hits.len(), expected.len(), "{q}");
-            for (h, e) in hits.iter().zip(expected) {
-                assert_eq!(h.id, e["id"], "{q}");
-                assert_eq!(h.card.title, e["title"]);
-                assert_eq!(h.card.url, e["url"]);
-                assert!((h.score - e["score"].as_f64().expect("score")).abs() < 1e-9);
+            for hits in [
+                rebuilt.search(q, 100, true).expect("rebuilt"),
+                reader.search(q, 100, true).expect("search"),
+            ] {
+                let expected = want.as_array().expect("array");
+                assert_eq!(hits.len(), expected.len(), "{q}");
+                for (h, e) in hits.iter().zip(expected) {
+                    assert_eq!(h.id, e["id"], "{q}");
+                    assert_eq!(h.card.title, e["title"]);
+                    assert_eq!(h.card.url, e["url"]);
+                    assert!((h.score - e["score"].as_f64().expect("score")).abs() < 1e-9);
+                }
             }
         }
     }
@@ -44,14 +76,24 @@ fn history() {
     let data: Value =
         serde_json::from_str(include_str!("../../../history-cases.json")).expect("history");
     let mut index = Index::default();
+    let mut records = Vec::new();
     for row in data["events"].as_array().expect("events") {
         let (id, time, writer, exit, command): (String, i64, String, i64, String) =
             serde_json::from_value(row.clone()).expect("row");
         let mut r = Record::new(writer, id, command);
         r.time = time;
         r.numbers.insert("exit".into(), exit);
+        records.push(r.clone());
         index.upsert(r).expect("event");
     }
+    let tmp = tempfile::tempdir().expect("dir");
+    let mut db = indicis::Database::import(
+        indicis::FileStore::open(tmp.path()).expect("store"),
+        indicis::Weights::default(),
+        indicis::Options::default(),
+        records,
+    )
+    .expect("import");
     for case in data["cases"].as_array().expect("cases") {
         let mut req = Request::literal(case["q"].as_str().expect("q"));
         req.order = Order::Recent;
@@ -62,16 +104,20 @@ fn history() {
         if let Some(n) = case["limit"].as_u64() {
             req.limit = usize::try_from(n).expect("limit");
         }
-        let out = index
-            .search(&req, |ns, id| {
-                case["writers"]
+        let allow = |ns: &str, id: &str| {
+            case["writers"]
+                .as_array()
+                .is_none_or(|a| a.iter().any(|v| v == ns))
+                && !case["hidden"]
                     .as_array()
-                    .is_none_or(|a| a.iter().any(|v| v == ns))
-                    && !case["hidden"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == id))
-            })
-            .expect("query");
+                    .is_some_and(|a| a.iter().any(|v| v == id))
+        };
+        let out = index.search(&req, allow).expect("query");
+        let page = db.search(&req, allow).expect("durable");
+        assert_eq!(
+            serde_json::to_value(page.hits).expect("json"),
+            serde_json::to_value(&out.hits).expect("json")
+        );
         assert_eq!(
             serde_json::json!(out.hits.iter().map(|h| &h.id).collect::<Vec<_>>()),
             case["want"]

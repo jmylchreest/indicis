@@ -1,0 +1,155 @@
+//! Deterministic v1 publication for public documents.
+use super::{Analyzer, Card, Doc, Error, Manifest, Map, Params, Set, Shard};
+use flate2::{Compression, write::GzEncoder};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+
+/// Public document. The body supplies search terms and a short excerpt.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    /// Nonempty stable unique identifier.
+    pub id: String,
+    /// Display link.
+    pub url: String,
+    /// Indexed before the body.
+    pub title: String,
+    /// Plain text.
+    pub body: String,
+    /// Optional display attributes.
+    #[serde(default)]
+    pub meta: Map<String, String>,
+}
+
+const MAX: usize = 16 << 20;
+fn encode(data: &impl Serialize) -> Result<Vec<u8>, Error> {
+    let bytes = serde_json::to_vec(data).map_err(|_| Error::Invalid)?;
+    if bytes.len() > MAX {
+        return Err(Error::Limit);
+    }
+    Ok(bytes)
+}
+
+type Sink<'a> = dyn FnMut(&str, &[u8]) -> Result<(), Error> + 'a;
+fn shards<T: Serialize>(
+    dir: &str,
+    groups: &Map<char, T>,
+    put: &mut Sink<'_>,
+) -> Result<Vec<Shard>, Error> {
+    groups
+        .iter()
+        .map(|(&c, group)| {
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+            gzip.write_all(&encode(group)?)
+                .map_err(|_| Error::Unavailable)?;
+            let bytes = gzip.finish().map_err(|_| Error::Unavailable)?;
+            if bytes.len() > MAX {
+                return Err(Error::Limit);
+            }
+            let file = format!("{dir}/{:x}.json.gz", Sha256::digest(&bytes));
+            put(&file, &bytes)?;
+            Ok(Shard { lo: c, hi: c, file })
+        })
+        .collect()
+}
+
+/// Emit Colophon v1 objects in deterministic order, publishing manifest.json last.
+/// Supply a fresh destination or an atomic sink for content-addressed objects.
+/// # Errors
+/// Rejects duplicate or empty IDs, excessive input, oversized objects and sink failures.
+pub fn write_colophon(
+    docs: &[Document],
+    fuzzy: bool,
+    mut put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut sorted = Map::new();
+    let mut budget = 64usize << 20;
+    for d in docs {
+        if d.id.is_empty() || sorted.insert(d.id.as_str(), d).is_some() {
+            return Err(Error::Invalid);
+        }
+        budget = budget
+            .checked_sub(d.title.len() + d.body.len() + d.id.len() + d.url.len() + 128)
+            .ok_or(Error::Limit)?;
+    }
+    let count = u32::try_from(docs.len()).map_err(|_| Error::Limit)?;
+    let mut metadata = Map::new();
+    let mut fragments = Set::new();
+    let mut postings = Map::<char, Map<String, Vec<(&str, u32)>>>::new();
+    let mut total = 0u32;
+    let mut terms_left = 4_000_000usize;
+    for (id, d) in sorted {
+        if d.body.len() + d.title.len() > 1 << 20 {
+            return Err(Error::Limit);
+        }
+        let tokens = Analyzer::Simple.tokens(&format!("{} {}", d.title, d.body));
+        terms_left = terms_left.checked_sub(tokens.len()).ok_or(Error::Limit)?;
+        let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
+        total = total.checked_add(len).ok_or(Error::Limit)?;
+        let mut freq = Map::new();
+        for mut t in tokens {
+            *freq.entry(std::mem::take(&mut t.term)).or_insert(0u32) += 1;
+        }
+        for (term, n) in freq {
+            budget = budget
+                .checked_sub(id.len() + term.len() + 16)
+                .ok_or(Error::Limit)?;
+            let c = term.chars().next().ok_or(Error::Invalid)?;
+            postings
+                .entry(c)
+                .or_default()
+                .entry(term)
+                .or_default()
+                .push((id, n));
+        }
+        let card = encode(&Card {
+            title: d.title.clone(),
+            url: d.url.clone(),
+            excerpt: d.body.chars().take(200).collect(),
+            meta: d.meta.clone(),
+        })?;
+        let frag = format!("fragment/{:x}.json", Sha256::digest(&card));
+        if fragments.insert(frag.clone()) {
+            put(&frag, &card)?;
+        }
+        metadata.insert(id.into(), Doc { len, frag });
+    }
+    let mut grams = Map::<char, Map<String, Vec<&str>>>::new();
+    if fuzzy {
+        let mut remaining = 4_000_000usize;
+        for term in postings.values().flat_map(|p| p.keys()) {
+            let padded: Vec<_> = std::iter::once('$')
+                .chain(term.chars())
+                .chain(['$'])
+                .collect();
+            remaining = remaining
+                .checked_sub(padded.len() - 2)
+                .ok_or(Error::Limit)?;
+            let mut seen = Set::new();
+            for gram in padded.windows(3) {
+                if !seen.insert(gram) {
+                    continue;
+                }
+                let list = grams
+                    .entry(gram[0])
+                    .or_default()
+                    .entry(gram.iter().collect())
+                    .or_default();
+                budget = budget.checked_sub(term.len() + 8).ok_or(Error::Limit)?;
+                list.push(term);
+            }
+        }
+    }
+    let m = Manifest {
+        v: 1,
+        analyzer: "simple-1".into(),
+        bm25: Params { k1: 1.2, b: 0.75 },
+        count,
+        avgdl: f64::from(total) / f64::from(count.max(1)),
+        docs: metadata,
+        shards: shards("index", &postings, &mut put)?,
+        trigrams: shards("trigram", &grams, &mut put)?,
+    };
+    put("manifest.json", &encode(&m)?)
+}

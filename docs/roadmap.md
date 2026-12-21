@@ -6,14 +6,15 @@ The embedded library stays synchronous and usable offline. The [usage guide](usa
 
 | Workload | Implemented | Next evidence or work |
 | --- | --- | --- |
-| Documentation | Lazy v1 reader, deterministic BM25 and prefix typo fallback | Broader corpus, Unicode version drift, bounded shared cache and v1 writer |
-| Command history | Literal fragments, syntax, filters, [compact substring index](segments.md), grouping and deduplication | Test shell quoting, writer churn and encrypted replication |
-| Application search | Typed records and snapshot schemas, field boosts, frequency, frecency and numeric sorting | Per-field policies, proximity, highlights, optional linguistic processing and context scoring |
+| Documentation | Lazy v1 reader and static writer, deterministic BM25 and prefix typo fallback | Broader corpus, Unicode version drift, bounded shared cache |
+| Command history | Literal fragments, syntax, filters, [compact substring index](segments.md), grouping and deduplication | Measure [recent page](pages.md) performance under writer churn, incremental summary maintenance and encrypted replication |
+| Application search | [Field policies, UTF-8 spans, context scoring and ranked cursors](ranked.md) | Labelled relevance trials and optional linguistic processing |
 | Replication | Immutable source replacement, revision requirements, cancellation and invalidation | Caller integration, persistent revision floors, partial coverage reporting and purge propagation |
-| Vectors | Exact cosine, dot and L2 with weighted rank fusion | Labelled recall benchmarks before approximate retrieval or reranking |
-| Analytics | Counts, distinct text, groups, numeric distributions and buckets | Multi-level grouping and mergeable streaming statistics |
-| Developer tools | Local CLI, immutable diagnostic snapshots, paged bases, selective compaction, explicit recovery and Go subprocess batches | Stable protocol, crash fault injection, native bindings and profiling |
-| Privacy | Checked writes, separate offline detector, selected buffer clearing | Coverage audit, allocation inventory and locked-memory lifecycle tests |
+| Resident search | [Immutable authorised views](resident.md), persisted per-block terms, native Go handles | [Time pruning and compact fragment bitmaps](fresh.md) now cover one-shot reads. Measure filtered queries, refresh under churn and high-entropy fragments |
+| Vectors | Exact cosine, dot and L2 with weighted rank fusion and a dense resident path for exact vector-only requests | Labelled recall benchmarks before approximate retrieval or reranking |
+| Analytics | Counts, distinct text, groups, numeric distributions, facets and nested buckets | Mergeable streaming statistics |
+| Developer tools | Local CLI, immutable diagnostic snapshots, paged bases, selective compaction, explicit recovery, Go subprocess and native batches | Cross-platform linking, stability and profiling |
+| Privacy | Optional authenticated storage, checked writes, offline detector and [buffer review](privacy.md) | Platform memory lifecycle tests and allocator instrumentation |
 
 ## 1. Establish the compatibility boundary
 
@@ -38,6 +39,8 @@ The Rust reader follows the Go builder and the expanded casing fixtures. Test do
 
 The proposed first release supports two workloads. A documentation reader can open a published index offline. A local application can find the newest eligible records across collections. Both use the same Rust library with explicit matching and ordering policies.
 
+The ranked API now supports strict client policies, independent analysers, global multi-index scoring, contextual bonuses and in-process cursors. See [ranked search](ranked.md) for supported options and [privacy limits](privacy.md). The [embedded store](embedded.md) supports versioned commits, rollback, recovery, multivalued attributes, explicit nulls, projections, nested summaries, batched searches and query plans. Portable cursors, concurrent access and lower-memory broad queries remain open. The [comparison results](comparison.md) cover binary blocks, exact counts and key-only pages.
+
 ### Query contract
 
 - Give each field a type, an optional versioned analyser and explicit capabilities for filtering, sorting, searching and retrieval. Define missing values, nulls, timestamps, ranges and multivalued fields. Reject incompatible queries with typed errors.
@@ -58,16 +61,24 @@ Test retries, interrupted rebuilds, incompatible schemas, stale snapshots, compa
 3. Test an end-to-end documentation search and an interactive history workload. Include one-character queries, no matches, common words, rare identifiers, punctuation, typos and repeated commands across writers.
 4. Report cold startup, warm p50/p95/p99, time to first result, peak memory, binary size, build and update throughput, bytes read and index size. Establish regression budgets on fixed hardware at 100k and 1M records. Never infer large-scale performance from toy fixtures.
 
+### Performance checkpoint
+
+The [grouped reader and native partition merge](segments.md#grouped-pages-and-native-search) cover strict recent queries on independent stores. Measure further changes against matching scan results, resource use and p95/p99 latency. Revisit performance when application traces identify a bottleneck.
+
+- Profile process launch and directory checks for short queries across many stores.
+- Reproduce tail timings with controlled concurrent writes, storage pressure and uncached files before defining latency budgets.
+- Assess whether large delta chains justify lazy loading while preserving shadowing and cancellation.
+
 ## 3. Extend search quality and analytics
 
 Prioritise features using labelled queries from intended users. The first two experiments address identifier-heavy search and filtering across many independent collections.
 
 | Capability | Experiment | Acceptance criterion |
 | --- | --- | --- |
-| Field-aware ranking | Weight titles, identifiers and body text independently. Add phrase and proximity scoring, typo tolerance and highlights. | Improve first-correct rank without breaking exact identifiers or v1 results. |
-| Multi-index search | Query many permitted partitions, including cold and missing ones. Expose strict or partial coverage. | Match a combined reference scan. Report incomplete results and avoid unauthorised reads. |
+| Field-aware ranking | Evaluate field boosts, proximity and original-byte highlights on labelled identifier and documentation fixtures. | Improve first-correct rank without breaking exact identifiers or v1 results. |
+| Multi-index search | Evaluate opt-in partial coverage beyond strict timeline merging and global in-memory ranking. | Match a combined reference scan. Report incomplete results and avoid unauthorised reads. |
 | Facets and aggregates | Count, group, sum and compute distributions over eligible records. Distinguish execution counts from distinct commands. | Counts remain correct across page sizes, duplicate documents and deletions. |
-| Context ranking | Offer frequency, recency decay, workspace preference and configurable scoring. | Explain score contributions. Strict newest-first order stays independent. |
+| Context ranking | Tune existing frequency, recency, workspace and success bonuses on labelled histories. | Explain score contributions. Strict newest-first order stays independent. |
 | Batched queries | Share a snapshot and eligible candidate sets across several requests. | Results equal independent queries at the same snapshot with lower measured overhead. |
 | Vector and hybrid retrieval | Accept caller-supplied embeddings. Establish exact nearest-neighbour results before testing approximate indexes, filtered retrieval, rank fusion and optional reranking. | Measure recall at K, ranking quality, latency and memory against lexical and exact baselines. Keep model inference optional. |
 

@@ -124,3 +124,144 @@ fn help_is_discoverable() {
         assert!(help.contains(marker));
     }
 }
+
+#[test]
+fn query_many_is_strict_and_omits_content() {
+    let dir = tempfile::tempdir().expect("private");
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let invoke = |op: &str, paths: &[&std::path::Path], data: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .arg(op)
+            .args(paths)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cli");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(data.as_bytes())
+            .expect("payload");
+        child.wait_with_output().expect("exit")
+    };
+    for (path, ns) in [(&a, "a"), (&b, "b")] {
+        let data = serde_json::json!({"version":1,"records":[{"namespace":ns,"id":"1","text":"logs private-canary"}]});
+        assert!(invoke("build", &[path], &data.to_string()).status.success());
+    }
+    let query =
+        r#"{"text":"logs","highlight":true,"distinct":true,"context":{"namespaces":{"b":5}}}"#;
+    let out = invoke("query-many", &[&a, &b], query);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("response");
+    assert_eq!(json["hits"][0]["namespace"], "b");
+    assert_eq!(json["hits"][0]["spans"][0]["end"], 4);
+    assert_eq!(json["hits"][0]["frequency"], 2);
+    assert!(!json.to_string().contains("canary"));
+    let out = invoke("query-many", &[&a, &a], query);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("canary"));
+}
+
+#[test]
+fn durable_shell_and_migration() {
+    let tmp = tempfile::tempdir().expect("dir");
+    let path = tmp.path().join("db");
+    let db = |op: &str, args: &[&str], input: &[u8]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .args(["db", op])
+            .arg(&path)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run");
+        cmd.stdin
+            .take()
+            .expect("stdin")
+            .write_all(input)
+            .expect("input");
+        let out = cmd.wait_with_output().expect("wait");
+        assert!(out.status.success());
+        out.stdout
+    };
+    assert_eq!(
+        db(
+            "import",
+            &[],
+            br#"{"version":1,"records":[{"namespace":"a","id":"1","text":"sample"}]}"#
+        ),
+        b"1\n"
+    );
+    assert_eq!(
+        db(
+            "commit",
+            &["1"],
+            br#"{"delete":[{"namespace":"a","id":"1"}]}"#
+        ),
+        b"2\n"
+    );
+    assert_eq!(db("rollback", &["2", "1"], b""), b"3\n");
+    let out = String::from_utf8(db("shell", &[], b"bad input\n{\"text\":\"sample\"}\n"))
+        .expect("json lines");
+    assert_eq!(out.lines().count(), 2);
+    assert!(out.contains("Invalid") && out.contains("\"total\":1") && !out.contains("sample"));
+    assert!(
+        String::from_utf8(db("export", &[], b""))
+            .expect("json")
+            .contains("sample")
+    );
+}
+
+#[test]
+fn per_index_compression() {
+    let tmp = tempfile::tempdir().expect("private");
+    let path = tmp.path().join("db");
+    let run = |op: &str, args: &[&str], options: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .args(["db", op])
+            .arg(&path)
+            .args(args)
+            .env("INDICIS_OPTIONS", options)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run");
+        if op == "create" && options.contains("raw") {
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(br#"{"version":1,"records":[]}"#)
+                .expect("input");
+        }
+        child.wait_with_output().expect("result")
+    };
+    assert!(
+        !run("create", &[], r#"{"compression":"bad"}"#)
+            .status
+            .success()
+    );
+    assert!(!path.exists());
+    assert!(
+        run("create", &[], r#"{"compression":"raw"}"#)
+            .status
+            .success()
+    );
+    let inspect = || {
+        serde_json::from_slice::<serde_json::Value>(&run("compression", &[], "{}").stdout)
+            .expect("settings")
+    };
+    assert_eq!(inspect()["codec"], "raw");
+    if cfg!(feature = "lz4") {
+        assert!(
+            run("compact", &["1"], r#"{"compression":"lz4"}"#)
+                .status
+                .success()
+        );
+        assert_eq!(inspect()["codec"], "lz4");
+    }
+}

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Indicis CPU profiles</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:3vw;max-width:1720px;font:15px/1.5 system-ui;color:#182539;background:#f6f8fb}
+h1{font-size:clamp(24px,3vw,40px);margin:0 0 6px;letter-spacing:-.04em}small{font:600 12px monospace;letter-spacing:.12em;color:#276454}
+nav,header{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:20px 0}
+button,input{border-radius:6px;border:1px solid #bac7d6;background:white;padding:9px 13px;font:inherit;color:inherit}
+button{cursor:pointer}button.active{background:#173e43;color:white;border-color:#173e43}button:hover{border-color:#178474}
+#graph{position:relative;background:white;border-radius:8px;box-shadow:0 0 0 1px #d7dee8;overflow:hidden}
+.frame{position:absolute;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px/22px monospace;padding:0 4px;border-radius:2px;cursor:pointer;border:1px solid #fff7;color:#252129;text-align:left}
+.frame:hover{outline:2px solid #163d39;z-index:1}#hint{min-height:48px;overflow-wrap:anywhere;font-family:monospace}#summary{margin-left:auto;color:#325e61}p{color:#586475;margin:6px 0}
+</style>
+<small>INDICIS / CPU SAMPLING / 1M ROWS</small>
+<h1>Where search spends CPU time</h1>
+<p>Width shows the share of CPU samples. Read upwards from the caller to the sampled instruction. Select a frame to zoom.</p>
+<nav id="tabs"></nav>
+<header><input id="filter" placeholder="Highlight a function" aria-label="Highlight a function"><button id="reset">Reset zoom</button><label><input type="checkbox" id="detail"> Full stacks</label><span id="summary"></span></header>
+<div id="hint" aria-live="polite"></div>
+<div id="graph"></div>
+<p>Cold includes CLI execution and shutdown. Lifecycle includes opening, one query and shutdown. Warm excludes opening and shutdown. Compact view folds intermediate frames. Gaps above a frame represent its own samples or branches narrower than one pixel. Colours distinguish functions.</p>
+<script>
+const profiles=/*STACKS*/{};
+const el=id=>document.getElementById(id);
+let root, focus, current;
+function compact(stack){
+  const kept = [];
+  for(const name of stack){
+    if(/^(Database::|Cache::|read_block|binary::|resident::|fragments::|indicis::db::|indicis::emit|u64::count_ones|str::contains|flate2::gz::bufread::GzDecoder::read$|hashbrown::map::HashMap::|miniz_oxide::inflate::core::decompress_fast)/.test(name)
+       && !kept.includes(name))kept.push(name);
+  }
+  const leaf=stack.at(-1);
+  if(leaf && !kept.includes(leaf))kept.push(leaf);
+  return kept;
+}
+function node(name){return {name,n:0,children:new Map()}}
+function show(title){
+  current=title;root=node(title);
+  for(const [stack,count] of profiles[title]){
+    let cur=root;cur.n+=count;
+    for(const name of (el("detail").checked?stack:compact(stack))){
+      if(!cur.children.has(name))cur.children.set(name,node(name));
+      cur=cur.children.get(name);cur.n+=count;
+    }
+  }
+  focus=root;
+  for(const b of el('tabs').children)b.classList.toggle('active',b.textContent===title);
+  render();
+}
+function describe(v){
+  return v.name+' · '+v.n.toLocaleString()+' samples · '+(100*v.n/root.n).toFixed(1)+'% of all CPU samples';
+}
+function render(){
+  const graph=el('graph'), w=graph.clientWidth;
+  graph.replaceChildren();
+  const text=el('filter').value.toLowerCase();
+  let depth=0;
+  function draw(v,x,y){
+    const width=w*v.n/focus.n;
+    if(width<1)return;
+    const b=document.createElement('button');
+    b.className='frame';
+    b.style.left=x+'px';b.style.bottom=y*24+'px';b.style.width=width+'px';b.style.height='24px';
+    b.style.padding=width<10?'0':'0 4px';
+    const hue=Array.from(v.name).reduce((a,c)=>(a*31+c.charCodeAt(0))%43,0);
+    b.style.background=text&&v.name.toLowerCase().includes(text)?'#55ddb9':'hsl('+hue+',90%,73%)';
+    b.title=describe(v);b.textContent=v.name;
+    b.onmouseenter=b.onfocus=()=>{el('hint').textContent=b.title};
+    b.onclick=()=>{focus=v;render()};
+    graph.appendChild(b);depth=Math.max(depth,y);
+    for(const child of [...v.children.values()].sort((a,b)=>b.n-a.n)){
+      draw(child,x,y+1);x+=w*child.n/focus.n;
+    }
+  }
+  draw(focus,0,0);
+  graph.style.height=(depth+1)*24+'px';
+  el('summary').textContent=root.n.toLocaleString()+' CPU samples';
+  el('hint').textContent=describe(focus);
+}
+for(const title of Object.keys(profiles)){
+  const b=document.createElement('button');b.textContent=title;b.onclick=()=>show(title);el('tabs').appendChild(b);
+}
+el('filter').oninput=render;el('reset').onclick=()=>{focus=root;render()};
+el("detail").onchange=()=>show(current);
+window.onresize=render;
+show(Object.keys(profiles)[0]);
+</script>
+</html>

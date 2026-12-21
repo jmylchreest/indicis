@@ -99,14 +99,24 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154
       - run: cargo test --workspace
+      - name: Check ranked store codecs independently
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cargo test --locked --workspace --no-default-features
+          for codec in lz4 gzip zstd; do
+            cargo test --locked -p indicis --no-default-features --features "$codec" --test durable index_codec_tracks_successful_generations
+          done
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
       - name: Exercise Go client against the Rust binary
-        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        if: matrix.os != 'windows-latest' && matrix.rust == 'stable'
         run: |
           cargo build --locked -p indicis-cli
+          cargo build --locked --release -p indicis-native
           cd go
           INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis" go test -count=1 ./...
+          INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis" go test -race -tags indicis_native -count=1 ./...
+          go vet -tags indicis_native ./...
   deny:
     runs-on: ubuntu-latest
     permissions:

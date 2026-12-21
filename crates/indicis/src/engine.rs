@@ -12,15 +12,32 @@ use std::{
     },
 };
 use zeroize::Zeroize;
+mod analytics;
+pub use analytics::*;
+mod durable;
+pub use durable::*;
+mod federation;
+mod policy;
 mod query;
+pub use federation::*;
+pub use policy::*;
 mod segments;
 pub use query::*;
 pub use segments::{Segment, Segments};
 
 /// A single occurrence. Keys and attribute names must be non-secret.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
+    /// Multivalued keyword attributes.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub tags: Map<String, Vec<String>>,
+    /// Multivalued numeric attributes.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metrics: Map<String, Vec<i64>>,
+    /// Explicitly null attributes. Omitted fields are missing.
+    #[serde(default, skip_serializing_if = "Set::is_empty")]
+    pub nulls: Set<String>,
     /// Stable source identity.
     pub namespace: String,
     /// Unique within its namespace.
@@ -62,25 +79,13 @@ impl Record {
         }
     }
     fn validate(&self) -> Result<(), Error> {
-        if self.id.is_empty()
-            || self.namespace.is_empty()
-            || self.fields.contains_key("text")
-            || self.numbers.contains_key("time")
-            || self
-                .fields
-                .keys()
-                .any(|k| self.numbers.contains_key(k) || self.vectors.contains_key(k))
-            || self.numbers.keys().any(|k| self.vectors.contains_key(k))
-        {
+        if self.namespace.is_empty() || self.id.is_empty() {
             return Err(Error::Invalid);
         }
-        if self.id.len() > 1024
-            || self.namespace.len() > 256
-            || self.fields.len() + self.vectors.len() + self.numbers.len() > 256
-            || self.text.len() + self.fields.values().map(String::len).sum::<usize>() > 1 << 20
-        {
+        if self.id.len() > 1024 || self.namespace.len() > 256 {
             return Err(Error::Limit);
         }
+        self.validate_arrays()?;
         for v in self.vectors.values() {
             validate_vector(v)?;
         }
@@ -90,6 +95,12 @@ impl Record {
 impl Drop for Record {
     fn drop(&mut self) {
         self.text.zeroize();
+        for v in self.tags.values_mut() {
+            v.zeroize();
+        }
+        for v in self.metrics.values_mut() {
+            v.zeroize();
+        }
         for v in self.fields.values_mut() {
             v.zeroize();
         }
@@ -104,9 +115,15 @@ impl Drop for Record {
 }
 
 /// Search settings fixed on client creation.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Weights {
+    /// Optional strict field allowlist. Missing capabilities are denied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Map<String, FieldPolicy>>,
+    /// Optional default relevance preferences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Context>,
     /// Named field boosts. Primary content uses the name text.
     pub fields: Map<String, f64>,
     /// Whole value match bonus.
@@ -125,6 +142,8 @@ pub struct Weights {
 impl Default for Weights {
     fn default() -> Self {
         Self {
+            policy: None,
+            context: None,
             fields: Map::from([("text".into(), 1.)]),
             exact: 2.,
             prefix: 1.,
@@ -138,6 +157,15 @@ impl Default for Weights {
 /// A result without any raw field content.
 #[derive(Serialize, Deserialize)]
 pub struct Hit {
+    /// Explicitly requested public field values.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
+    /// Original byte offsets of the best matching fragments when requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<Span>,
+    /// Additive context scores when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Contributions>,
     /// Source key.
     pub namespace: String,
     /// Record key.
@@ -174,6 +202,15 @@ pub struct Summary {
 /// Search response tied to the source generation.
 #[derive(Serialize, Deserialize)]
 pub struct Results {
+    /// Public facet counts over all matching occurrences.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub facets: Map<String, Map<String, usize>>,
+    /// Nested aggregate over eligible records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<Bucket>,
+    /// Generations in request order for federated queries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generations: Vec<u64>,
     /// Generation to check before displaying results.
     pub generation: u64,
     /// Matching occurrences.
@@ -203,6 +240,7 @@ impl Index {
     /// # Errors
     /// Rejects negative, nonfinite and excessive weights.
     pub fn new(weights: Weights) -> Result<Self, Error> {
+        weights.validate_policy()?;
         if weights
             .fields
             .values()
@@ -242,7 +280,7 @@ impl Index {
     /// # Errors
     /// Invalid records and writes from stale snapshots fail.
     pub fn upsert(&mut self, r: Record) -> Result<(), Error> {
-        r.validate()?;
+        self.weights.check_record(&r)?;
         if self.revisions.contains_key(&r.namespace) {
             return Err(Error::Invalid);
         }
@@ -269,8 +307,11 @@ impl Index {
         provider: &dyn crate::secrets::Provider,
     ) -> Result<(), Error> {
         use crate::secrets::{Field, Input, Outcome};
-        r.validate()?;
-        for value in std::iter::once(&r.text).chain(r.fields.values()) {
+        self.weights.check_record(&r)?;
+        for value in std::iter::once(&r.text)
+            .chain(r.fields.values())
+            .chain(r.tags.values().flatten())
+        {
             if provider.scan(Input {
                 field: Field::Text,
                 bytes: value.as_bytes(),
@@ -335,51 +376,88 @@ impl Index {
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
     ) -> Result<Results, Error> {
-        let check = || {
-            if cancel() || !self.current(self.generation) {
-                Err(Error::Cancelled)
-            } else {
-                Ok(())
-            }
-        };
-        check()?;
-        self.require_fresh(q)?;
-        let plan = q.plan()?;
-        let mut rows = Vec::new();
-        for (ns, data) in self.data.iter() {
-            if q.namespaces.as_ref().is_some_and(|s| !s.contains(ns)) {
-                continue;
-            }
-            for (id, r) in data {
-                check()?;
-                if !allow(ns, id) || !q.filter.accepts(r) {
-                    continue;
-                }
-                let lexical = plan.score(q, r, &self.weights);
-                let similarity = q.vector.as_ref().map(|v| v.score(r)).transpose()?.flatten();
-                if lexical.is_some() || similarity.is_some() {
-                    rows.push(Candidate {
-                        r,
-                        lexical,
-                        similarity,
-                        score: 0.,
-                        frequency: 0,
-                    });
-                }
-            }
-        }
-        let result = finish(rows, q, &self.weights, self.generation);
-        check()?;
-        Ok(result)
+        Self::ranked(&[self], q, allow, cancel, q.offset)
     }
 }
 
 struct Candidate<'a> {
     r: &'a Record,
+    proximity: f64,
     lexical: Option<f64>,
     similarity: Option<f64>,
     score: f64,
     frequency: usize,
+}
+impl Candidate<'_> {
+    fn hit(
+        &self,
+        q: &Request,
+        w: &Weights,
+        plan: &query::Plan,
+        budget: &mut usize,
+    ) -> Result<Hit, Error> {
+        Ok(Hit {
+            fields: self.r.project(q, budget)?,
+            spans: if q.highlight && self.lexical.is_some() {
+                plan.evaluate(q, self.r, w, true)
+                    .map_or_else(Vec::new, |e| e.spans)
+            } else {
+                Vec::new()
+            },
+            context: w
+                .ranking(q)
+                .map(|ctx| ctx.contributions(self.r, self.frequency, w.half_life, self.proximity)),
+            namespace: self.r.namespace.clone(),
+            id: self.r.id.clone(),
+            frequency: self.frequency,
+            score: self.score,
+            lexical: self.lexical,
+            similarity: self.similarity,
+        })
+    }
+}
+
+impl Hit {
+    /// Split a caller-owned field into unmarked and highlighted UTF-8 slices.
+    /// Adjacent and overlapping matches are joined. Escape slices before HTML rendering.
+    /// # Errors
+    /// Rejects invalid offsets. Supply the exact field from the scored snapshot.
+    pub fn highlights<'a>(
+        &self,
+        field: &str,
+        original: &'a str,
+    ) -> Result<Vec<(&'a str, bool)>, Error> {
+        let mut ranges: Vec<_> = self
+            .spans
+            .iter()
+            .filter(|s| s.field == field)
+            .map(|s| (s.start, s.end))
+            .collect();
+        ranges.sort_unstable();
+        let mut result = Vec::new();
+        let mut last = 0;
+        let mut it = ranges.into_iter().peekable();
+        while let Some((start, mut end)) = it.next() {
+            if start >= end || original.get(start..end).is_none() {
+                return Err(Error::Invalid);
+            }
+            while let Some((a, b)) = it.next_if(|(a, _)| *a <= end) {
+                if a >= b || original.get(a..b).is_none() {
+                    return Err(Error::Invalid);
+                }
+                end = end.max(b);
+            }
+            if start > last {
+                result.push((&original[last..start], false));
+            }
+            result.push((&original[start..end], true));
+            last = end;
+        }
+        if last < original.len() {
+            result.push((&original[last..], false));
+        }
+        Ok(result)
+    }
 }
 fn tie(a: &Candidate<'_>, b: &Candidate<'_>) -> std::cmp::Ordering {
     a.r.namespace
@@ -403,7 +481,7 @@ fn rank(rows: &mut [Candidate<'_>], weight: f64, k: f64, value: fn(&Candidate<'_
     }
 }
 #[allow(clippy::cast_precision_loss)] // Floating metrics are approximate. Counts, order keys and sums stay integral.
-fn summary(mut values: Vec<i64>, width: i64) -> Option<Summary> {
+fn summary(mut values: zeroize::Zeroizing<Vec<i64>>, width: i64) -> Option<Summary> {
     if values.is_empty() {
         return None;
     }
@@ -412,7 +490,7 @@ fn summary(mut values: Vec<i64>, width: i64) -> Option<Summary> {
     let sum = values.iter().copied().map(i128::from).sum::<i128>();
     let mut buckets = Map::new();
     let size = i128::from(width);
-    for &n in &values {
+    for &n in values.iter() {
         *buckets
             .entry(i128::from(n).div_euclid(size) * size)
             .or_default() += 1;
@@ -429,10 +507,18 @@ fn summary(mut values: Vec<i64>, width: i64) -> Option<Summary> {
     })
 }
 #[allow(clippy::cast_precision_loss)] // Exponential decay and display scores use f64.
-fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u64) -> Results {
+fn finish(
+    mut rows: Vec<Candidate<'_>>,
+    q: &Request,
+    w: &Weights,
+    generation: u64,
+    offset: usize,
+    plan: &query::Plan,
+) -> Result<Results, Error> {
+    let (facets, aggregate) = analytics::compute(&rows, q)?;
     let mut counts = std::collections::HashMap::new();
     let mut groups = Map::new();
-    let mut values = vec![];
+    let mut values = zeroize::Zeroizing::new(Vec::new());
     for c in &rows {
         let pair = counts
             .entry(c.r.text.as_str())
@@ -441,8 +527,11 @@ fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u6
         if let Order::Frecency(now) = q.order {
             pair.1 += (-(now.saturating_sub(c.r.time).max(0) as f64) / w.half_life).exp2();
         }
-        if let Some(n) = q.stats.as_ref().and_then(|s| c.r.number(s)) {
-            values.push(n);
+        if let Some(k) = &q.stats {
+            values.extend(c.r.measurements(k));
+            if values.len() > 4_000_000 {
+                return Err(Error::Limit);
+            }
         }
         if let Some(v) = q.group.as_ref().and_then(|s| c.r.fields.get(s)) {
             *groups.entry(v.clone()).or_default() += 1;
@@ -467,6 +556,9 @@ fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u6
             Order::Frequency => n as f64,
             Order::Frecency(_) => decay,
         };
+        if let Some(ctx) = w.ranking(q) {
+            c.score += ctx.contributions(c.r, n, w.half_life, c.proximity).total();
+        }
     }
     let compare = |a: &Candidate<'_>, b: &Candidate<'_>| {
         (match &q.order {
@@ -499,36 +591,25 @@ fn finish(mut rows: Vec<Candidate<'_>>, q: &Request, w: &Weights, generation: u6
         }
         rows.truncate(kept);
     }
-    if q.offset >= rows.len() || q.limit == 0 {
-        rows.clear();
-    }
-    let end = q.offset.saturating_add(q.limit);
-    if end < rows.len() {
-        rows.select_nth_unstable_by(end, compare);
-        rows.truncate(end);
-    }
-    rows.sort_unstable_by(compare);
+    paginate(&mut rows, offset, q.limit, compare);
+    let mut budget = 16 << 20;
     let hits = rows
         .into_iter()
-        .skip(q.offset)
+        .skip(offset)
         .take(q.limit)
-        .map(|c| Hit {
-            namespace: c.r.namespace.clone(),
-            id: c.r.id.clone(),
-            frequency: c.frequency,
-            score: c.score,
-            lexical: c.lexical,
-            similarity: c.similarity,
-        })
-        .collect();
-    Results {
+        .map(|c| c.hit(q, w, plan, &mut budget))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Results {
+        facets,
+        aggregate,
+        generations: Vec::new(),
         generation,
         total,
         unique: counts.len(),
         hits,
         summary: summary(values, q.width),
         groups,
-    }
+    })
 }
 
 #[derive(Clone)]
@@ -575,12 +656,18 @@ impl Index {
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<Key>, Error> {
-        if q.order != Order::Recent || q.vector.is_some() || q.group.is_some() || q.stats.is_some()
+        if q.has_output()
+            || q.highlight
+            || q.context.is_some()
+            || q.order != Order::Recent
+            || q.vector.is_some()
+            || q.group.is_some()
+            || q.stats.is_some()
         {
             return Err(Error::Invalid);
         }
         self.require_fresh(q)?;
-        let plan = q.plan()?;
+        let plan = q.plan_for(&self.weights)?;
         let mut seen = Set::new();
         let mut out = Vec::new();
         let mut skip = q.offset;
@@ -618,9 +705,13 @@ impl Index {
 }
 
 /// Type of an optional user attribute in a replicated collection.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    /// Multiple keyword labels.
+    Keywords,
+    /// Multiple integer measurements.
+    Integers,
     /// Free text.
     Text,
     /// Exact label.
@@ -645,6 +736,9 @@ pub struct Schema {
 }
 impl Schema {
     fn accepts(&self, r: &Record) -> bool {
+        r.tags.keys().all(|k| matches!(self.fields.get(k), Some(Kind::Keywords))) &&
+        r.metrics.keys().all(|k| matches!(self.fields.get(k), Some(Kind::Integers))) &&
+        r.nulls.iter().all(|k|self.fields.contains_key(k)) &&
         r.fields.keys().all(|name|matches!(self.fields.get(name),Some(Kind::Text|Kind::Keyword|Kind::Path)))&&
  r.numbers.iter().all(|(name,n)|match self.fields.get(name){Some(Kind::Integer|Kind::Timestamp)=>true,Some(Kind::Duration)=>*n>=0,_=>false})&&
  r.vectors.iter().all(|(name,v)|matches!(self.fields.get(name),Some(Kind::Vector(dim)) if *dim==v.len()))
@@ -684,7 +778,7 @@ impl Index {
         }
         let mut rows = Map::new();
         for r in records {
-            r.validate()?;
+            self.weights.check_record(&r)?;
             if r.namespace != namespace
                 || !schema.accepts(&r)
                 || rows.insert(r.id.clone(), Arc::new(r)).is_some()
@@ -699,4 +793,156 @@ impl Index {
         self.revisions.insert(namespace.into(), revision);
         Ok(())
     }
+}
+
+fn validate_batch(queries: &[Request]) -> Result<(), Error> {
+    if queries.len() > 128
+        || queries.iter().map(|q| q.limit.min(10001)).sum::<usize>() > 10000
+        || queries
+            .iter()
+            .filter(|q| q.group.is_some() || q.stats.is_some() || q.has_output())
+            .count()
+            > 1
+    {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+/// Validated execution strategy without query terms, identifiers or values.
+#[derive(Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent stages.
+pub struct QueryPlan {
+    /// Ranking order.
+    pub order: &'static str,
+    /// Lexical matching enabled.
+    pub lexical: bool,
+    /// Vector scoring enabled.
+    pub vector: bool,
+    /// Context scoring enabled.
+    pub context: bool,
+    /// Collapse identical text after access checks.
+    pub distinct: bool,
+    /// Requested page size.
+    pub limit: usize,
+    /// Immutable generation.
+    pub generation: u64,
+}
+impl Index {
+    /// Validate and describe a request without executing it.
+    /// # Errors
+    /// Rejects invalid, expired and unavailable requests.
+    pub fn explain(&self, q: &Request) -> Result<QueryPlan, Error> {
+        self.require_fresh(q)?;
+        q.plan_for(&self.weights)?;
+        if !self.current(self.generation) {
+            return Err(Error::Cancelled);
+        }
+        Ok(QueryPlan {
+            order: match q.order {
+                Order::Recent => "recent",
+                Order::Desc(_) => "desc",
+                Order::Relevance => "relevance",
+                Order::Frecency(_) => "frecency",
+                Order::Frequency => "frequency",
+            },
+            lexical: !q.text.trim().is_empty(),
+            vector: q.vector.is_some(),
+            context: self.weights.ranking(q).is_some(),
+            distinct: q.distinct,
+            limit: q.limit,
+            generation: self.generation,
+        })
+    }
+    /// Evaluate a bounded batch in one pass with a single stable access predicate.
+    /// # Errors
+    /// Fails atomically on invalid input, excess candidates or a stale snapshot.
+    pub fn search_batch(
+        &self,
+        queries: &[Request],
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<Vec<Results>, Error> {
+        self.search_batch_until(queries, allow, || false)
+    }
+    /// Execute a batch with cooperative cancellation. No partial results escape.
+    /// # Errors
+    /// Returns the same errors as `search_batch`, including `Error::Cancelled`.
+    pub fn search_batch_until(
+        &self,
+        queries: &[Request],
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Vec<Results>, Error> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        validate_batch(queries)?;
+        let plans = queries
+            .iter()
+            .map(|q| {
+                self.require_fresh(q)?;
+                q.plan_for(&self.weights)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut candidates: Vec<_> = queries.iter().map(|_| Vec::new()).collect();
+        let mut budget = 4_000_000usize;
+        for (ns, data) in self.data.iter() {
+            let active: Vec<_> = queries
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.namespaces.as_ref().is_none_or(|set| set.contains(ns)))
+                .collect();
+            if active.is_empty() {
+                continue;
+            }
+            for (id, r) in data {
+                if cancel() || !self.current(self.generation) {
+                    return Err(Error::Cancelled);
+                }
+                if !allow(ns, id) {
+                    continue;
+                }
+                for &(i, q) in &active {
+                    let rows = &mut candidates[i];
+                    let before = rows.len();
+                    Candidate::append(rows, r, q, &self.weights, &plans[i])?;
+                    budget = budget
+                        .checked_sub(rows.len() - before)
+                        .ok_or(Error::Limit)?;
+                }
+            }
+        }
+        let out = candidates
+            .into_iter()
+            .zip(queries)
+            .zip(&plans)
+            .map(|((rows, q), plan)| {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                finish(rows, q, &self.weights, self.generation, q.offset, plan)
+            })
+            .collect();
+        if cancel() || !self.current(self.generation) {
+            return Err(Error::Cancelled);
+        }
+        out
+    }
+}
+
+fn paginate<T>(
+    rows: &mut Vec<T>,
+    offset: usize,
+    limit: usize,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering + Copy,
+) {
+    if offset >= rows.len() || limit == 0 {
+        rows.clear();
+    }
+    let end = offset.saturating_add(limit);
+    if end < rows.len() {
+        rows.select_nth_unstable_by(end, compare);
+        rows.truncate(end);
+    }
+    rows.sort_unstable_by(compare);
 }

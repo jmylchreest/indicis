@@ -1,4 +1,4 @@
-// Package indicis runs bounded batches through the local Rust CLI.
+// Package indicis runs bounded batches through the local Rust CLI or optional native bridge.
 package indicis
 
 import (
@@ -18,6 +18,9 @@ type Client struct {
 
 // Record is an already authorised record.
 type Record struct {
+	Tags      map[string][]string  `json:"tags,omitempty"`
+	Metrics   map[string][]int64   `json:"metrics,omitempty"`
+	Nulls     []string             `json:"nulls,omitempty"`
 	Namespace string               `json:"namespace"`
 	ID        string               `json:"id"`
 	Text      string               `json:"text"`
@@ -29,6 +32,15 @@ type Record struct {
 
 // Query uses literal matching by default.
 type Query struct {
+	Select    []string       `json:"select,omitempty"`
+	Facets    []string       `json:"facets,omitempty"`
+	Aggregate *Aggregate     `json:"aggregate,omitempty"`
+	Highlight bool           `json:"highlight,omitempty"`
+	Context   map[string]any `json:"context,omitempty"`
+	Offset    int            `json:"offset,omitempty"`
+	Analyzer  any            `json:"analyzer,omitempty"`
+	Fuzzy     bool           `json:"fuzzy,omitempty"`
+
 	Text       string   `json:"text"`
 	Syntax     bool     `json:"syntax,omitempty"`
 	Namespaces []string `json:"namespaces"`
@@ -39,6 +51,20 @@ type Query struct {
 	Vector     *Vector  `json:"vector,omitempty"`
 }
 
+// Aggregate groups matching records by successive public fields.
+type Aggregate struct {
+	By     []string `json:"by"`
+	Metric string   `json:"metric,omitempty"`
+}
+
+// Bucket holds a group summary. Sum may exceed the int64 range.
+type Bucket struct {
+	Count, Observations int
+	Sum                 json.Number
+	Min, Max            *int64
+	Children            map[string]Bucket
+}
+
 // Vector supplies the target field and metric.
 type Vector struct {
 	Field  string    `json:"field"`
@@ -46,8 +72,17 @@ type Vector struct {
 	Metric string    `json:"metric"`
 }
 
-// Hit contains keys and scores only.
+// Span identifies a half-open byte range in the original UTF-8 field.
+type Span struct {
+	Field      string
+	Start, End int
+}
+
+// Hit contains keys and scores, with optional offsets and contextual contributions.
 type Hit struct {
+	Fields        map[string]json.RawMessage
+	Spans         []Span
+	Context       map[string]float64
 	Namespace, ID string
 	Score         float64
 	Frequency     int
@@ -55,6 +90,8 @@ type Hit struct {
 
 // Result counts occurrences before pagination.
 type Result struct {
+	Facets        map[string]map[string]int
+	Aggregate     *Bucket
 	Total, Unique int
 	Hits          []Hit
 }
@@ -64,27 +101,15 @@ func (c Client) Search(ctx context.Context, records []Record, queries ...Query) 
 	if !filepath.IsAbs(c.Binary) || len(queries) > 128 {
 		return nil, errors.New("invalid client request")
 	}
-	if records == nil {
-		records = []Record{}
-	}
-	if queries == nil {
-		return []Result{}, nil
-	}
-	request := map[string]any{"version": 1, "queries": queries, "records": records}
-	if c.Weights != nil {
-		request["weights"] = c.Weights
-	}
-	payload, err := json.Marshal(request)
+	payload, err := encode(c.Weights, records, queries)
 	if err != nil {
-		return nil, errors.New("invalid request")
+		return nil, err
 	}
 	defer clear(payload)
-	if len(payload) > 64<<20 {
-		return nil, errors.New("request too large")
-	}
 	cmd := exec.CommandContext(ctx, c.Binary, "run")
 	cmd.Stdin = bytes.NewReader(payload)
 	var output bytes.Buffer
+	defer func() { clear(output.Bytes()) }()
 	cmd.Stdout = &output
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -92,8 +117,37 @@ func (c Client) Search(ctx context.Context, records []Record, queries ...Query) 
 		}
 		return nil, errors.New("search failed")
 	}
+	return decode(output.Bytes(), len(queries))
+}
+
+func encode(weights map[string]any, records []Record, queries []Query) ([]byte, error) {
+	if len(queries) > 128 {
+		return nil, errors.New("invalid batch size")
+	}
+	if records == nil {
+		records = []Record{}
+	}
+	if queries == nil {
+		queries = []Query{}
+	}
+	request := map[string]any{"version": 1, "queries": queries, "records": records}
+	if weights != nil {
+		request["weights"] = weights
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, errors.New("invalid request")
+	}
+	if len(payload) > 64<<20 {
+		clear(payload)
+		return nil, errors.New("request too large")
+	}
+	return payload, nil
+}
+
+func decode(raw []byte, n int) ([]Result, error) {
 	var results []Result
-	if json.Unmarshal(output.Bytes(), &results) != nil || len(results) != len(queries) {
+	if json.Unmarshal(raw, &results) != nil || len(results) != n {
 		return nil, errors.New("invalid search response")
 	}
 	return results, nil

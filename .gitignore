@@ -5,3 +5,7 @@
 !.env.example
 /adapters/kingfisher/target/
 /lcov.info
+
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/

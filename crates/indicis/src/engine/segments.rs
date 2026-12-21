@@ -112,6 +112,14 @@ struct Posting {
     bytes: Vec<u8>,
     count: usize,
 }
+impl Drop for Posting {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+        self.prefix.zeroize();
+        self.last.zeroize();
+        self.count.zeroize();
+    }
+}
 impl Posting {
     fn add(&mut self, id: u32) {
         if self.count != 0 && self.last == id {
@@ -184,7 +192,13 @@ impl Segment {
             let id = Id::add(&mut ids, &r.id)?;
             r.id.clear();
             let time = r.time;
-            let extra = if r.fields.is_empty() && r.numbers.is_empty() && r.vectors.is_empty() {
+            let extra = if r.tags.is_empty()
+                && r.metrics.is_empty()
+                && r.nulls.is_empty()
+                && r.fields.is_empty()
+                && r.numbers.is_empty()
+                && r.vectors.is_empty()
+            {
                 None
             } else {
                 r.text.zeroize();
@@ -450,6 +464,9 @@ impl Layer {
                 record.time = row.time;
                 if let Some(extra) = &row.extra {
                     record.fields.clone_from(&extra.fields);
+                    record.tags.clone_from(&extra.tags);
+                    record.metrics.clone_from(&extra.metrics);
+                    record.nulls.clone_from(&extra.nulls);
                     record.numbers.clone_from(&extra.numbers);
                     record.vectors.clone_from(&extra.vectors);
                 }
@@ -599,19 +616,20 @@ impl Segments {
                 continue;
             }
             let r = &layer.seg.rows[n as usize];
+            let text = layer.seg.texts.get(r.text);
             if !matches!(q.filter, Filter::AnyRecord)
                 && !r.extra.as_ref().map_or_else(
                     || {
                         let mut empty = Record::default();
                         empty.time = r.time;
-                        q.filter.accepts(&empty)
+                        q.filter.accepts_text(&empty, text)
                     },
-                    |extra| q.filter.accepts(extra),
+                    |extra| q.filter.accepts_text(extra, text),
                 )
             {
                 continue;
             }
-            let text = layer.seg.texts.get(r.text);
+
             if !terms.iter().all(|t| text.contains(t)) || q.distinct && !seen.insert(text) {
                 continue;
             }
@@ -634,7 +652,10 @@ impl Segments {
 }
 
 fn validate(q: &Request) -> Result<(), Error> {
-    if q.order != Order::Recent
+    if q.has_output()
+        || q.order != Order::Recent
+        || q.context.is_some()
+        || q.highlight
         || q.vector.is_some()
         || q.group.is_some()
         || q.stats.is_some()

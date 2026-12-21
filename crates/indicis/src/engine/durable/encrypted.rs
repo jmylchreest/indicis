@@ -1,0 +1,75 @@
+//! Authenticated, name-bound storage. Applications own key wrapping and freshness.
+use super::{Error, LIMIT, Storage, Zeroizing};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInPlace};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+const HEADER: &[u8] = b"ISE1";
+const OVERHEAD: usize = 4 + 12 + 16;
+
+/// Authenticated object adapter for one exclusive store. Supply an independent
+/// random master key per collection. Never reuse a key across different stores.
+///
+/// Object counts, lengths, generation numbers and equality within a store remain visible.
+pub struct Encrypted<S> {
+    inner: S,
+    key: Zeroizing<[u8; 32]>,
+    names: Zeroizing<[u8; 64]>,
+}
+impl<S: Storage> Encrypted<S> {
+    /// Derive independent encryption and block identification keys.
+    /// # Errors
+    /// Returns Invalid on derivation failure.
+    pub fn new(inner: S, master: &[u8; 32]) -> Result<Self, Error> {
+        let hk = hkdf::Hkdf::<Sha256>::new(Some(b"indicis/ISE1"), master);
+        let mut key = Zeroizing::new([0; 32]);
+        let mut names = Zeroizing::new([0; 64]);
+        hk.expand(b"objects", &mut *key)
+            .map_err(|_| Error::Invalid)?;
+        hk.expand(b"names", &mut *names)
+            .map_err(|_| Error::Invalid)?;
+        Ok(Self { inner, key, names })
+    }
+}
+impl<S: Storage> Storage for Encrypted<S> {
+    fn block_id(&self, bytes: &[u8]) -> String {
+        let mut mac = <Hmac<Sha256> as Mac>::new((&*self.names).into());
+        mac.update(bytes);
+        format!("block-{:x}", mac.finalize().into_bytes())
+    }
+    fn list(&self) -> Result<Vec<String>, Error> {
+        self.inner.list()
+    }
+    fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let raw = self.inner.get(name)?;
+        if raw.len() as u64 > LIMIT || raw.len() < OVERHEAD || !raw.starts_with(HEADER) {
+            return Err(Error::Invalid);
+        }
+        let (head, body) = raw.split_at(16);
+        let (ciphertext, tag) = body.split_at(body.len() - 16);
+        let mut out = Zeroizing::new(ciphertext.to_vec());
+        Aes256Gcm::new((&*self.key).into())
+            .decrypt_in_place_detached(head[4..].into(), name.as_bytes(), &mut out, tag.into())
+            .map_err(|_| Error::Invalid)?;
+        Ok(out)
+    }
+    fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() as u64 > LIMIT - OVERHEAD as u64 {
+            return Err(Error::Limit);
+        }
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|_| Error::Unavailable)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(bytes.len() + OVERHEAD));
+        out.extend(HEADER);
+        out.extend(nonce);
+        out.extend(bytes);
+        let tag = Aes256Gcm::new((&*self.key).into())
+            .encrypt_in_place_detached((&nonce).into(), name.as_bytes(), &mut out[16..])
+            .map_err(|_| Error::Invalid)?;
+        out.extend_from_slice(&tag);
+        self.inner.create(name, &out)
+    }
+    fn remove(&mut self, name: &str) -> Result<(), Error> {
+        self.inner.remove(name)
+    }
+}

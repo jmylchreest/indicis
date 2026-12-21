@@ -1,0 +1,147 @@
+//! Local ranked store commands.
+use super::{Batch, Error, Path, decode, emit, open};
+use indicis::{Database, FileStore, Options, Request};
+use std::{
+    ffi::OsString,
+    io::{BufRead, Read},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+pub fn fresh(path: &Path) -> Result<(), Error> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).map_err(|_| Error::Unavailable)
+}
+fn number<T: std::str::FromStr>(arg: &OsString) -> Result<T, Error> {
+    arg.to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Invalid)
+}
+fn shell(
+    mut search: impl FnMut(&Request) -> Result<indicis::Results, Error>,
+    mut input: impl BufRead,
+) -> Result<(), Error> {
+    let mut line = Zeroizing::new(Vec::new());
+    loop {
+        line.zeroize();
+        let n = (&mut input)
+            .take((1 << 20) + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| Error::Unavailable)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if n > 1 << 20 {
+            return Err(Error::Limit);
+        }
+        match decode::<Request>(&line[..]).and_then(|q| search(&q)) {
+            Ok(results) => emit(&results)?,
+            Err(e) => emit(&serde_json::json!({"error":format!("{e:?}")}))?,
+        }
+    }
+}
+pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) -> Result<(), Error> {
+    let op = args.next().ok_or(Error::Invalid)?;
+    let dir = args.next().ok_or(Error::Invalid)?;
+    let path = Path::new(&dir);
+    let op = op.to_str().ok_or(Error::Invalid)?;
+    let args = args.collect::<Vec<_>>();
+    let options = std::env::var_os("INDICIS_OPTIONS")
+        .map(|s| decode(s.to_str().ok_or(Error::Invalid)?.as_bytes()))
+        .transpose()?
+        .unwrap_or_else(Options::default);
+    options.validate()?;
+    if op == "import" || op == "create" {
+        let batch: Batch = match (op, args.as_slice()) {
+            ("import", [file]) => open(Path::new(file))?,
+            (_, []) => decode(input)?,
+            _ => return Err(Error::Invalid),
+        };
+        if batch.version != 1 || !batch.queries.is_empty() {
+            return Err(Error::Invalid);
+        }
+        fresh(path)?;
+        return emit(
+            &Database::import(
+                FileStore::open(path)?,
+                batch.weights,
+                options,
+                batch.records,
+            )?
+            .generation(),
+        );
+    }
+    if let ("recover", [head, target]) = (op, args.as_slice()) {
+        return emit(
+            &Database::recover(
+                FileStore::open(path)?,
+                options,
+                number(head)?,
+                number(target)?,
+            )?
+            .generation(),
+        );
+    }
+    let mut db = Database::open(FileStore::open(path)?, options)?;
+    match (op, args.as_slice()) {
+        ("recent", []) => emit(&db.recent(&decode(input)?, |_, _| true, || false)?),
+        ("query", []) => emit(&db.search_all(&decode(input)?)?),
+        ("query", [n]) => emit(&db.search_at(number(n)?, &decode(input)?, |_, _| true)?),
+        ("batch", []) => emit(&db.search_batch(&decode::<Vec<Request>>(input)?, |_, _| true)?),
+        ("explain", []) => emit(&db.explain(&decode(input)?)?),
+        ("shell", []) => shell(|q| db.search_all(q), input),
+        ("resident", []) => {
+            let index = db.resident(|_, _| true)?;
+            shell(|q| index.search(q), input)
+        }
+        ("compression", []) => {
+            let level = db.compression();
+            let codec = match level {
+                Options::LZ4 => "lz4",
+                Options::ZSTD => "zstd",
+                0 => "raw",
+                _ => "gzip",
+            };
+            emit(&serde_json::json!({"codec":codec,"compression":level}))
+        }
+        ("snapshots", []) => emit(&db.snapshots()?),
+        ("verify", []) => {
+            emit(&serde_json::json!({"generation":db.generation(),"live":db.verify()?}))
+        }
+        ("commit", [n]) => emit(&db.commit(number(n)?, decode(input)?)?),
+        ("compact", [n]) => emit(&db.compact(number(n)?)?),
+        ("rollback", [n, target]) => emit(&db.rollback(number(n)?, number(target)?)?),
+        ("gc", [n, keep]) => emit(&db.collect(number(n)?, number(keep)?, false)?),
+        ("gc", [n, keep, flag]) if flag == "--apply" => {
+            emit(&db.collect(number(n)?, number(keep)?, true)?)
+        }
+        ("export", []) => {
+            let (weights, records) = db.export()?;
+            emit(&Batch {
+                version: 1,
+                weights,
+                records,
+                queries: Vec::new(),
+            })
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+pub fn publish(path: &Path, input: impl Read) -> Result<(), Error> {
+    let docs: Vec<indicis::Document> = decode(input)?;
+    fresh(path)?;
+    for name in ["index", "fragment", "trigram"] {
+        fresh(&path.join(name))?;
+    }
+    indicis::write_colophon(&docs, true, |name, data| {
+        use std::io::Write;
+        let target = path.join(name);
+        let mut file = tempfile::NamedTempFile::new_in(path).map_err(|_| Error::Unavailable)?;
+        file.write_all(data).map_err(|_| Error::Unavailable)?;
+        file.persist_noclobber(target)
+            .map_err(|_| Error::Unavailable)?;
+        Ok(())
+    })
+}

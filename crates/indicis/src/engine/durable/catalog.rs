@@ -1,0 +1,176 @@
+//! Generation-wide summaries are only valid for a fully authorised collection.
+use super::{
+    Database, Deserialize, Error, Manifest, Map, Serialize, Storage, Zeroizing, binary::Page,
+    codec, fragments::Fragments, read_block, valid_block,
+};
+use std::collections::HashMap;
+
+// A text ID is its first row ordinal within this generation. Its first slot
+// holds the frequency with the high bit set. Subsequent slots reference it.
+const FIRST: u32 = 1 << 31;
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Catalog {
+    pub totals: Map<u64, [usize; 2]>,
+    pub ids: Option<String>,
+}
+
+impl Catalog {
+    pub fn validate(&self, m: &Manifest) -> Result<(), Error> {
+        let n = m
+            .blocks
+            .values()
+            .flatten()
+            .try_fold(0usize, |sum, b| sum.checked_add(b.count))
+            .ok_or(Error::Limit)?;
+        if n > 4_000_000
+            || self.ids.as_ref().is_some_and(|s| !valid_block(s))
+            || self.totals.len() > 49
+            || self.totals.get(&0).is_none_or(|counts| counts[0] != n)
+            || self.totals.values().any(|&[total, unique]| {
+                total > n || unique > total || (self.ids.is_none() && total != unique)
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn build(texts: &[&str]) -> Result<(Self, Zeroizing<Vec<u8>>), Error> {
+        let mut ids = Zeroizing::new(Vec::<u32>::with_capacity(texts.len()));
+        let mut seen = HashMap::with_capacity(texts.len());
+        let mut first = vec![0u64; texts.len().div_ceil(64)];
+        for (i, &text) in texts.iter().enumerate() {
+            let origin = *seen.entry(text).or_insert(i);
+            if origin == i {
+                ids.push(FIRST + 1);
+                first[i / 64] |= 1 << (i % 64);
+            } else {
+                ids[origin] += 1;
+                ids.push(u32::try_from(origin).map_err(|_| Error::Limit)?);
+            }
+        }
+        let unique = seen.len();
+        drop(seen);
+        let mut bytes = Zeroizing::new(Vec::new());
+        if unique != texts.len() {
+            bytes.reserve_exact(texts.len() * 4);
+            for id in ids.iter() {
+                bytes.extend(id.to_le_bytes());
+            }
+        }
+        let mut totals = Map::new();
+        totals.insert(0, [texts.len(), unique]);
+        let fragments = Fragments::build(texts);
+        for (key, list) in &fragments.lists {
+            let total = list.iter().map(|v| v.count_ones() as usize).sum();
+            let unique = list
+                .iter()
+                .zip(&first)
+                .map(|(a, b)| (a & b).count_ones() as usize)
+                .sum();
+            totals.insert(*key, [total, unique]);
+        }
+        Ok((Self { totals, ids: None }, bytes))
+    }
+    fn load(
+        &self,
+        store: &impl Storage,
+        compression: Option<u32>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let Some(name) = &self.ids else {
+            return Ok(Zeroizing::default());
+        };
+        let data = store.get(name)?;
+        if store.block_id(&data) != *name {
+            return Err(Error::Invalid);
+        }
+        // Historical catalogs always wrote gzip. New ones follow the manifest.
+        let raw = if compression == Some(0) {
+            data
+        } else {
+            codec::decode(&data)?
+        };
+        if raw.len() != self.totals[&0][0] * 4 {
+            return Err(Error::Invalid);
+        }
+        Ok(raw)
+    }
+    pub fn frequency<S: Storage>(
+        &self,
+        store: &S,
+        compression: Option<u32>,
+    ) -> Result<impl Fn(usize) -> Result<usize, Error> + use<S>, Error> {
+        let ids = self.load(store, compression)?;
+        Ok(move |i: usize| {
+            if ids.is_empty() {
+                return Ok(1);
+            }
+            let slot = |j: usize| -> Result<u32, Error> {
+                let start = j.checked_mul(4).ok_or(Error::Invalid)?;
+                let raw = ids
+                    .get(start..)
+                    .and_then(|v| v.get(..4))
+                    .ok_or(Error::Invalid)?;
+                Ok(u32::from_le_bytes(
+                    raw.try_into().map_err(|_| Error::Invalid)?,
+                ))
+            };
+            let v = slot(i)?;
+            let head = if v < FIRST { slot(v as usize)? } else { v };
+            if head <= FIRST || (head - FIRST) as usize > ids.len() / 4 {
+                return Err(Error::Invalid);
+            }
+            Ok((head - FIRST) as usize)
+        })
+    }
+}
+
+type Built = Option<(Catalog, Zeroizing<Vec<u8>>)>;
+impl<S: Storage> Database<S> {
+    fn build_catalog(&self, m: &Manifest) -> Result<Built, Error> {
+        let mut budget = 512usize << 20;
+        let mut buffers = Vec::new();
+        for b in m.blocks.values().flatten() {
+            if !b.binary {
+                return Ok(None);
+            }
+            let raw = read_block(&self.store, b)?;
+            let Some(left) = budget.checked_sub(raw.len()) else {
+                return Ok(None);
+            };
+            budget = left;
+            buffers.push((raw, b.count));
+        }
+        let mut texts = Vec::new();
+        for (raw, count) in &buffers {
+            texts.extend(Page::open(raw, *count)?.rows.into_iter().map(|r| r.text));
+        }
+        Ok(Some(Catalog::build(&texts)?))
+    }
+    pub(super) fn summarize(&mut self, m: &mut Manifest) -> Result<(), Error> {
+        m.catalog = None;
+        if let Some((mut catalog, ids)) = self.build_catalog(m)? {
+            if !ids.is_empty() {
+                let bytes = codec::encode(ids, self.compression())?;
+                let name = self.store.block_id(&bytes);
+                if let Err(e) = self.store.create(&name, &bytes) {
+                    if e != Error::AlreadyExists || self.store.get(&name)? != bytes {
+                        return Err(e);
+                    }
+                }
+                catalog.ids = Some(name);
+            }
+            m.catalog = Some(catalog);
+        }
+        Ok(())
+    }
+    pub(super) fn check_catalog(&self, m: &Manifest) -> Result<(), Error> {
+        if let Some(c) = &m.catalog {
+            let (expected, ids) = self.build_catalog(m)?.ok_or(Error::Invalid)?;
+            if expected.totals != c.totals || ids != c.load(&self.store, m.compression)? {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
+}

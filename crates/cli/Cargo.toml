@@ -15,8 +15,14 @@ name = "indicis"
 path = "src/main.rs"
 doc = false
 
+[features]
+default = ["lz4", "gzip"]
+gzip = ["indicis/gzip"]
+lz4 = ["indicis/lz4"]
+zstd = ["indicis/zstd"]
+
 [dependencies]
-indicis = { path = "../indicis", version = "0.1" }
+indicis = { default-features = false, path = "../indicis", version = "0.1" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true

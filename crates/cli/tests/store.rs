@@ -186,3 +186,67 @@ fn recover_previous_generation_after_damage() {
         b"invalid"
     );
 }
+
+#[test]
+fn many_checks_every_partition_and_keeps_newer_deltas() {
+    let tmp = tempfile::tempdir().expect("private stores");
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    let run = |op: &str, paths: &[&std::path::Path], data: &str| {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .arg(op)
+            .args(paths)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cli");
+        p.stdin
+            .take()
+            .expect("stdin")
+            .write_all(data.as_bytes())
+            .expect("request");
+        p.wait_with_output().expect("result")
+    };
+    let query = r#"{"text":"log","order":"recent","limit":1}"#;
+    assert!(
+        run(
+            "init",
+            &[&a],
+            r#"{"records":[{"namespace":"a","id":"1","text":"log","time":10}]}"#
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            "init",
+            &[&b],
+            r#"{"records":[{"namespace":"b","id":"2","text":"log","time":1}]}"#
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        run("recent-many", &[&a, &b], query).stdout,
+        b"[{\"namespace\":\"a\",\"id\":\"1\"}]\n"
+    );
+    assert!(
+        run(
+            "append",
+            &[&b],
+            r#"{"records":[{"namespace":"b","id":"3","text":"log","time":11}]}"#
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        run("recent-many", &[&a, &b], query).stdout,
+        b"[{\"namespace\":\"b\",\"id\":\"3\"}]\n"
+    );
+    assert!(!run("recent-many", &[&a, &a], query).status.success());
+    std::fs::write(b.join("manifest-2"), b"broken").expect("corrupt");
+    let result = run("recent-many", &[&a, &b], query);
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}

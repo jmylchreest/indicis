@@ -11,9 +11,11 @@ Use synthetic or already authorised data. Native CLI snapshots contain compresse
 
 Index one screened UTF-8 file with `indicis init library --text README.md < README.md`. Use `append` for subsequent files. See [compact history indexes](docs/segments.md) for persistent segments, incremental writes, compaction, CLI examples and measured performance.
 
+See [IRB5 storage, codecs and measurements](docs/pages.md) for the current format. For one-shot history lookups, [db recent](docs/fresh.md) returns the newest keys and exits. For repeated queries, [resident search](docs/resident.md) keeps one authorised generation in memory in Rust, Go or the CLI. See [embedded ranked search](docs/embedded.md) for durable commits, analytics, native Go bindings, migration and optional authenticated storage. The [comparison suite](docs/comparison.md) measures key-only and ranked workloads separately.
+
 ## Two distinct contracts
 
-**Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Keep the existing Go implementation and JavaScript reader as references. The Rust reader runs against checked-in upstream fixtures. A native builder follows if a consumer needs it.
+**Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Keep the existing Go implementation and JavaScript reader as references. The Rust reader runs against checked-in upstream fixtures. Use `indicis publish DIR` to build a v1 publication from public documents.
 
 **Extensible local search.** Allow different analysis, candidate generation, filters and ranking without changing the meaning of v1 indexes. Strict command search and vault label suggestions are separate profiles. No network, key storage, shell execution, database or systemd dependency in the core library.
 

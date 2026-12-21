@@ -1,0 +1,122 @@
+# Embedded ranked search
+
+Use `Index` for caller-owned memory, `Database<S>` for a durable ranked collection and [paged timelines](segments.md) for literal history lookup. All three run synchronously. The ranked store is experimental. CLI storage is **plaintext**. Rust applications can opt into the encrypted adapter below. Use a private directory, screened data and a trusted client policy. Only expose a collection the caller may access.
+
+## Try a ranked store
+
+Run from the repository root with a fresh destination.
+
+```sh
+cargo build --locked --release -p indicis-cli
+bin=target/release/indicis
+"$bin" db create demo <<'JSON'
+{
+  "version": 1,
+  "weights": {"policy": {
+    "text": {"kind":"text"},
+    "labels": {"kind":"keywords","filter":true,"aggregate":true,"project":true},
+    "shell": {"kind":"keyword","aggregate":true},
+    "ms": {"kind":"integers","aggregate":true},
+    "cwd": {"kind":"path","filter":true,"project":true}
+  }},
+  "records": [
+    {"namespace":"a","id":"1","text":"git log","fields":{"shell":"zsh"},
+     "tags":{"labels":["repo","repo","cli"]},"metrics":{"ms":[12,14]},"nulls":["cwd"]}
+  ]
+}
+JSON
+"$bin" db query demo <<'JSON'
+{
+  "text":"log git",
+  "filter":{"all":[{"eq":["labels","cli"]},{"any":[{"null":"cwd"},{"missing":"cwd"}]}]},
+  "select":["labels","cwd"],"facets":["labels"],
+  "aggregate":{"by":["shell","labels"],"metric":"ms"}
+}
+JSON
+echo '{"text":"absent"}' | "$bin" db explain demo
+echo '{"delete":[{"namespace":"a","id":"1"}]}' | "$bin" db commit demo 1
+"$bin" db rollback demo 2 1
+"$bin" db verify demo
+"$bin" db gc demo 3 1
+```
+
+The first generation has one hit. The projected directory is null. Both labels have count one. The zsh group has two observations with sum 26. The deletion publishes generation 2 and rollback publishes generation 3 with one live record. The final command previews collection.
+
+## CLI and migration
+
+Commands follow `indicis db OP DIR [ARGS]`. JSON requests arrive over stdin. Mutations require the current generation, except creation and import.
+
+| Operation and arguments | Effect |
+| --- | --- |
+| `create` or `import` | Load a version 1 batch without queries into a fresh directory. |
+| `import FILE` | Read a gzip snapshot from `indicis build`. Last record per key wins. |
+| `export` | Emit the full live batch and settings as plaintext JSON. Pipe to `db import NEW` or `build FILE` within the 64 MiB input limit. |
+| `commit HEAD` | Apply a JSON object with optional `records` and `delete` arrays. Deletions win. |
+| `query [GEN]` | Rank the current or a retained generation. |
+| `recent` | [Return newest keys](fresh.md) for an `order=recent` request without totals, projections or highlights. |
+| `batch` | Evaluate an array of requests over one snapshot. |
+| `shell` | Keep the lease open, read one JSON request per line and emit one result or error per line. EOF ends the session. Each line is limited to 1 MiB. |
+| `resident` | Same framing as `shell`. Load the [resident index](resident.md) once and keep the exclusive lease until EOF. |
+| `explain` | Report query stages, generation and candidate versus total blocks. No request terms or hit values. |
+| `snapshots` and `verify` | List generations or validate every live block in the current generation. |
+| `compression` | Show the effective codec and numeric setting for the next write. |
+| `compact HEAD` | Rewrite live buckets using the selected compression. |
+| `rollback HEAD TARGET` | Validate and republish a retained generation. |
+| `recover HEAD TARGET` | Republish an older verified generation even when the latest manifest cannot be decoded. Supply the exact highest generation number. |
+| `gc HEAD KEEP [--apply]` | Count retired manifests and unreachable blocks. Explicit application verifies retained data first. Keep at least one generation. |
+
+A failed import can leave an unpublished directory. Use a fresh destination for a retry. Check the current generation after uncertain I/O before retrying a write. Neither recovery nor rollback enforces external authorisation or revocation. Old snapshots can restore deleted records. Apply retention and backup policies accordingly.
+
+## Storage contract
+
+`FileStore::open` takes an exclusive advisory lease on an existing private directory, including during reads. Use a local filesystem with reliable locking. Each key hashes to one of 32 buckets. A commit validates every block of each touched bucket. It reuses unchanged blocks and repacks edited records and any insert tail into immutable blocks targeting 1 MiB before compression. The writer estimates size directly from fields. Compaction repacks all live records. SHA-256 names permit reuse of identical blocks. Files are synced and published without overwrite, then the checksummed manifest is published last. Unix also syncs the directory. Power loss guarantees depend on the filesystem and platform. Readers ignore orphan blocks and reject a damaged head. Checksums detect accidental corruption. They provide no authentication or encryption.
+
+An application can implement `Storage` over an object backend with exclusive access, consistent listing, bounded reads, durable atomic create-if-absent and ordered removal. Reserve the entire prefix for the database. Return `AlreadyExists` only on a name conflict. A concrete network backend and concurrent writers remain outside the library.
+
+New indexes use LZ4 by default. A successful write persists the [per-index codec](pages.md#per-index-configuration). Use `INDICIS_OPTIONS='{"compression":"gzip","cache_blocks":0}'` or Rust `Options` to override it. The FIFO cache holds up to 1,024 decompressed blocks and at most 256 MiB of payload. It is disabled by default. Call `clear_cache` or drop the database before locking. Cached records can retain sensitive data.
+
+Literal fragments can skip blocks using a trigram bitmap. Syntax and analysed searches take the conservative path. Eligible vector-only requests stream scores directly from binary blocks. The direct path ranks borrowed columns. The general path materialises candidate records in memory and applies exact checks. Verification reads every block regardless of pruning. Use the in-memory install API for authenticated source revisions. Persistent database generations do not encode replication floors.
+
+### Binary blocks
+
+New blocks use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace, ID and primary content, little-endian timestamps, sparse keyword and numeric columns and a JSON extension for arrays and nulls. Vectors use little-endian f32 values. Each block holds an inverted list per case-sensitive whitespace term, referring to its byte offset in the first matching row and delta-coded row IDs. Full verification reconstructs the dictionary. Size and row count determine boundaries with a 4,096-row ceiling. For larger blocks the writer records selected sparse trigram posting masks over 64-row pages. Absent postings never exclude a page. The reader checks the actual fragments before accepting a result. IRB4 adds [frequent fragment bitmaps and time ordering](fresh.md). IRB4, IRB3, IRB2 and JSON blocks remain readable. Run `db compact DIR HEAD` to upgrade the live generation. Older executables cannot read the new manifests.
+
+For vector-only relevance searches with no extra output, grouping, analytics, filters, distinct or context scoring, `db explain` can report `direct`. This path uses a bounded heap and checks authorisation before scoring. The same flag applies to literal primary-text searches ordered by relevance or time without context, syntax, highlighting, vector scoring or legacy stats and grouping. This path filters and accumulates facets and nested metrics per block, retains a bounded heap for the requested prefix and fetches projections for winners. Time bounds can skip ranking older blocks after the heap fills. Scoped searches compute exact totals and duplicate frequencies over eligible matches. Unrestricted recent searches can use generation summaries via Rust `search_all`, CLI `query` and `shell`. The path retains candidate block buffers and per-text counts. Distinct requests also keep a best candidate per text. Multi-field scoring, batches, historical reads and mixed legacy stores use the general path.
+
+Queries limit candidate payloads to 512 MiB. Commits limit live rows to four million. These limits exclude auxiliary allocations. Rust callers can use `search_until` and `search_batch_until` for cooperative cancellation between units of work. Blocking I/O, individual decodes and sorts can delay a cancellation.
+
+### Optional authenticated storage
+
+Enable the Rust crate feature `encrypted` and pass `Encrypted::new(FileStore::open(dir)?, &master)?` to `Database::create` or `Database::open`. Use a fresh private collection and a separate random 32-byte master per store. An application supplies and clears the master. To migrate, import authorised records into a new encrypted store and verify it before applying a separate retirement policy. Wrapping a plaintext store in place does not migrate it.
+
+The ISE1 adapter uses HKDF-SHA256 with separate labels for AES-256-GCM objects and HMAC-SHA256 block IDs. Each write uses a fresh 96-bit OS-random nonce and authenticates the immutable name. Corruption, substitution and wrong keys fail closed. An application must manage key lifetimes, rotation, access and trusted generation floors. A backend can still omit or replay an entire generation. Names reveal generation numbers and repeated blocks. Lengths, timing, access patterns and cached plaintext remain observable. This adapter has synthetic test coverage and has not received independent security review.
+
+## Query and API contract
+
+Use [field policies](ranked.md) to allow each operation. A field must have a single representation. Names `text` and `time` are reserved. A record may have 256 optional attributes, 4,096 array elements and 1 MiB of combined text. Store keyword arrays in `tags`, integer arrays in `metrics` and explicit null field names in `nulls`. Equality and ranges match any element. Empty arrays and nulls satisfy `exists`. Absent fields alone satisfy `missing`. Compose predicates with `all`, `any` and `not`.
+
+Projection, facets and nested aggregation require a strict policy. Enable `project` only on retrievable fields. Missing values are omitted, nulls are returned explicitly and vectors cannot be retrieved. Enable `aggregate` only on public dimensions or measurements. A record contributes once per distinct label at each level and once per measurement to each applicable group. Counts precede deduplication and pagination. Limits are 64 selected fields, 16 facets and four grouping levels.
+
+`Index::search_batch` and `Database::search_batch` share one access decision per visited record. The predicate must stay stable for the batch. Requests retain independent ordering and ranking. The batch fails as a unit on invalid input, stale snapshots or budget exhaustion. Allow up to 128 requests, 10,000 requested hits, four million candidate matches and one request with projection or analytics. `Batch::execute` assumes every input record has already been authorised.
+
+The compatibility boundary includes the version 1 JSON batch, the bounded Rust function `indicis::v1::run(&[u8])` and the `indicis_batch_v1` symbol. Preserve existing request meanings and allow additive response fields. Reject unknown input fields and unsupported versions. Rust source APIs remain pre-1.0. Prefer constructors and defaults to exhaustive struct literals. The CLI `explain FILE` now returns a plan. Use `query FILE` for scored hits.
+
+## Go and Colophon
+
+The default [Go client](../go/client.go) uses a subprocess. Build the optional [in-process client](../go/native.go) with a C compiler and the matching static library in the default target directory.
+
+```sh
+cargo build --release --locked -p indicis-native -p indicis-cli
+cd go
+INDICIS_BIN="$PWD/../target/release/indicis" go test -tags indicis_native -count=1 ./...
+```
+
+Use `NativeClient{Weights: weights}.Search(ctx, records, queries...)` with cgo and the build tag. The binding copies JSON across two synchronous callbacks using an opaque Go handle. Neither side retains a foreign pointer. Input and output are each limited to 64 MiB. The host checks cancellation before and after the call. Use the process client for interruption during execution. Both batch transports rebuild the in-memory index per call. Use [NativeClient.Open](resident.md) for repeated queries. Native linking was tested on Linux amd64.
+
+`indicis publish DIR` accepts a JSON array of public documents with `id`, `title`, `url`, `body` and optional string `meta`. It emits a fresh Colophon v1 publication with simple-1 terms, prefix and typo shards, and 200-character excerpts. Rust callers can disable typo shards with `write_colophon`. Each object has a 16 MiB limit. The builder enforces additional term and expansion budgets. Publish only content suitable for disclosure.
+
+The [contract suite](../crates/indicis/tests/contract.rs) rebuilds three pinned publications and compares ordering and scores against Go expectations. The browser reader also matched all 23 queries in a local trial. An external Go trial indexed 90 Aide handler symbols and retrieved `APIListFindings` in the first ten results for `findings list`. The nine synthetic history cases agree between memory and disk. Recursh integration awaits its executable and authenticated archive.
+
+## Measurement
+
+Run `python3 benches/ranked.py --rows 100000 --runs 5` after the release build. It compares ranked responses against the gzip scan oracle and reports build, update, size and query costs. See the [comparison suite](comparison.md) for additional engines and workload differences.

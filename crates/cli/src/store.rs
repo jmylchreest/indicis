@@ -181,6 +181,11 @@ pub fn execute(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
             let mut page = Vec::new();
             for (index, name) in manifest.files.iter().enumerate() {
                 let file = dir.open(name).map_err(unavailable)?;
+                if manifest.paged && manifest.files.len() == 1 {
+                    page =
+                        Segments::default().recent_seekable(file, &req, |_, _| true, || false)?;
+                    break;
+                }
                 let possible = if index == 0 && manifest.paged {
                     Segment::paged_might_match(file, &req)?
                 } else {
@@ -188,7 +193,7 @@ pub fn execute(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
                 };
                 if possible {
                     page = if manifest.paged {
-                        load(&dir, &manifest, 1)?.recent_paged(
+                        load(&dir, &manifest, 1)?.recent_seekable(
                             dir.open(&manifest.files[0]).map_err(unavailable)?,
                             &req,
                             |_, _| true,
@@ -320,4 +325,36 @@ pub fn prune(root: &Path, apply: bool) -> Result<(), Error> {
     emit(
         &serde_json::json!({"applied":apply,"segments":files.len(),"manifests":old.len(),"generation":active.generation}),
     )
+}
+
+pub fn many(paths: impl Iterator<Item = std::path::PathBuf>, q: &Request) -> Result<(), Error> {
+    let mut stores = Vec::new();
+    let mut bases = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        if stores.len() == 256 {
+            return Err(Error::Limit);
+        }
+        if !seen.insert(fs::canonicalize(&path).map_err(unavailable)?) {
+            return Err(Error::Invalid);
+        }
+        let dir = open(&path)?;
+        let manifest = current(&dir)?;
+        if !manifest.paged {
+            return Err(Error::Invalid);
+        }
+        bases.push(dir.open(&manifest.files[0]).map_err(unavailable)?);
+        stores.push((load(&dir, &manifest, 1)?, dir, manifest.generation));
+    }
+    if stores.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let readers = stores.iter().map(|(db, _, _)| db).zip(bases);
+    let hits = Segments::recent_many(readers, q, |_, _| true, || false)?;
+    for (_, dir, generation) in stores {
+        if current(&dir)?.generation != generation {
+            return Err(Error::Cancelled);
+        }
+    }
+    emit(&hits)
 }

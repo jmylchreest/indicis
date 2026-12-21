@@ -1,5 +1,7 @@
 # Using Indicis locally
 
+See [embedded ranked stores](embedded.md) for the database CLI and native Go binding. See [ranked application search](ranked.md) for strict field policies, highlighting, context, multi-index search and cursors. Review [privacy limits](privacy.md) before indexing sensitive records.
+
 ## Run a hybrid search
 
 Supply already authorised records and embeddings. The engine performs no model downloads or network calls. This example gives the title extra weight and searches two records in one process.
@@ -62,7 +64,7 @@ Clone an index for a concurrent read. Writes invalidate older clones, and the ne
 ## Diagnostics and Go
 
 - `indicis colophon DIR` reads a JSON lookup containing `text`, `limit` and optional `fuzzy` from stdin. Treat returned URLs and snippets as untrusted. Library callbacks must confine all reads. The CLI uses a directory capability. The reader caps a decoded object at 16 MiB and decoded query reads at 64 MiB.
-- `indicis build FILE` reads a version 1 batch without queries. `inspect FILE` and `verify FILE` decode it, validate records and report input and live counts. `query FILE` and `explain FILE` read one request and return the same scored JSON. `compact IN OUT` keeps the last occurrence per namespace and ID. Both writers require a fresh destination. Old files remain until the caller removes them.
+- `indicis build FILE` reads a version 1 batch without queries. `inspect FILE` and `verify FILE` decode it, validate records and report input and live counts. `query FILE` returns scored JSON. `explain FILE` prints a redacted plan. `compact IN OUT` keeps the last occurrence per namespace and ID. Both writers require a fresh destination. Old files remain until the caller removes them.
 - Files contain **compressed plaintext**. These diagnostic snapshots rebuild the in-memory index on open. They offer no authentication or secure deletion. Use a private directory and synthetic data. Do not use these files for encrypted history replication. Never put real queries in command arguments or shell literals.
 - The [Go client](../go/client.go) launches one trusted binary per batch with stdin and context cancellation. It shares the Rust engine and a subset of the JSON contract. Use an absolute executable path. The CLI accepts up to 64 MiB per input, 128 requests, 10,000 requested hits combined and one analytics request per batch. Go and JSON may retain copies.
 

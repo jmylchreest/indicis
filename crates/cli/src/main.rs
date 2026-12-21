@@ -1,7 +1,7 @@
 //! Local diagnostics. Requests come from stdin to keep queries out of argv.
 #![allow(clippy::multiple_crate_versions)] // cap-std platform compatibility dependencies.
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
-use indicis::{Error, Index, Reader, Record, Request, Weights};
+use indicis::{Batch, Error, Index, Reader, Request};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env,
@@ -10,20 +10,11 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+mod db;
 mod store;
 const MAX: u64 = 64 << 20;
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
-    version: u8,
-    #[serde(default)]
-    weights: Weights,
-    records: Vec<Record>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    queries: Vec<Request>,
-}
 fn read(r: impl Read) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut buf = Zeroizing::new(Vec::new());
     r.take(MAX + 1)
@@ -43,9 +34,15 @@ fn emit(v: &impl Serialize) -> Result<(), Error> {
     writeln!(out).map_err(|_| Error::Unavailable)
 }
 fn open(path: &Path) -> Result<Batch, Error> {
+    open_bounded(path, &mut (64 << 20))
+}
+
+fn open_bounded(path: &Path, remaining: &mut usize) -> Result<Batch, Error> {
     let bytes = read(File::open(path).map_err(|_| Error::Unavailable)?)?;
     let mut decoder = GzDecoder::new(bytes.as_slice());
-    let batch: Batch = decode(&mut decoder)?;
+    let raw = read((&mut decoder).take(*remaining as u64 + 1))?;
+    *remaining = remaining.checked_sub(raw.len()).ok_or(Error::Limit)?;
+    let batch: Batch = serde_json::from_slice(&raw).map_err(|_| Error::Invalid)?;
     if !decoder.into_inner().is_empty() || !batch.queries.is_empty() {
         return Err(Error::Invalid);
     }
@@ -104,6 +101,24 @@ struct Lookup {
     #[serde(default)]
     fuzzy: bool,
 }
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+fn query_many(paths: impl Iterator<Item = std::ffi::OsString>, q: &Request) -> Result<(), Error> {
+    let mut sources = Vec::new();
+    let mut remaining = 64 << 20;
+    for name in paths {
+        if sources.len() == 256 {
+            return Err(Error::Limit);
+        }
+        sources.push(index(open_bounded(Path::new(&name), &mut remaining)?)?);
+    }
+    let views: Vec<_> = sources.iter().collect();
+    emit(&Index::search_many(&views, q, |_, _| true)?)
+}
 fn execute() -> Result<(), Error> {
     let mut args = env::args_os().skip(1);
     let operation = args.next().ok_or(Error::Invalid)?;
@@ -113,27 +128,29 @@ fn execute() -> Result<(), Error> {
         return Ok(());
     }
     let stdin = io::stdin().lock();
-    if mode == "run" {
-        if args.next().is_some() {
-            return Err(Error::Invalid);
-        }
+    if mode == "query-many" {
+        return query_many(args, &decode(stdin)?);
+    }
+    if mode == "recent-many" {
+        return store::many(args.map(std::path::PathBuf::from), &decode(stdin)?);
+    }
+    if mode == "db" {
+        return db::execute(args, stdin);
+    }
+    if mode == "run" && args.len() == 0 {
         return run(stdin);
     }
     let name = args.next().ok_or(Error::Invalid)?;
     let path = Path::new(&name);
     if matches!(mode, "init" | "append") {
         if let Some(flag) = args.next() {
-            if flag != "--text" {
+            if flag != "--text" || args.len() != 1 {
                 return Err(Error::Invalid);
             }
             let id = args
                 .next()
-                .ok_or(Error::Invalid)?
-                .into_string()
-                .map_err(|_| Error::Invalid)?;
-            if args.next().is_some() {
-                return Err(Error::Invalid);
-            }
+                .and_then(|v| v.into_string().ok())
+                .ok_or(Error::Invalid)?;
             return store::text(mode, path, id, stdin);
         }
     }
@@ -180,6 +197,7 @@ fn execute() -> Result<(), Error> {
         "init" | "append" | "recent" | "check" | "vacuum" | "squash" => {
             store::execute(mode, path, stdin)
         }
+        "publish" => db::publish(path, stdin),
         "build" => build(path, &decode(stdin)?),
         "colophon" => {
             let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
@@ -188,7 +206,8 @@ fn execute() -> Result<(), Error> {
             let q: Lookup = decode(stdin)?;
             emit(&reader.search(&q.text, q.limit, q.fuzzy)?)
         }
-        "query" | "explain" => {
+        "explain" => emit(&index(open(path)?)?.explain(&decode(stdin)?)?),
+        "query" => {
             let db = index(open(path)?)?;
             emit(&db.search(&decode(stdin)?, |_, _| true)?)
         }
@@ -222,6 +241,7 @@ Use already authorised, screened records. No automatic secrets scan.
   append DIR        Publish an immutable delta of records and delete keys
   init/append DIR --text ID    Read one UTF-8 document from stdin (up to 1 MiB)
   squash DIR        Merge only deltas, preserving the base
+  recent-many DIR...  Merge independent paged stores with disjoint keys
   recent DIR        Search a timeline with a literal recent request
   prune DIR [--apply]    Preview or remove superseded generations
   recover DIR GENERATION OUT    Restore an explicit generation to a new directory
@@ -231,9 +251,13 @@ Use already authorised, screened records. No automatic secrets scan.
   build FILE        Write a new version 1 snapshot from a batch
   inspect FILE      Print version, input count and live count
   verify FILE       Check decoding and record validity
+  query-many FILE...   Rank independent snapshots with disjoint namespaces
   query FILE        Read a request and print hits with scores
-  explain FILE      Alias for query
+  explain FILE      Print a redacted query plan
+  db OP DIR [ARGS]  Ranked store. See docs/embedded.md for operations
+  db compression DIR   Show the effective codec for the next write
   compact IN OUT    Write the last entry for each namespace and ID
+  publish DIR       Write a Colophon v1 index from public documents
   colophon DIR      Search a v1 publication with text, limit and optional fuzzy
 
 See docs/usage.md for request examples.",
@@ -241,22 +265,5 @@ See docs/usage.md for request examples.",
     );
 }
 fn run(stdin: impl Read) -> Result<(), Error> {
-    let mut batch: Batch = decode(stdin)?;
-    let queries = std::mem::take(&mut batch.queries);
-    if queries.len() > 128
-        || queries.iter().map(|q| q.limit.min(10001)).sum::<usize>() > 10000
-        || queries
-            .iter()
-            .filter(|q| q.group.is_some() || q.stats.is_some())
-            .count()
-            > 1
-    {
-        return Err(Error::Limit);
-    }
-    let db = index(batch)?;
-    let results = queries
-        .iter()
-        .map(|q| db.search(q, |_, _| true))
-        .collect::<Result<Vec<_>, _>>()?;
-    emit(&results)
+    emit(&decode::<Batch>(stdin)?.execute()?)
 }
