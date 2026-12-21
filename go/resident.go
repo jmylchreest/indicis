@@ -12,6 +12,7 @@ type Engine = native.Engine
 const (
 	Scan     = native.Scan
 	Trigram  = native.Trigram
+	Terms    = native.Terms
 	Equality = native.Equality
 )
 

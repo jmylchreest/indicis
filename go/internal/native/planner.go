@@ -7,6 +7,7 @@ type Engine string
 const (
 	Scan     Engine = "scan"
 	Trigram  Engine = "trigram"
+	Terms    Engine = "terms"
 	Equality Engine = "equality"
 )
 

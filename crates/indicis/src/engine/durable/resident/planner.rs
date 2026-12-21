@@ -1,5 +1,6 @@
 //! Optional exact candidate restrictions over authorised resident chunks.
 mod memory;
+mod terms;
 use super::{
     Arc, Candidate, Chunk, Error, Filter, HashMap, Request, Resident, Results, Weights, finish,
 };
@@ -21,6 +22,8 @@ pub enum Engine {
     Trigram,
     /// Exact keyword and multivalue equality predicates.
     Equality,
+    /// Field-local analysed token prefixes.
+    Terms,
 }
 
 /// Compiled resident engine metadata.
@@ -39,11 +42,12 @@ pub struct Capability {
 }
 /// Discover engines independently of an individual collection.
 #[must_use]
-pub fn capabilities() -> [Capability; 3] {
+pub fn capabilities() -> [Capability; 4] {
     [
         (Engine::Scan, "all", "all"),
         (Engine::Trigram, "weighted text", "substring, token prefix"),
         (Engine::Equality, "keyword, tags, text", "eq, all, any"),
+        (Engine::Terms, "analysed text", "token prefix"),
     ]
     .map(|(engine, fields, operators)| Capability {
         engine,
@@ -132,6 +136,13 @@ pub(super) struct Acceleration {
     bytes: usize,
 }
 impl Acceleration {
+    fn lexical(&self) -> bool {
+        self.options
+            .engines
+            .iter()
+            .any(|e| matches!(e, Engine::Trigram | Engine::Terms))
+    }
+
     pub(super) const fn enabled(&self) -> bool {
         self.options.prepare || !self.options.engines.is_empty()
     }
@@ -141,6 +152,7 @@ impl Acceleration {
 // exclude rows under NOT, or to decide final eligibility.
 #[derive(Default)]
 struct Derived {
+    dictionary: terms::Dictionary,
     field_count: usize,
     hash: RandomState,
     lists: HashMap<u64, Vec<u16>>,
@@ -182,6 +194,7 @@ impl Derived {
             ..Self::default()
         };
         derived.charge(size_of::<Self>(), left)?;
+        let terms = options.engines.contains(&Engine::Terms);
         let grams = options.engines.contains(&Engine::Trigram);
         for i in 0..c.rows.len() {
             if i % 64 == 0 && cancel() {
@@ -209,8 +222,8 @@ impl Derived {
                 )?;
                 fields.reserve_exact(w.fields.len());
             }
-            if grams || options.prepare {
-                for (key, weight) in &w.fields {
+            if grams || terms || options.prepare {
+                for (index, (key, weight)) in w.fields.iter().enumerate() {
                     let raw = if key == "text" {
                         Some(row.text)
                     } else {
@@ -236,6 +249,11 @@ impl Derived {
                             .and_then(|f| f.analyser)
                         {
                             let analysed = Prepared::new(a, raw);
+                            if terms {
+                                for t in analysed.tokens() {
+                                    derived.token(index, &t.term, pos, left)?;
+                                }
+                            }
                             if grams && let Some(field) = field {
                                 for token in analysed.tokens() {
                                     derived.grams(field, &token.term, pos, left)?;
@@ -245,8 +263,13 @@ impl Derived {
                                 derived.charge(analysed.bytes(), left)?;
                                 data = Some(analysed);
                             }
-                        } else if grams && let Some(field) = field {
-                            derived.grams(field, raw, pos, left)?;
+                        } else {
+                            if terms {
+                                derived.uncovered(pos, left)?;
+                            }
+                            if grams && let Some(field) = field {
+                                derived.grams(field, raw, pos, left)?;
+                            }
                         }
                     }
                     if options.prepare {
@@ -491,6 +514,7 @@ impl<'a> ChunkPlan<'a> {
             for engine in engines {
                 match engine {
                     Engine::Trigram => restrictions.push(d.lexical(groups)),
+                    Engine::Terms => restrictions.extend(d.dictionary.candidates(groups)),
                     Engine::Equality => restrictions.extend(d.filter(&q.filter)),
                     Engine::Scan => {}
                 }
@@ -769,9 +793,9 @@ impl Resident {
             }
             let reason = if !enabled.contains(&engine) {
                 Some("disabled")
-            } else if engine == Engine::Trigram && q.vector.is_some() {
+            } else if matches!(engine, Engine::Trigram | Engine::Terms) && q.vector.is_some() {
                 Some("hybrid")
-            } else if engine == Engine::Trigram
+            } else if matches!(engine, Engine::Trigram | Engine::Terms)
                 && (q.fuzzy || q.analyser.is_some() || q.syntax && self.weights.policy.is_some())
             {
                 Some("analysis")
@@ -781,6 +805,10 @@ impl Resident {
                     .any(|g| !g.iter().any(|v| v.iter().all(|s| s.len() >= 3)))
             {
                 Some("short_or_optional")
+            } else if engine == Engine::Terms
+                && (q.syntax || groups.is_empty() || groups.iter().any(Vec::is_empty))
+            {
+                Some("analysis")
             } else if engine == Engine::Equality && !equality(&q.filter) {
                 Some("filter")
             } else {
@@ -829,7 +857,7 @@ impl Resident {
         mut stats: Option<&mut Diagnostics>,
         cancel: &impl Fn() -> bool,
     ) -> Result<Results, Error> {
-        let groups = if self.acceleration.options.engines.contains(&Engine::Trigram) {
+        let groups = if self.acceleration.lexical() {
             plan.restrictions()
         } else {
             Vec::new()
