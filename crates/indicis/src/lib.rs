@@ -1,4 +1,17 @@
-//! Local search interfaces for Indicis.
+//! Search local records with [`Index`] or read a static website index with [`Reader`].
+//!
+//! # Search an in-memory collection
+//!
+//! ```
+//! # fn main() -> Result<(), indicis::Error> {
+//! use indicis::{Index, Record, Request};
+//! let mut index = Index::default();
+//! index.upsert(Record::new("work", "deploy", "kubectl logs -n production"))?;
+//! let hits = index.search(&Request::literal("prod ctl"), |source, _| source == "work")?;
+//! assert_eq!(hits.hits[0].id, "deploy");
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! Enable the `secrets` feature to supply a pre-indexing provider.
 //! The bundled placeholder always reports that scanning is disabled.
@@ -35,6 +48,22 @@ pub enum Error {
     /// Scan did not return a clean verdict.
     Blocked,
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid input, schema or index format",
+            Self::Limit => "resource limit exceeded",
+            Self::AlreadyExists => "the destination already exists",
+            Self::Unavailable => "required data or feature unavailable",
+            Self::Cancelled => "operation cancelled or superseded",
+            Self::Expired => "the snapshot or access revision has expired",
+            Self::Blocked => "secret screening did not return a clean verdict",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// Stable version-one JSON exchange used by the CLI and native bindings.
 #[derive(serde::Serialize, serde::Deserialize)]

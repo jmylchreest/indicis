@@ -265,3 +265,19 @@ fn per_index_compression() {
         assert_eq!(inspect()["codec"], "lz4");
     }
 }
+
+#[test]
+fn quick_help_and_version() {
+    for (args, expected) in [
+        (vec![], "db --help"),
+        (vec!["db", "--help"], "query DIR"),
+        (vec!["--version"], env!("CARGO_PKG_VERSION")),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_indicis"))
+            .args(args)
+            .output()
+            .expect("run");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+    }
+}

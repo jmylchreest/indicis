@@ -1,41 +1,60 @@
 # Indicis
 
-Indicis is an experimental synchronous Rust search library for Colophon indexes and local records. It includes a diagnostic CLI and a [Go batch client](go/client.go). [Start here](docs/usage.md) for query examples, scoring, storage and security boundaries.
+Indicis is a Rust library for searching local records and static websites. You can find a command from fragments you remember, rank documents by relevance or combine text with embeddings. It runs in your application and needs no search service.
+
+For a static site, build the index in Rust or Go and serve it alongside your pages. The JavaScript reader fetches the parts it needs as you type.
+
+## Try it
+
+From a checkout with Rust 1.85 or newer, run the [search example](crates/indicis/examples/search.rs).
 
 ```sh
-cargo build --release -p indicis-cli
-echo '{"text":"wiik","limit":3,"fuzzy":true}' | target/release/indicis colophon crates/indicis/tests/colophon/fixture
+cargo run --locked -p indicis --example search
 ```
 
-Use synthetic or already authorised data. Native CLI snapshots contain compressed plaintext. Only the optional checked ingestion path requires a clean scanner verdict.
+It prints `deploy`. The query `prod ctl` matches `kubectl logs -n production` because both fragments occur in the command, in either order. Literal searches are case-sensitive.
 
-Index one screened UTF-8 file with `indicis init library --text README.md < README.md`. Use `append` for subsequent files. See [compact history indexes](docs/segments.md) for persistent segments, incremental writes, compaction, CLI examples and measured performance.
+## Use it in Rust
 
-See [IRB5 storage, codecs and measurements](docs/pages.md) for the current format. For one-shot history lookups, [db recent](docs/fresh.md) returns the newest keys and exits. For repeated queries, [resident search](docs/resident.md) keeps one authorised generation in memory in Rust, Go or the CLI. See [embedded ranked search](docs/embedded.md) for durable commits, analytics, native Go bindings, migration and optional authenticated storage. The [comparison suite](docs/comparison.md) measures key-only and ranked workloads separately.
+Add Indicis to your application's `Cargo.toml` from the Git tag.
 
-## Two distinct contracts
+```toml
+[dependencies]
+indicis = { git = "https://github.com/jmylchreest/indicis", tag = "v0.0.1" }
+```
 
-For independent implementations, see the [binary storage specification and test vectors](SPEC.md) and the [static v1 search specification](docs/static-format.md).
+```rust
+use indicis::{Index, Record, Request};
 
-**Colophon compatibility.** Read the existing static v1 index and reproduce its specified ranking. Use the [standalone Go and JavaScript readers](docs/static.md) without CGO or a runtime Rust process. The Rust reader runs against checked-in upstream fixtures. Use `indicis publish DIR` to build a v1 publication from public documents.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut index = Index::default();
+    index.upsert(Record::new("work", "deploy", "kubectl logs -n production"))?;
 
-**Extensible local search.** Allow different analysis, candidate generation, filters and ranking without changing the meaning of v1 indexes. Strict command search and vault label suggestions are separate profiles. No network, key storage, shell execution, database or systemd dependency in the core library.
+    let query = Request::literal("prod ctl");
+    let results = index.search(&query, |source, _| source == "work")?;
+    for hit in results.hits {
+        println!("{}", hit.id);
+    }
+    Ok(())
+}
+```
 
-See the [optional Rust providers](docs/extraction.md#rust-providers) for build-time extension points and examples.
+The callback decides which records the caller may search. Use the returned IDs to fetch the original content.
 
-## Consumers
+## Choose a guide
 
-| Consumer | Inputs and ranking | Boundaries |
-| --- | --- | --- |
-| [Colophon](https://github.com/jmylchreest/colophon/blob/main/search/SPEC.md) | Unicode tokens, prefix expansion, BM25, optional typo tolerance | Preserve v1, including tie-breaks and errors |
-| [Recursh](https://github.com/jmylchreest/recursh/blob/main/README.md) | Literal fragments, optional shell tokens, time-ordered iterators and explicit fuzzy fallback | Caller handles authorisation, encryption, host policy and event identity. The library can collapse repeated text |
-| [Rosec](https://github.com/jmylchreest/rosec/blob/main/README.md) | Future opt-in interactive search of permitted labels and provider metadata | No secret values, no changes to standard exact lookup or glob behaviour |
-| Atuin experiment | Compare a strict fragment mode with existing quoted fuzzy terms and daemon mode | Propose a small upstream change only after demonstrated benefit |
+| I want to… | Start here |
+| --- | --- |
+| Search a website with Go or JavaScript | [Static search](docs/static.md) |
+| Filter records or combine text and vectors | [Local search](docs/usage.md) |
+| Find the newest matching commands | [History indexes](docs/segments.md) |
+| Save an index and update it over time | [Embedded storage](docs/embedded.md) |
+| Add an extractor, reranker or snippet provider | [Rust providers](docs/extraction.md#rust-providers) |
 
-See the [optional secrets feature](docs/secrets.md), [implementation and evaluation](docs/design.md) and [synthetic history cases](history-cases.json).
+**Before indexing sensitive data**, read the [privacy guide](docs/privacy.md). The CLI writes unencrypted files and does no automatic secret scanning. Anyone who can fetch a static index can read its published content.
 
-See the [name and registry checks](docs/names.md).
+Indicis is experimental. See the [documentation](docs/README.md), [changelog](CHANGELOG.md) and [contributing guide](CONTRIBUTING.md).
 
-See [contributing](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).
+## Licence
 
-See the [search roadmap and compatibility review](docs/roadmap.md) for implementation status, reference discrepancies and product experiments.
+Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.

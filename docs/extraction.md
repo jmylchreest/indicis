@@ -1,8 +1,8 @@
 # Document extraction
 
-## Decisions
+## Design goals
 
-The Indicis project recorded `indicis-extractors` and `indicis-extraction-performance` on 2026-12-21. These govern the new pipeline. The [static v1 readers](static.md) retain their existing contract.
+These goals apply to the new document pipeline. The [static v1 readers](static.md) retain their existing contract.
 
 Select extractors at build time. Each implements the same ingestion contract. Applications can bypass extraction by submitting prepared documents. Readers can run without any format parsers.
 
@@ -65,15 +65,15 @@ Each document carries a stable ID, named searchable fields, optional exact or ra
 
 Use optional Cargo features or separate crates for Rust parsers and separately imported Go packages for Go adapters. Test equivalent adapter outputs with shared fixtures. Keep parser dependencies out of the browser. Bind extraction to a versioned configuration so changed extraction rules trigger reindexing. On cancellation or error, discard staged output for that source. Enforce input, output, nesting and passage limits before committing it.
 
-## Proposed host mappings
+## Example applications
 
 | Host | Reuse at ingestion | Query and result |
 | --- | --- | --- |
-| Colophon | Use rendered page text and manual sections from `internal/build/search.go` and `manual.go`. Use explicit SEO keywords with page tags as fallback. Preserve anchors. | Rank titles, headings, keywords and body. Return the section link, version and optional thumbnail reference. Select a matching passage or fall back to a summary for keyword-only matches. |
-| Aide | Map existing `pkg/code.Symbol` records. Index name, signature and doc comment. Filter by project, language and kind. | Return symbol ID, path and line range. Resolve source against the indexed revision. Keep reference traversal in Aide. |
-| Recursh | Accept privacy-screened `crates/core/src/lib.rs` events. Preserve literal commands, punctuation and logical and physical directories. | Apply host, shell and time constraints before newest-per-command selection. Resolve writer and event ID in the authorised journal. Avoid duplicating commands in payloads. |
-| Rosec | Accept only explicitly allowed public attributes and labels from the existing metadata view. Exclude secret values. | Preserve exact and glob filters and locked/unlocked results. Let Rosec resolve opaque IDs and recheck access. Disable passages. |
-| Tvarr | Map `internal/models` channel and EPG programme records separately. Index channel aliases, groups, titles, subtitles, genres and descriptions. | Filter by source and channel. For a live programme require start ≤ now < stop. Resolve shared logos by channel ID. Exclude playback URLs and credentials. |
+| Documentation | Use rendered page text and manual sections. Use explicit SEO keywords with page tags as fallback. Preserve anchors. | Rank titles, headings, keywords and body. Return the section link, version and optional thumbnail reference. Select a matching passage or fall back to a summary for keyword-only matches. |
+| Code search | Map symbols. Index name, signature and doc comment. Filter by project, language and kind. | Return symbol ID, path and line range. Resolve source against the indexed revision. Keep reference traversal in the application. |
+| Shell history | Screen commands before indexing. Preserve literal commands, punctuation and logical and physical directories. | Apply host, shell and time constraints before newest-per-command selection. Resolve writer and event ID in the authorised journal. Avoid duplicating commands in payloads. |
+| Credential manager | Accept only explicitly allowed public attributes and labels from the existing metadata view. Exclude secret values. | Preserve exact and glob filters and locked/unlocked results. Let the host resolve opaque IDs and recheck access. Disable passages. |
+| TV guide | Map channel and EPG programme records separately. Index channel aliases, groups, titles, subtitles, genres and descriptions. | Filter by source and channel. For a live programme require start ≤ now < stop. Resolve shared logos by channel ID. Exclude playback URLs and credentials. |
 
 ## Payloads and previews
 

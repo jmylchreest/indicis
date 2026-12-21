@@ -23,10 +23,10 @@ Two conformance roles:
   §7. Readers are fully language-neutral and the common case.
 - A **conformant builder** emits an index that a conformant reader ranks identically to the
   reference. Builders have one extra obligation: the **analyser** (§6) and **BM25 statistics**
-  (§4) must be correct. Builders **MAY** name files however they like — content-addressing (§8)
+  (§4) must be correct. Builders **MAY** name files however they like. Content-addressing (§8)
   is a recommended optimisation, **not** a conformance requirement.
 
-Conformance is checkable against committed **test vectors** (§9): the analyser golden vectors and
+Conformance is checkable against committed **test vectors** (§12): the analyser golden vectors and
 a complete example index with expected rankings.
 
 A reader **MUST** reject an index whose manifest `v` is greater than the version it implements,
@@ -39,12 +39,12 @@ cannot faithfully reproduce rankings.
 
 The manifest carries two compatibility fields:
 
-- **`v`** (integer) — the format version. This document defines `v: 1`. A reader implementing
+- **`v`** (integer) identifies the format version. This document defines `v: 1`. A reader implementing
   version *N* **MUST** process any index with `v ≤ N` it understands and **MUST** refuse `v > N`.
-- **`analyzer`** (string) — the tokeniser identity (§6). A reader **MUST** refuse an index whose
+- **`analyzer`** (string) identifies the tokeniser identity (§6). A reader **MUST** refuse an index whose
   `analyzer` it does not implement, because query terms would not match indexed terms.
 
-New optional **index types** (e.g. fuzzy, semantic — §10) are added as new manifest sections and
+New optional **index types** (e.g. fuzzy, semantic, see §§10 and 11) are added as new manifest sections and
 new files; they **MUST NOT** change the meaning of existing fields, so they do not bump `v`.
 
 ---
@@ -56,16 +56,16 @@ An index occupies a base directory (in colophon, `_search/`). All paths in the m
 
 ```
 <base>/
-  manifest.json                 # §4 — the entry point, plain JSON (UTF-8)
-  index/<name>.json.gz          # §5 — postings shards, gzip-compressed JSON
-  fragment/<name>.json          # §6.? — one per document, plain JSON
+  manifest.json                 # §4  the entry point, plain JSON (UTF-8)
+  index/<name>.json.gz          # §5  postings shards, gzip-compressed JSON
+  fragment/<name>.json          # §6  one per document, plain JSON
 ```
 
 The directory names `index/` and `fragment/` are fixed. The manifest is conventionally
 `manifest.json`, but a reader is **told** its manifest filename (so it can default to
 `manifest.json`): a builder **MAY** emit several differently-named manifests into one index that
 **share** the same `index/` and `fragment/` files. This lets independent builds (e.g. site
-environments) coexist in one bucket — each is its own mutable root over the common, immutable,
+environments) coexist in one bucket. Each is its own mutable root over the common, immutable,
 content-addressed shards/fragments, so they neither collide nor need to prune one another. The
 `<name>` portion of shard/fragment paths is opaque: a reader **MUST** use the exact `file`/`frag`
 strings from the manifest and **MUST NOT** derive paths itself.
@@ -79,14 +79,14 @@ applied `Content-Encoding: gzip`.
 
 ## 4. The manifest (`manifest.json`)
 
-UTF-8 JSON object. The mutable root of the index — it changes on every rebuild; everything it
+UTF-8 JSON object. This manifest changes on every rebuild. Everything it
 references is immutable.
 
 | Field | Type | Meaning |
 |-------|------|---------|
 | `v` | integer | Format version. `1`. |
 | `analyzer` | string | Analyser id. `"simple-1"`. |
-| `bm25` | object | `{ "k1": number, "b": number }` — BM25 constants (§7). |
+| `bm25` | object | `{ "k1": number, "b": number }` sets the BM25 constants (§7). |
 | `docCount` | integer | `N`, the number of documents. Equals `len(docs)`. |
 | `avgdl` | number | Mean document length in tokens (§7). |
 | `docs` | object | Map of **document ID → `{ "len": integer, "frag": string }`**. `len` is the document's token count; `frag` is its fragment path. |
@@ -159,7 +159,7 @@ human-facing result card and nothing the scorer needs:
 
 ### The analyser (`simple-1`)
 
-Tokenisation is the one contract both **builder and reader MUST share** — query tokens are matched
+Tokenisation is the one contract both **builder and reader MUST share**. Query tokens are matched
 against indexed terms by the prefix rule (§7), so both sides **MUST** produce identical tokens.
 `simple-1` is:
 
@@ -193,7 +193,7 @@ query string and a limit, a conformant reader produces results as follows.
    prefix is a match. Because all of `q`'s prefix-expansions begin with the same first character,
    they live in the **same shard** (§5): a reader fetches, per query token, the single shard
    covering that token's first character, then selects the terms in it that start with `q`. Form
-   the **set** of matched index terms (the union over query tokens — so a term matched by two
+   the **set** of matched index terms (the union over query tokens, so a term matched by two
    tokens is still counted once), and process it in **ascending code-point order** (§9.3) so
    accumulation is deterministic.
 3. **Initialise** `score[doc] = 0` for all documents (sparsely).
@@ -218,7 +218,7 @@ bit-for-bit, but implementations needing only correct *ranking* may accumulate i
 (differences are below ranking significance).
 
 A reader **MUST** fetch only the shards for the query's terms and only the fragments for the
-results it returns — never the whole index.
+results it returns, never the whole index.
 
 ---
 
@@ -283,23 +283,23 @@ bucketed by the trigram's first character). Each trigram shard is a gzipped JSON
 { "$ti": ["tigris"], "tig": ["tigris"], "igr": ["tigris"] }
 ```
 
-**Trigrams of a term** (the shared contract — a builder inverts term→trigrams; the query side
-intersects a token's trigrams against the index): pad the term with a `$` sentinel (outside the
+**Trigrams of a term.** The builder maps each trigram to the terms containing it.
+The reader takes the union of terms for the query token's trigrams. To form trigrams, pad the term with a `$` sentinel (outside the
 analyser's letter/number alphabet), then take every distinct length-3 window of **code points** of
 `$term$`. `go` → `["$go","go$"]`; `tigris` → `["$ti","tig","igr","gri","ris","is$"]`.
 
 **Edit distance** is rune-wise Levenshtein (insert/delete/substitute), measured against any
-**prefix** of the candidate term — i.e. the minimum distance from the token to `term[:k]` over all
+**prefix** of the candidate term. Use the minimum distance from the token to `term[:k]` over all
 `k` (so a short typo reaches a longer term through its start: `wiik` → `wikilinks` via `wik`). The
 **budget** is `maxEditDist(token) = 1 if len ≤ 4 else 2`. Both **MUST** match the reference (and the
 JS reader), guarded by test vectors like the analyser. (Note the trigram prefilter still gates
-candidates, so a typo sharing no trigram with the term — e.g. a leading transposition — won't be
+candidates, so a typo sharing no trigram with the term (for example, a leading transposition) won't be
 reached.)
 
 **Query (extends §7).** Fuzzy is a **fallback per token**, so clean queries stay exact: for a query
 token with *no* exact/prefix match (and only then), gather candidate terms = the union of
 `trigrams[g]` over the token's trigrams `g`, keep those whose **prefix** edit distance to the
-token is `≤ maxEditDist(token)`, and add them to the matched-term set — scored by their lexical postings
+token is `≤ maxEditDist(token)`, and add them to the matched-term set. Score them by their lexical postings
 exactly like any other matched term (§7.4). Because Go (in-memory) and the JS reader (trigram
 shards) derive the *same* candidate set and apply the *same* distance budget, fuzzy rankings match.
 
@@ -316,9 +316,9 @@ section and behaves as lexical-only.
 
 Two committed fixtures let any implementation self-check:
 
-- [`testdata/analyzer.json`](../crates/indicis/tests/colophon/analyzer.json) — analyser cases (§6). A conformant analyser
+- [`testdata/analyzer.json`](../crates/indicis/tests/colophon/analyzer.json) contains analyser cases (§6). A conformant analyser
   reproduces every `out`.
-- [`testdata/fixture/`](../crates/indicis/tests/colophon/fixture/) — a complete example index (`manifest.json`,
+- [`testdata/fixture/`](../crates/indicis/tests/colophon/fixture/) contains a complete example index (`manifest.json`,
   `index/`, `fragment/`) plus [`expected.json`](../crates/indicis/tests/colophon/fixture/expected.json) mapping queries to
   their ranked results (`id`, `url`, `title`, `score`). A conformant reader, run over the fixture,
   reproduces each query's result order and scores (to within 1e-9).

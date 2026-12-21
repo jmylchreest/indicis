@@ -41,8 +41,40 @@ fn shell(
         }
     }
 }
+
+fn help() {
+    println!(
+        "indicis db OP DIR [ARGS]
+Reads JSON from stdin and stores unencrypted data. Use a fresh directory for create or import.
+
+  create DIR                  Read a batch of records
+  import DIR [FILE]           Read a snapshot file or a batch from stdin
+  query DIR [GENERATION]      Rank records and return hits
+  recent DIR                  Return the newest matching keys
+  batch DIR                   Read an array of queries
+  explain DIR                 Show the query plan
+  shell DIR                   Read one query per line
+  resident DIR                Keep the index in memory until stdin closes
+  compression DIR             Show the codec for the next write
+  snapshots DIR               List committed generations
+  verify DIR                  Check the current generation
+  export DIR                  Write the live records to stdout
+  commit DIR EXPECTED         Apply a batch of changes
+  compact DIR EXPECTED        Rewrite live records
+  rollback DIR EXPECTED N     Restore generation N
+  recover DIR EXPECTED N      Recover from a damaged head using generation N
+  gc DIR EXPECTED KEEP [--apply]  Preview or remove retired objects
+
+EXPECTED is the current generation number. See docs/embedded.md for examples."
+    );
+}
+
 pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) -> Result<(), Error> {
-    let op = args.next().ok_or(Error::Invalid)?;
+    let op = args.next().unwrap_or_default();
+    if op.is_empty() || op == "--help" || op == "-h" {
+        help();
+        return Ok(());
+    }
     let dir = args.next().ok_or(Error::Invalid)?;
     let path = Path::new(&dir);
     let op = op.to_str().ok_or(Error::Invalid)?;

@@ -1,0 +1,15 @@
+Indicis
+Copyright (c) 2026 John Mylchreest
+
+Original Indicis code and documentation are licensed under the MIT licence.
+
+The adapted files marked Apache-2.0 in go/search, the browser reader and tests (js),
+static format specification (docs/static-format.md), Colophon fixtures
+(crates/indicis/tests/colophon) and the Colophon comparison patch
+(benches/colophon_v1/sorted.patch) include material from Colophon.
+https://github.com/jmylchreest/colophon
+
+These components retain the Apache License, Version 2.0. A copy is included
+in go/search/LICENSE, js/LICENSE and crates/indicis/tests/colophon/LICENSE.
+The readers and specification have been adapted for Indicis. The patch
+illustrates changes to the original Go reader.

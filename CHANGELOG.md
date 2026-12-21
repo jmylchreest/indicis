@@ -12,6 +12,9 @@
 
 ### Added
 
+- A [Rust example](crates/indicis/examples/search.rs), [Go example](go/search/example_test.go) and [guides](docs/README.md). Rust errors now implement `std::error::Error`. The CLI supports `--version` and `db --help`.
+- An [MIT licence](LICENSE) for original work and [attribution](NOTICE) for Apache-2.0 components.
+
 - [Optional Rust providers](docs/extraction.md#rust-providers) for ingestion, search, result presentation and object storage. The default provider cache retains nothing. Custom outer codecs use the IPK1 envelope.
 
 - [Binary storage specification](SPEC.md) and independent Python checks for timeline and ranked data interchange.

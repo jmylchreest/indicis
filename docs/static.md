@@ -4,11 +4,15 @@ Build once with either the [pure Go package](../go/search) or Rust. The [browser
 
 ## Publish
 
+Run these commands from the repository root in a POSIX shell. The prefix `roll` finds the guide because its body contains `Rollback`.
+
 ```sh
+cargo build --locked -p indicis-cli
+cli=target/debug/indicis
 printf '%s\n' '[{"id":"guide","title":"Deploy","url":"/guide/","body":"Rollback a release"}]' \
-  | indicis publish public-index --manifest preview.json
+  | "$cli" publish public-index --manifest preview.json
 printf '%s\n' '{"text":"roll","limit":8,"fuzzy":true}' \
-  | indicis colophon public-index --manifest preview.json
+  | "$cli" colophon public-index --manifest preview.json
 ```
 
 Supply a fresh output directory. The default manifest is `manifest.json`. Use `--no-fuzzy` to omit the trigram index. Rust callers can use `write_colophon_with` and `Reader::open_manifest`. Serve gzip shards as stored bytes so the browser can decompress them once.
@@ -17,7 +21,13 @@ Supply a fresh output directory. The default manifest is `manifest.json`. Use `-
 
 ## Go
 
-Import `github.com/jmylchreest/indicis/go/search` from the Go module. The package uses only the standard library. Use a trusted local publication. Open it once per generation and reuse the index.
+From your Go module with Go 1.22 or newer, install the reader and builder.
+
+```sh
+go get github.com/jmylchreest/indicis/go/search@v0.0.1
+```
+
+See the [runnable example](../go/search/example_test.go) to build an index in memory. The package uses only the standard library. Use a trusted local publication. Open it once per generation and reuse the index.
 
 ```go
 idx, err := search.OpenManifest(os.DirFS("public-index"), "preview.json")
@@ -30,6 +40,8 @@ hits := idx.Search("rollback", 8)
 Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors sort the vocabulary once. Concurrent typo searches share one lazily built trigram map. Custom analysers must be concurrency-safe and are for in-memory queries only. Leave the analyser unset for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. The total size of an eager Go index depends on the trusted publication.
 
 ## Browser
+
+Copy [search.js](../js/search.js) and the generated `public-index/` directory to your web root. Run this code in a module at the root.
 
 ```js
 import {createReader, snippet} from './search.js';
@@ -52,7 +64,7 @@ node --test js/search.test.mjs
 (cd go && CGO_ENABLED=0 go test ./search && go test -race ./search)
 ```
 
-The Go package, ES module and format description derive from Colophon search at 24749d2 under Apache-2.0. Colophon can vendor these sources until the Go module is independently available.
+The Go package, ES module and format description derive from Colophon search at 24749d2 under Apache-2.0.
 
 ## Application data
 

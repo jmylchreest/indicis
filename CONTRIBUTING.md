@@ -1,6 +1,13 @@
 # Contributing to Indicis
 
-Work from the repository root. Run `./.aide/bin/aide decision context` first when using Aide. Record architectural changes in this project's Aide store and update the relevant design document in the same pull request. Keep private Aide data out of Git.
+Run the example and tests from the repository root with Rust 1.85 or newer.
+
+```sh
+cargo run --locked -p indicis --example search
+cargo test --locked --workspace --all-features
+```
+
+For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
 
 ## Before review
 
@@ -16,4 +23,4 @@ Keep the core synchronous. Use typed errors and tracing when needed. Keep sensit
 
 Protect main with required pull requests, current status checks and stale approval dismissal where the GitHub plan supports it. Pin Actions to full SHAs with version comments. Keep workflow permissions empty and grant minimum per-job access. Use vMAJOR.MINOR.PATCH tags and keep development snapshots distinct from stable releases.
 
-The weekly workflow runs audit, Miri and separate address and thread sanitiser jobs with Rust UB checks. Coverage runs on main. Set the repository variable `CODECOV_ENABLED=true` only after configuring Codecov OIDC for this private repository.
+The weekly workflow runs audit, Miri and separate address and thread sanitiser jobs with Rust UB checks. Coverage runs on main. Set the repository variable `CODECOV_ENABLED=true` only after configuring Codecov OIDC for this repository.

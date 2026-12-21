@@ -151,12 +151,26 @@ fn static_index(
 
 fn execute() -> Result<(), Error> {
     let mut args = env::args_os().skip(1);
-    let operation = args.next().ok_or(Error::Invalid)?;
+    let Some(operation) = args.next() else {
+        help();
+        return Ok(());
+    };
     let mode = operation.to_str().ok_or(Error::Invalid)?;
+    if matches!(mode, "--version" | "-V") {
+        println!("indicis {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if matches!(mode, "--help" | "-h" | "help") {
         help();
         return Ok(());
     }
+    dispatch(mode, args)
+}
+
+fn dispatch(
+    mode: &str,
+    mut args: impl ExactSizeIterator<Item = std::ffi::OsString>,
+) -> Result<(), Error> {
     let stdin = io::stdin().lock();
     if mode == "query-many" {
         return query_many(args, &decode(stdin)?);
@@ -250,7 +264,7 @@ fn main() -> ExitCode {
     match execute() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("indicis {e:?}. Run indicis --help for usage.");
+            eprintln!("indicis: {e}. Run indicis --help for usage.");
             ExitCode::FAILURE
         }
     }
@@ -279,7 +293,7 @@ Use already authorised, screened records. No automatic secrets scan.
   query-many FILE...   Rank independent snapshots with disjoint namespaces
   query FILE        Read a request and print hits with scores
   explain FILE      Print a redacted query plan
-  db OP DIR [ARGS]  Ranked store. See docs/embedded.md for operations
+  db OP DIR [ARGS]  Ranked store. Run indicis db --help for operations
   db compression DIR   Show the effective codec for the next write
   compact IN OUT    Write the last entry for each namespace and ID
   publish DIR [--no-fuzzy] [--manifest NAME]    Publish public v1 documents
