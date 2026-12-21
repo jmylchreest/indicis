@@ -44,3 +44,42 @@ postings evaluation. An adapter would require separate permission, update,
 Go boundary and Bleve replay tests. The MIT-licensed crate brings extra
 transitive dependencies including native compression builds to validate
 on every packaged target. Only this standalone lockfile includes them.
+
+## Matching definition targets
+
+Set INDICIS_JUDGEMENTS to a local JSON file and run
+`cargo run --release --locked`. Use arrays named records and labels.
+Each record has a string id, text and optional fields.signature and
+fields.doc. Each label has a query and a target id. IDs are used only for
+judging. This mode reports aggregate relevance only.
+
+An isolated run on AIDE 15d64a1 used the local opt-in codeindex comparison
+fixture (untracked test SHA-256 c34003b98ed63b87024bd73a9cccc8ac4ee729d9dd9d6555ae1eb22cb5c0c7b9).
+A private Go overlay exported 5,164 symbols from 772 files and the 16
+definition targets. No checkout data is committed. The same process
+tested the Go bindings at 2782a23 with CGO enabled for parsing, an isolated
+Bolt store and production Bleve. The machine was busy (one-minute load
+14.89). Times cover 160 lookups per Go profile including Bolt hydration,
+20 candidates and judgement at depth 10. All accelerated Indicis top 20
+results matched their corresponding unconfigured resident results.
+
+| Profile | Hits@5 of 16 | MRR@10 | p50 µs | p95 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Bleve | 10 | .451 | 3675 | 6421 |
+| Identifier | 11 | .431 | 26606 | 42962 |
+| Prepared trigrams | 11 | .431 | 106 | 467 |
+| Prepared terms | 11 | .431 | 159 | 3518 |
+| Prepared terms and trigrams | 11 | .431 | 125 | 408 |
+| Lowercase literal | 14 | .505 | 3913 | 7361 |
+| Literal trigrams | 14 | .505 | 95 | 368 |
+| Tantivy TEXT | 3 | .167 | — | — |
+
+Name, signature and documentation use weights 4, 2 and 1. Identifier
+uses identifier-1 for name and signature and simple-1 for documentation.
+Each accelerated collection has 64 MiB available. The combination used
+11,234,067 accounted bytes and reduced the worst observed term-only
+candidate count from 4,096 to 93. Tantivy uses default TEXT tokens and
+a disjunction of field-boosted BM25 clauses. It lacks identifier splitting
+and arbitrary infix matching here. Its scores are a separate judgement.
+It ran in Rust without Go or Bolt, so there is no paired latency claim.
+A matching three-engine edit trace remains to be measured.

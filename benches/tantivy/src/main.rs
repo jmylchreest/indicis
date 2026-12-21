@@ -170,7 +170,11 @@ fn compare(n: usize, reps: usize, mode: &str) -> Result<()> {
     println!("bytes {}", bytes(path)?);
     Ok(())
 }
+mod judgements;
 fn main() -> Result<()> {
+    if let Some(path) = std::env::var_os("INDICIS_JUDGEMENTS") {
+        return judgements::run(path.to_str().ok_or("path")?);
+    }
     compare(5000, 100, &std::env::args().nth(1).ok_or("mode")?)
 }
 #[test]
