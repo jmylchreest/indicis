@@ -631,3 +631,30 @@ test('partial previews retain ties, failures and misleading passages within one 
       mode === 'tie' ? [directory] : [directory,file], mode);
   }
 });
+
+test('simple-1 keeps Greek and Cyrillic prefix matches consistent across publishers',
+  {skip: !process.env.INDICIS_BIN}, async t => {
+  const {execFileSync} = await import('node:child_process');
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'indicis-scripts-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const docs = {greek:'ΜΈΣΟΣ', russian:'ПРИВЕТ Ёлка', ukrainian:'КИЇВ', latin:'café', mixed:'сat'};
+  const input = JSON.stringify(Object.entries(docs).map(([id, body]) => ({id, url:'/'+id, title:'', body})));
+  const go = join(root,'go'), rust = join(root,'rust');
+  execFileSync(process.env.INDICIS_BIN, ['publish',rust,'--no-fuzzy'], {input});
+  execFileSync('go', ['run','./search/testdata/publish',go], {input,
+    cwd:fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'}});
+  for (const base of [go,rust]) {
+    const reader = createReader({base,fetch: async url => new Response(readFileSync(url))});
+    for (const [query, expected] of [
+      ['μέσοσ','greek'], ['μέσος',null], ['прив','russian'], ['ёлка','russian'],
+      ['елка',null], ['київ','ukrainian'], ['киив',null], ['café','latin'],
+      ['cafe\u0301',null], ['cat',null], ['сat','mixed'],
+    ]) {
+      const hits = await reader.query(query);
+      assert.deepEqual(hits.map(h => h.id), expected ? [expected] : [], query);
+      if (expected) assert.ok(reader.snippet(hits[0].text, query).some(s => s.mark), query);
+    }
+  }
+});

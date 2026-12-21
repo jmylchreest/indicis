@@ -13,6 +13,8 @@ The [guides](README.md) describe the current release. These are open questions a
 
 Run the [static fixtures](static-format.md#12-conformance-test-vectors) in Rust, Go and JavaScript. Keep document order identical and compare scores within 1e-9. Cover dotted I, Greek sigma, decomposed accents, Unicode numbers and changes to Unicode tables. A change to tokenisation needs a new analyser identifier and a rebuild.
 
+Evaluate a new analyser with pinned Unicode 17.0 tables across Rust, Go and JavaScript. Compare simple case folding for Greek sigma and NFC normalisation for combining marks. Measure browser transfer size, startup and per-query cost. Preserve byte offsets for highlighting and keep the existing `simple-1` reader for published indexes.
+
 Keep the [binary interchange tests](../SPEC.md#5-interoperability-vectors) current as formats change. Add independent fixtures for compressed and encrypted objects.
 
 ## Local storage

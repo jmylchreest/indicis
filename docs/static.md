@@ -102,6 +102,12 @@ If the introduction mentions only `image`, both opt-in strategies look for a pas
 
 Use `reader.snippet()` to apply the reader’s strategy when formatting. The standalone `snippet(text, query, {snippetStrategy: 'density'})` also works on text you already have, without making requests. With more than 32 distinct terms the reader keeps the preview and anchors on the first match.
 
+### Unicode matching
+
+The [simple-1 analyser](static-format.md#the-analyser-simple-1) lowercases individual characters. With fuzzy matching disabled, `прив` finds `ПРИВЕТ` and `київ` finds `КИЇВ`. The letters `ё` and `е` remain distinct. Greek `Σ` becomes `σ`, while a final `ς` stays distinct. A query for `μέσος` can therefore miss `ΜΈΣΟΣ`.
+
+Combining marks split tokens. Where possible, normalise both documents and queries to NFC before passing them to the reader or publisher. The set of recognised letters and numbers can also vary with the Unicode tables used by each runtime.
+
 ## Verification
 
 From the repository root, run the following commands. Tests use the [pinned fixtures](../crates/indicis/tests/colophon) and open fresh Rust publications with both readers.
