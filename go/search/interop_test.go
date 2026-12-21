@@ -69,7 +69,7 @@ func TestRustPublication(t *testing.T) {
 }
 
 func TestUnicode17(t *testing.T) {
-	data, err := os.ReadFile("../../spec/unicode17.json")
+	data, err := os.ReadFile("../../crates/indicis/tests/unicode17.json")
 	if err != nil {
 		t.Fatal(err)
 	}

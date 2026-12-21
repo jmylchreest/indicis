@@ -18,23 +18,7 @@ See the [benchmark comparison](benchmarks/provider-benchmarks.md) for the storag
 
 Enable the `providers` Cargo feature on `indicis`. It has no new dependencies. The [integration tests](../crates/indicis/tests/extensions.rs) exercise the pipeline with a multi-record extractor, a model supplied by the application, an authorised database search, reranking, a JSON card resolver and a custom codec.
 
-```rust
-use indicis::{Analyser, Error, Index, providers::{PlainText, QueryParser, Terms, stage}};
-
-fn main() -> Result<(), Error> {
-    let source = PlainText { namespace: "manual", id: "intro" };
-    let words = Terms { field: "words-v1".into(), analyser: Analyser::Simple };
-    let batch = stage(&source, "Installing Indicis".as_bytes(), 1, |r| words.index(r))?;
-    let mut index = Index::default();
-    for record in batch.records {
-        index.upsert(record)?;
-    }
-    let query = words.parse("INDICIS")?;
-    let results = index.search(&query, |namespace, _| namespace == "manual")?;
-    assert_eq!(results.hits[0].id, "intro");
-    Ok(())
-}
-```
+See the [runnable provider example](../crates/indicis/README.md#providers).
 
 | Extension | How to use it |
 | --- | --- |

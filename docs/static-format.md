@@ -200,7 +200,7 @@ For `simple-2` and `simple-2-full`, all publishers and readers MUST use the [Uni
 3. Apply `CaseFolding.txt` once per scalar. Use statuses C and S for `simple-2` or C and F for `simple-2-full`. Preserve unmapped scalars. Ignore locale-specific T mappings.
 4. Normalise the result to NFC again. Use this spelling for routing, prefix matching, trigrams and ranking. Preserve diacritics.
 
-The [shared vectors](../spec/unicode17.json) contain rows of input, expected simple terms and expected full terms. To regenerate the packed tables, place `UnicodeData.txt`, `CaseFolding.txt` and `DerivedNormalizationProps.txt` in a local directory and run `python3 scripts/unicode17.py DIRECTORY`. The generator checks the pinned input digests. Builds require no network access for Unicode data.
+The [shared vectors](../crates/indicis/tests/unicode17.json) contain rows of input, expected simple terms and expected full terms. To regenerate the packed tables, place `UnicodeData.txt`, `CaseFolding.txt` and `DerivedNormalizationProps.txt` in a local directory and run `python3 scripts/unicode17.py DIRECTORY`. The generator checks the pinned input digests. Builds require no network access for Unicode data.
 
 ---
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The Rust library can be packaged independently for crates.io. CI verifies the extracted crate with all features enabled.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

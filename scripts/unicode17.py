@@ -82,6 +82,7 @@ for section in ({a: [2 * (b - a) + m] for a, b, m in ranges}, simple, full, clas
             put(value)
 
 (root / "go/search/unicode17.bin").write_bytes(data)
+(root / "crates/indicis/src/unicode17.bin").write_bytes(data)
 module = root / "js/search.js"
 before, marker, after = module.read_text().partition("// BEGIN Unicode 17 data")
 if not marker:

@@ -633,7 +633,7 @@ test('partial previews retain ties, failures and misleading passages within one 
 });
 
 test('Unicode 17 token vectors', () => {
-  const rows = JSON.parse(readFileSync(new URL('../spec/unicode17.json', import.meta.url)));
+  const rows = JSON.parse(readFileSync(new URL('../crates/indicis/tests/unicode17.json', import.meta.url)));
   for (const [text, simple, full] of rows) {
     assert.deepEqual(analyse(text, 'simple-2'), simple);
     assert.deepEqual(analyse(text, 'simple-2-full'), full);

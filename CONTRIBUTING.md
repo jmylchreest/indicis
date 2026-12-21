@@ -25,7 +25,13 @@ After initial Aide setup, run `./scripts/aide-share import` once. Branch changes
 
 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --workspace --all-features`, `cargo test --workspace --doc --all-features` and `cargo deny --all-features check`. Test both default and all features on Rust 1.89 and stable. Commit both binary workspace lockfiles. Test the separate scanner workspace on its own compiler floor. Put package guidance beside the crate and cross-cutting design in docs/.
 
-Keep the core synchronous. Use typed errors and tracing when needed. Keep sensitive inputs out of diagnostics. Add property tests for ranking invariants, snapshots for stable structured output and Criterion or Divan baselines when those paths exist. Before publishing, check semver and use release-plz for version and changelog updates. Publishing is currently disabled.
+Keep the core synchronous. Use typed errors and tracing when needed. Keep sensitive inputs out of diagnostics. Add property tests for ranking invariants, snapshots for stable structured output and Criterion or Divan baselines when those paths exist. Before publishing, check semver and use release-plz for version and changelog updates. Only the `indicis` library allows publication to crates.io. The CLI and native bindings remain private to the workspace.
+
+## Verify the crates.io package
+
+Run `cargo publish --dry-run --locked --registry crates-io -p indicis` from a clean checkout. CI also extracts the archive and tests it outside the checkout with every feature enabled. Neither step uploads the package.
+
+Use a new release version for the first upload so the archive matches the corresponding Git tag. Check that the publishing account owns the intended namespace or that the name remains available. Keep credentials in a local Cargo credential provider. For subsequent automated releases, configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for a dedicated release workflow. CI needs no publishing credentials.
 
 ## Repository settings
 

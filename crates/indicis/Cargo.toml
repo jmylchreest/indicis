@@ -5,8 +5,14 @@ license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Search interfaces for static indexes and local applications"
+publish = ["crates-io"]
+description = "Embedded search for local records and static sites with BM25, prefix, fuzzy and hybrid queries"
+readme = "README.md"
+keywords = ["search", "full-text", "bm25", "embedded", "index"]
+categories = ["text-processing", "algorithms"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
