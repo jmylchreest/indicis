@@ -201,7 +201,7 @@ type Result struct {
 // 0). Matching is by prefix: each analysed query term matches every index term that begins with
 // it (so "wiki" finds "wikilinks", and an exact term is just the length-N prefix). The union of
 // matched index terms is scored once each, in sorted order, so the result is deterministic and
-// matches the JS reader bit-for-bit. Ties break on doc ID.
+// matches the JS reader within the format’s score tolerance. Ties break on doc ID.
 func (ix *Index) Search(query string, limit int) []Result {
 	n := float64(len(ix.docs))
 	scores := map[int]float64{}

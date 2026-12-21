@@ -3,6 +3,7 @@ package search
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,7 +26,7 @@ var fixtureQueries = []string{
 	"program", "obj", "stor",
 	// fuzzy fallback (the fixture is built with Fuzzy): "tigirs" → "tigris", "objet" → "object".
 	"tigirs", "objet",
-	// fuzzy-prefix: a short typo reaches a longer term via its start — "wiik" → "wikilinks",
+	// fuzzy-prefix: a short typo reaches a longer term via its start, for example "wiik" → "wikilinks",
 	// "progrm" → "programming".
 	"wiik", "progrm",
 }
@@ -56,32 +57,38 @@ func checkFixture(t *testing.T, dir string, docs []Doc, queries []string, opts B
 		t.Fatal(err)
 	}
 
-	expected := map[string][]map[string]any{}
-	for _, q := range queries {
-		rows := []map[string]any{}
-		for _, r := range ix.Search(q, 0) {
-			rows = append(rows, map[string]any{"id": r.ID, "url": r.URL, "title": r.Title, "score": r.Score})
-		}
-		expected[q] = rows
-	}
-	b, err := json.MarshalIndent(expected, "", "  ")
+	gold, err := os.ReadFile(filepath.Join(dir, "expected.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	var expected map[string][]Result
+	if err := json.Unmarshal(gold, &expected); err != nil {
+		t.Fatal(err)
+	}
+	if len(expected) != len(queries) {
+		t.Fatalf("%s: got %d fixture queries, want %d", dir, len(expected), len(queries))
 	}
 	pinned, err := Open(os.DirFS(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range queries {
-		if !equal(ids(ix.Search(q, 0)), ids(pinned.Search(q, 0))) {
-			t.Fatalf("pinned rank mismatch for %q", q)
+		want, ok := expected[q]
+		if !ok {
+			t.Fatalf("%s: missing query %q", dir, q)
 		}
-	}
-	gold, err := os.ReadFile(filepath.Join(dir, "expected.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(gold) != string(append(b, '\n')) {
-		t.Fatalf("ranking drift in %s", dir)
+		for name, index := range map[string]*Index{"built": ix, "pinned": pinned} {
+			got := index.Search(q, 0)
+			if len(got) != len(want) {
+				t.Fatalf("%s %q: got %d results, want %d", name, q, len(got), len(want))
+			}
+			for i, r := range got {
+				w := want[i]
+				// Format v1 §12 permits rounding differences across platforms.
+				if r.ID != w.ID || r.URL != w.URL || r.Title != w.Title || math.IsNaN(r.Score) || math.Abs(r.Score-w.Score) > 1e-9 {
+					t.Fatalf("%s %q rank %d: got %q %q %q %.17g, want %q %q %q %.17g", name, q, i+1, r.ID, r.URL, r.Title, r.Score, w.ID, w.URL, w.Title, w.Score)
+				}
+			}
+		}
 	}
 }
