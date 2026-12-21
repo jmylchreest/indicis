@@ -72,7 +72,7 @@ defer index.Close()
 
 This is a synchronous call. Keep the input slice and its maps unchanged until return. Go sends whole rows in frames targeting 1 MiB, capped at 16 MiB each and 512 MiB total, with at most four million input rows. Duplicate keys retain the final value. Rust stages decoded rows in memory, builds the snapshot and requests a final commit before publishing the handle. Failure discards staging. Cancellation is checked between rows, at publication and on return. It cannot interrupt a Rust build already in progress. A cancelled return closes any newly created handle. The caller's input and decoded rows can coexist. This API bounds transfer sizes, not total resident memory.
 
-`ChunkedJSON` is the default chunk encoding. `BinaryV1` packs primary fields and uses JSON for sparse attributes. Both use the same JSON query and response ABI. See the [frame contract](../../crates/native/README.md#resident-frames).
+`ChunkedJSON` is the default chunk encoding. `BinaryV1` packs primary fields and uses JSON for sparse attributes. Both use the same JSON query and response ABI. See the [frame contract](../crates/native/README.md#resident-frames).
 
 ## Query execution
 
