@@ -677,3 +677,56 @@ fn posting_cost() {
         );
     }
 }
+
+#[test]
+fn abbreviation_explanations_bypass_literal_postings() -> Result<(), Box<dyn std::error::Error>> {
+    let w = serde_json::from_value(
+        json!({"policy":{"text":{"kind":"text","analyzer":"identifier-1","highlight":true}}}),
+    )?;
+    let raw = view(
+        vec![
+            Record::new("n", "a", "GetContainingSymbol"),
+            Record::new("n", "b", "graphcacheStore"),
+            Record::new("n", "c", "Other"),
+        ],
+        w,
+    );
+    let hot = raw.configured(ResidentOptions {
+        engines: vec![Engine::Trigram, Engine::Terms],
+        ..options()
+    })?;
+    let mut q = Request::literal("GCS");
+    q.subsequence = true;
+    q.explain = true;
+    let auto = Selection::default();
+    let hitlist = hot.search_with(&q, &auto, None)?;
+    assert_eq!(hitlist.total, 2);
+    let first = &hitlist.hits[0];
+    assert_eq!(first.id, "a");
+    let why = first.explanation.as_ref().expect("explanation");
+    assert_eq!(why.fields, ["text"]);
+    assert!(first.spans.is_empty());
+    assert!((why.lexical - first.score).abs() < f64::EPSILON);
+    assert_eq!(to_value(hitlist)?, to_value(raw.search(&q)?)?);
+    for engine in [Engine::Terms, Engine::Trigram] {
+        let force = Selection {
+            engines: vec![engine],
+            ..Selection::default()
+        };
+        assert!(matches!(hot.explain(&q, &force), Err(Error::Unavailable)));
+        assert!(matches!(
+            hot.search_with(&q, &force, None),
+            Err(Error::Unavailable)
+        ));
+    }
+    let mut prefix = Request::literal("Cont");
+    prefix.explain = true;
+    let terms = Selection {
+        engines: vec![Engine::Terms],
+        ..auto
+    };
+    let indexed = hot.search_with(&prefix, &terms, None)?;
+    assert_eq!(indexed.total, 1);
+    assert_eq!(to_value(indexed)?, to_value(raw.search(&prefix)?)?);
+    Ok(())
+}

@@ -124,7 +124,8 @@ fn fingerprint<'a>(rows: impl Iterator<Item = &'a Record>, weights: &Weights) ->
 }
 impl Block {
     fn possible(&self, q: &Request, w: &Weights) -> bool {
-        if q.syntax
+        if q.subsequence
+            || q.syntax
             || q.vector.is_some()
             || q.analyser.is_some()
             || w.policy

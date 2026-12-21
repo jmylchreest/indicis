@@ -1,3 +1,4 @@
+mod subsequence;
 use super::{Analyser, Deserialize, Error, Record, Serialize, Set, Weights, fold, fuzzy};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -12,6 +13,10 @@ pub enum Filter {
     Range(String, i64, i64),
     /// Exact keyword.
     Eq(String, String),
+    /// Literal case-sensitive prefix of a string or tag.
+    Prefix(String, String),
+    /// Literal case-sensitive substring of a string or tag.
+    Contains(String, String),
     /// Explicitly null.
     Null(String),
     /// Absent, excluding explicit nulls.
@@ -54,6 +59,23 @@ impl Filter {
                     row.text == v
                 } else {
                     r.fields.get(k) == Some(v) || r.tags.get(k).is_some_and(|t| t.contains(v))
+                }
+            }
+            Self::Prefix(k, v) | Self::Contains(k, v) => {
+                let test = |value: &str| {
+                    if matches!(self, Self::Prefix(..)) {
+                        value.starts_with(v)
+                    } else {
+                        value.contains(v)
+                    }
+                };
+                if k == "text" {
+                    test(row.text)
+                } else {
+                    r.fields.get(k).is_some_and(|s| test(s))
+                        || r.tags
+                            .get(k)
+                            .is_some_and(|list| list.iter().any(|s| test(s)))
                 }
             }
             Self::Exists(k) => r.present(k),
@@ -166,6 +188,9 @@ pub struct Request {
     /// Nested grouped metrics.
     #[serde(default)]
     pub aggregate: Option<super::Aggregate>,
+    /// Return a bounded score explanation for each hit on this page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explain: bool,
     /// Request original UTF-8 match spans.
     #[serde(default)]
     pub highlight: bool,
@@ -182,6 +207,9 @@ pub struct Request {
     #[serde(default)]
     #[serde(rename = "analyzer", alias = "analyser")]
     pub analyser: Option<Analyser>,
+    /// Rank ordered identifier abbreviations against primary text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subsequence: bool,
     /// Opt in to fuzzy token matching.
     #[serde(default)]
     pub fuzzy: bool,
@@ -225,11 +253,13 @@ impl Default for Request {
             select: Set::new(),
             facets: Set::new(),
             aggregate: None,
+            explain: false,
             highlight: false,
             context: None,
             text: String::new(),
             syntax: false,
             analyser: None,
+            subsequence: false,
             fuzzy: false,
             filter: Filter::default(),
             namespaces: None,
@@ -348,6 +378,12 @@ impl Request {
         });
         let mut plan = self.compile(analysed)?;
         weights.check_query(self)?;
+        if self.subsequence {
+            if !weights.fields.get("text").is_some_and(|w| *w > 0.) {
+                return Err(Error::Invalid);
+            }
+            return Ok(plan);
+        }
         if let Some(policy) = &weights.policy {
             for (key, weight) in &weights.fields {
                 let Some(a) = policy.get(key).and_then(|p| p.analyser) else {
@@ -379,7 +415,7 @@ impl Request {
         Ok(plan)
     }
     fn compile(&self, analysed: bool) -> Result<Plan, Error> {
-        if self.text.len() > 4096 || self.limit > 10000 {
+        if self.text.len() > 4096 || self.limit > 10000 || self.explain && self.limit > 128 {
             return Err(Error::Limit);
         }
         if self.width <= 0 || self.fuzzy && self.analyser.is_none() && !analysed {
@@ -391,6 +427,18 @@ impl Request {
             if matches!(v.metric, Metric::Cosine) && v.values.iter().all(|x| *x == 0.) {
                 return Err(Error::Invalid);
             }
+        }
+        if self.subsequence {
+            if self.syntax
+                || self.analyser.is_some()
+                || self.fuzzy
+                || self.vector.is_some()
+                || self.order != Order::Relevance
+                || self.text.trim().is_empty()
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(Plan(vec![Vec::new()], None));
         }
         let mut sets = Vec::new();
         let mut terms = Vec::new();
@@ -605,6 +653,9 @@ impl Plan {
         w: &Weights,
         highlight: bool,
     ) -> Option<Evidence> {
+        if q.subsequence {
+            return subsequence::evaluate(&q.text, r.text, w, highlight);
+        }
         if q.text.trim().is_empty() {
             return q.vector.is_none().then(Evidence::default);
         }

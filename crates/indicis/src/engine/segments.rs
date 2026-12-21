@@ -489,7 +489,7 @@ pub enum CandidateQuery<'a> {
 }
 
 impl CandidateQuery<'_> {
-    fn matcher(self) -> impl Fn(&str) -> bool {
+    pub(super) fn matcher(self) -> impl Fn(&str) -> bool {
         let unicode_query = matches!(self, Self::Subsequence(q) if !q.is_ascii());
         move |text| match self {
             Self::Prefix(prefix) => text.starts_with(prefix),
@@ -898,10 +898,12 @@ fn validate(q: &Request) -> Result<(), Error> {
     if q.has_output()
         || q.order != Order::Recent
         || q.context.is_some()
+        || q.explain
         || q.highlight
         || q.vector.is_some()
         || q.group.is_some()
         || q.stats.is_some()
+        || q.subsequence
         || q.syntax
         || q.analyser.is_some()
     {

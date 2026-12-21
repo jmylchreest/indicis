@@ -37,6 +37,9 @@ type Timing struct {
 }
 
 type Diagnostics struct {
+	FilterRows            int    `json:"filter_rows"`
+	FilterFirstChunks     int    `json:"filter_first_chunks"`
+	LexicalFirstChunks    int    `json:"lexical_first_chunks"`
 	Strategy              string `json:"strategy"`
 	EstimatedRows         int    `json:"estimated_rows"`
 	MaskPositionsExamined int    `json:"mask_positions_examined"`

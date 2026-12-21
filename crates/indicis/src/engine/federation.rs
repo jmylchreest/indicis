@@ -197,6 +197,7 @@ impl<'a> Candidate<'a> {
         if evidence.is_some() || similarity.is_some() {
             rows.push(Self {
                 r,
+                ranks: [0; 2],
                 lexical: evidence.as_ref().map(|e| e.score),
                 proximity: evidence.map_or(0., |e| e.proximity),
                 similarity,

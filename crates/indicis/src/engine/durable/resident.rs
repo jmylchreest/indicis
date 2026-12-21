@@ -407,7 +407,8 @@ impl Resident {
     }
     fn primary(&self, q: &Request) -> bool {
         let w = &self.weights;
-        !q.syntax
+        !q.subsequence
+            && !q.syntax
             && q.analyser.is_none()
             && q.vector.is_none()
             && w.fields.len() == 1
@@ -431,7 +432,8 @@ impl Resident {
         if self.acceleration.enabled() {
             return self.execute(q, &plan, &Selection::default(), None, &cancel);
         }
-        let simple = matches!(q.filter, Filter::AnyRecord)
+        let simple = !q.explain
+            && matches!(q.filter, Filter::AnyRecord)
             && q.namespaces.is_none()
             && !q.distinct
             && q.group.is_none()
@@ -618,6 +620,7 @@ impl Resident {
                 let part = &self.parts[p];
                 let (_, ns, id) = part.chunk.key(i);
                 crate::Hit {
+                    explanation: None,
                     fields: Map::new(),
                     spans: Vec::new(),
                     context: None,
