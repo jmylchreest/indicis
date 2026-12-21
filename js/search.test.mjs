@@ -70,6 +70,13 @@ test('snippet preserves surrogate pairs without Intl.Segmenter', () => {
   }
 });
 
+test('snapping the window to whitespace keeps the match before a long unbroken suffix', () => {
+  for (const text of ['prefix needle' + '!'.repeat(120), 'prefix needle' + '界'.repeat(120) + '/'.repeat(120)]) {
+    const parts = snippet(text, 'needle');
+    assert.ok(parts.some(part => part.mark && part.text.startsWith('needle')));
+  }
+});
+
 test('snippet windows around the first match with ellipses', () => {
   const text = 'aaa '.repeat(40) + 'needle ' + 'bbb '.repeat(40);
   const seg = snippet(text, 'needle', { radius: 20 });

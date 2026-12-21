@@ -83,7 +83,8 @@ export function snippet(text, query, opts = {}) {
   }
   if (to < text.length) {
     const sp = text.lastIndexOf(' ', to);
-    if (sp > from) to = sp; // don't end mid-word
+    // The last space can precede the match when a long URL or code follows it.
+    if (sp > from && (!first || sp >= first.end)) to = sp;
   }
 
   // Window sizes are UTF-16 offsets. Expand a cut through a grapheme so a
