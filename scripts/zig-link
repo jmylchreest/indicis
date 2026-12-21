@@ -6,7 +6,8 @@ case "$INDICIS_TARGET" in
   *-unknown-linux-gnu)
     exec zig cc -target "${INDICIS_TARGET%%-*}-linux-gnu.2.17" "$@" ;;
   *-apple-darwin)
-    args=()
+    # Zig assigns worker-specific names to local Mach-O symbols. Keep the exported ABI.
+    args=(-Wl,-x)
     for arg; do
       # The bridge has no iconv imports. Zig ships only libSystem.
       [[ $arg = -liconv ]] || args+=("$arg")
