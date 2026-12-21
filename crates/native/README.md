@@ -40,3 +40,5 @@ Run `(cd go && CGO_ENABLED=0 go test -count=1 ./...)`. See [runtime requirements
 | Publication | After exactly the declared row count and a successful build, Rust requests `publish` and requires the six bytes `commit` |
 
 Frames cannot split rows. The maximum is 16 MiB including the header, 512 MiB for all frames and four million rows. No pointer crosses a callback lifetime. Go clears the completed transfer buffer and Rust zeroises its frame after decoding. Decoded records remain owned by Rust until failure or closure. Publication failure discards the staged view. Both languages exercise the [same frame vectors](../../go/internal/native/testdata/resident-frames.json).
+
+Use a dedicated release toolchain with the same installed components as the verification job. Installing Rust sources can change embedded standard library paths and consequently the compiled bytes. On a mismatch, CI retains the rebuilt libraries for one day. Verify the workflow revision and artifact digest before inspecting them. Only use artifacts produced from reviewed source and require a fresh successful comparison before merging.

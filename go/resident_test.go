@@ -56,7 +56,7 @@ func TestResidentPlans(t *testing.T) {
 		}
 		for _, union := range []bool{false, true} {
 			got, d, err := r.SearchWith(ctx, q, Selection{Engines: options.Engines, Union: union}, true)
-			if err != nil || !reflect.DeepEqual(got, want[0]) || d == nil || d.FieldsTokenised != 0 || d.PreparedFields == 0 || d.PostingsRead == 0 || d.RecordsMaterialised != 0 || d.HitsReturned == 0 || d.CallNS == 0 {
+			if err != nil || !reflect.DeepEqual(got, want[0]) || d == nil || d.FieldsTokenised != 0 || d.PreparedFields == 0 || d.PostingsRead == 0 || d.RecordsMaterialised != 0 || d.HitsReturned == 0 || d.CallNS < d.CopyNS {
 				t.Fatal(got, d, err)
 			}
 		}
