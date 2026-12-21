@@ -722,3 +722,96 @@ test('oversized Go bodies still rank without disabling other pages’ passages',
   assert.deepEqual(rust.map(h => h.id), hits.map(h => h.id));
   rust.forEach((hit, i) => assert.ok(Math.abs(hit.score - hits[i].score) < 1e-9));
 });
+
+test('fuzzy presentation uses the source and hit selected by ranking', async () => {
+  function site(spelling, reverse = false) {
+    const ids = [...'0123456789', '\ue000', '𐐨'];
+    const docs = Object.fromEntries(ids.map(id => [id, {len:1, frag:id}]));
+    const rows = ids.map(id => [id,1]);
+    if (reverse) rows.reverse();
+    const range = file => [{lo:'$',hi:'z',file}];
+    return createReader({base:'site',fetch:async path => {
+      const file = path.slice(5);
+      if (file === 'manifest.json') return Response.json({
+        v:1,analyzer:'simple-2',docCount:ids.length,avgdl:1,bm25:{k1:1.2,b:0.75},
+        shards:range('words'),trigrams:range('grams'),docs,
+      });
+      const other = 'grayscole';
+      if (file === 'words') return new Response(gzipSync(JSON.stringify({
+        [spelling]:rows.filter(([id]) => id !== '1'), [other]:[['1',1]],
+      })));
+      if (file === 'grams') return new Response(gzipSync(JSON.stringify({ysc:[spelling,other]})));
+      const title = file === '1' ? other : spelling;
+      return Response.json({url:'/'+file,title,text:title,excerpt:title});
+    }});
+  }
+  const a = site('greyscale'), b = site('grayscile', true);
+  const q = 'grayscale';
+  const hits = await a.query(q, 0);
+  assert.equal(hits.length,12);
+  const ranked = await a.rank(q,0);
+  await a.query('grey');
+  assert.deepEqual(await a.hydrate(ranked),hits);
+  for (const hit of hits) {
+    assert.equal(a.countMatches('greyscale grayscole',hit.match),1);
+    assert.equal(highlight(hit.title,hit.match)[0].mark,true);
+  }
+  const multi = createMultiReader([{name:'a',reader:a},{name:'b',reader:b}]);
+  const results = await multi.query(q,0);
+  assert.equal(results.length,24);
+  for (const hit of results) {
+    assert.equal(countMatches('greyscale grayscole grayscile',hit.match),1);
+    assert.equal(countMatches(hit.title,hit.match),1);
+    if (hit.source === 'b') assert.equal(countMatches('greyscale',hit.match),0);
+  }
+});
+
+test('fuzzy alternatives count once in passage coverage and density',
+  {skip: !process.env.INDICIS_BIN}, async t => {
+  const {execFileSync} = await import('node:child_process');
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(),'indicis-fuzzy-'));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const base = join(root,'site');
+  const gap = 'intro '.repeat(340);
+  const input = JSON.stringify([
+    {id:'late',url:'/late',title:'Greyscale',body:gap+'Greyscale masks'},
+    {id:'mixed',url:'/mixed',title:'Masks',body:'Greyscale grayscole '+gap+'Greyscale masks'},
+    {id:'early',url:'/early',title:'Masks',body:'Greyscale masks '+gap},
+  ]);
+  execFileSync(process.env.INDICIS_BIN,['publish',base,'--passages'],{input});
+  const calls = [];
+  const reader = createReader({base,snippetStrategy:'density',fetch:async url => {
+    calls.push(url);
+    return new Response(readFileSync(url));
+  }});
+  const ranked = await reader.rank('grayscale',0);
+  assert.ok(!calls.some(url => /\/(fragment|passage)\//.test(url)));
+  const rows = await reader.hydrate(ranked);
+  assert.deepEqual(rows,await reader.query('grayscale',0));
+  assert.deepEqual(rows.map(h=>[h.id,h.score]),ranked.map(h=>[h.id,h.score]));
+  for (const hit of rows) {
+    assert.ok(hit.text.includes('Greyscale'));
+    assert.equal(reader.snippet(hit.text,hit.match).find(s=>s.mark).text,'Greyscale');
+  }
+  const late = rows.find(h=>h.id==='late');
+  assert.equal(reader.highlight(late.title,late.match)[0].mark,true);
+  assert.equal(reader.countMatches('greyscale greyscales grayscole',late.match),1);
+  const mixed = (await reader.query('grayscale masks',0)).find(h=>h.id==='mixed');
+  assert.ok(mixed.text.includes('Greyscale masks'));
+  const text = 'Greyscale grayscole '+gap+'Greyscale masks';
+  const marks = snippet(text,mixed.match,{radius:25,snippetStrategy:'density'}).filter(s=>s.mark);
+  assert.deepEqual(marks.map(s=>s.text),['Greyscale','masks']);
+  const [exact] = await reader.query('grey');
+  assert.equal(reader.countMatches('grayscole',exact.match),0);
+});
+
+test('large fuzzy groups preserve whole words and count each occurrence once', () => {
+  const words = Array.from({length: 20}, (_, i) => 'greyscale' + i);
+  const match = {analyser:'simple-2',terms:[Object.freeze(words),'grey']};
+  assert.equal(countMatches('Greyscale0 greyscale19',match),2);
+  const fuzzy = {analyser:'simple-2',terms:[match.terms[0]]};
+  assert.equal(countMatches('Greyscale0 greyscale19 greyscale190',fuzzy),2);
+  assert.deepEqual(highlight('Greyscale19',fuzzy),[{text:'Greyscale19',mark:true}]);
+});
