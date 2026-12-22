@@ -1,16 +1,22 @@
 [package]
 name = "static-example"
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
+repository.workspace = true
+description = "Static search plan verification example"
 
 [[bin]]
 name = "static-example"
 path = "main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
-indicis = { path = "../../crates/indicis" }
-indicis-js = { path = "../../embed/rust" }
+indicis = { version = "0.0.9", path = "../../crates/indicis" }
+indicis-js = { version = "0.0.9", path = "../../embed/rust" }
 serde_json.workspace = true
 cap-std.workspace = true

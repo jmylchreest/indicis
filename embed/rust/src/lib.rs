@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub type Bundle = BTreeMap<&'static str, &'static str>;
 
 /// All modules linked into this build, including the distribution licence.
+#[must_use]
 pub fn all() -> Bundle {
     Bundle::from([
         ("LICENSE", include_str!("../LICENSE")),

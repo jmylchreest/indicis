@@ -2,6 +2,7 @@
 name = "indicis-js"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
 description = "Portable browser modules for Indicis publishers"
@@ -15,6 +16,9 @@ default = ["bm25", "fields", "unicode"]
 bm25 = []
 fields = []
 unicode = []
+
+[lints]
+workspace = true
 
 [dependencies]
 serde_json.workspace = true

@@ -26,7 +26,15 @@ const top = await reader.rank('browser', 2, {plan:'combined'});
 const cards = await reader.hydrate(top);
 ```
 
-The last two lines require the example's combined plan. Ranking downloads
+The last two lines require the example's combined plan. To inspect a
+publication without downloading postings, call `await reader.loadManifest()`.
+For v2, look up the selected name in `plans` (defaulting to `default`) and
+resolve each ID in its `engines` array against the manifest's `engines` map.
+The declarations include the type, ranking and any required or optional
+features. Treat the returned manifest as immutable. Create a new reader
+when switching publication generations.
+
+Ranking downloads
 postings without cards. Hydration accepts original hits from a single ranking
 and reader generation. Copies and stale hits fail. Query handles refill after
 rejected remote URLs. Use `createMultiReader` for independent sources and
