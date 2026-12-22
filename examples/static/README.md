@@ -81,3 +81,9 @@ The modular reader saved 18,995 bytes with two additional requests. Cold
 medians for v0.0.9 ranged from 23.0 to 27.2 ms. Timings this close are noisy
 and depend on network latency. These figures describe v1 compatibility.
 V2 inline projections increase manifest size and require separate measurements.
+
+## Compare native reader modes
+
+Run `bun run bench:publication` from the repository root. The [Rust worker](examples/reader_modes.rs)
+and [Go worker](go/cmd/reader-modes/main.go) query the same published files.
+See [measurement definitions and output paths](../../docs/static-v3.md#measuring-reader-modes-and-storage).

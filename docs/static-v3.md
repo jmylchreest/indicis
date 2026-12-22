@@ -57,3 +57,33 @@ version. Optional extensions must be safe to ignore.
   candidates within one ID space before fetching result cards. Federation
   keeps each source's identity separate. The [v1 format](static-format.md)
   still describes the underlying shards, cards and passages.
+
+## Measuring reader modes and storage
+
+Run `bun run bench:publication` for 11 measured opens per case or add
+`--full` for 51. CI publishes the tables in the engine benchmark summary.
+The artifact contains `publication.md` and raw nanosecond samples in
+`reader-modes.json`. The 192-document fixture covers BM25, weighted fields
+and RRF over both. Each uses v2, v3 inline and forced external v3 columns.
+
+| Mode | Rust | Go |
+|---|---|---|
+| Lazy | `Reader::open` | `OpenWithMode` with `search.Lazy` |
+| Eager | `Reader::open` then `into_eager` | `OpenWithMode` with `search.Eager` |
+
+Each pair opens the same directory. Eager readers decode the index and cards at
+open. Lazy readers read objects during queries. Each worker discards one
+warmup iteration. Startup excludes process and native library startup and uses
+a warm filesystem. The first top-10 query is selective. The combined column
+takes the median of the paired open and first-query times. Repeat timings
+pool five subsequent searches on that reader. Every page is compared with
+lazy Rust v2 for IDs, order, scores, titles and URLs. These measurements are
+separate from [native Resident retrieval](benchmarks/resident.md).
+The browser has its own fetch and cache model.
+
+Storage totals include the manifest, referenced columns, shards, cards and
+passages. Browser assets are shown separately. Gzip is estimated per object,
+leaving precompressed files intact. Each insert, edit or deletion starts with
+the original documents and rebuilds from scratch. A reusable object has both
+the same path and the same bytes. This measures cache reuse, not build CPU
+time. The insert sorts before all existing IDs to expose ordinal churn.
