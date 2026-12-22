@@ -3,7 +3,7 @@ members = ["crates/indicis", "crates/cli", "crates/native", "embed/rust", "examp
 resolver = "3"
 
 [workspace.package]
-version = "0.0.9"
+version = "0.0.10"
 license = "MIT"
 edition = "2024"
 rust-version = "1.89"

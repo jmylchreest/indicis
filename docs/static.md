@@ -37,7 +37,7 @@ Supply a fresh output directory. The default manifest is `manifest.json`. Use `-
 From your Go module with Go 1.22 or newer, install the reader and builder.
 
 ```sh
-go get github.com/jmylchreest/indicis/go/search@v0.0.9
+go get github.com/jmylchreest/indicis/go/search@v0.0.10
 ```
 
 See the [runnable example](../go/search/example_test.go) to build an index in memory. See the [embedded runtime requirements](embedded.md#embedded-rust-with-cgo-disabled). Use a trusted local publication. Open it once per generation and reuse the index.

@@ -176,12 +176,11 @@ script, use `files := assets.Standalone()` and keep the browser import of
 `search.js`. For modular delivery, use the selector below and import
 `./assets/reader.js`. The `createReader(...).query(...)` call stays the same.
 The [Go asset module](../embed/go) works independently of the native binding.
-It first ships after v0.0.9. For an unreleased checkout use the
-[example module replacements](../examples/static/go/go.mod). Once released,
-substitute the same release version for both modules in a publisher.
+Use matching versions for both Go modules. For a local checkout see the
+[example module replacements](../examples/static/go/go.mod).
 
 ```sh
-go get github.com/jmylchreest/indicis/go@vX.Y.Z github.com/jmylchreest/indicis/embed/go@vX.Y.Z
+go get github.com/jmylchreest/indicis/go@v0.0.10 github.com/jmylchreest/indicis/embed/go@v0.0.10
 ```
 
 For a BM25 site using `simple-1`, add these imports and pass the manifest

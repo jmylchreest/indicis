@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-22
+
 ### Breaking changes
 
 - Removed `go/search/browser`. Go publishers now import `github.com/jmylchreest/indicis/embed/go` as `assets`. Replace `browser.Bytes()` with [a bundle of files](docs/browser.md#embed-in-a-publisher) from `assets.Standalone()` or `assets.FromManifests`. Native indexing and queries stay in `go/search`.
