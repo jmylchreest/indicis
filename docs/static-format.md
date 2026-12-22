@@ -37,6 +37,10 @@ cannot faithfully reproduce rankings.
 
 ## 2. Versioning and compatibility
 
+This specification covers v1. The experimental [v2 envelope](browser.md#manifest-and-scoring-contract)
+embeds v1 projections and declares named plans. A v1-only reader needs a
+separate v1 manifest.
+
 The manifest carries two compatibility fields:
 
 - **`v`** (integer) identifies the format version. This document defines `v: 1`. A reader implementing

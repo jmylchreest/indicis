@@ -2,6 +2,12 @@
 
 The [guides](README.md) describe the current release. These are open questions and experiments.
 
+## Fusion and federation contracts
+
+- [x] Add v2 manifest validation and named plan execution to the Rust static reader and expose it through Go via purego. Run the same manifest, queries and failure cases through all three readers, keeping the separate composition benchmarks.
+- [ ] Turn the [experimental API](composition.md) and [examples](../examples/composition/README.md) into end-user contracts. Cover identity and snapshot compatibility, authorisation, ranking windows, tie breaks, limits, explanations, pagination, unavailable sources and errors.
+- [ ] Specify strategy registration, versioning and capability negotiation for portable plans. Keep shared Rust, Go and browser examples for each rule, including federation of fused collections.
+
 ## Search quality
 
 - Measure an inverted index for exact keyword filters. The [current implementation](benchmarks/provider-benchmarks.md#optional-providers) stores extra tags and scans them. Compare disk use, ingestion and latency against the same exact matches.

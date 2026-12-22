@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"time"
 
 	assets "github.com/jmylchreest/indicis/embed/go"
@@ -38,7 +39,7 @@ func main() {
 	check(os.Mkdir(root, 0755))
 	dst := search.DirWriter(root)
 	indexes := map[string]*search.Manifest{}
-	results := object{}
+
 	for _, name := range []string{"full", "title", "body"} {
 		docs := append([]search.Doc(nil), input.Documents...)
 		for i := range docs {
@@ -61,24 +62,14 @@ func main() {
 			check(dst.Put(filename, encode(index)))
 		}
 		indexes[name] = index
-		reader, err := search.OpenLazyManifest(os.DirFS(root), filename)
-		check(err)
-		queries := object{}
-		start := time.Now()
-		for i := 0; i < input.Repeat; i++ {
-			for _, q := range input.Queries {
-				hits, err := reader.Search(q, 0)
-				check(err)
-				rows := make([][2]any, len(hits))
-				for j, h := range hits {
-					rows[j] = [2]any{h.ID, h.Score}
-				}
-				queries[q] = rows
-			}
-		}
-		fmt.Fprintf(os.Stderr, "Go %s %.1f us/query\n", name, float64(time.Since(start).Microseconds())/float64(input.Repeat*len(input.Queries)))
-		results[name] = queries
-		reader.Close()
+	}
+	plans := object{
+		"default":  object{"engines": []string{"general"}},
+		"fields":   object{"engines": []string{"structured"}},
+		"combined": object{"engines": []string{"general", "structured"}, "fusion": "rrf-v1"},
+	}
+	for _, fusion := range []string{"weighted-rrf-v1", "sum-v1", "max-v1"} {
+		plans[fusion] = object{"engines": []string{"general", "structured"}, "fusion": fusion, "weights": []int{1, 2}}
 	}
 	manifest := object{
 		"v": 2, "analyzer": input.Analyzer,
@@ -89,17 +80,40 @@ func main() {
 				{"name": "body", "weight": 1, "index": indexes["body"]},
 			}},
 		},
-		"plans": object{
-			"default":  object{"engines": []string{"general"}},
-			"fields":   object{"engines": []string{"structured"}},
-			"combined": object{"engines": []string{"general", "structured"}, "fusion": "rrf-v1"},
-		},
+		"plans": plans,
 	}
 	check(dst.Put("manifest.json", encode(manifest)))
 	files, err := assets.FromManifests(engines.All, manifest)
 	check(err)
 	for path, data := range files {
 		check(dst.Put(path, []byte(data)))
+	}
+	reader, err := search.OpenLazy(os.DirFS(root))
+	check(err)
+	defer reader.Close()
+	results := map[string]object{}
+	for _, q := range input.Queries {
+		results[q] = object{}
+	}
+	names := make([]string, 0, len(plans))
+	for name := range plans {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		start := time.Now()
+		for i := 0; i < input.Repeat; i++ {
+			for _, q := range input.Queries {
+				hits, err := reader.Query(q, 0, name)
+				check(err)
+				rows := make([][2]any, len(hits))
+				for j, h := range hits {
+					rows[j] = [2]any{h.ID, h.Score}
+				}
+				results[q][name] = rows
+			}
+		}
+		fmt.Fprintf(os.Stderr, "Go %s %.1f us/query\n", name, float64(time.Since(start).Microseconds())/float64(input.Repeat*len(input.Queries)))
 	}
 	check(json.NewEncoder(os.Stdout).Encode(results))
 }

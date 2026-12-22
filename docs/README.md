@@ -4,6 +4,7 @@ Start with [a search in memory](../README.md#try-it). The [architecture guide](d
 
 ## Build an application
 
+- [Fusion and federation](composition.md) combines engine rankings within collections and interleaves independent sources.
 - [Local search](usage.md) covers literal fragments, filters, vectors and hybrid ranking.
 - [Static sites](static.md) shows how to publish in Rust or Go and search in a browser.
 - [History indexes](segments.md) covers files, commands, multiple writers and recovery.

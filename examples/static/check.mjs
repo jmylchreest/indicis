@@ -9,7 +9,7 @@ const modular = await import(resolve(root,'reader.js'));
 const opts = {base:root,fetch:async url => new Response(readFileSync(url))};
 for (const api of [standalone, modular]) {
   const reader = api.createReader(opts);
-  for (const plan of ['default','fields','combined']) {
+  for (const plan of Object.keys(Object.values(expected)[0])) {
     const queries = Object.keys(expected);
     for (const query of queries) {
       const hits = await reader.query(query,0,{plan});

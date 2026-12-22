@@ -1,5 +1,7 @@
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
-import {profile, snippetStrategy, compareCodePoints, httpURL, withDeadline, readRemoteJSON} from './common.js';
+import {profile, snippetStrategy, httpURL, withDeadline, readRemoteJSON} from './common.js';
+import {compareCodePoints} from './composition.js';
+export {compose,combine} from './composition.js';
 function resourceURL(directory, file) {
   if (typeof file !== 'string' || !file || /[?#:\\]/u.test(file)) {
     throw new TypeError('Invalid search index resource path');

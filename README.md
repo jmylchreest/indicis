@@ -70,6 +70,10 @@ func main() {
 }
 ```
 
+This example keeps the standalone `search.js` contract. For lazy engine loading,
+[add the separate Go asset module](docs/browser.md#embed-in-a-publisher) and
+publish its files together. Indexing and native queries still use `go/search`.
+
 Only publish public content. Distribute the [browser licence](go/search/LICENSE) with the module. Go can also [query the index](docs/static.md#loading-shards) with `search.OpenLazy` or `search.Open`.
 
 ### Read the index in Rust
@@ -125,6 +129,7 @@ For local Rust search, an [earlier million-record benchmark](docs/benchmarks/cpu
 | I want to… | Start here |
 | --- | --- |
 | Search a website with Go or JavaScript | [Static search](docs/static.md) |
+| Fuse engine rankings or federate collections | [Fusion and federation](docs/composition.md) |
 | Filter records or combine text and vectors | [Local search](docs/usage.md) |
 | Find the newest matching commands | [History indexes](docs/segments.md) |
 | Save an index and update it over time | [Embedded storage](docs/embedded.md) |

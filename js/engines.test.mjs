@@ -131,3 +131,59 @@ test('a failed remote source invalidates opaque hits from its old generation', a
   await assert.rejects(reader.hydrate(hits),/stale/);
   assert.equal((await reader.query('go',1)).length,1);
 });
+
+test('portable fusion and federation agree across both builds',async ()=>{
+  const data=readFileSync(new URL('../crates/indicis/tests/composition.json',import.meta.url));
+  for(const api of [legacy,await import('./dist/reader.js')]){
+    const {collections,expected}=JSON.parse(data);
+    for(const limit of [0,2]){
+      const hits=await api.compose(collections,limit);
+      assert.equal(hits.length,limit||expected.length);
+      hits.forEach(({source,id,score,contributions},i)=>{
+        assert.equal(source,expected[i].source);
+        assert.equal(id,expected[i].id);
+        assert.ok(Math.abs(score-expected[i].score)<1e-12);
+        assert.equal(contributions.length,2);
+      });
+    }
+    for(const [fusion,value] of [['max-v1',900],['sum-v1',900.003]]){
+      collections[0].fusion=fusion;
+      const [first]=await api.compose(collections,1);
+      assert.equal(first.id,'a');
+      assert.ok(Math.abs(first.score-value)<1e-10);
+    }
+    collections[0].fusion='unknown';
+    await assert.rejects(api.compose(collections));
+    collections[0].fusion='weighted-rrf-v1';
+    collections[0].inputs[0].ranked[1].id='same';
+    await assert.rejects(api.compose(collections));
+  }
+});
+
+test('weighted v2 plans run inside federated sources with isolated IDs',async ()=>{
+  const m=sample();
+  m.engines.full={type:'bm25-v1',ranking:'bm25-v1',index:m.engines.title.fields[0].index};
+  m.plans.weighted={engines:['title','full'],fusion:'weighted-rrf-v1',weights:[3,1]};
+  const sources=['one','two'].map(name=>({name,reader:createReader({...site(m),plan:'weighted'})}));
+  const results=await createMultiReader(sources).query('go',2);
+  assert.deepEqual(results.map(h=>h.source),['one','two']);
+  assert.equal(results[0].id,results[1].id);
+  assert.ok(Math.abs(results[0].score-4/61)<1e-12);
+  for(const weights of [[1],[0,1],['1',1],[1,101],null]){
+    m.plans.weighted.weights=weights;
+    const calls=[];
+    await assert.rejects(createReader(site(m,calls)).query('go'),/Unsupported/);
+    assert.equal(calls.length,1);
+  }
+});
+
+test('shared invalid plans fail even when unselected', async () => {
+  for(const plan of JSON.parse(readFileSync(root+'../invalid_plans.json'))) {
+    const data=sample(), calls=[];
+    const {index}=data.engines.title.fields[0];
+    data.engines={plain:{type:'bm25-v1',ranking:'bm25-v1',index},fields:data.engines.title};
+    data.plans={default:{engines:['plain']},unused:plan};
+    await assert.rejects(createReader(site(data,calls)).query('go'));
+    assert.equal(calls.length,1);
+  }
+});

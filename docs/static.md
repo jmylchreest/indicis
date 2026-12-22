@@ -2,6 +2,19 @@
 
 Build once with either the [Go binding](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three default to simple-1 and use BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
 
+## Named search plans
+
+Rust, Go, JavaScript and the CLI can read the same experimental v2
+publication. See [query examples](composition.md#query-a-published-plan)
+and the [demo publisher](../examples/static/go/main.go). The standard
+publishers still produce v1 indexes. The demo embeds them in a v2 manifest.
+
+After running `bun run smoke --out target/demo`, query its combined plan with
+
+```sh
+printf '%s\n' '{"text":"browser","limit":10,"plan":"combined","fuzzy":true}' | target/release/indicis colophon target/demo
+```
+
 ## Publish
 
 Run these commands from the repository root in a POSIX shell. The prefix `roll` finds the guide because its body contains `Rollback`.
@@ -57,7 +70,11 @@ In JavaScript, call `await reader.loadManifest()` on focus if appropriate. After
 
 ## Browser
 
-Go publishers can write the matching module with the [optional browser package](../go/search/browser). In a function returning an error, use the same `search.Writer` as the publisher.
+For modular loading, follow the [Go embed migration](browser.md#embed-in-a-publisher).
+The separate `embed/go` module lets a publisher ship just the engines and
+analysers used by its indexes.
+
+Go publishers can write the matching standalone module with the [optional browser package](../go/search/browser). In a function returning an error, use the same `search.Writer` as the publisher.
 
 ```go
 // import "github.com/jmylchreest/indicis/go/search/browser"

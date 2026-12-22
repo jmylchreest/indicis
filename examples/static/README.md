@@ -1,4 +1,4 @@
-# One static site, three search plans
+# One static site, six search plans
 
 Run from the repository root with Bun 1.4.5 and the Rust and Go toolchains.
 The example uses local module replacements. No package publishing or CGO is needed.
@@ -15,16 +15,16 @@ directory with `bun run demo --out target/demo` to keep an export. Without `--ou
 
 - [Go](go/main.go) calls the Rust-backed static publisher for three projections,
   writes the plan manifest, selects assets and measures native lazy queries.
-- [Rust](main.rs) checks its embedded files against Go, compares native projection
-  rankings, then computes best-field and fusion results against the same IDs.
-  The runner also exercises `indicis colophon` on the full-text projection.
+- [Rust](main.rs) checks its embedded files against Go, then queries each named plan.
+  The runner also exercises `indicis colophon` on the combined plan.
 - [JavaScript](check.mjs) checks both builds against Rust for every plan and
   query with a score tolerance of 1e-9. [The page](index.html) uses only the
   modular reader. No application-side ranking is necessary.
 
-The v2 composition is experimental. Native readers and the CLI still open
-the individual v1 indexes. The Rust example supplies the reference composition.
-The Go binding delegates scoring to Rust and has no new native v2 query API.
+The readers use the same experimental [v2 manifest](../../docs/composition.md#query-a-published-plan).
+Alongside BM25, best field and RRF, try weighted RRF, weighted sum and
+weighted maximum. These three assign twice the weight to the field ranking.
+Go delegates validation and execution to Rust through purego.
 
 ## Tests and measurements
 
@@ -34,7 +34,7 @@ bun run bench
 ```
 
 `--bench` repeats the eight queries 100 times per analyser. Go and Rust timings
-include lazy file access for each projection. JS reports warm queries after all
+include lazy file access for each plan. JS reports warm queries after all
 plans have been checked. These costs differ, so compare changes within a row.
 `--docs` evaluates the repository's top-level Markdown guides with ten
 [hand-labelled queries](judgments.json). The labels are binary and deliberately
@@ -64,7 +64,7 @@ bun benches/browser.mjs target/v0.0.9.js js/search.js js/dist/reader.js
 
 ## Browser baseline
 
-Local Linux Chromium over HTTP, 1,000 synthetic documents, `simple-1`, query
+Measured at `7678006` with local Linux Chromium over HTTP, 1,000 synthetic documents, `simple-1`, query
 `project17`, five cards. Each of three runs used nine fresh pages per build.
 The table shows medians of the three run medians. Cold time includes import
 and first query. Warm time averages 25 repeats per page with zero extra requests.

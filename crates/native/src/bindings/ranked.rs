@@ -8,6 +8,10 @@ use std::time::Instant;
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
     Capabilities,
+    Compose {
+        collections: Vec<indicis::composition::Collection>,
+        limit: usize,
+    },
     Memory {
         id: u64,
     },
@@ -81,6 +85,9 @@ fn snapshot(id: u64) -> Result<Arc<Resident>, Error> {
 pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     match action {
         Action::Capabilities => host.reply(&indicis::capabilities()),
+        Action::Compose { collections, limit } => {
+            host.reply(&indicis::composition::compose(&collections, limit)?)
+        }
         Action::Memory { id } => host.reply(&snapshot(id)?.memory()),
         Action::Usage { pool } => host.reply(&pool.resolve()?.used()),
         Action::Configure {

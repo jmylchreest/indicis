@@ -2,7 +2,7 @@
 
 A static index describes its data. The application supplies all executable
 modules. The [example](../examples/static/README.md) builds a site in Go,
-checks it against Rust and runs JavaScript in Node and Chrome.
+checks it against Rust and runs JavaScript in Bun and Chrome.
 
 ## Pick the distribution
 
@@ -34,24 +34,61 @@ rejected remote URLs. Use `createMultiReader` for independent sources and
 
 ## Embed in a publisher
 
-The [Go asset module](../embed/go) has no native dependency. For a site using
-only BM25 and simple-1, import `github.com/jmylchreest/indicis/embed/go` as
-`assets` and its `engines/bm25` subpackage. Select files directly from the
-manifest returned by `search.Build`.
+### Migrate a Go publisher from v0.0.9
+
+| Use case | Go import | Files to serve |
+|---|---|---|
+| Build or query a native index | `github.com/jmylchreest/indicis/go/search` | Index files only |
+| Keep one self-contained script | `github.com/jmylchreest/indicis/go/search/browser` | `browser.Bytes()` as `search.js` and its licence |
+| Load browser engines on demand | `github.com/jmylchreest/indicis/embed/go` | All files returned by the asset selector |
+
+Existing standalone callers can keep their imports. For modular delivery,
+replace the `browser.Bytes()` write and update the browser import to
+`./assets/reader.js`. The `createReader(...).query(...)` call stays the same.
+The [Go asset module](../embed/go) works independently of the native binding.
+It first ships after v0.0.9. For an unreleased checkout use the
+[example module replacements](../examples/static/go/go.mod). Once released,
+substitute the same release version for both modules in a publisher.
+
+```sh
+go get github.com/jmylchreest/indicis/go@vX.Y.Z github.com/jmylchreest/indicis/embed/go@vX.Y.Z
+```
+
+For a BM25 site using `simple-1`, add these imports and pass the manifest
+returned by `search.Build` to the selector. Write into a fresh, versioned
+deployment directory before switching the page to its new asset URL.
 
 ```go
-files, err := assets.FromManifests([]assets.Module{bm25.Module}, manifest)
-if err != nil { return err }
-for name, data := range files {
-    if err := dst.Put("assets/"+name, []byte(data)); err != nil { return err }
+import (
+    assets "github.com/jmylchreest/indicis/embed/go"
+    "github.com/jmylchreest/indicis/embed/go/engines/bm25"
+    "github.com/jmylchreest/indicis/go/search"
+)
+
+func writeAssets(dst search.Writer, manifest *search.Manifest) error {
+    files, err := assets.FromManifests([]assets.Module{bm25.Module}, manifest)
+    if err != nil { return err }
+    for name, data := range files {
+        if err := dst.Put("assets/"+name, []byte(data)); err != nil { return err }
+    }
+    return nil
 }
 ```
 
-Add `fields.Module` and `unicode.Module` for those capabilities. With
+Import `embed/go/engines/fields` for `fields.Module` and `embed/go/unicode` for
+`unicode.Module` (including the README's `simple-2` example). Import
+`embed/go/engines` for `engines.All`. These paths share the same repository prefix. With
 `assets.FromManifests(engines.All, first, second)` the binary links everything
 and the output contains the union required by both indexes. Use
 `assets.Files(engines.All...)` when an external producer's configuration is
-unknown. Rust provides `indicis_js::from_manifests(&[first, second])` and
+unknown. If an asset is omitted at deployment, the affected query rejects
+when the browser imports it. A federated reader reports the unavailable
+source through `queryWithStatus` and continues with healthy sources.
+Keep older versioned directories available for cached pages.
+
+### Rust publishers
+
+The workspace crate [indicis-js](../embed/rust) provides `indicis_js::from_manifests(&[first, second])` and
 `indicis_js::all()`. Its [Cargo features](../embed/rust/README.md) control
 binary inclusion. Both selectors reject missing dependencies. They select
 files only. The browser validates query and format semantics.
@@ -63,6 +100,10 @@ An explicit `engine` or `ranking` must match `bm25-v1`. The analyser is
 `simple-1`, `simple-2` or `simple-2-full`. BM25 requires finite `k1 >= 0` and
 `0 <= b <= 1`. Existing named manifests, explicit URLs and discovery work
 without republishing.
+
+[Rust, Go and JavaScript](composition.md#query-a-published-plan) share the
+built-in plan format. Browser-specific extensions require a corresponding
+native implementation for portability.
 
 The experimental v2 envelope uses a shared `analyzer`, a map of 1–16
 `engines` and a map of 1–32 `plans`. Names match `^[a-z][a-z0-9-]{0,63}$`.
@@ -82,9 +123,10 @@ evidence on ties. This differs from repeating boosted terms in a v1 document.
 
 Plan `default` is mandatory. A plan specifies `engines`, an ordered nonempty
 array of distinct engine names. A single engine runs directly. Multiple
-engines require `fusion: "rrf-v1"`. Each list contributes `1/(60 + rank)`
-for every matching ID using one-based ranks before limiting. The first
-contributing list supplies match evidence. Scores sort descending, then by
+engines require a [fusion rule](composition.md). Use `rrf-v1` without weights.
+For `weighted-rrf-v1`, `sum-v1` or `max-v1`, supply a `weights` array in engine
+order, for example `[3, 1]`. The first contributing engine supplies match
+evidence, except that `max-v1` uses the winning engine. Scores sort descending, then by
 ID in Unicode code point order. Choose a plan at reader creation or per
 query. Unknown plans fail. Keep a separate v1 manifest for older clients.
 

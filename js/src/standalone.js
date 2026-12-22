@@ -11,5 +11,6 @@ helpers.installUnicode(unicode.scan17);
 const engines = registry(() => bm25, () => fields);
 const tables = () => unicode;
 export function createReader(opts) {
-  return reader(opts, opts.engines ?? engines, helpers, tables);
+  return reader(opts, opts.engines ?? engines, helpers, tables, () => helpers);
 }
+export async function compose(collections,limit) { return helpers.compose(collections,limit); }

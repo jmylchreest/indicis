@@ -1,5 +1,5 @@
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
-import {combine, profile, snippetStrategy, httpURL, requestRemote, readRemoteJSON, withDeadline} from './common.js';
+import {profile, snippetStrategy, httpURL, requestRemote, readRemoteJSON, withDeadline} from './common.js';
 // Query-only application readers already return complete cards.
 async function candidates(reader, q, limit, options) {
   if (reader[prepare]) return reader[prepare](q, limit, options);
@@ -140,7 +140,7 @@ function validateIndex(data) {
 const prepare = Symbol("prepare");
 
 // A discovered site supplies data only. The application owns all executable readers.
-export function reader(opts, registry, helpers, unicode) {
+export function reader(opts, registry, helpers, unicode, scorer) {
   const strategy = snippetStrategy(opts.snippetStrategy);
   const fetch = opts.fetch || ((url, init) => globalThis.fetch(url, init));
   const discovery = opts.discover === undefined ? null : httpURL(opts.discover);
@@ -153,7 +153,7 @@ export function reader(opts, registry, helpers, unicode) {
   if ((remote || discovery) && (!Number.isInteger(timeout) || timeout <= 0 || timeout > 2147483647)) {
     throw new RangeError('timeoutMs must be a positive timer duration');
   }
-  let index = discovery ? null : openIndex(opts, remote, fetch, strategy, registry, unicode);
+  let index = discovery ? null : openIndex(opts, remote, fetch, strategy, registry, unicode, scorer);
   async function resolve(signal) {
     if (index) return index;
     const response = await requestRemote(fetch, new URL('search-index.json', discovery).href, signal);
@@ -163,7 +163,7 @@ export function reader(opts, registry, helpers, unicode) {
       throw new TypeError('Discovered result site must share the configured origin');
     }
     const manifest = httpURL(descriptor.url, discovery);
-    index ??= openIndex({siteURL: site.href, timeoutMs: timeout}, manifest, fetch, strategy, registry, unicode);
+    index ??= openIndex({siteURL: site.href, timeoutMs: timeout}, manifest, fetch, strategy, registry, unicode, scorer);
     return index;
   }
   async function run(operation, external, budget = timeout) {
@@ -180,7 +180,7 @@ export function reader(opts, registry, helpers, unicode) {
       } catch (error) {
         if (external?.aborted) throw error;
         // Allow moved deployments and transient failures to recover on the next query.
-        if (current === index) index = discovery ? null : openIndex(opts, remote, fetch, strategy, registry, unicode);
+        if (current === index) index = discovery ? null : openIndex(opts, remote, fetch, strategy, registry, unicode, scorer);
         throw error;
       }
     }, budget);
@@ -236,7 +236,7 @@ export function reader(opts, registry, helpers, unicode) {
   };
 }
 
-function openIndex(opts, remote, fetch, strategy, registry, unicode) {
+function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer) {
   const base = remote ? new URL('.', remote) : opts.base.replace(/\/?$/, '/');
   const manifestURL = remote ? remote.href : base + (opts.manifest || 'manifest.json');
   const site = remote ? httpURL(opts.siteURL ?? remote.origin) : null;
@@ -286,7 +286,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode) {
   const context = {opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies, batchSize};
   async function select(name = 'default', signal) {
     await getManifest(signal);
-    const ids = configuration.plans.get(name);
+    const ids = configuration.plans.get(name)?.engines;
     if (!ids) throw new Error('Unsupported search plan');
     return Promise.all(ids.map(async id => {
       if (!instances.has(id)) {
@@ -305,7 +305,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode) {
     const engines = await select(name, signal);
     const lists = await Promise.all(engines.map(e => e.rank(q, signal)));
     signal?.throwIfAborted();
-    const result = lists.length === 1 ? lists[0] : combine(lists);
+    const result = lists.length === 1 ? lists[0] : (await scorer()).combine(lists, configuration.plans.get(name ?? 'default'));
     return {manifest, ranked:result.ranked, plan:{engine:engines[0], result}};
   }
   function cards(root, rows, limit, signal, {engine, result}) {
@@ -374,7 +374,7 @@ function negotiate(data, registry) {
     validateIndex(data);
     check(Object.hasOwn(registry,"bm25-v1") && typeof registry['bm25-v1'] === 'function');
     engines.set('main',{spec:{index:data},load:registry['bm25-v1']});
-    plans.set('default',['main']);
+    plans.set('default',{engines:['main']});
   } else {
     check(data.v === 2 && record(data.engines) && record(data.plans));
     const entries = Object.entries(data.engines ?? {});
@@ -403,9 +403,16 @@ function negotiate(data, registry) {
       const ids = plan.engines;
       check(identifier(name) && Array.isArray(ids) && ids.length && ids.length <= engines.size &&
         ids.every(id => engines.has(id)) && new Set(ids).size === ids.length &&
-        (ids.length === 1 ? plan.fusion === undefined : plan.fusion === 'rrf-v1') &&
-        Object.keys(plan).every(key => ['engines','fusion'].includes(key)));
-      plans.set(name,ids);
+        Object.keys(plan).every(key => ["engines","fusion","weights"].includes(key)));
+      const {fusion,weights} = plan;
+      if (ids.length===1 || fusion==="rrf-v1") {
+        check(weights===undefined && (ids.length>1 || fusion===undefined));
+      } else {
+        check(["weighted-rrf-v1","max-v1","sum-v1"].includes(fusion) &&
+          Array.isArray(weights) && weights.length===ids.length &&
+          weights.every(w=>Number.isFinite(w) && w>0 && w<=100));
+      }
+      plans.set(name,plan);
     }
     check(plans.has('default'));
   }

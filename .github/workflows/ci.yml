@@ -135,6 +135,8 @@ jobs:
           python3 spec/check.py "$INDICIS_BIN"
           bun install --frozen-lockfile --ignore-scripts
           bun run test
+          bun examples/composition/reader.mjs
+          cargo run --locked -p indicis --example composition
           node --test js/*.test.mjs
           (cd embed/go && CGO_ENABLED=0 go test -count=1 ./...)
           for feature in bm25 fields unicode; do

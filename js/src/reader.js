@@ -10,6 +10,11 @@ async function load(adapter) {
 export const engines = registry(() => load(import('./bm25.js')), () => load(import('./fields.js')));
 const unicode = () => import('./unicode.js');
 export function createReader(opts) {
-  return reader(opts, opts.engines ?? engines, null, unicode);
+  return reader(opts, opts.engines ?? engines, null, unicode, scorer);
 }
 export * from './common.js';
+
+const scorer = () => import('./scorer.js');
+export async function compose(collections,limit) {
+  return (await scorer()).compose(collections,limit);
+}

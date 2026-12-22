@@ -2,6 +2,7 @@
 package search
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -42,6 +43,9 @@ type Writer interface {
 // the shard map. Everything it points at (shards, fragments) is immutable and content-addressed,
 // so only this file changes wholesale on a rebuild. See the static search specification.
 type Manifest struct {
+	// Version 2 carries inline projections and plans validated by the Rust reader.
+	Engines  json.RawMessage     `json:"engines,omitempty"`
+	Plans    json.RawMessage     `json:"plans,omitempty"`
 	Version  int                 `json:"v"`
 	Analyser string              `json:"analyzer"`
 	BM25     Params              `json:"bm25"`
@@ -74,7 +78,7 @@ func Open(fsys fs.FS) (*Index, error) {
 	return OpenManifest(fsys, "manifest.json")
 }
 
-// OpenManifest opens a named v1 deployment from a trusted filesystem rooted at the index.
+// OpenManifest opens a named v1 or v2 deployment from a trusted filesystem rooted at the index.
 func OpenManifest(fsys fs.FS, name string) (*Index, error) {
 	r, err := OpenWithMode(fsys, name, Eager)
 	if err != nil {

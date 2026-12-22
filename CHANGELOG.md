@@ -4,6 +4,9 @@
 
 ### Added
 
+- Rust, Go and the CLI now query the same experimental v2 static plans as JavaScript, including best-field ranking and four fusion rules. Existing v1 searches use the default plan.
+- CI benchmarks fusion and federation and reports ranking quality separately for the Rust, Go and JavaScript readers.
+- Rust, Go and JavaScript can fuse engine rankings within a collection and interleave independent collections with per-engine score contributions.
 - Added a modular browser reader, independent Go and Rust asset packages, and a runnable example for BM25, experimental best-field ranking and reciprocal rank fusion.
 - Bun builds and validates the browser modules and their embedded copies, serves the demo and runs the browser benchmarks.
 

@@ -41,6 +41,7 @@ func Publish(p Publication, put func(string, []byte) error) error {
 }
 
 type Reader struct {
+	Count    int
 	snapshot *handle
 	manifest string
 	get      func(string) ([]byte, error)
@@ -51,12 +52,17 @@ func Open(manifest string, eager bool, get func(string) ([]byte, error)) (*Reade
 		Op       string `json:"op"`
 		Manifest string `json:"manifest"`
 		Eager    bool   `json:"eager"`
-	}{"open", manifest, eager}
-	var id uint64
-	if err := call(req, &host{Get: get}, &id); err != nil {
+		Metadata bool   `json:"metadata"`
+	}{"open", manifest, eager, true}
+	var info struct {
+		ID    uint64
+		Count int
+	}
+	if err := call(req, &host{Get: get}, &info); err != nil {
 		return nil, err
 	}
-	r := &Reader{manifest: manifest, snapshot: newHandle(id)}
+	id := info.ID
+	r := &Reader{Count: info.Count, manifest: manifest, snapshot: newHandle(id)}
 	if id == 0 {
 		r.get = get
 	}
@@ -71,7 +77,7 @@ func (r *Reader) Closed() bool {
 	return r.snapshot.closed
 }
 
-func (r *Reader) PostingFiles(query string, manifest []byte) ([]string, error) {
+func (r *Reader) PostingFiles(query, plan string, manifest []byte) ([]string, error) {
 	if r.Closed() {
 		return nil, ErrClosed
 	}
@@ -79,7 +85,8 @@ func (r *Reader) PostingFiles(query string, manifest []byte) ([]string, error) {
 		Op       string `json:"op"`
 		Manifest string `json:"manifest"`
 		Query    string `json:"query"`
-	}{"routes", r.manifest, query}
+		Plan     string `json:"plan"`
+	}{"routes", r.manifest, query, plan}
 	var paths []string
 	err := call(req, &host{Get: func(string) ([]byte, error) { return manifest, nil }}, &paths)
 	return paths, err
@@ -93,7 +100,7 @@ type Hit[Card any] struct {
 
 // A nil terms slice selects Rust tokenisation. An empty slice is a custom
 // analyser's explicit decision that the query has no terms.
-func Search[Card any](r *Reader, query string, limit int, terms []string) ([]Hit[Card], error) {
+func Search[Card any](r *Reader, query string, limit int, terms []string, plan string) ([]Hit[Card], error) {
 	id, err := r.snapshot.acquire()
 	if err != nil {
 		return nil, err
@@ -106,7 +113,8 @@ func Search[Card any](r *Reader, query string, limit int, terms []string) ([]Hit
 		Query    string   `json:"query"`
 		Limit    int      `json:"limit"`
 		Terms    []string `json:"terms"`
-	}{"search", id, r.manifest, query, max(0, limit), terms}
+		Plan     string   `json:"plan"`
+	}{"query", id, r.manifest, query, max(0, limit), terms, plan}
 	var hits []Hit[Card]
 	err = call(req, &host{Get: r.get}, &hits)
 	return hits, err

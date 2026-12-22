@@ -10,18 +10,6 @@ function snippetStrategy(value = 'first') {
 }
 
 
-// Go sorts UTF-8 strings in code point order. UTF-16 sorts supplementary
-// characters before U+E000 through U+FFFF, which can change tied rankings.
-function compareCodePoints(a, b) {
-  for (let i = 0; i < a.length && i < b.length;) {
-    const cp = a.codePointAt(i);
-    const diff = cp - b.codePointAt(i);
-    if (diff) return diff;
-    i += cp > 0xffff ? 2 : 1;
-  }
-  return a.length - b.length;
-}
-
 // A manifest can live in an object store while its links belong to a separate public site.
 function httpURL(value, base) {
   // oxlint-disable-next-line no-control-regex -- Reject control bytes before URL normalization.
@@ -71,21 +59,4 @@ async function requestRemote(fetch, url, signal) {
   return response;
 }
 
-export {profile, snippetStrategy, compareCodePoints, withDeadline, readRemoteJSON, requestRemote, httpURL};
-
-// A weighted best field retains its winning match evidence. For RRF retain
-// evidence from the first contributing list in the declared plan order.
-export function combine(lists, weights) {
-  const scores = new Map(), byID = new Map();
-  lists.forEach(({ranked,plan}, i) => {
-    ranked.forEach(([id,score], rank) => {
-      const old = scores.get(id);
-      const value = weights ? weights[i]*score : (old ?? 0)+1/(61+rank);
-      if (weights && old >= value) return;
-      scores.set(id,value);
-      if (weights || old === undefined) byID.set(id,plan.byID?.get(id) ?? plan);
-    });
-  });
-  const ranked = [...scores].sort((a,b) => b[1]-a[1] || compareCodePoints(a[0],b[0]));
-  return {manifest:lists[0].manifest,ranked,plan:{byID}};
-}
+export {profile, snippetStrategy, withDeadline, readRemoteJSON, requestRemote, httpURL};

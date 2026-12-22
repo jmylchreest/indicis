@@ -1,12 +1,13 @@
 // Build a local site and check both JavaScript distributions against native results.
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync, readdirSync, rmSync} from 'node:fs';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 import assert from 'node:assert/strict';
 import input from './input.json';
-import judgments from './judgments.json';
+import {evaluate,guides,queries} from "./relevance";
+import {buildPublishers,cli,publish,run,type Rankings} from "./publication";
 
 const {values:flags} = parseArgs({args:Bun.argv.slice(2), options:{
   bench:{type:'boolean'}, browser:{type:'boolean'}, docs:{type:'boolean'},
@@ -14,27 +15,17 @@ const {values:flags} = parseArgs({args:Bun.argv.slice(2), options:{
 }});
 const here = import.meta.dir;
 const root = resolve(here,'../..');
-const bin = resolve(root,'target/release');
-const cli = join(bin,'indicis');
 const repeat = flags.bench ? 100 : 1;
-process.env.CGO_ENABLED='0';
-execFileSync('cargo',['build','--locked','--release','-p','indicis-cli','-p','static-example'],
-  {cwd:root,stdio:'inherit'});
-execFileSync('go',['build','-o',join(bin,'static-go'),'.'],{cwd:join(here,'go'),stdio:'inherit'});
-
-type Rankings = Record<string, Record<string, [string,number][]>>;
-function run(command:string,args:string[],stdin:string) {
-  return execFileSync(command,args,{input:stdin,encoding:'utf8',stdio:['pipe','pipe','inherit']});
-}
+buildPublishers();
 
 async function verify(site:string,data:typeof input,docs=false): Promise<Rankings> {
-  const go = run(join(bin,'static-go'),[site],JSON.stringify(data));
-  const expected = run(join(bin,'static-example'),[site,String(data.repeat)],go);
-  const rows:Rankings = JSON.parse(expected);
+  const rows=publish(site,data);
+  const expected=JSON.stringify(rows);
   if (!docs) {
-    const hits = run(cli,['colophon',site,'--manifest','full.json'],
-      JSON.stringify({text:'browser',limit:1,fuzzy:true}));
-    assert.equal(JSON.parse(hits)[0].id,rows.browser.default[0][0]);
+    const hits = run(cli,['colophon',site],
+      JSON.stringify({text:'browser',limit:1,fuzzy:true,plan:'combined'}));
+    assert.equal(JSON.parse(hits)[0].id,rows.browser.combined[0][0]);
+    assert.ok(Math.abs(JSON.parse(hits)[0].score-rows.browser.combined[0][1])<1e-9);
   }
   await Bun.write(join(site,'package.json'),'{"type":"module"}');
   await Bun.write(join(site,'index.html'),Bun.file(join(here,'index.html')));
@@ -47,20 +38,11 @@ async function verify(site:string,data:typeof input,docs=false): Promise<Ranking
 }
 
 function relevance(results:Rankings) {
-  function dcg(ids:string[],relevant:string[]) {
-    return ids.slice(0,10).reduce((n,id,i)=>n+(relevant.includes(id) ? 1/Math.log2(i+2) : 0),0);
-  }
-  console.log('Plan          MRR@10  nDCG@10  Recall@5');
-  for (const plan of ['default','fields','combined']) {
-    const totals=[0,0,0];
-    for (const [query,relevant] of Object.entries(judgments)) {
-      const ids=results[query][plan].map(([id])=>id);
-      const first=ids.slice(0,10).findIndex(id=>relevant.includes(id));
-      if (first>=0) totals[0]+=1/(first+1);
-      totals[1]+=dcg(ids,relevant)/dcg(relevant,relevant);
-      totals[2]+=relevant.filter(id=>ids.slice(0,5).includes(id)).length/relevant.length;
-    }
-    console.log(plan.padEnd(12),...totals.map(n=>(n/Object.keys(judgments).length).toFixed(3).padStart(7)));
+  console.log("Plan          Top 1  Hits@5  MRR@10  nDCG@10  Recall@5");
+  for(const plan of Object.keys(results[queries[0]])) {
+    const ids=Object.fromEntries(queries.map(q=>[q,results[q][plan].map(([id])=>id)]));
+    const m=evaluate(ids);
+    console.log(plan.padEnd(12),m.top1,m.hits5,...[m.mrr10,m.ndcg10,m.recall5].map(n=>n.toFixed(3)));
   }
 }
 
@@ -91,14 +73,9 @@ try {
     await verify(analyzer==='simple-1' ? demo : join(scratch,analyzer),{...input,analyzer,repeat});
   }
   if (flags.docs) {
-    const dir=join(root,'docs');
-    const documents=await Promise.all(readdirSync(dir).filter(f=>f.endsWith('.md')).sort().map(async f=>{
-      const text=await Bun.file(join(dir,f)).text();
-      const end=text.indexOf('\n');
-      return {id:f.slice(0,-3),title:text.slice(0,end).replace(/^# /,''),body:text.slice(end+1),url:'/'+f};
-    }));
+    const documents=await guides();
     console.log('Evaluating',documents.length,'guides');
-    relevance(await verify(join(scratch,'docs'),{...input,documents,queries:Object.keys(judgments)},true));
+    relevance(await verify(join(scratch,'docs'),{...input,documents,queries},true));
   }
   if (flags.serve) await serve(demo);
 } finally {
