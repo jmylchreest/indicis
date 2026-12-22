@@ -56,8 +56,13 @@ type BuildOptions struct {
 }
 
 func (o BuildOptions) withDefaults() BuildOptions {
-	if o.AnalyserID == "" {
+	switch o.AnalyserID {
+	case "", "simple":
 		o.AnalyserID = SimpleAnalyserID
+	case "unicode":
+		o.AnalyserID = Simple2ID
+	case "unicode-full":
+		o.AnalyserID = Simple2FullID
 	}
 	if o.BM25 == (Params{}) {
 		o.BM25 = DefaultParams()
@@ -98,10 +103,12 @@ func Build(docs []Doc, dst Writer, opts BuildOptions) (*Manifest, error) {
 	if opts.Analyser != nil {
 		return nil, fmt.Errorf("%w: custom analysers cannot be published", ErrInvalid)
 	}
-	return publish(docs, dst, opts.withDefaults(), nil, nil)
+	return publish(docs, dst, opts.withDefaults(), nil, publicationSpec{})
 }
 
-func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]string, collection json.RawMessage) (*Manifest, error) {
+type publicationSpec struct{ collection, compact json.RawMessage }
+
+func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]string, spec publicationSpec) (*Manifest, error) {
 	rows := make([]native.Document, len(docs))
 	for i, d := range docs {
 		if !utf8.ValidString(d.ID) {
@@ -127,10 +134,10 @@ func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]stri
 		Passages: opts.Passages, AllowLarge: true, Tokens: tokens,
 	}
 	var err error
-	if collection == nil {
+	if spec.collection == nil {
 		err = native.Publish(request, put)
 	} else {
-		err = native.PublishCollection(request, collection, put)
+		err = native.PublishCollection(request, spec.collection, spec.compact, put)
 	}
 	if err != nil {
 		return nil, err
@@ -157,7 +164,7 @@ func NewIndex(docs []Doc, opts BuildOptions) (*Index, error) {
 	}
 	opts = opts.withDefaults()
 	files := objects{}
-	if _, err := publish(docs, files, opts, tokens, nil); err != nil {
+	if _, err := publish(docs, files, opts, tokens, publicationSpec{}); err != nil {
 		return nil, err
 	}
 	reader, err := openReader(opts.ManifestName, Eager, files, nil)

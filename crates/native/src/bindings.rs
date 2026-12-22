@@ -120,6 +120,7 @@ enum Request {
         text: String,
     },
     Publish(Publication),
+    PublishCompact(CompactRequest),
     PublishCollection {
         publication: Publication,
         collection: indicis::StaticCollection,
@@ -171,6 +172,24 @@ enum Request {
 }
 
 #[derive(Deserialize)]
+struct CompactRequest {
+    publication: Publication,
+    collection: indicis::StaticCollection,
+    compact: indicis::CompactOptions,
+}
+
+impl CompactRequest {
+    fn run(self, host: &Host) -> Result<(), Error> {
+        publish(
+            host,
+            self.publication,
+            Some(&self.collection),
+            Some(&self.compact),
+        )
+    }
+}
+
+#[derive(Deserialize)]
 struct Publication {
     docs: Vec<Document>,
     manifest: String,
@@ -187,6 +206,7 @@ fn publish(
     host: &Host,
     settings: Publication,
     collection: Option<&indicis::StaticCollection>,
+    compact: Option<&indicis::CompactOptions>,
 ) -> Result<(), Error> {
     let Publication {
         docs,
@@ -217,6 +237,9 @@ fn publish(
         }
     };
     let analyser = profile(&name)?;
+    if let (Some(spec), Some(config)) = (collection, compact) {
+        return config.publish(&docs, options, analyser, &settings, spec, put);
+    }
     collection.map_or_else(
         || publish_configured(&docs, options, analyser, passages, &settings, put),
         |spec| {
@@ -331,18 +354,13 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
     match request {
         Request::Ranked(action) => ranked::run(host, action),
         Request::DatabaseV1(action) => database::run(host, action),
-        Request::Analyse {
-            profile: name,
-            text,
-        } => {
-            let tokens = profile(&name)?.tokens(&text);
-            host.reply(&tokens.iter().map(|t| &t.term).collect::<Vec<_>>())
-        }
-        Request::Publish(settings) => publish(host, settings, None),
+        Request::Analyse { profile, text } => analyse(host, &profile, &text),
+        Request::Publish(settings) => publish(host, settings, None, None),
+        Request::PublishCompact(req) => req.run(host),
         Request::PublishCollection {
             publication,
             collection,
-        } => publish(host, publication, Some(&collection)),
+        } => publish(host, publication, Some(&collection), None),
         Request::Open {
             manifest,
             eager,
@@ -460,4 +478,9 @@ pub extern "C" fn indicis_call_v1(
         }
     })
     .unwrap_or(4)
+}
+
+fn analyse(host: &Host, name: &str, text: &str) -> Result<(), Error> {
+    let tokens = profile(name)?.tokens(text);
+    host.reply(&tokens.iter().map(|t| &t.term).collect::<Vec<_>>())
 }

@@ -1,5 +1,7 @@
 # Fusion and federation
 
+For new static sites, see [compact collections and reader compatibility](static-v3.md).
+
 **Fusion** combines rankings of the same documents. Give each engine instance
 a distinct name and use stable IDs from the same authorised collection snapshot.
 **Federation** interleaves independent collections. Document identity is the

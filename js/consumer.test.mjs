@@ -218,3 +218,35 @@ for (const [name,api] of Object.entries({standalone,modular})) {
     }
   });
 }
+
+for (const [name,api] of Object.entries({standalone,modular})) {
+  test(name+' v3 uses stable identifiers and hydrates only selected cards', async () => {
+    const base = JSON.parse(readFileSync(new URL('manifest.json',fixture),'utf8'));
+    const documents = Object.keys(base.docs).sort();
+    const {avgdl,shards,bm25} = base;
+    const manifest = {v:3,analyzer:'simple',documents,fragments:'metadata/cards.json.gz',
+      projections:[{avgdl,shards,trigrams:base.trigrams ?? [],lengths:documents.map(id=>base.docs[id].len)}],
+      engines:{plain:{type:'bm25',ranking:'bm25',bm25,index:0}},
+      plans:{default:{engines:['plain']}}};
+    const reads = [];
+    const reader = m => api.createReader({base:'/',fetch:async path=>{
+      reads.push(path);
+      if (path==='/manifest.json') return Response.json(m);
+      if (path==='/metadata/cards.json.gz') return new Response(gzipSync(JSON.stringify(documents.map(id=>base.docs[id].frag))));
+      return new Response(readFileSync(new URL(path.slice(1),fixture)));
+    }});
+    const r = reader(manifest);
+    assert.deepEqual(await r.loadManifest(),manifest);
+    assert.equal((await r.describe()).engines.plain.type,'bm25');
+    const rows = await r.rank('rust',1);
+    assert.equal(rows.length,1);
+    assert.ok(!reads.some(p=>/metadata|fragment/.test(p)));
+    assert.equal((await r.hydrate(rows))[0].id,rows[0].id);
+    assert.equal(reads.filter(p=>p.includes('fragment')).length,1);
+    for (const patch of [{v:4},{analyzer:'simple-1'},{documents:[...documents].reverse()},
+      {fragments:'../private.json.gz'},{engines:{plain:{...manifest.engines.plain,index:1}}},
+      {engines:{plain:{...manifest.engines.plain,type:'bm25-v1'}}}]) {
+      await assert.rejects(reader({...manifest,...patch}).loadManifest());
+    }
+  });
+}

@@ -1,5 +1,7 @@
 # Static search format v1
 
+For new static sites, see [compact collections and reader compatibility](static-v3.md).
+
 Adapted from Colophon search at 24749d2 under [Apache-2.0](../go/search/LICENSE). Paths refer to the shared fixtures in this repository.
 
 > Status: **normative, stable** · versioned analysers, manifest `v: 1`.

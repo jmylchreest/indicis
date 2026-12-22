@@ -43,12 +43,16 @@ func Publish(p Publication, put func(string, []byte) error) error {
 }
 
 // PublishCollection requires explicit native support. Older libraries reject this operation.
-func PublishCollection(p Publication, collection json.RawMessage, put func(string, []byte) error) error {
+func PublishCollection(p Publication, collection, compact json.RawMessage, put func(string, []byte) error) error {
 	req := struct {
 		Op          string          `json:"op"`
 		Publication Publication     `json:"publication"`
 		Collection  json.RawMessage `json:"collection"`
-	}{"publish_collection", p, collection}
+		Compact     json.RawMessage `json:"compact,omitempty"`
+	}{"publish_collection", p, collection, compact}
+	if compact != nil {
+		req.Op = "publish_compact"
+	}
 	return call(req, &host{Put: put}, nil)
 }
 

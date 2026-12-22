@@ -1,0 +1,189 @@
+//! Compact publication. Physical projections are keyed by their input, never by a rank weight.
+use super::{
+    Analyser, Document, Error, FieldSource, Map, PublicationOptions, Set, Sink, Source,
+    StaticCollection, StaticEngine, StaticSettings, analyse, encode, gzip_object,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// BM25 settings for one logical engine, independent of its projection.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scoring {
+    /// Term saturation (non-negative).
+    pub k1: f64,
+    /// Length normalisation in [0,1].
+    pub b: f64,
+}
+
+/// Opt in to compact v3. Existing publication functions keep their original formats.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactOptions {
+    /// Maximum encoded bytes per inline metadata column. Zero selects 64 KiB.
+    pub inline_bytes: usize,
+    /// Override scoring by engine name. Other engines use the publication settings.
+    pub scoring: Map<String, Scoring>,
+    /// Make optional matching passages public.
+    pub passages: bool,
+}
+
+fn column(values: &impl Serialize, threshold: usize, put: &mut Sink<'_>) -> Result<Value, Error> {
+    let bytes = encode(values)?;
+    if bytes.len() > threshold {
+        return gzip_object("metadata", &bytes, put).map(Value::String);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
+}
+
+fn slot<'a>(inputs: &mut Vec<Option<&'a FieldSource>>, input: Option<&'a FieldSource>) -> usize {
+    if let Some(i) = inputs.iter().position(|&f| f == input) {
+        return i;
+    }
+    inputs.push(input);
+    inputs.len() - 1
+}
+
+impl CompactOptions {
+    fn engines<'a>(
+        &self,
+        spec: &'a StaticCollection,
+        settings: &StaticSettings,
+        inputs: &mut Vec<Option<&'a FieldSource>>,
+    ) -> Result<Map<String, Value>, Error> {
+        if self.scoring.keys().any(|id| !spec.engines.contains_key(id)) {
+            return Err(Error::Invalid);
+        }
+        let mut engines = Map::new();
+        for (name, engine) in &spec.engines {
+            let bm25 = self.scoring.get(name).copied().unwrap_or(Scoring {
+                k1: settings.k1,
+                b: settings.b,
+            });
+            if !bm25.k1.is_finite() || bm25.k1 < 0. || !(0.0..=1.).contains(&bm25.b) {
+                return Err(Error::Invalid);
+            }
+            let value = match engine {
+                StaticEngine::Bm25 => {
+                    json!({"type":"bm25","ranking":"bm25","bm25":bm25,"index":slot(inputs,None)})
+                }
+                StaticEngine::Fields { fields } => {
+                    let fields: Vec<_> = fields
+                        .iter()
+                        .map(|f| {
+                            let index = slot(inputs, Some(&f.source));
+                            json!({"name":f.name,"weight":f.weight,"index":index})
+                        })
+                        .collect();
+                    json!({"type":"fields","ranking":"best-field","bm25":bm25,"fields":fields})
+                }
+            };
+            engines.insert(name.clone(), value);
+        }
+        Ok(engines)
+    }
+
+    /// Write a compact v3 snapshot to fresh staging storage. Switch readers only after success.
+    /// # Errors
+    /// Rejects invalid scoring overrides, unsupported inputs, oversize objects and sink errors.
+    pub fn publish(
+        &self,
+        docs: &[Document],
+        options: PublicationOptions<'_>,
+        analyser: Analyser,
+        settings: &StaticSettings,
+        spec: &StaticCollection,
+        mut sink: impl FnMut(&str, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let source = Source::prepare(docs, options, analyser, settings)?;
+        spec.validate(&source)?;
+        let mut inputs = Vec::new();
+        let engines = self.engines(spec, settings, &mut inputs)?;
+        let cards = source.cards(self.passages, &mut sink)?;
+        let mut written = Set::new();
+        let mut put = |path: &str, bytes: &[u8]| {
+            if written.insert(path.to_owned()) {
+                sink(path, bytes)
+            } else {
+                Ok(())
+            }
+        };
+        let threshold = if self.inline_bytes == 0 {
+            64 << 10
+        } else {
+            self.inline_bytes
+        };
+        let documents: Vec<_> = cards.keys().copied().collect();
+        let fragments = column(&cards.values().collect::<Vec<_>>(), threshold, &mut put)?;
+        let mut projections = Vec::new();
+        let mut analysis = Analysis::new(&inputs, analyser);
+        let mut remaining = super::MAX;
+        for input in inputs {
+            let m = source.project_with(&cards, |doc| analysis.terms(doc, input), &mut put)?;
+            let lengths = column(
+                &m.docs.values().map(|d| d.len).collect::<Vec<_>>(),
+                threshold,
+                &mut put,
+            )?;
+            let index =
+                json!({"lengths":lengths,"avgdl":m.avgdl,"shards":m.shards,"trigrams":m.trigrams});
+            remaining = remaining
+                .checked_sub(encode(&index)?.len())
+                .ok_or(Error::Limit)?;
+            projections.push(index);
+        }
+        let profile_name = super::super::compact::PROFILES
+            .iter()
+            .find(|&&(_, id)| source.profile == id)
+            .ok_or(Error::Invalid)?
+            .0;
+        let mut plans = json!(spec.plans);
+        super::super::compact::translate_plans(&mut plans, true)?;
+        let manifest = json!({"v":3,"analyzer":profile_name,"documents":documents,"fragments":fragments,"projections":projections,"engines":engines,"plans":plans});
+        sink(options.manifest, &encode(&manifest)?)
+    }
+}
+
+// All static profiles split on whitespace. Joining the title and body with a space
+// therefore preserves term frequencies. Never assume a custom field is a slice of either.
+struct Analysis {
+    analyser: Analyser,
+    title: Option<Map<String, Vec<String>>>,
+    body: Option<Map<String, Vec<String>>>,
+}
+impl Analysis {
+    fn new(inputs: &[Option<&FieldSource>], analyser: Analyser) -> Self {
+        let shared = |field: &FieldSource| {
+            (inputs.contains(&None) && inputs.contains(&Some(field))).then(Map::new)
+        };
+        Self {
+            analyser,
+            title: shared(&FieldSource::Title),
+            body: shared(&FieldSource::Body),
+        }
+    }
+    fn terms(&mut self, d: &Document, input: Option<&FieldSource>) -> Result<Vec<String>, Error> {
+        let tokens = |cache: &mut Option<Map<String, Vec<String>>>, text: &str| {
+            if let Some(cache) = cache {
+                if let Some(tokens) = cache.remove(&d.id) {
+                    return tokens;
+                }
+                let tokens = analyse(self.analyser, text);
+                cache.insert(d.id.clone(), tokens.clone());
+                tokens
+            } else {
+                analyse(self.analyser, text)
+            }
+        };
+        Ok(match input {
+            Some(FieldSource::Title) => tokens(&mut self.title, &d.title),
+            Some(FieldSource::Body) => tokens(&mut self.body, &d.body),
+            Some(custom) => analyse(self.analyser, custom.text(d)?),
+            None => {
+                let mut all = tokens(&mut self.title, &d.title);
+                all.extend(tokens(&mut self.body, &d.body));
+                all
+            }
+        })
+    }
+}

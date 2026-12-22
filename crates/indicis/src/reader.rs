@@ -1,3 +1,6 @@
+mod compact;
+use compact::Column;
+use std::sync::Arc;
 mod plans;
 use crate::composition::Candidate;
 use plans::Publication;
@@ -68,7 +71,7 @@ pub struct Match {
     /// Display metadata.
     pub card: Card,
 }
-/// Lazy v1 and v2 static reader over caller-owned, confined object access.
+/// Lazy v1, v2 and v3 static reader over caller-owned, confined object access.
 pub struct Reader<F> {
     get: F,
     publication: Publication,
@@ -78,6 +81,8 @@ pub struct Reader<F> {
 
 #[derive(Default)]
 struct Loaded {
+    lengths: Map<String, Arc<Vec<u32>>>,
+    fragments: Option<Arc<Vec<String>>>,
     lex: Map<String, Postings>,
     tri: Map<String, Map<String, Vec<String>>>,
     cards: Map<String, Card>,
@@ -123,6 +128,7 @@ fn shard(shards: &[Shard], c: char) -> Option<&str> {
 type Postings = Map<String, Vec<(String, u32)>>;
 struct Cache<'a, F> {
     reader: &'a Reader<F>,
+    lengths: Map<String, Arc<Vec<u32>>>,
     budget: u64,
     lex: Map<String, Postings>,
     tri: Map<String, Map<String, Vec<String>>>,
@@ -235,6 +241,64 @@ where
         self.publication.indexes[0].count
     }
 
+    fn lengths(
+        &self,
+        slot: usize,
+        cache: &mut Map<String, Arc<Vec<u32>>>,
+        budget: &mut u64,
+    ) -> Result<Option<Arc<Vec<u32>>>, Error> {
+        let Some(layout) = &self.publication.layout else {
+            return Ok(None);
+        };
+        let column = &layout.lengths[slot];
+        if let Column::External(path) = column {
+            if let Some(rows) = cache
+                .get(path)
+                .or_else(|| self.eager.as_ref()?.lengths.get(path))
+            {
+                return Ok(Some(Arc::clone(rows)));
+            }
+            let rows = column.resolve(
+                layout.ordinals.len(),
+                |_| true,
+                |name| self.load(name, budget),
+            )?;
+            cache.insert(path.clone(), Arc::clone(&rows));
+            return Ok(Some(rows));
+        }
+        column
+            .resolve(
+                layout.ordinals.len(),
+                |_| true,
+                |name| self.load(name, budget),
+            )
+            .map(Some)
+    }
+
+    fn fragments(&self, budget: &mut u64) -> Result<Option<Arc<Vec<String>>>, Error> {
+        let Some(layout) = &self.publication.layout else {
+            return Ok(None);
+        };
+        if let Some(loaded) = &self.eager {
+            return Ok(loaded.fragments.clone());
+        }
+        layout
+            .fragments
+            .resolve(
+                layout.ordinals.len(),
+                |s| safe(s),
+                |path| self.load(path, budget),
+            )
+            .map(Some)
+    }
+
+    fn length(&self, m: &Manifest, id: &str, lengths: Option<&Vec<u32>>) -> Result<u32, Error> {
+        match (&self.publication.layout, lengths) {
+            (Some(layout), Some(rows)) => Ok(rows[layout.ordinal(id)?]),
+            _ => m.docs.get(id).map(|d| d.len).ok_or(Error::Invalid),
+        }
+    }
+
     /// Decode all objects and detach from the source filesystem.
     /// # Errors
     /// Rejects missing or invalid objects and excessive decoded input.
@@ -252,7 +316,8 @@ where
         }
         let mut index = Loaded::default();
         let mut budget = 256 << 20;
-        for m in &self.publication.indexes {
+        for (slot, m) in self.publication.indexes.iter().enumerate() {
+            let lengths = self.lengths(slot, &mut index.lengths, &mut budget)?;
             for s in &m.shards {
                 if !index.lex.contains_key(&s.file) {
                     index
@@ -262,7 +327,7 @@ where
 
                 let data = &index.lex[&s.file];
                 for (id, n) in data.values().flatten() {
-                    if *n == 0 || m.docs.get(id).is_none_or(|d| *n > d.len) {
+                    if *n == 0 || *n > self.length(m, id, lengths.as_deref())? {
                         return Err(Error::Invalid);
                     }
                 }
@@ -279,13 +344,19 @@ where
         // object once, under the same path and aggregate limits as the cards.
         let mut directories = Set::new();
         let mut texts = Set::new();
-        for d in self.publication.indexes[0].docs.values() {
-            if !index.cards.contains_key(&d.frag) {
+        index.fragments = self.fragments(&mut budget)?;
+        let paths = self.publication.indexes[0]
+            .docs
+            .values()
+            .map(|d| &d.frag)
+            .chain(index.fragments.iter().flat_map(|v| v.iter()));
+        for path in paths {
+            if !index.cards.contains_key(path) {
                 let Fragment { card, passages } = parse(
-                    (self.get)(&d.frag).map_err(|_| Error::Unavailable)?,
+                    (self.get)(path).map_err(|_| Error::Unavailable)?,
                     &mut budget,
                 )?;
-                index.cards.insert(d.frag.clone(), card);
+                index.cards.insert(path.clone(), card);
                 if let Some(path) = passages {
                     if !safe(&path) || !path.starts_with("passage/") {
                         return Err(Error::Invalid);
@@ -412,6 +483,7 @@ where
         let terms: Vec<_> = terms.into_iter().collect();
         let mut cache = Cache {
             reader: self,
+            lengths: Map::new(),
             budget: 64 << 20,
             lex: Map::new(),
             tri: Map::new(),
@@ -420,23 +492,27 @@ where
         // Keep every candidate until the outermost fusion has completed.
         let mut rows = self.publication.plan(plan)?.run(|engine| {
             self.publication.engines[engine]
-                .run(|slot| Self::rank(&self.publication.indexes[slot], &mut cache, &terms, typos))
+                .run(|slot| Self::rank(slot, engine, &mut cache, &terms, typos))
         })?;
         let docs = &self.publication.indexes[0].docs;
         if limit > 0 {
             rows.truncate(limit);
         }
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fragments = self.fragments(&mut cache.budget)?;
         rows.into_iter()
             .map(|Candidate { id, score }| {
+                let path = match (&self.publication.layout, &fragments) {
+                    (Some(layout), Some(paths)) => &paths[layout.ordinal(&id)?],
+                    _ => &docs[&id].frag,
+                };
                 let card = if let Some(index) = &self.eager {
-                    index
-                        .cards
-                        .get(&docs[&id].frag)
-                        .ok_or(Error::Invalid)?
-                        .clone()
+                    index.cards.get(path).ok_or(Error::Invalid)?.clone()
                 } else {
                     parse(
-                        (self.get)(&docs[&id].frag).map_err(|_| Error::Unavailable)?,
+                        (self.get)(path).map_err(|_| Error::Unavailable)?,
                         &mut cache.budget,
                     )?
                 };
@@ -447,17 +523,28 @@ where
 
     #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
     fn rank(
-        m: &Manifest,
+        slot: usize,
+        engine: usize,
         cache: &mut Cache<'_, F>,
         terms: &[&str],
         typos: bool,
     ) -> Result<Vec<Candidate>, Error> {
+        let reader = cache.reader;
+        let m = &reader.publication.indexes[slot];
         let mut matched = Set::new();
         for term in terms {
             cache.expand(m, term, typos, &mut matched)?;
         }
         let mut scores = Map::<String, f64>::new();
-        let Params { k1, b } = m.bm25;
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lengths = reader.lengths(slot, &mut cache.lengths, &mut cache.budget)?;
+        let &Params { k1, b } = reader
+            .publication
+            .layout
+            .as_ref()
+            .map_or(&m.bm25, |layout| &layout.scoring[engine]);
         for term in matched {
             let postings = cache
                 .terms(m, &term)?
@@ -470,14 +557,14 @@ where
             let idf = ((f64::from(m.count) + 1.0) / (df + 0.5)).ln();
             let mut seen = Set::new();
             for (id, n) in postings {
-                let d = m.docs.get(id).ok_or(Error::Invalid)?;
-                if *n == 0 || *n > d.len || !seen.insert(id) {
+                let len = reader.length(m, id, lengths.as_deref())?;
+                if *n == 0 || *n > len || !seen.insert(id) {
                     return Err(Error::Invalid);
                 }
                 let tf = f64::from(*n);
                 let score = scores.entry(id.clone()).or_default();
                 *score +=
-                    idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * f64::from(d.len) / m.avgdl));
+                    idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * f64::from(len) / m.avgdl));
                 if !score.is_finite() {
                     return Err(Error::Invalid);
                 }

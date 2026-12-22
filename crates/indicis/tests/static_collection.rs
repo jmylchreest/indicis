@@ -130,3 +130,40 @@ fn invalid_collection_does_not_write() {
         assert!(matches!(result, Err(Error::Invalid)));
     }
 }
+
+#[test]
+fn compact_single_engine_uses_stable_names_and_shared_columns()
+-> Result<(), Box<dyn std::error::Error>> {
+    for inline_bytes in [0, 1] {
+        let mut files = BTreeMap::new();
+        let opts = PublicationOptions::default();
+        indicis::CompactOptions {
+            inline_bytes,
+            ..Default::default()
+        }
+        .publish(
+            &[doc()],
+            opts,
+            Analyser::Simple,
+            &StaticSettings::default(),
+            &fields(),
+            |path, data| {
+                assert!(files.insert(path.to_owned(), data.to_vec()).is_none());
+                Ok(())
+            },
+        )?;
+        let m: Value = serde_json::from_slice(&files[opts.manifest])?;
+        assert_eq!(m["v"], 3);
+        assert_eq!(m["analyzer"], "simple");
+        assert_eq!(m["engines"]["parts"]["type"], "fields");
+        assert_eq!(m["engines"]["parts"]["ranking"], "best-field");
+        assert_eq!(m["fragments"].is_string(), inline_bytes == 1);
+        assert_eq!(m["projections"].as_array().ok_or(Error::Invalid)?.len(), 2);
+        let reader = Reader::open(|path| Ok(io::Cursor::new(&files[path])))?;
+        assert_eq!(
+            reader.query("lateword", 1, "default")?[0].card.title,
+            "Orbits"
+        );
+    }
+    Ok(())
+}

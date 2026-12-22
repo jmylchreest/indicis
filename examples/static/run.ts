@@ -10,7 +10,7 @@ import {evaluate,guides,queries} from "./relevance";
 import {buildPublishers,cli,publish,run,type Rankings} from "./publication";
 
 const {values:flags} = parseArgs({args:Bun.argv.slice(2), options:{
-  bench:{type:'boolean'}, browser:{type:'boolean'}, docs:{type:'boolean'},
+  compact:{type:'boolean'}, bench:{type:'boolean'}, browser:{type:'boolean'}, docs:{type:'boolean'},
   serve:{type:'boolean'}, out:{type:'string'}, port:{type:'string',default:'8000'},
 }});
 const here = import.meta.dir;
@@ -70,12 +70,18 @@ try {
   const demo = flags.out ? resolve(flags.out) : join(scratch,'simple-1');
   for (const analyzer of ['simple-1','simple-2','simple-2-full']) {
     console.log(analyzer);
-    await verify(analyzer==='simple-1' ? demo : join(scratch,analyzer),{...input,analyzer,repeat});
+    const data = {...input,analyzer,repeat,...(flags.compact ? {compact:{}} : {})};
+    const rows = await verify(analyzer==='simple-1' ? demo : join(scratch,analyzer),data);
+    if (!flags.bench) {
+      const other = {...input,analyzer,repeat,...(flags.compact ? {} : {compact:{inline_bytes:1}})};
+      assert.deepEqual(await verify(join(scratch,analyzer+'-alternate'),other),rows);
+    }
   }
   if (flags.docs) {
     const documents=await guides();
     console.log('Evaluating',documents.length,'guides');
-    relevance(await verify(join(scratch,'docs'),{...input,documents,queries},true));
+    const data = {...input,documents,queries,...(flags.compact ? {compact:{}} : {})};
+    relevance(await verify(join(scratch,'docs'),data,true));
   }
   if (flags.serve) await serve(demo);
 } finally {

@@ -1,5 +1,5 @@
-export type Analyser = 'simple-1' | 'simple-2' | 'simple-2-full';
-export type Fusion = 'rrf-v1' | 'weighted-rrf-v1' | 'sum-v1' | 'max-v1';
+export type Analyser = 'simple' | 'unicode' | 'unicode-full' | 'simple-1' | 'simple-2' | 'simple-2-full';
+export type Fusion = 'rrf' | 'weighted-rrf' | 'sum' | 'max' | 'rrf-v1' | 'weighted-rrf-v1' | 'sum-v1' | 'max-v1';
 export interface Match {
   readonly analyser: Analyser;
   readonly terms: readonly (string | readonly string[])[];
@@ -47,7 +47,7 @@ export interface Features { required?: string[]; optional?: string[] }
 export interface Plan { engines: string[]; fusion?: Fusion; weights?: number[] }
 export interface Engine extends Features { type: string; ranking: string }
 export interface Description extends Required<Features> {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   analyser: Analyser;
   plan: string;
   plans: Record<string,Plan>;
@@ -61,7 +61,13 @@ export interface Projection extends Features {
   trigrams?: Projection['shards'];
 }
 export type EngineSpec = Engine & Record<string,unknown>;
-export type Manifest = Projection | (Features & {
+export interface CompactManifest extends Features {
+  v: 3; analyzer: 'simple' | 'unicode' | 'unicode-full';
+  documents:string[]; fragments:string[] | string;
+  projections:{lengths:number[] | string; avgdl:number; shards:Projection['shards']; trigrams:Projection['shards']}[];
+  engines:Record<string,EngineSpec>; plans:Record<string,Plan>;
+}
+export type Manifest = CompactManifest | Projection | (Features & {
   v: 2; analyzer: Analyser; engines: Record<string,EngineSpec>; plans: Record<string,Plan>;
 });
 export interface EngineReader {

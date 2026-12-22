@@ -4,6 +4,8 @@
 
 ### Added
 
+- [Compact v3 collections](docs/static-v3.md) share projections and metadata across engines. Rust, Go and JavaScript readers also read existing v1 and v2 publications.
+
 - Rust `publish_collection` and Go `search.BuildCollection` publish [experimental v2 plans](docs/composition.md#publish-a-collection) with one shared set of cards and optional passages. Fields can score titles, bodies or custom text keyed by document ID.
 
 ## [0.0.10] - 2026-12-22

@@ -1,7 +1,9 @@
 //! Deterministic static publication for public documents.
 mod collection;
+mod compact;
 use super::{Analyser, Card, Doc, Error, Manifest, Map, Params, Set, Shard};
 pub use collection::*;
+pub use compact::*;
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,15 +44,7 @@ fn shards<T: Serialize>(
     groups
         .iter()
         .map(|(&c, group)| {
-            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
-            gzip.write_all(&encode(group)?)
-                .map_err(|_| Error::Unavailable)?;
-            let bytes = gzip.finish().map_err(|_| Error::Unavailable)?;
-            if bytes.len() > MAX {
-                return Err(Error::Limit);
-            }
-            let file = crate::digest_path(&format!("{dir}/"), &Sha256::digest(&bytes), ".json.gz");
-            put(&file, &bytes)?;
+            let file = gzip_object(dir, &encode(group)?, put)?;
             Ok(Shard { lo: c, hi: c, file })
         })
         .collect()
@@ -365,6 +359,21 @@ impl<'a> Source<'a> {
         field: Option<&FieldSource>,
         put: &mut Sink<'_>,
     ) -> Result<Manifest, Error> {
+        self.project_with(
+            cards,
+            |d| match field {
+                None => Ok(self.settings.terms(d, self.analyser)),
+                Some(source) => Ok(analyse(self.analyser, source.text(d)?)),
+            },
+            put,
+        )
+    }
+    fn project_with(
+        &self,
+        cards: &Map<&str, String>,
+        mut terms: impl FnMut(&Document) -> Result<Vec<String>, Error>,
+        put: &mut Sink<'_>,
+    ) -> Result<Manifest, Error> {
         let settings = self.settings;
         let mut budget = self.budget;
         let count = u32::try_from(self.docs.len()).map_err(|_| Error::Limit)?;
@@ -373,15 +382,7 @@ impl<'a> Source<'a> {
         let mut total = 0u32;
         let mut terms_left = 4_000_000usize;
         for (&id, &d) in &self.docs {
-            let tokens = match field {
-                None => settings.terms(d, self.analyser),
-                Some(source) => self
-                    .analyser
-                    .tokens(source.text(d)?)
-                    .into_iter()
-                    .map(|mut t| std::mem::take(&mut t.term))
-                    .collect(),
-            };
+            let tokens = terms(d)?;
             terms_left = terms_left.checked_sub(tokens.len()).ok_or(Error::Limit)?;
             let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
             total = total.checked_add(len).ok_or(Error::Limit)?;
@@ -445,4 +446,23 @@ impl<'a> Source<'a> {
         };
         Ok(m)
     }
+}
+
+fn gzip_object(dir: &str, raw: &[u8], put: &mut Sink<'_>) -> Result<String, Error> {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(raw).map_err(|_| Error::Unavailable)?;
+    let bytes = gzip.finish().map_err(|_| Error::Unavailable)?;
+    if bytes.len() > MAX {
+        return Err(Error::Limit);
+    }
+    let file = crate::digest_path(&format!("{dir}/"), &Sha256::digest(&bytes), ".json.gz");
+    put(&file, &bytes)?;
+    Ok(file)
+}
+fn analyse(analyser: Analyser, text: &str) -> Vec<String> {
+    analyser
+        .tokens(text)
+        .into_iter()
+        .map(|mut t| std::mem::take(&mut t.term))
+        .collect()
 }

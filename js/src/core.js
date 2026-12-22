@@ -257,7 +257,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     if (!manifest) {
       const res = await request(manifestURL, signal);
       const data = remote ? await readRemoteJSON(res.body) : await res.json();
-      const config = negotiate(data, registry);
+      const config = negotiate(data.v === 3 ? (await scorer()).compact(data,layouts,capabilities) : data, registry);
       if (!manifest) {
         configuration = config;
         manifest = data;
@@ -269,7 +269,8 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
 
   let configuration;
   const instances = new Map();
-  const context = {notify, opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies};
+  const layouts = new WeakMap();
+  const context = {layouts,notify, opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies};
   async function select(name = 'default', signal) {
     await getManifest(signal);
     const ids = configuration.plans.get(name)?.engines;
@@ -279,7 +280,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
       else {
         const {spec, load} = configuration.engines.get(id);
         const [module, tables] = await cancellable(signal, Promise.all([shared(load),
-          manifest.analyzer === 'simple-1' ? null : shared(unicode)]));
+          configuration.analyzer === 'simple-1' ? null : shared(unicode)]));
         signal?.throwIfAborted();
         if (tables) module.installUnicode(tables.scan17);
         if (!instances.has(id)) {
@@ -292,7 +293,8 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
   }
 
   function dispatch(engines, method, q, signal) {
-    return Promise.all(engines.map(engine => engine[method](q, signal)));
+    const analysis = new Map();
+    return Promise.all(engines.map(engine => engine[method](q, signal, analysis)));
   }
   async function rank(q, signal, name = 'default') {
     const engines = await select(name, signal);
@@ -321,15 +323,15 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     const m = await getManifest(signal);
     return structuredClone({
       version:m.v, analyser:m.analyzer, plan:opts.plan ?? 'default',
-      plans:Object.fromEntries(configuration.plans),
+      plans:m.plans ?? Object.fromEntries(configuration.plans),
       engines:Object.fromEntries([...configuration.engines].map(([name,{spec}]) => [name,{
-        type:spec.type ?? 'bm25-v1', ranking:spec.ranking ?? 'bm25-v1',
+        type:m.engines?.[name]?.type ?? 'bm25-v1', ranking:m.engines?.[name]?.ranking ?? 'bm25-v1',
         required:spec.required ?? [], optional:spec.optional ?? [],
       }])),
       required:m.required ?? [], optional:m.optional ?? [],
     });
   }
-  return {describe, query, rank, cards, prefetch, get analyser() { return manifest?.analyzer; },
+  return {describe, query, rank, cards, prefetch, get analyser() { return configuration?.analyzer; },
     current: m => m === manifest, loadManifest:getManifest};
 }
 
@@ -425,5 +427,5 @@ function negotiate(data, registry) {
     }
     check(plans.has('default'));
   }
-  return {engines,plans};
+  return {engines,plans,analyzer:data.analyzer};
 }
