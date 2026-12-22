@@ -154,7 +154,9 @@ From the repository root, run the following commands. Tests use the [pinned fixt
 ```sh
 cargo build --locked -p indicis-cli
 export INDICIS_BIN="$PWD/target/debug/indicis"
-node --test js/search.test.mjs
+bun install --frozen-lockfile --ignore-scripts
+bun run test
+node --test js/*.test.mjs
 (cd go && CGO_ENABLED=0 go test ./search/... && go test -race ./search/...)
 ```
 

@@ -103,6 +103,8 @@ for (const hit of await reader.query('roll', 5)) {
 }
 ```
 
+Try the [multi-engine example](examples/static/README.md) to compare BM25, weighted fields and reciprocal rank fusion. The [modular browser reader](docs/browser.md) loads only the selected engines.
+
 ## Benchmarks
 
 The [engine matrix](docs/benchmarks/regression.md#engine-matrix) compares Rust and Go across six synthetic corpora. The [paired benchmark workflow](.github/workflows/benchmarks.yml) compares `main` and release tags against the most recent preceding stable release on the same Linux runner. See the [comparison method](docs/benchmarks/regression.md) and [maintenance measurements](docs/benchmarks/maintenance.md).

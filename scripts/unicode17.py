@@ -1,6 +1,7 @@
 """Build shared Unicode 17 tables from a local copy of the official UCD."""
 import base64
 import hashlib
+import subprocess
 import sys
 from pathlib import Path
 
@@ -82,13 +83,13 @@ for section in ({a: [2 * (b - a) + m] for a, b, m in ranges}, simple, full, clas
             put(value)
 
 (root / "crates/indicis/src/unicode17.bin").write_bytes(data)
-module = root / "js/search.js"
+module = root / "js/src/unicode.js"
 before, marker, after = module.read_text().partition("// BEGIN Unicode 17 data")
 if not marker:
     raise ValueError("missing Unicode table marker")
 after = after.split("// END Unicode 17 data", 1)[1]
 licence = (root / "go/search/UNICODE-LICENSE").read_text().strip()
 encoded = base64.b64encode(data).decode("ascii")
-module.write_text(f"{before}{marker}\n/*\n{licence}\n*/\nconst unicodeData = '{encoded}';\n// END Unicode 17 data{after}")
-(root / "go/search/browser/search.js").write_bytes(module.read_bytes())
+module.write_text(f"{before}{marker}\n/*!\n{licence}\n*/\nconst unicodeData = '{encoded}';\n// END Unicode 17 data{after}")
+subprocess.run(["bun", "run", "build"], cwd=root, check=True)
 print(len(data), "bytes")

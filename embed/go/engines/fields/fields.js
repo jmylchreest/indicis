@@ -1,0 +1,2 @@
+// Adapted from Colophon search (Apache-2.0). Modified for Indicis.
+import{open as i}from"./scorer.js";import{combine as m}from"./reader.js";import{installUnicode as h}from"./scorer.js";function f({fields:n},o){let a=n.map((r)=>i(r.index,o)),c=n.map((r)=>r.weight);return{cards:a[0].cards,async rank(r,e){return m(await Promise.all(a.map((t)=>t.rank(r,e))),c)},async prefetch(r,e){await Promise.all(a.map((t)=>t.prefetch(r,e)))}}}export{f as create,h as installUnicode};

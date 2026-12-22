@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "groups": {
+    "core": [
+      "reader.js"
+    ],
+    "shared": [
+      "scorer.js"
+    ],
+    "bm25-v1": [
+      "bm25.js"
+    ],
+    "fields-v1": [
+      "fields.js"
+    ],
+    "unicode": [
+      "unicode.js"
+    ]
+  }
+}

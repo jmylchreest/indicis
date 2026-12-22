@@ -4,6 +4,6 @@
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "exports": "./search.js",
-  "scripts": { "test": "node --test search.test.mjs" }
+  "exports": {".": "./search.js", "./reader": "./dist/reader.js"},
+  "scripts": { "test": "bun test ." }
 }

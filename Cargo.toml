@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/indicis", "crates/cli", "crates/native"]
+members = ["crates/indicis", "crates/cli", "crates/native", "embed/rust", "examples/static"]
 resolver = "3"
 
 [workspace.package]

@@ -1,5 +1,5 @@
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
-// Node parity tests for the browser reader. Run: node --test js/search.test.mjs
+// Browser parity tests run under Bun and Node.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';

@@ -16,3 +16,4 @@
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/
+/node_modules/

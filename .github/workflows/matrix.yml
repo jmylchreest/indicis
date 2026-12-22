@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
         with:
           toolchain: stable
@@ -41,6 +42,24 @@ jobs:
             python3 benches/matrix.py
           fi
           cat target/matrix/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+      - name: Verify portable assets and benchmark static plans
+        shell: bash
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          export CHROME="$(command -v google-chrome)"
+          export INDICIS_BIN="$PWD/target/release/indicis"
+          git show v0.0.9:js/search.js > target/v0.0.9.js
+          {
+            echo '## Static search'
+            echo '```text'
+            bun run check
+            bun run bench --browser 2>&1
+            bun benches/browser.mjs target/v0.0.9.js js/search.js js/dist/reader.js
+            echo '```'
+          } | tee target/matrix/static.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-matrix-${{ github.sha }}

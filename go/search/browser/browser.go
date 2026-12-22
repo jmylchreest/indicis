@@ -7,7 +7,7 @@ package browser
 
 import _ "embed"
 
-//go:generate cp ../../../js/search.js search.js
+//go:generate bun ../../../js/build.ts
 
 //go:embed search.js
 var module string

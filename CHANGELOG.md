@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a modular browser reader, independent Go and Rust asset packages, and a runnable example for BM25, experimental best-field ranking and reciprocal rank fusion.
+- Bun builds and validates the browser modules and their embedded copies, serves the demo and runs the browser benchmarks.
+
 ## [0.0.9] - 2026-12-22
 
 ### Added

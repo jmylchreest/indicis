@@ -3,10 +3,17 @@
 searhc = "searhc"
 clent = "clent"
 objet = "objet"
+mutble = "mutble"
+browzer = "browzer"
 
 [files]
 # Pinned fixture data, generated profiles and embedded profiler scripts.
 extend-exclude = [
+    "js/dist/**",
+    "embed/**/*.js",
+    "go/search/browser/search.js",
+    "js/search.js",
+    "js/src/unicode.js",
     "crates/indicis/tests/colophon/**",
     "benches/results/flames.html",
     "benches/flames.html.in",
