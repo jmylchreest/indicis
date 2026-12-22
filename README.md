@@ -105,7 +105,7 @@ for (const hit of await reader.query('roll', 5)) {
 
 ## Benchmarks
 
-The [paired benchmark workflow](.github/workflows/benchmarks.yml) compares `main` and release tags against the most recent preceding stable release on the same Linux runner. See the [comparison method](docs/benchmarks/regression.md) and [maintenance measurements](docs/benchmarks/maintenance.md).
+The [engine matrix](docs/benchmarks/regression.md#engine-matrix) compares Rust and Go across six synthetic corpora. The [paired benchmark workflow](.github/workflows/benchmarks.yml) compares `main` and release tags against the most recent preceding stable release on the same Linux runner. See the [comparison method](docs/benchmarks/regression.md) and [maintenance measurements](docs/benchmarks/maintenance.md).
 
 The [Go benchmark](go/search/reader_test.go) searches 1,000 synthetic pages for `roll` and returns five hits. Both readers use the same files in memory. Lazy opening saves work on the first search. The eager reader reuses decoded postings for later queries.
 
