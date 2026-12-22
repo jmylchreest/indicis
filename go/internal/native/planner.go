@@ -7,6 +7,7 @@ type Engine string
 const (
 	Scan     Engine = "scan"
 	Trigram  Engine = "trigram"
+	Terms    Engine = "terms"
 	Equality Engine = "equality"
 )
 
@@ -18,10 +19,11 @@ type Capability struct {
 }
 
 type ResidentOptions struct {
-	Shared  *Budget  `json:"-"`
-	Engines []Engine `json:"engines,omitempty"`
-	Prepare bool     `json:"prepare"`
-	Budget  uint64   `json:"budget"`
+	TrigramFields []string `json:"trigram_fields,omitempty"`
+	Shared        *Budget  `json:"-"`
+	Engines       []Engine `json:"engines,omitempty"`
+	Prepare       bool     `json:"prepare"`
+	Budget        uint64   `json:"budget"`
 }
 
 type Selection struct {
