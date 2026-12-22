@@ -44,7 +44,7 @@ def record(name, i, edits):
 
 def queries(name, plan):
     if plan.startswith("literal-"):
-        return {"fragment": {"text": "lient000001"}}
+        return {"fragment": {"text": "HTTPClient000001"}}
     if name == "history":
         return {"prefix": {"text": "git status"}, "subsequence": {"text": "gst", "subsequence": True}}
     if name == "symbols":
