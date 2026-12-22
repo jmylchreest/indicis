@@ -15,6 +15,7 @@
 ### Changed
 
 - Resident ranking borrows pooled rows and sparse attributes. Refresh reuses prepared analysis and postings for unchanged authorised chunks.
+- Native calls reuse callback tables and avoid reflective argument packing for the v1 call.
 
 ### Fixed
 
