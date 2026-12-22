@@ -53,3 +53,43 @@ from 858 µs, 995 µs and 6.89 ms. Rust's corresponding medians changed
 by −1.3%, +0.5% and +1.4%. Three Rust increases above 10% in an earlier
 unpinned run did not reproduce with CPU affinity. No shared case crossed
 the 10% warning threshold in the pinned run.
+
+## Engine matrix
+
+Run `python3 benches/matrix.py` on Linux for the PR sample. Use
+`python3 benches/matrix.py --full` for every size. The [workflow](../../.github/workflows/matrix.yml)
+runs the full suite on release branches in PRs, version tags, weekly and
+on manual dispatch. It keeps the summary and raw samples for 90 days.
+
+| Synthetic corpus | Rows | Work |
+| --- | --- | --- |
+| Shell history | 100K, 1M | Repeated commands, literal fragments and ordered abbreviations |
+| Source symbols | 5K, 50K, 500K | Analysed identifiers, signatures and literal interior fragments |
+| Documentation | 1K, 10K, 100K | Multiword ranked retrieval |
+| Structured records | 10K, 100K | Keyword equality and timestamp ranges |
+| Vectors | 1K, 10K | Exact 16-dimensional L2 and hybrid ranking |
+| Mutable records | 5K, 50K | Individual updates, bounded compaction, reopen and search |
+
+Every plan uses identical synthetic JSON in both languages. Cases compare
+counts, ordered top-ten keys, frequencies and scores against an exhaustive
+Rust scan. Scores allow relative tolerance 1e-6 or absolute tolerance 1e-8.
+Diagnostics must confirm the selected engines. Terms needs analysed fields,
+so the suite checks it on symbols and documentation, both separately and
+with trigrams under automatic planning. Equality accelerates structured
+filters. The ordered subsequence and vector cases require exhaustive scoring.
+The existing candidate suite separately times history prefix streams.
+
+One process runs each plan and size. The PR sample takes five measurements
+per query at the smallest size, the full suite takes 21 at each size.
+These short samples detect failures and give indicative timings. The
+throughput column is the reciprocal of mean sequential latency. Query timing
+excludes the initial diagnostic lookup. Build time starts after decoding
+the fixture and includes native loading and transfer in Go. Peak RSS covers
+the entire worker including the input. Resident size is the charge for
+derived data. Durable size includes retained generations before collection.
+
+The durable workers commit one replacement per sample, force a rewrite of
+up to four buckets within 8 MiB, then close and reopen. The scan reference
+starts from the expected final records. Durability timings include API
+overhead and each binding's refresh work. See [maintenance](maintenance.md)
+for the separate concurrent writer and reader comparison.

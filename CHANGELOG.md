@@ -2,8 +2,11 @@
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-22
+
 ### Added
 
+- Rust and Go benchmarks compare scan, trigram, terms and equality plans on shared synthetic data and verify durable recovery.
 - Rust and Go resident collections support engine discovery, per-query plan selection, explanations, optional diagnostics and budgeted trigram, equality and analysed-field indexes.
 - Go `NativeClient.OpenChunked` loads collections above 64 MiB in bounded frames with a final publication check.
 - Paired Rust and Go synthetic benchmarks check exact search results against a scan before comparing timings.
