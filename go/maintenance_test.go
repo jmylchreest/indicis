@@ -109,3 +109,36 @@ func TestOnlineMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestConditionalCompaction(t *testing.T) {
+	ctx := context.Background()
+	d, err := (NativeClient{}).CreateDatabase(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	b := CompactionBudget{Buckets: 4, Bytes: 8 << 20}
+	first, err := d.Commit(ctx, 1, Changes{Records: symbolRows(500)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	skip, err := d.CompactIfNeeded(ctx, b, 0)
+	if err != nil || skip.Generation != first.Generation || skip.Completed != 0 {
+		t.Fatal(skip, err)
+	}
+	// A forced plan offers real work even on a packed store, with zero
+	// estimated savings. Exercise both sides of the inclusive threshold.
+	b.Force = true
+	plan, err := d.Plan(ctx, b)
+	if err != nil || plan.Buckets == 0 {
+		t.Fatal(plan, err)
+	}
+	skip, err = d.CompactIfNeeded(ctx, b, plan.ReclaimableBytes+1)
+	if err != nil || skip.Generation != first.Generation || skip.Completed != 0 || skip.WrittenBytes != 0 {
+		t.Fatal(skip, err)
+	}
+	job, err := d.CompactIfNeeded(ctx, b, plan.ReclaimableBytes)
+	if err != nil || job.Generation != first.Generation+1 || job.Completed != plan.Buckets {
+		t.Fatal(job, err)
+	}
+}
