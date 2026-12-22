@@ -1,6 +1,5 @@
-import {reader} from './core.js';
+import {reader, multiReader, hybridReader} from './core.js';
 import {registry} from './registry.js';
-export {createHybridReader, createMultiReader} from './core.js';
 
 // Start the shared scorer and the selected adapter in parallel on a cold load.
 async function load(adapter) {
@@ -18,3 +17,13 @@ const scorer = () => import('./scorer.js');
 export async function compose(collections,limit) {
   return (await scorer()).compose(collections,limit);
 }
+
+// Simple sites can omit unicode.js. Queries install the selected tables too.
+export async function loadTextTools({analyser = 'simple-1'} = {}) {
+  const tools = await scorer();
+  const api = tools.textTools({analyser});
+  if (analyser !== 'simple-1') tools.installUnicode((await unicode()).scan17);
+  return api;
+}
+export const createMultiReader = (sources, options) => multiReader(scorer, sources, options);
+export const createHybridReader = readers => hybridReader(scorer, readers);

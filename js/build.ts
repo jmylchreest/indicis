@@ -27,7 +27,7 @@ async function compile(name:string) {
       setup(build) {
         // Only the entry bundles common.js. Adapters reuse its public exports.
         build.onResolve({filter:/^\.\//}, ({path}) => {
-          if (name === 'scorer.js' && path === './composition.js') return;
+          if (name === 'scorer.js' && ['./composition.js','./extensions.js','./sources.js'].includes(path)) return;
           if (entry && ['./common.js','./core.js','./registry.js'].includes(path)) return;
           return {path:path === './common.js' ? './reader.js' : path, external:true};
         });

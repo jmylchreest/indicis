@@ -9,5 +9,5 @@
     "resolveJsonModule": true,
     "types": ["bun"]
   },
-  "include": ["js/build.ts", "examples/static/*.ts"]
+  "include": ["js/build.ts", "js/consumer.types.ts", "examples/static/*.ts"]
 }

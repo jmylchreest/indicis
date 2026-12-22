@@ -44,6 +44,11 @@ try {
     await page.evaluate(async () => {
       const {createReader} = await import('./reader.js');
       window.readers = [0,1].map(() => createReader({base:'./'}));
+      const info = await readers[0].describe();
+      if (info.version !== 2 || !info.plans.combined) throw Error('Missing plan');
+    });
+    assert.equal(requests.length,2); // Entry and manifest only.
+    await page.evaluate(async () => {
       window.hits = await Promise.all(readers.map(r => r.rank('browser',1)));
     });
     const count = path => requests.filter(r => r.url.startsWith(path)).length;
@@ -53,7 +58,13 @@ try {
     assert.equal(count('scorer.js'),1);
     const manifest=JSON.parse(readFileSync(join(root,'manifest.json')));
     assert.equal(count('unicode.js'), Number(manifest.analyzer !== 'simple-1'));
-    await page.evaluate(() => readers[0].hydrate(hits[0]));
+    const highlighted = await page.evaluate(async () => {
+      const {loadTextTools} = await import('./reader.js');
+      const [hit] = await readers[0].hydrate(hits[0]);
+      const text = await loadTextTools();
+      return text.countMatches(hit.text || hit.excerpt,hit.match);
+    });
+    assert.ok(highlighted > 0);
     assert.equal(count('fragment/'),1);
     const before=requests.length;
     await page.evaluate(() => readers[0].query('browser',1));

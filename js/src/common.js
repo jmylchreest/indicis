@@ -5,7 +5,7 @@ function profile(id) {
 }
 
 function snippetStrategy(value = 'first') {
-  if (value === 'first' || value === 'coverage' || value === 'density') return value;
+  if (typeof value === 'function' || value === 'first' || value === 'coverage' || value === 'density') return value;
   throw new TypeError('snippetStrategy must be first, coverage or density');
 }
 

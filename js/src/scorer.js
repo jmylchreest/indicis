@@ -1,6 +1,8 @@
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
 import {profile, snippetStrategy, httpURL, withDeadline, readRemoteJSON} from './common.js';
 import {compareCodePoints} from './composition.js';
+export {hybrid,federate} from './sources.js';
+export {selectRows,transformCards} from './extensions.js';
 export {compose,combine} from './composition.js';
 function resourceURL(directory, file) {
   if (typeof file !== 'string' || !file || /[?#:\\]/u.test(file)) {
@@ -33,7 +35,10 @@ function resultURL(value, site) {
 
 let scan;
 export function installUnicode(fn) { scan = fn; }
-function scan17(text,id,spans) { return scan(text,profile(id),spans); }
+function scan17(text,id,spans) {
+  if (!scan) throw new Error('Load text tools with a Unicode analyser first');
+  return scan(text,profile(id),spans);
+}
 // Go lowercases each code point independently. Map uppercase sigma and dotted I
 // before JS can choose a final sigma or insert a combining dot.
 function simpleLower(text) {
@@ -97,6 +102,27 @@ function segmentise(text, terms, from, to, spans) {
   return parts;
 }
 
+// Offsets refer to the original UTF-16 string, even when folding changes length.
+export function matchRanges(text, query, id) {
+  const terms = query.terms ?? queryTerms(query, id);
+  return tokenSpans(text, query.analyser ?? id).filter(span => isMatch(span.term, terms));
+}
+
+export function matchedTerms(text, query, id) {
+  return [...new Set(matchRanges(text, query, id).map(span => span.term))];
+}
+
+export function textTools({analyser = 'simple-1'} = {}) {
+  profile(analyser);
+  const bind = fn => (text, query, id = analyser) => fn(text, query, id);
+  return {
+    analyse: (text, id = analyser) => analyse(text, id),
+    highlight: bind(highlight), countMatches: bind(countMatches),
+    matchRanges: bind(matchRanges), matchedTerms: bind(matchedTerms),
+    snippet: (text, query, options) => snippet(text, query, {analyser, ...options}),
+  };
+}
+
 // highlight segments the whole text, marking tokens that match the query (use for titles).
 export function highlight(text, query, id) {
   const terms = query.terms ?? queryTerms(query, id);
@@ -150,8 +176,15 @@ export function snippet(text, query, opts = {}) {
   const spans = tokenSpans(text, query.analyser ?? opts.analyser);
   const first = spans.find(s => isMatch(s.term, terms));
   const width = Math.min(max, radius * 2);
-  const anchor = first && strategy === 'density' && terms.length > 1 && terms.length <= 32
+  let anchor = first && strategy === 'density' && terms.length > 1 && terms.length <= 32
     ? denseSpan(spans, terms, width, first) : first;
+
+  if (first && typeof strategy === 'function') {
+    const matches = spans.filter(span => isMatch(span.term, terms));
+    const choice = strategy(matches.map(span => ({...span})), text);
+    if (!Number.isInteger(choice) || !matches[choice]) throw new RangeError('Invalid snippet match index');
+    anchor = matches[choice];
+  }
 
   let from = 0;
   let to = Math.min(text.length, max);
@@ -322,7 +355,10 @@ export function open(manifest, context) {
 
   function loadShard(file, signal) {
     signal?.throwIfAborted();
-    if (shardCache.has(file)) return shardCache.get(file);
+    if (shardCache.has(file)) {
+      context.notify('onCacheHit', {kind:'shard'});
+      return shardCache.get(file);
+    }
     return once('shard:' + file, signal, () => readShard(file, signal));
   }
 
@@ -332,12 +368,16 @@ export function open(manifest, context) {
     const stream = res.body.pipeThrough(new DecompressionStream('gzip'));
     const data = remote ? await readRemoteJSON(stream) : await new Response(stream).json();
     shardCache.set(file, data);
+    context.notify('onLoad', {kind:'shard'});
     return data;
   }
 
   function loadFragment(file, signal) {
     signal?.throwIfAborted();
-    if (fragCache.has(file)) return fragCache.get(file);
+    if (fragCache.has(file)) {
+      context.notify('onCacheHit', {kind:'fragment'});
+      return fragCache.get(file);
+    }
     return once('frag:' + file, signal, () => readFragment(file, signal));
   }
 
@@ -347,6 +387,7 @@ export function open(manifest, context) {
     if (remote && (typeof data.title !== 'string' || typeof data.excerpt !== 'string' ||
         (data.text != null && typeof data.text !== 'string'))) throw new Error('Invalid search fragment');
     fragCache.set(file, data);
+    context.notify('onLoad', {kind:'fragment'});
     return data;
   }
 
@@ -475,12 +516,16 @@ export function open(manifest, context) {
     if (typeof file !== 'string' || !/^passage\/[a-f0-9]{16,64}\.json$/u.test(file)) {
       throw new Error('Invalid passage path');
     }
-    if (passageCache.has(file)) return passageCache.get(file);
+    if (passageCache.has(file)) {
+      context.notify('onCacheHit', {kind:'passage'});
+      return passageCache.get(file);
+    }
     const res = await request(remote ? resourceURL(base, file) : base + file, signal);
     const data = await readRemoteJSON(res.body, ceiling);
     signal.throwIfAborted();
     if (passageCache.size >= 16) passageCache.delete(passageCache.keys().next().value);
     passageCache.set(file, data);
+    context.notify('onLoad', {kind:'passage'});
     return data;
   }
 

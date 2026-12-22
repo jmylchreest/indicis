@@ -8,6 +8,7 @@
 
 ### Added
 
+- Both JavaScript readers expose lazy text tools, match ranges and terms, query and resource hooks, result callbacks, reader inspection and cache lifecycle methods. TypeScript declarations cover both package entry points.
 - Rust, Go and the CLI now query the same experimental v2 static plans as JavaScript, including best-field ranking and four fusion rules. Existing v1 searches use the default plan.
 - CI benchmarks fusion and federation and reports ranking quality separately for the Rust, Go and JavaScript readers.
 - Rust, Go and JavaScript can fuse engine rankings within a collection and interleave independent collections with per-engine score contributions.

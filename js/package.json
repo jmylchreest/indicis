@@ -4,6 +4,9 @@
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "exports": {".": "./search.js", "./reader": "./dist/reader.js"},
+  "exports": {
+    ".": {"types": "./search.d.ts", "default": "./search.js"},
+    "./reader": {"types": "./dist/reader.d.ts", "default": "./dist/reader.js"}
+  },
   "scripts": { "test": "bun test ." }
 }

@@ -16,16 +16,23 @@
 </form>
 <ol></ol>
 <script type="module">
-  import {createReader} from './reader.js';
+  import {createReader, loadTextTools} from './reader.js';
   const reader = createReader({base:'./'});
+  const tools = loadTextTools();
   const form = document.querySelector('form');
   form.onsubmit = async event => {
     event.preventDefault();
     const [input, choice] = form.elements;
     const hits = await reader.query(input.value, 10, {plan:choice.value});
+    const text = await tools;
     document.querySelector('ol').replaceChildren(...hits.map(hit => {
       const item = document.createElement('li');
-      item.textContent = hit.title+' — '+hit.score.toFixed(4);
+      for (const part of text.highlight(hit.title, hit.match)) {
+        const node = document.createElement(part.mark ? 'mark' : 'span');
+        node.textContent = part.text;
+        item.append(node);
+      }
+      item.append(' — '+hit.score.toFixed(4));
       return item;
     }));
   };

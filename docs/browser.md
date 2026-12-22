@@ -13,7 +13,8 @@ checks it against Rust and runs JavaScript in Bun and Chrome.
   Use a versioned URL for the directory and deploy it atomically. The entry
   imports adapters relative to its own URL even when the data is on a CDN.
   The modular entry offers query, rank, hydrate, loadManifest and prefetch.
-  Import the standalone build when synchronous presentation helpers are required.
+  Call `loadTextTools()` once for synchronous text operations. The standalone
+  build also retains direct synchronous exports.
 - `distribution.json` version 1 lists the file groups. Include `core`, `shared`,
   each declared engine and, for `simple-2` or `simple-2-full`, `unicode`.
   Unknown deployments can ship all files. Browsers load code only as needed.
@@ -39,6 +40,118 @@ postings without cards. Hydration accepts original hits from a single ranking
 and reader generation. Copies and stale hits fail. Query handles refill after
 rejected remote URLs. Use `createMultiReader` for independent sources and
 `createHybridReader` for two application readers over a shared corpus.
+
+## Widget API
+
+Import from `reader.js` or the standalone `search.js`. Both expose
+`loadTextTools()`, the reader factories, the engine registry and `compose()`.
+The package exports `@indicis/search/reader` and `@indicis/search` include
+[modular](../js/dist/reader.d.ts) and [standalone](../js/search.d.ts)
+TypeScript declarations. Treat scorer and adapter file names as implementation
+details. The [demo widget](../examples/static/index.html) renders segments
+with DOM text nodes.
+
+```js
+import {createReader, createMultiReader, loadTextTools} from './assets/reader.js';
+
+const reader = createReader({base: './search/'});
+const text = await loadTextTools();
+const query = 'deploy';
+for (const hit of await reader.query(query, 8)) {
+  const match = hit.match ?? query;
+  const preview = hit.text || hit.excerpt || '';
+  const title = text.highlight(hit.title || hit.url, match);
+  const snippet = text.snippet(preview, match, {snippetStrategy: 'density'});
+  const count = text.countMatches(preview, match);
+  console.log(title, snippet, count);
+}
+```
+
+Pass each hit's own `match` to respect its source analyser and accepted fuzzy
+spellings. The helpers are synchronous after loading. A query loads any
+Unicode tables it needs. For raw strings before a query, specify
+`await loadTextTools({analyser: 'simple-2-full'})` and ship `unicode.js`.
+The default is `simple-1`.
+
+| Method | Result |
+|---|---|
+| `analyse(text)` | Normalised tokens |
+| `highlight(text, match)` | Ordered `{text, mark}` segments for the whole string |
+| `snippet(text, match, options)` | Segments around a match, with optional ellipses |
+| `countMatches(text, match)` | Number of matching token occurrences |
+| `matchRanges(text, match)` | Matching `{term, start, end}` spans using UTF-16 offsets for `text.slice(start, end)` |
+| `matchedTerms(text, match)` | Distinct normalised matching tokens in first occurrence order |
+
+A custom snippet strategy receives the matching spans and original text.
+Return the zero-based index of the match to centre the window on. For example,
+`text.snippet(preview, match, {snippetStrategy: spans => spans.length - 1})`
+selects the final occurrence. Use `first`, `coverage` or `density` for the
+built-in strategies. No callback runs for empty matches.
+
+### Observe a search
+
+```js
+const hooks = {
+  onQueryStart() { showSpinner(); },
+  onQueryEnd({status, count, durationMs}) {
+    hideSpinner();
+    recordTiming(status, count, durationMs);
+  },
+  onLoad({kind}) { recordLoad(kind); },
+  onCacheHit({kind}) { recordReuse(kind); },
+  onSourceError({source}) { showUnavailable(source); },
+};
+const local = createReader({base: './search/', hooks});
+const all = createMultiReader([{name: 'local', reader: local}], {hooks});
+```
+
+Use the `createMultiReader` export for federation. Query events wrap a public
+`query` or `queryWithStatus` call. Hybrid readers also accept `hooks` alongside
+`lexical` and `semantic`. The end status is `success`, `aborted` or `error`.
+A successful federated call can report unavailable sources through
+`onSourceError` and `queryWithStatus`. Resource events on individual readers
+cover manifest, engine instance, shard, fragment and passage loads and reuse.
+They describe reader activity, including prefetch. Browser caches can reduce HTTP transfers.
+Events omit queries, document contents and raw exceptions. Observer failures
+are isolated. Callbacks run on the caller's thread, so keep them short.
+
+### Change results
+
+```js
+const reader = createReader({
+  base: './search/',
+  filter: ({id}) => !hidden.has(id),
+  rerank: ({id, score}) => pinned.has(id) ? score * 2 : score,
+  transform: hit => ({label: hit.title || hit.url}),
+});
+```
+
+These optional synchronous callbacks receive a second argument with
+`query` and `plan`. Failures reject that source's operation. The default
+ranking remains portable across languages. Application callbacks are local
+JavaScript configuration and cannot be supplied in an index.
+
+1. Execute the named plan, including any fusion within the publication.
+2. Filter IDs and scores before the limit. Return a boolean. Filtering is
+   a display policy. Publish only public data.
+3. Return a finite score from `rerank`. Ties retain plan order. Both
+   `rank` and `query` use this order. These stages read no result cards.
+4. Apply the requested limit or allocate slots across federated sources.
+   Hydrate selected cards and refill after rejected remote URLs.
+5. `transform` receives a copy of each hydrated card and returns additional
+   fields. Existing fields take precedence. Federation assigns the source.
+
+### Inspect and replace a publication
+
+`await reader.describe()` returns a detached summary of the version, analyser,
+configured plan, all plan definitions, engine types, rankings and feature
+declarations. It needs only the manifest and discovery if configured.
+`reader.clearCache()` aborts active requests and drops the current publication.
+The next request resolves it again. `await reader.refresh()` clears it and
+immediately returns the newly loaded manifest. Old ranked hits become invalid
+even when the underlying files are identical. `reader.dispose()` permanently
+closes the reader and can be called repeatedly. Manage these operations on
+each source reader. Other readers and shared module code stay available.
 
 ## Embed in a publisher
 

@@ -1,60 +1,47 @@
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
 import {profile, snippetStrategy, httpURL, requestRemote, readRemoteJSON, withDeadline} from './common.js';
-// Query-only application readers already return complete cards.
-async function candidates(reader, q, limit, options) {
-  if (reader[prepare]) return reader[prepare](q, limit, options);
-  const rows = await reader.query(q, limit, options);
-  if (!Array.isArray(rows)) throw new TypeError('Invalid search results');
-  return {length: rows.length, hit: i => rows[i], read: async indices => indices.map(i => rows[i])};
+// Observers see counts and categories only. A failed observer cannot fail a search.
+function observer(hooks) {
+  return (name, event) => {
+    try { hooks?.[name]?.(event)?.catch?.(() => {}); }
+    catch { /* Ignore synchronous observer errors too. */ }
+  };
+}
+
+async function observed(notify, operation) {
+  const start = performance.now();
+  notify('onQueryStart', {});
+  let count = 0, status = 'error';
+  try {
+    const value = await operation();
+    count = (value.results ?? value).length;
+    status = 'success';
+    return value;
+  } catch (error) {
+    if (error?.name === 'AbortError') status = 'aborted';
+    throw error;
+  } finally {
+    notify('onQueryEnd', {status, count, durationMs:performance.now()-start});
+  }
 }
 
 // Fuse ranked candidates from two readers of the same corpus using reciprocal rank fusion.
-export function createHybridReader({lexical, semantic}) {
+export function hybridReader(scorer, {lexical, semantic, hooks}) {
+  const notify = observer(hooks);
   const readers = [lexical, semantic];
   if (readers.some(reader => typeof reader?.query !== 'function')) {
     throw new TypeError('Hybrid search requires lexical and semantic readers');
   }
-  async function query(text, limit = 10, options) {
-    // Retrieve a wider window so an agreement just below the cutoff can surface.
-    const window = limit > 0 ? Math.max(50, limit) : limit;
-    const lists = await Promise.all(readers.map(reader => candidates(reader, text, window, options)));
-    const hits = new Map();
-    for (const list of lists) {
-      const seen = new Set();
-      const count = window > 0 ? Math.min(window, list.length) : list.length;
-      for (let rank = 0; rank < count; rank++) {
-        const hit = list.hit(rank);
-        const key = hit.id ?? hit.url;
-        if (typeof key !== 'string' || !key || seen.has(key)) continue;
-        seen.add(key);
-        if (!hits.has(key)) hits.set(key, {key, list, rank, score: 0});
-        hits.get(key).score += 1 / (60 + rank + 1);
-      }
-    }
-    const ranked = [...hits.values()].sort((a, b) => b.score - a.score);
-    const results = [];
-    for (let i = 0; i < ranked.length && (!(limit > 0) || results.length < limit);) {
-      const selected = ranked.slice(i, limit > 0 ? i + Math.ceil(limit) - results.length : undefined);
-      i += selected.length;
-      const cards = new Map();
-      await Promise.all(lists.map(async list => {
-        const indices = selected.filter(hit => hit.list === list).map(hit => hit.rank);
-        if (!indices.length) return;
-        for (const card of await list.read(indices)) cards.set(card.id ?? card.url, card);
-      }));
-      options?.signal?.throwIfAborted();
-      for (const {key, score} of selected) {
-        if (cards.has(key)) results.push({...cards.get(key), score});
-      }
-    }
-    return results;
+  async function query(...args) {
+    return observed(notify, async () => (await scorer()).hybrid(prepare, readers, ...args));
   }
   return {query};
 }
 
 // BM25 scores reflect a single corpus. Merge by ordinal rank within each source, with
 // configured source order breaking ties, and preserve source-local document identities.
-export function createMultiReader(sources) {
+export function multiReader(scorer, sources, {hooks} = {}) {
+  const notify = observer(hooks);
   const names = new Set();
   const sites = sources.map(({name, reader}) => {
     if (typeof name !== 'string' || !name.trim() || names.has(name) || typeof reader?.query !== 'function') {
@@ -64,46 +51,13 @@ export function createMultiReader(sources) {
     return {name, reader};
   });
 
-  async function queryWithStatus(q, limit = 10, options) {
-    const batches = await Promise.allSettled(sites.map(({reader}) => candidates(reader, q, limit, options)));
-    options?.signal?.throwIfAborted();
-    const sources = batches.map((batch, i) => ({
-      name: sites[i].name, plan: batch.value, failed: batch.status === 'rejected', next: 0, rows: [],
-    }));
-    // Allocate by ordinal rank. A rejected URL costs only its own slot. If a
-    // source fails, redistribute its entire allocation among surviving sources.
-    for (;;) {
-      const results = [];
-      const requests = new Map();
-      let slots = limit > 0 ? Math.ceil(limit) : Infinity;
-      for (let rank = 0; slots > 0; rank++) {
-        let selected = false;
-        for (const source of sources) {
-          if (source.failed) continue;
-          const {name, plan, rows} = source;
-          if (rank < rows.length) results.push({...rows[rank], source: name});
-          else if (source.next < plan.length) {
-            if (!requests.has(source)) requests.set(source, []);
-            requests.get(source).push(source.next++);
-          } else continue;
-          selected = true;
-          if (--slots === 0) break;
-        }
-        if (!selected) break;
-      }
-      if (!requests.size) return {results, unavailable: sources.filter(s => s.failed).map(s => s.name)};
-      await Promise.all([...requests].map(async ([source, indices]) => {
-        try {
-          const cards = await source.plan.read(indices);
-          for (const card of cards) source.rows.push(card);
-        } catch {
-          source.failed = true;
-        }
-      }));
-      options?.signal?.throwIfAborted();
-    }
+  function queryWithStatus(...args) {
+    return observed(notify, async () => {
+      const value = await (await scorer()).federate(prepare, sites, ...args);
+      for (const source of value.unavailable) notify('onSourceError', {source});
+      return value;
+    });
   }
-
   async function query(q, limit = 10, options) {
     return (await queryWithStatus(q, limit, options)).results;
   }
@@ -153,7 +107,19 @@ export function reader(opts, registry, helpers, unicode, scorer) {
   if ((remote || discovery) && (!Number.isInteger(timeout) || timeout <= 0 || timeout > 2147483647)) {
     throw new RangeError('timeoutMs must be a positive timer duration');
   }
-  let index = discovery ? null : openIndex(opts, remote, fetch, strategy, registry, unicode, scorer);
+  const notify = observer(opts.hooks);
+  let lifetime = new AbortController();
+  const open = (url, siteURL = opts.siteURL) =>
+    openIndex({...opts, siteURL}, url, fetch, strategy, registry, unicode, scorer, notify, lifetime.signal);
+  let index = discovery ? null : open(remote);
+  function clearCache(dispose = false) {
+    if (!lifetime) throw new Error('Reader disposed');
+    const old = lifetime;
+    lifetime = dispose ? null : new AbortController();
+    index = dispose || discovery ? null : open(remote);
+    revisions = new WeakMap();
+    old.abort();
+  }
   async function resolve(signal) {
     if (index) return index;
     const response = await requestRemote(fetch, new URL('search-index.json', discovery).href, signal);
@@ -163,31 +129,46 @@ export function reader(opts, registry, helpers, unicode, scorer) {
       throw new TypeError('Discovered result site must share the configured origin');
     }
     const manifest = httpURL(descriptor.url, discovery);
-    index ??= openIndex({siteURL: site.href, timeoutMs: timeout}, manifest, fetch, strategy, registry, unicode, scorer);
+    signal.throwIfAborted();
+    index ??= open(manifest, site.href);
     return index;
   }
   async function run(operation, external, budget = timeout) {
-    external?.throwIfAborted();
-    if (!remote && !discovery) return operation(index, external);
+    if (!lifetime) throw new Error('Reader disposed');
+    const generation = lifetime.signal;
+    external = external ? AbortSignal.any([generation,external]) : generation;
+    external.throwIfAborted();
+    if (!remote && !discovery) {
+      const result = await operation(index, external);
+      external.throwIfAborted();
+      return result;
+    }
     if (budget <= 0) throw new Error("Search index request timed out");
     return withDeadline(async deadline => {
-      const signal = external ? AbortSignal.any([deadline, external]) : deadline;
+      const signal = AbortSignal.any([deadline, external]);
       const current = await resolve(signal);
       try {
         const result = await operation(current, signal);
         signal.throwIfAborted();
         return result;
       } catch (error) {
-        if (external?.aborted) throw error;
+        if (external.aborted) throw error;
         // Allow moved deployments and transient failures to recover on the next query.
-        if (current === index) index = discovery ? null : openIndex(opts, remote, fetch, strategy, registry, unicode, scorer);
+        if (current === index) index = discovery ? null : open(remote);
         throw error;
       }
     }, budget);
   }
   // Expose only IDs and scores. The reader owns the corresponding manifest.
-  const revisions = new WeakMap();
+  let revisions = new WeakMap();
   return {
+    clearCache: () => clearCache(),
+    dispose() { if (lifetime) clearCache(true); },
+    async refresh() {
+      clearCache();
+      return run((current, signal) => current.loadManifest(signal));
+    },
+    describe: () => run((current, signal) => current.describe(signal)),
     rank: (q, limit = 10, {signal, plan: name = opts.plan} = {}) => run(async (current, token) => {
       const {manifest, ranked, plan} = await current.rank(q, token, name);
       const revision = {manifest, plan};
@@ -198,6 +179,7 @@ export function reader(opts, registry, helpers, unicode, scorer) {
       });
     }, signal),
     async hydrate(hits, {signal} = {}) {
+      if (!lifetime) throw new Error('Reader disposed');
       signal?.throwIfAborted();
       if (!hits.length) return [];
       const revision = revisions.get(hits[0]);
@@ -224,7 +206,7 @@ export function reader(opts, registry, helpers, unicode, scorer) {
         },
       };
     },
-    query: (q, limit = 10, {signal, plan: name = opts.plan} = {}) => run((current, token) => current.query(q, limit, token, name), signal),
+    query: (q, limit = 10, {signal, plan: name = opts.plan} = {}) => observed(notify, () => run((current, token) => current.query(q, limit, token, name), signal)),
     prefetch: (q, {signal, plan: name = opts.plan} = {}) => run((current, token) => current.prefetch(q, token, name), signal),
     loadManifest: () => run((current, signal) => current.loadManifest(signal)),
     ...(helpers && {
@@ -236,7 +218,7 @@ export function reader(opts, registry, helpers, unicode, scorer) {
   };
 }
 
-function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer) {
+function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, notify, lifetime) {
   const base = remote ? new URL('.', remote) : opts.base.replace(/\/?$/, '/');
   const manifestURL = remote ? remote.href : base + (opts.manifest || 'manifest.json');
   const site = remote ? httpURL(opts.siteURL ?? remote.origin) : null;
@@ -248,7 +230,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer) {
   // Only share requests with the same lifetime. Separately cancellable queries
   // and remote deadlines can still reuse completed objects.
   function once(key, signal, read) {
-    if (signal) return read();
+    if (signal && signal !== lifetime) return read();
     if (!pending.has(key)) pending.set(key, read().finally(() => pending.delete(key)));
     return pending.get(key);
   }
@@ -265,7 +247,11 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer) {
   }
 
   function getManifest(signal) {
-    return manifest || once('manifest', signal, () => readManifest(signal));
+    if (manifest) {
+      notify('onCacheHit', {kind:'manifest'});
+      return manifest;
+    }
+    return once('manifest', signal, () => readManifest(signal));
   }
 
   async function readManifest(signal) {
@@ -276,6 +262,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer) {
       if (!manifest) {
         configuration = config;
         manifest = data;
+        notify('onLoad', {kind:'manifest'});
       }
     }
     return manifest;
@@ -283,34 +270,42 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer) {
 
   let configuration;
   const instances = new Map();
-  const context = {opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies, batchSize};
+  const context = {notify, opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies, batchSize};
   async function select(name = 'default', signal) {
     await getManifest(signal);
     const ids = configuration.plans.get(name)?.engines;
     if (!ids) throw new Error('Unsupported search plan');
     return Promise.all(ids.map(async id => {
-      if (!instances.has(id)) {
+      if (instances.has(id)) notify('onCacheHit', {kind:'engine',engine:id});
+      else {
         const {spec, load} = configuration.engines.get(id);
         const [module, tables] = await cancellable(signal, Promise.all([shared(load),
           manifest.analyzer === 'simple-1' ? null : shared(unicode)]));
         signal?.throwIfAborted();
         if (tables) module.installUnicode(tables.scan17);
-        if (!instances.has(id)) instances.set(id, module.create(spec, context));
+        if (!instances.has(id)) {
+          instances.set(id, module.create(spec, context));
+          notify('onLoad',{kind:'engine',engine:id});
+        }
       }
       return instances.get(id);
     }));
   }
 
-  async function rank(q, signal, name) {
+  async function rank(q, signal, name = 'default') {
     const engines = await select(name, signal);
     const lists = await Promise.all(engines.map(e => e.rank(q, signal)));
     signal?.throwIfAborted();
     const result = lists.length === 1 ? lists[0] : (await scorer()).combine(lists, configuration.plans.get(name ?? 'default'));
-    return {manifest, ranked:result.ranked, plan:{engine:engines[0], result}};
+    const info = opts.filter || opts.rerank || opts.transform ? Object.freeze({query:q,plan:name}) : null;
+    const ranked = opts.filter || opts.rerank
+      ? (await scorer()).selectRows(result.ranked, opts, info) : result.ranked;
+    return {manifest, ranked, plan:{engine:engines[0], result, info}};
   }
-  function cards(root, rows, limit, signal, {engine, result}) {
+  async function cards(root, rows, limit, signal, {engine, result, info}) {
     if (root !== manifest) throw new Error('Stale search manifest');
-    return engine.cards(result.manifest, rows, limit, signal, result.plan);
+    const hits = await engine.cards(result.manifest, rows, limit, signal, result.plan);
+    return opts.transform ? (await scorer()).transformCards(hits, opts.transform, info) : hits;
   }
   async function query(q, limit, signal, name) {
     const result = await rank(q, signal, name);
@@ -320,7 +315,19 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer) {
     const engines = await select(name, signal);
     await Promise.all(engines.map(e => e.prefetch(q, signal)));
   }
-  return {query, rank, cards, prefetch, get analyser() { return manifest?.analyzer; },
+  async function describe(signal) {
+    const m = await getManifest(signal);
+    return structuredClone({
+      version:m.v, analyser:m.analyzer, plan:opts.plan ?? 'default',
+      plans:Object.fromEntries(configuration.plans),
+      engines:Object.fromEntries([...configuration.engines].map(([name,{spec}]) => [name,{
+        type:spec.type ?? 'bm25-v1', ranking:spec.ranking ?? 'bm25-v1',
+        required:spec.required ?? [], optional:spec.optional ?? [],
+      }])),
+      required:m.required ?? [], optional:m.optional ?? [],
+    });
+  }
+  return {describe, query, rank, cards, prefetch, get analyser() { return manifest?.analyzer; },
     current: m => m === manifest, loadManifest:getManifest};
 }
 
