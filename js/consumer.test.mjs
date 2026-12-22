@@ -252,16 +252,28 @@ for (const [name,api] of Object.entries({standalone,modular})) {
 }
 
 for (const [name,api] of Object.entries({standalone,modular})) {
-  test(name+' v3 rejects duplicate document IDs and oversized posting lists', async () => {
-    const manifest = {v:3,analyzer:'simple',documents:['a','b'],fragments:['fragment/a.json','fragment/b.json'],
-      projections:[{avgdl:2,lengths:[2,2],trigrams:[],shards:[{lo:'r',hi:'r',file:'index/r.json.gz'}]}],
-      engines:{plain:{type:'bm25',ranking:'bm25',bm25:{k1:1.2,b:0.75},index:0}},
+  function compactReader(postings, k1=1.2, documents=['a','b']) {
+    const manifest = {v:3,analyzer:'simple',documents,fragments:documents.map(id=>'fragment/'+id+'.json'),
+      projections:[{avgdl:2,lengths:documents.map(()=>2),trigrams:[],shards:[{lo:'r',hi:'r',file:'index/r.json.gz'}]}],
+      engines:{plain:{type:'bm25',ranking:'bm25',bm25:{k1,b:0.75},index:0}},
       plans:{default:{engines:['plain']}}};
-    for (const ids of [['a','a'],['a','b','a']]) {
-      const reader = api.createReader({base:'/',fetch:async path=>path==='/manifest.json'
-        ? Response.json(manifest)
-        : new Response(gzipSync(JSON.stringify({rust:ids.map(id=>[id,1])})))});
+    return api.createReader({base:'/',fetch:async path=>path==='/manifest.json'
+      ? Response.json(manifest)
+      : new Response(gzipSync(JSON.stringify({rust:postings})))});
+  }
+
+  test(name+' v3 rejects malformed tuples, duplicate IDs and oversized posting lists', async () => {
+    for (const postings of [[['a',1,3]],[['a']],[null],[['a',1],['a',1]],[['a',1],['b',1],['a',1]]]) {
+      const reader = compactReader(postings);
       for (let i=0;i<2;i++) await assert.rejects(reader.rank('rust',1),/Invalid compact posting/);
     }
+  });
+
+  test(name+' v3 follows Rust BM25 evaluation order for extreme finite k1', async () => {
+    const reader = compactReader([['a',2]],1e308,['a']);
+    const [hit] = await reader.rank('rust',1);
+    assert.ok(Math.abs(hit.score - 0.5753641449035617) < 1e-15);
+    // With two documents the larger IDF makes the native numerator overflow too.
+    await assert.rejects(compactReader([['a',2]],Number.MAX_VALUE).rank('rust',1),/Invalid BM25 score/);
   });
 }

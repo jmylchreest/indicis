@@ -319,7 +319,9 @@ export function open(manifest, context) {
       throw new Error('Invalid compact posting list');
     }
     const seen = new Set();
-    for (const [id, tf] of postings) {
+    for (const row of postings) {
+      if (!Array.isArray(row) || row.length !== 2) throw new Error('Invalid compact posting');
+      const [id, tf] = row;
       const length = lengths[layout.ordinals.get(id)];
       if (!Number.isInteger(tf) || tf <= 0 || !(tf <= length) || seen.has(id)) {
         throw new Error('Invalid compact posting');
@@ -521,11 +523,14 @@ export function open(manifest, context) {
       const postings = matched.get(term);
       if (layout) validatePostings(postings, lengths);
       const df = postings.length;
-      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+      const idf = Math.log((N + 1) / (df + 0.5));
       for (const [docId, tf] of postings) {
         const dl = lengths ? lengths[layout.ordinals.get(docId)] : m.docs[docId].len;
         const denom = tf + k1 * (1 - b + (b * dl) / avgdl);
-        scores.set(docId, (scores.get(docId) || 0) + (idf * (tf * (k1 + 1))) / denom);
+        // Match Rust's multiplication order. Multiplying tf by k1 first can overflow.
+        const score = (scores.get(docId) ?? 0) + idf * tf * (k1 + 1) / denom;
+        if (!Number.isFinite(score)) throw new Error('Invalid BM25 score');
+        scores.set(docId, score);
       }
     }
 
