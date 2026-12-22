@@ -49,7 +49,12 @@ func loadABI(load func([]byte) (uintptr, error)) (*nativeABI, error) {
 		return nil, err
 	}
 	abi := new(nativeABI)
-	purego.RegisterFunc(&abi.call, call)
+	// The v1 call has four pointer-sized integers and an i32 status on
+	// every supported target. Avoid reflective argument packing per query.
+	abi.call = func(id, size, read, event uintptr) int32 {
+		status, _, _ := purego.SyscallN(call, id, size, read, event)
+		return int32(status)
+	}
 	abi.event = purego.NewCallback(event)
 	purego.RegisterFunc(&abi.batch, batch)
 	purego.RegisterFunc(&abi.resident, resident)

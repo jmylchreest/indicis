@@ -47,12 +47,42 @@ func Available() error {
 
 // Only numeric handles cross the ABI. Rust calls back synchronously, borrowing
 // each buffer until the callback returns. No Go pointer is stored in Rust.
-var calls sync.Map
+// Keep the short-lived callback entries in reusable typed maps. Shard by
+// handle so concurrent searches do not serialize behind a single lock.
+// Never hold a lock across a callback (which may re-enter the binding).
+type callTable struct {
+	sync.Mutex
+	active map[uintptr]*exchange
+}
+
+var calls [32]callTable
+
+func lookup(id uintptr) *exchange {
+	t := &calls[id%uintptr(len(calls))]
+	t.Lock()
+	x := t.active[id]
+	t.Unlock()
+	return x
+}
+
+func unregister(id uintptr) {
+	t := &calls[id%uintptr(len(calls))]
+	t.Lock()
+	delete(t.active, id)
+	t.Unlock()
+}
+
 var nextCall atomic.Uint64
 
 func register(x *exchange) uintptr {
 	id := uintptr(nextCall.Add(1))
-	calls.Store(id, x)
+	t := &calls[id%uintptr(len(calls))]
+	t.Lock()
+	if t.active == nil {
+		t.active = make(map[uintptr]*exchange)
+	}
+	t.active[id] = x
+	t.Unlock()
 	return id
 }
 
@@ -67,11 +97,10 @@ func (x *exchange) copyBytes(dst, src []byte) {
 }
 
 func readBytes(id uintptr, p *byte, n uintptr) {
-	value, ok := calls.Load(id)
-	if !ok || p == nil {
+	x := lookup(id)
+	if x == nil || p == nil {
 		return
 	}
-	x := value.(*exchange)
 	input := x.Input
 	if n == uintptr(len(input)) {
 		x.copyBytes(unsafe.Slice(p, n), input)
@@ -79,11 +108,11 @@ func readBytes(id uintptr, p *byte, n uintptr) {
 }
 
 func writeBytes(id uintptr, p *byte, n uintptr) {
-	value, ok := calls.Load(id)
-	if !ok || p == nil || n > 64<<20 {
+	x := lookup(id)
+	if x == nil || p == nil || n > 64<<20 {
 		return
 	}
-	value.(*exchange).Output = append([]byte(nil), unsafe.Slice(p, n)...)
+	x.Output = append([]byte(nil), unsafe.Slice(p, n)...)
 }
 
 func batch(x *exchange) (int32, error) {
@@ -92,7 +121,7 @@ func batch(x *exchange) (int32, error) {
 		return 0, err
 	}
 	id := register(x)
-	defer calls.Delete(id)
+	defer unregister(id)
 	return abi.batch(id, uintptr(len(x.Input)), abi.read, abi.write), nil
 }
 
@@ -105,18 +134,17 @@ func resident(index uint64, x *exchange) (uint64, error) {
 		return abi.resident(index, 0, 0, abi.read, abi.write), nil
 	}
 	id := register(x)
-	defer calls.Delete(id)
+	defer unregister(id)
 	return abi.resident(index, id, uintptr(len(x.Input)), abi.read, abi.write), nil
 }
 
 // Return a failure to Rust first, then propagate a host panic on the Go
 // side of the call. Unwinding through a foreign frame is unsafe.
 func event(id, op uintptr, key *byte, k uintptr, p *byte, n uintptr) (status int) {
-	value, ok := calls.Load(id)
-	if !ok {
+	x := lookup(id)
+	if x == nil {
 		return -1
 	}
-	x := value.(*exchange)
 	if x.err != nil || x.panicValue != nil {
 		return -1
 	}
@@ -203,7 +231,7 @@ func call(request any, host *host, out any) error {
 	}
 	x := &exchange{Input: input, host: host}
 	id := register(x)
-	defer calls.Delete(id)
+	defer unregister(id)
 	if !start.IsZero() {
 		start = time.Now()
 	}
