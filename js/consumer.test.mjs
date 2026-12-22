@@ -250,3 +250,18 @@ for (const [name,api] of Object.entries({standalone,modular})) {
     }
   });
 }
+
+for (const [name,api] of Object.entries({standalone,modular})) {
+  test(name+' v3 rejects duplicate document IDs and oversized posting lists', async () => {
+    const manifest = {v:3,analyzer:'simple',documents:['a','b'],fragments:['fragment/a.json','fragment/b.json'],
+      projections:[{avgdl:2,lengths:[2,2],trigrams:[],shards:[{lo:'r',hi:'r',file:'index/r.json.gz'}]}],
+      engines:{plain:{type:'bm25',ranking:'bm25',bm25:{k1:1.2,b:0.75},index:0}},
+      plans:{default:{engines:['plain']}}};
+    for (const ids of [['a','a'],['a','b','a']]) {
+      const reader = api.createReader({base:'/',fetch:async path=>path==='/manifest.json'
+        ? Response.json(manifest)
+        : new Response(gzipSync(JSON.stringify({rust:ids.map(id=>[id,1])})))});
+      for (let i=0;i<2;i++) await assert.rejects(reader.rank('rust',1),/Invalid compact posting/);
+    }
+  });
+}

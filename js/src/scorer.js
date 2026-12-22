@@ -310,6 +310,25 @@ export function open(manifest, context) {
   const {opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies} = context;
   const getManifest = () => manifest;
   const layout = context.layouts.get(manifest);
+  // A shard may serve several projections with different document lengths.
+  // Only reuse validation within this projection and reader generation.
+  const checked = new WeakSet();
+  function validatePostings(postings, lengths) {
+    if (checked.has(postings)) return;
+    if (!Array.isArray(postings) || postings.length > manifest.docCount || manifest.avgdl <= 0) {
+      throw new Error('Invalid compact posting list');
+    }
+    const seen = new Set();
+    for (const [id, tf] of postings) {
+      const length = lengths[layout.ordinals.get(id)];
+      if (!Number.isInteger(tf) || tf <= 0 || !(tf <= length) || seen.has(id)) {
+        throw new Error('Invalid compact posting');
+      }
+      seen.add(id);
+    }
+    checked.add(postings);
+  }
+
   function termsFor(q, analysis) {
     const id = manifest.analyzer;
     if (!analysis.has(id)) analysis.set(id,queryTerms(q,id));
@@ -500,13 +519,11 @@ export function open(manifest, context) {
     const scores = new Map();
     for (const term of [...matched.keys()].sort(compareCodePoints)) {
       const postings = matched.get(term);
+      if (layout) validatePostings(postings, lengths);
       const df = postings.length;
       const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
       for (const [docId, tf] of postings) {
         const dl = lengths ? lengths[layout.ordinals.get(docId)] : m.docs[docId].len;
-        if (layout && (!Number.isInteger(tf) || tf <= 0 || !(tf <= dl) || avgdl <= 0)) {
-          throw new Error('Invalid compact posting');
-        }
         const denom = tf + k1 * (1 - b + (b * dl) / avgdl);
         scores.set(docId, (scores.get(docId) || 0) + (idf * (tf * (k1 + 1))) / denom);
       }

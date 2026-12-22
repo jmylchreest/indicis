@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 pub struct Scoring {
     /// Term saturation (non-negative).
     pub k1: f64,
-    /// Length normalisation in [0,1].
+    /// Length normalisation in the inclusive range from zero to one.
     pub b: f64,
 }
 

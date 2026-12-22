@@ -16,7 +16,14 @@ function column(value, size, valid) {
   }
   if (typeof value === 'string') {
     check(safe(value) && value.startsWith('metadata/') && value.endsWith('.json.gz'));
-    return async load => validate(await load(value));
+    // The shard cache owns the decoded array. Validate once per identity, even
+    // when several fields resume concurrently after the same fetch.
+    let validated;
+    return async load => {
+      const rows = await load(value);
+      if (validated === undefined || rows !== validated) validated = validate(rows);
+      return validated;
+    };
   }
   const rows = validate(value);
   return () => rows;
