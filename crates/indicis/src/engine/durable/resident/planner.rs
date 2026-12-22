@@ -958,3 +958,6 @@ impl Resident {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod cold_start;
