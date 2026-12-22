@@ -4,6 +4,7 @@ package native
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ type exchange struct {
 	panicValue    any
 }
 type host struct {
+	ctx       context.Context
 	timing    *Timing
 	sensitive bool
 	Get       func(string) ([]byte, error)
@@ -150,6 +152,9 @@ func event(id, op uintptr, key *byte, k uintptr, p *byte, n uintptr) (status int
 			clear(x.pending)
 		}
 		x.pending = nil
+	case 7:
+		// Poll only the context of this synchronous exchange.
+		x.err = x.host.ctx.Err()
 	case 6:
 		x.host.Keys(string(data))
 	case 4:

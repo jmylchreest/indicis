@@ -33,7 +33,8 @@ type Diagnostics = native.Diagnostics
 func Capabilities() ([]Capability, error) { return native.Capabilities() }
 
 // Configure atomically replaces this collection's configuration. Active queries
-// finish on their original snapshot. Cancellation is checked before building.
+// finish on their original snapshot. Cancellation before publication aborts the build.
+// A successful publication wins a simultaneous cancellation.
 func (r *Resident) Configure(ctx context.Context, options ResidentOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -41,7 +42,7 @@ func (r *Resident) Configure(ctx context.Context, options ResidentOptions) error
 	if r == nil || r.state == nil {
 		return ErrClosed
 	}
-	return r.state.Configure(options)
+	return r.state.Configure(ctx, options)
 }
 
 // SearchWith executes one query with an optional plan override and diagnostics.
@@ -52,7 +53,7 @@ func (r *Resident) SearchWith(ctx context.Context, q Query, s Selection, diagnos
 	if r == nil || r.state == nil {
 		return Result{}, nil, ErrClosed
 	}
-	result, stats, err := native.SearchWith[Query, Result](r.state, q, s, diagnostics)
+	result, stats, err := native.SearchWith[Query, Result](ctx, r.state, q, s, diagnostics)
 	if ctx.Err() != nil {
 		return Result{}, nil, ctx.Err()
 	}

@@ -26,7 +26,15 @@ defer index.Close()
 results, err := index.Search(ctx, indicis.Query{Text: "git", Order: "recent", Limit: 10})
 ```
 
-`Open` accepts up to 64 MiB of request JSON. For larger collections use `OpenChunked` below. Calls share the Rust index and copy only query and response JSON. Close waits for searches and releases the index for all copies. Cancellation is checked at call boundaries. Open a new handle after changes to records or authorisation. There is no background process or result cache. See [memory limitations](privacy.md).
+`Open` accepts up to 64 MiB of request JSON. For larger collections use `OpenChunked` below. Calls share the Rust index and copy only query and response JSON. Close waits for searches and releases the index for all copies. `Open` and `Search` check cancellation at call boundaries. For cooperative cancellation use `SearchWith` with an empty `Selection` and diagnostics disabled. Open a new handle after changes to records or authorisation. There is no background process or result cache. See [memory limitations](privacy.md).
+
+## Cancelling a running operation
+
+Give each Go `SearchWith` or `Configure` its own context. A superseded search returns `context.Canceled` or `context.DeadlineExceeded` with an empty result and nil diagnostics. Other searches on the same handle continue. Close waits for the synchronous calls to return. Rust callers can pass a predicate to `search_with_until` or `configured_until`.
+
+Preparation checks cancellation before building, every 64 rows of newly built chunks and before returning a replacement. Cancellation observed at these checks discards the replacement. After the final check Go can still publish the completed configuration under the registry lock. In that race success means the new configuration committed, even if the context has since expired. Reconfiguration preserves the data generation. Concurrent replacement can still return `ErrStaleGeneration`.
+
+Search polls at native entry, every 64 engine checkpoints and before encoding. Checkpoints include chunk boundaries, posting traversal and scanned rows. Lock waits, individual field analysis, ranking, serialisation, copying and cleanup can delay return. There is no hard deadline guarantee. See [cancellation measurements](benchmarks/cancellation.md).
 
 ## Optional retrieval engines
 

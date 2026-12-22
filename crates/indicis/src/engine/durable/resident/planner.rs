@@ -1,8 +1,10 @@
 //! Optional exact candidate restrictions over authorised resident chunks.
+mod memory;
 use super::{
     Arc, Candidate, Chunk, Error, Filter, HashMap, Request, Resident, Results, Weights, finish,
 };
 use crate::engine::query::{Plan, Prepared};
+pub use memory::{MemoryBudget, ResidentMemory};
 use serde::{Deserialize, Serialize};
 use std::{
     hash::{BuildHasher, RandomState},
@@ -83,6 +85,12 @@ pub struct Diagnostics {
     pub engines: Vec<Engine>,
     /// Reasons an automatic restriction could not be used.
     pub fallback: Vec<&'static str>,
+    /// Chunk traversal mode, or mixed for multiple modes.
+    pub strategy: &'static str,
+    /// Upper bound on rows sent to the verifier across chunks.
+    pub estimated_rows: usize,
+    /// Positions inspected while combining and traversing dense masks.
+    pub mask_positions_examined: usize,
     /// Collection generation.
     pub generation: u64,
     /// Retained derived data charge.
@@ -115,6 +123,7 @@ pub struct Diagnostics {
 
 #[derive(Default)]
 pub(super) struct Acceleration {
+    pool: Option<Arc<MemoryBudget>>,
     options: ResidentOptions,
     reused: usize,
     chunks: Vec<Option<Arc<Derived>>>,
@@ -133,6 +142,7 @@ struct Derived {
     hash: RandomState,
     lists: HashMap<u64, Vec<u16>>,
     prepared: Vec<Vec<Option<Prepared>>>,
+    charge_guard: Option<memory::Charge>,
     bytes: usize,
 }
 impl Derived {
@@ -157,11 +167,20 @@ impl Derived {
         }
         Some(())
     }
-    fn build(c: &Chunk, w: &Weights, options: &ResidentOptions, left: usize) -> Option<Self> {
+    fn build(
+        c: &Chunk,
+        w: &Weights,
+        options: &ResidentOptions,
+        left: usize,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Option<Self> {
         let mut derived = Self::default();
         derived.charge(size_of::<Self>(), left)?;
         let grams = options.engines.contains(&Engine::Trigram);
         for i in 0..c.rows.len() {
+            if i % 64 == 0 && cancel() {
+                return None;
+            }
             let row = c.row(i);
             let pos = u16::try_from(i).ok()?;
             if options.engines.contains(&Engine::Equality) {
@@ -226,70 +245,259 @@ impl Derived {
         }
         Some(derived)
     }
-    fn list(&self, key: u64, n: usize, reads: &mut usize) -> Vec<bool> {
-        let mut mask = vec![false; n];
-        if let Some(list) = self.lists.get(&key) {
-            *reads += list.len();
-            for &i in list {
-                mask[usize::from(i)] = true;
-            }
-        }
-        mask
+    fn list(&self, key: u64) -> &[u16] {
+        self.lists.get(&key).map_or(&[], Vec::as_slice)
     }
-    fn lexical(&self, groups: &[Vec<Vec<&str>>], n: usize, reads: &mut usize) -> Vec<bool> {
-        let mut any = vec![false; n];
+
+    fn lexical(&self, groups: &[Vec<Vec<&str>>]) -> Restriction<'_> {
+        let mut branches = Vec::new();
         for group in groups {
-            let mut all = vec![true; n];
+            let mut terms = Vec::new();
             for choices in group {
                 if choices.iter().any(|s| s.len() < 3) {
                     continue;
                 }
-                let mut alternatives = vec![false; n];
+                let mut alternatives = Vec::new();
                 for choice in choices {
-                    // The rarest gram alone is a lossless restriction. The
-                    // complete term is verified against the original field.
-                    if let Some(key) = choice
+                    // A rarest gram suffices. Whole terms and positions are
+                    // still verified against the original fields.
+                    let list = choice
                         .as_bytes()
                         .windows(3)
-                        .map(|g| self.hash.hash_one(g))
-                        .min_by_key(|k| self.lists.get(k).map_or(0, Vec::len))
+                        .map(|g| self.list(self.hash.hash_one(g)))
+                        .min_by_key(|l| l.len())
+                        .unwrap_or_default();
+                    if !alternatives
+                        .iter()
+                        .any(|r| matches!(r, Restriction::List(other) if std::ptr::eq(*other,list)))
                     {
-                        combine(&mut alternatives, &self.list(key, n, reads), true);
+                        alternatives.push(Restriction::List(list));
                     }
                 }
-                combine(&mut all, &alternatives, false);
+                terms.push(Restriction::combine(alternatives, true));
             }
-            combine(&mut any, &all, true);
+            branches.push(Restriction::combine(terms, false));
         }
-        any
+        Restriction::combine(branches, true)
     }
-    fn filter(&self, f: &Filter, n: usize, reads: &mut usize) -> Option<Vec<bool>> {
+
+    fn filter(&self, f: &Filter) -> Option<Restriction<'_>> {
         match f {
-            Filter::Eq(k, v) => {
-                Some(self.list(self.hash.hash_one((k.as_str(), v.as_str())), n, reads))
-            }
+            Filter::Eq(k, v) => Some(Restriction::List(
+                self.list(self.hash.hash_one((k.as_str(), v.as_str()))),
+            )),
             Filter::All(fs) | Filter::Any(fs) => {
                 let union = matches!(f, Filter::Any(_));
-                let mut mask = None;
+                let mut children = Vec::new();
                 for sub in fs {
-                    if let Some(bits) = self.filter(sub, n, reads) {
-                        combine(mask.get_or_insert_with(|| vec![!union; n]), &bits, union);
+                    if let Some(child) = self.filter(sub) {
+                        children.push(child);
                     } else if union {
                         return None;
                     }
                 }
-                mask
+                (!children.is_empty()).then(|| Restriction::combine(children, union))
             }
             _ => None,
         }
     }
 }
-fn combine(a: &mut [bool], b: &[bool], union: bool) {
-    for (x, y) in a.iter_mut().zip(b) {
-        *x = if union { *x || *y } else { *x && *y };
+
+enum Restriction<'a> {
+    List(&'a [u16]),
+    Group {
+        children: Vec<Self>,
+        union: bool,
+        estimate: usize,
+    },
+}
+
+impl<'a> Restriction<'a> {
+    fn combine(mut children: Vec<Self>, union: bool) -> Self {
+        if children.len() == 1 {
+            return children.remove(0);
+        }
+        let estimate = if union {
+            children.iter().map(Self::estimate).sum()
+        } else {
+            children.sort_unstable_by_key(Self::estimate);
+            children.first().map_or(usize::MAX, Self::estimate)
+        };
+        Self::Group {
+            children,
+            union,
+            estimate,
+        }
+    }
+
+    const fn estimate(&self) -> usize {
+        match self {
+            Self::List(ids) => ids.len(),
+            Self::Group { estimate, .. } => *estimate,
+        }
+    }
+
+    fn contains(&self, id: u16, reads: &mut usize) -> bool {
+        match self {
+            Self::List(ids) => ids
+                .binary_search_by(|v| {
+                    *reads += 1;
+                    v.cmp(&id)
+                })
+                .is_ok(),
+            Self::Group {
+                children,
+                union: true,
+                ..
+            } => children.iter().any(|c| c.contains(id, reads)),
+            Self::Group { children, .. } => children.iter().all(|c| c.contains(id, reads)),
+        }
+    }
+
+    fn sparse(
+        &self,
+        reads: &mut usize,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<std::borrow::Cow<'a, [u16]>, Error> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        Ok(match self {
+            Self::List(ids) => {
+                *reads += ids.len();
+                std::borrow::Cow::Borrowed(ids)
+            }
+            Self::Group {
+                children,
+                union: true,
+                estimate,
+            } => {
+                let mut ids = Vec::with_capacity(*estimate);
+                for child in children {
+                    ids.extend_from_slice(&child.sparse(reads, cancel)?);
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                ids.into()
+            }
+            Self::Group { children, .. } => {
+                let source = children[0].sparse(reads, cancel)?;
+                let mut ids = Vec::with_capacity(source.len());
+                for (i, &id) in source.iter().enumerate() {
+                    if i % 64 == 0 && cancel() {
+                        return Err(Error::Cancelled);
+                    }
+                    if children[1..].iter().all(|c| c.contains(id, reads)) {
+                        ids.push(id);
+                    }
+                }
+                ids.into()
+            }
+        })
+    }
+
+    fn dense(
+        &self,
+        n: usize,
+        reads: &mut usize,
+        positions: &mut usize,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Vec<bool>, Error> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        Ok(match self {
+            Self::List(ids) => {
+                let mut bits = vec![false; n];
+                *reads += ids.len();
+                for (index, &id) in ids.iter().enumerate() {
+                    if index % 64 == 0 && cancel() {
+                        return Err(Error::Cancelled);
+                    }
+                    bits[usize::from(id)] = true;
+                }
+                bits
+            }
+            Self::Group {
+                children, union, ..
+            } => {
+                let mut bits = children[0].dense(n, reads, positions, cancel)?;
+                for child in &children[1..] {
+                    let other = child.dense(n, reads, positions, cancel)?;
+                    *positions += n;
+                    for (a, b) in bits.iter_mut().zip(other) {
+                        *a = if *union { *a || b } else { *a && b };
+                    }
+                }
+                bits
+            }
+        })
     }
 }
 
+struct ChunkPlan<'a> {
+    restriction: Option<Restriction<'a>>,
+    strategy: &'static str,
+}
+
+impl<'a> ChunkPlan<'a> {
+    fn new(
+        data: Option<&'a Derived>,
+        n: usize,
+        engines: &[Engine],
+        groups: &[Vec<Vec<&str>>],
+        q: &Request,
+        selection: &Selection,
+        stats: Option<&mut Diagnostics>,
+    ) -> Self {
+        let mut restrictions = Vec::new();
+        if let Some(d) = data {
+            for engine in engines {
+                match engine {
+                    Engine::Trigram => restrictions.push(d.lexical(groups)),
+                    Engine::Equality => restrictions.extend(d.filter(&q.filter)),
+                    Engine::Scan => {}
+                }
+            }
+        }
+        let restriction =
+            (!restrictions.is_empty()).then(|| Restriction::combine(restrictions, selection.union));
+        let estimate = restriction.as_ref().map_or(n, Restriction::estimate).min(n);
+        let broad = restriction.is_some() && selection.engines.is_empty() && estimate * 4 >= n * 3;
+        let strategy = if restriction.is_none() || broad {
+            "scan"
+        } else if estimate * 4 <= n {
+            "sparse"
+        } else {
+            "dense"
+        };
+        if let Some(d) = stats {
+            d.strategy = match d.strategy {
+                "" => strategy,
+                s if s == strategy => s,
+                _ => "mixed",
+            };
+            d.estimated_rows += if strategy == "scan" { n } else { estimate };
+            if broad && !d.fallback.contains(&"broad") {
+                d.fallback.push("broad");
+            }
+            let applied = if strategy == "scan" {
+                &[Engine::Scan][..]
+            } else {
+                engines
+            };
+            for &engine in applied {
+                if !d.engines.contains(&engine) {
+                    d.engines.push(engine);
+                }
+            }
+        }
+        Self {
+            restriction: restriction.filter(|_| !broad),
+            strategy,
+        }
+    }
+}
 fn validate(engines: &[Engine]) -> Result<(), Error> {
     if engines.len() > 3
         || engines
@@ -308,22 +516,39 @@ impl Resident {
     /// # Errors
     /// Rejects invalid engine sets and expired views.
     pub fn configured(&self, options: ResidentOptions) -> Result<Self, Error> {
+        self.configured_until(options, || false)
+    }
+    /// Prepare a replacement, polling before work, during builds and before return.
+    /// # Errors
+    /// Invalid options, an expired lease or cancellation discard the replacement.
+    pub fn configured_until(
+        &self,
+        options: ResidentOptions,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Self, Error> {
         validate(&options.engines)?;
         let mut options = options;
         options.engines.retain(|engine| *engine != Engine::Scan);
-        if self.lease.as_ref().is_some_and(|l| l.strong_count() == 0) {
+        let cancel = || cancel() || self.lease.as_ref().is_some_and(|l| l.strong_count() == 0);
+        if cancel() {
             return Err(Error::Cancelled);
         }
         let mut next = self.clone();
-        next.build_acceleration(self, options);
+        next.build_acceleration(self, options, &cancel)?;
         Ok(next)
     }
-    pub(super) fn rebuild(&mut self, prior: &Self) {
-        self.build_acceleration(prior, prior.acceleration.options.clone());
+    pub(super) fn rebuild(&mut self, prior: &Self) -> Result<(), Error> {
+        self.build_acceleration(prior, prior.acceleration.options.clone(), &|| false)
     }
-    fn build_acceleration(&mut self, prior: &Self, options: ResidentOptions) {
+    fn build_acceleration(
+        &mut self,
+        prior: &Self,
+        options: ResidentOptions,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
         let old = &prior.acceleration;
         let mut next = Acceleration {
+            pool: old.pool.clone(),
             options,
             ..Default::default()
         };
@@ -338,6 +563,7 @@ impl Resident {
             }
             for part in self.parts.iter() {
                 let left = next.options.budget - next.bytes;
+                let mut aborted = false;
                 let data = reuse
                     .get(&Arc::as_ptr(&part.chunk))
                     .filter(|d| d.bytes <= left)
@@ -346,16 +572,33 @@ impl Resident {
                         Arc::clone(d)
                     })
                     .or_else(|| {
-                        Derived::build(&part.chunk, &self.weights, &next.options, left)
-                            .map(Arc::new)
+                        memory::build(next.pool.as_ref(), left, |limit| {
+                            Derived::build(
+                                &part.chunk,
+                                &self.weights,
+                                &next.options,
+                                limit,
+                                &mut || {
+                                    aborted = cancel();
+                                    aborted
+                                },
+                            )
+                        })
                     });
+                if aborted {
+                    return Err(Error::Cancelled);
+                }
                 if let Some(d) = &data {
                     next.bytes += d.bytes;
                 }
                 next.chunks.push(data);
             }
         }
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
         self.acceleration = Arc::new(next);
+        Ok(())
     }
 }
 
@@ -388,7 +631,22 @@ impl Resident {
             chunks_reused: self.acceleration.reused,
             ..Diagnostics::default()
         };
-        self.resolve(q, selection, &plan.restrictions(), Some(&mut diagnostics))?;
+        let groups = plan.restrictions();
+        let engines = self.resolve(q, selection, &groups, Some(&mut diagnostics))?;
+        for (index, part) in self.parts.iter().enumerate() {
+            ChunkPlan::new(
+                self.acceleration
+                    .chunks
+                    .get(index)
+                    .and_then(Option::as_deref),
+                part.chunk.rows.len(),
+                &engines,
+                &groups,
+                q,
+                selection,
+                Some(&mut diagnostics),
+            );
+        }
         Ok(diagnostics)
     }
 
@@ -506,11 +764,14 @@ impl Resident {
             if auto && !self.acceleration.enabled() {
                 d.fallback.push("no_indexes");
             }
-            d.engines = if used.is_empty() {
-                vec![Engine::Scan]
-            } else {
-                used.clone()
-            };
+            if self.parts.is_empty() {
+                d.strategy = "scan";
+                d.engines = if used.is_empty() {
+                    vec![Engine::Scan]
+                } else {
+                    used.clone()
+                };
+            }
         }
         Ok(used)
     }
@@ -543,34 +804,43 @@ impl Resident {
                 .get(index)
                 .and_then(Option::as_deref)
                 .filter(|_| !selection.engines.contains(&Engine::Scan));
+            let chunk = ChunkPlan::new(
+                data,
+                n,
+                &engines,
+                &groups,
+                q,
+                selection,
+                stats.as_deref_mut(),
+            );
+            let mut ids = std::borrow::Cow::Borrowed(&[][..]);
             let mut mask = None;
-            if let Some(d) = data {
-                for engine in &engines {
-                    let bits = match engine {
-                        Engine::Trigram => d.lexical(&groups, n, &mut reads),
-                        Engine::Equality => {
-                            d.filter(&q.filter, n, &mut reads).ok_or(Error::Invalid)?
-                        }
-                        Engine::Scan => continue,
-                    };
-                    combine(
-                        mask.get_or_insert_with(|| vec![!selection.union; n]),
-                        &bits,
-                        selection.union,
-                    );
+            let mut positions = 0;
+            if let Some(r) = &chunk.restriction {
+                if chunk.strategy == "sparse" {
+                    ids = r.sparse(&mut reads, cancel)?;
+                } else {
+                    mask = Some(r.dense(n, &mut reads, &mut positions, cancel)?);
+                    positions += n;
                 }
             }
-            if mask.as_ref().is_some_and(|bits| !bits.contains(&true)) {
-                if let Some(d) = &mut stats {
-                    d.chunks_skipped += 1;
-                }
-                continue;
+            if let Some(d) = &mut stats {
+                d.mask_positions_examined += positions;
             }
+            let range = if chunk.strategy == "sparse" {
+                0..0
+            } else {
+                0..n
+            };
+            let rows = ids
+                .iter()
+                .copied()
+                .map(usize::from)
+                .chain(range.filter(|&i| mask.as_ref().is_none_or(|m| m[i])));
             let start = stats.as_ref().map(|_| Instant::now());
-            for i in 0..n {
-                if mask.as_ref().is_some_and(|bits| !bits[i]) {
-                    continue;
-                }
+            let mut skipped = true;
+            for i in rows {
+                skipped = false;
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
@@ -588,6 +858,7 @@ impl Resident {
                 Candidate::append_row(&mut candidates, r, q, &self.weights, plan)?;
             }
             if let (Some(d), Some(t)) = (&mut stats, start) {
+                d.chunks_skipped += usize::from(skipped);
                 d.matching_ns += elapsed(t);
             }
         }

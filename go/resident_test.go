@@ -138,7 +138,7 @@ func TestExplainCollections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	q := Query{Text: "Client"}
+	q := Query{Text: "00002"}
 	if err = a.Configure(ctx, ResidentOptions{Engines: []Engine{Trigram}, Budget: 1 << 20}); err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +146,9 @@ func TestExplainCollections(t *testing.T) {
 		d, err := r.Explain(ctx, q, Selection{})
 		if err != nil || len(d.Engines) != 1 || d.Engines[0] != want || d.RowsVisited != 0 {
 			t.Fatal(d, err)
+		}
+		if want == Trigram && (d.Strategy != "sparse" || d.EstimatedRows != 1 || d.MaskPositionsExamined != 0) {
+			t.Fatal(d)
 		}
 		d.Generation++
 		if _, _, err = r.SearchWith(ctx, q, Selection{Generation: &d.Generation}, false); !errors.Is(err, ErrStaleGeneration) {

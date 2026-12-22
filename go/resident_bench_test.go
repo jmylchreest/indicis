@@ -173,3 +173,67 @@ func BenchmarkResidentResponse(b *testing.B) {
 		})
 	}
 }
+
+// Keep the rare hit count fixed and spread common hits across chunks.
+func BenchmarkAdaptiveResident(b *testing.B) {
+	ctx := context.Background()
+	for _, n := range []int{1024, 8192, 32768} {
+		rows := symbolRows(n)
+		rows[0].Text += " zqx"
+		for i := 0; i < n; i += 2 {
+			rows[i].Text += " medium"
+		}
+		r, err := symbolClient(false).Open(ctx, rows)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err = r.Configure(ctx, ResidentOptions{Engines: []Engine{Trigram}, Budget: 64 << 20}); err != nil {
+			b.Fatal(err)
+		}
+		for _, word := range []string{"zqx", "medium", "Client"} {
+			if n != 8192 && word != "zqx" {
+				continue
+			}
+			q := Query{Text: word, Limit: 20}
+			scan := Selection{Engines: []Engine{Scan}}
+			want, _, err := r.SearchWith(ctx, q, scan, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for _, mode := range []string{"scan", "auto", "index"} {
+				var selection Selection
+				switch mode {
+				case "scan":
+					selection = scan
+				case "index":
+					selection.Engines = []Engine{Trigram}
+				}
+				b.Run(fmt.Sprintf("%d/%s/%s", n, word, mode), func(b *testing.B) {
+					got, d, err := r.SearchWith(ctx, q, selection, true)
+					if err != nil || !reflect.DeepEqual(got, want) {
+						b.Fatalf("scan mismatch: %v", err)
+					}
+					samples := make([]int64, min(b.N, 50000))
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						start := time.Now()
+						if _, _, err := r.SearchWith(ctx, q, selection, false); err != nil {
+							b.Fatal(err)
+						}
+						samples[i%len(samples)] = time.Since(start).Nanoseconds()
+					}
+					b.StopTimer()
+					slices.Sort(samples)
+					b.ReportMetric(float64(samples[(len(samples)-1)/2]), "p50-ns")
+					b.ReportMetric(float64(samples[(len(samples)*95-1)/100]), "p95-ns")
+					b.ReportMetric(float64(d.RowsVisited), "visited")
+					b.ReportMetric(float64(d.PostingsRead), "postings")
+					b.ReportMetric(float64(d.MaskPositionsExamined), "mask")
+					b.ReportMetric(float64(d.SelectionNS), "selection-ns")
+				})
+			}
+		}
+		r.Close()
+	}
+}

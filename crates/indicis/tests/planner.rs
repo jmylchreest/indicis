@@ -301,3 +301,124 @@ fn literal_or_and_exclusions_cover_wide_profiles() {
         }
     }
 }
+
+#[test]
+fn adaptive_chunks_match_exhaustive_results() {
+    let weights = Weights::default();
+    let mut oracle = Index::new(weights.clone()).expect("oracle");
+    let rows = (0..256)
+        .map(|i| {
+            let mut r = Record::new(
+                "n",
+                i.to_string(),
+                match i {
+                    0 => "common rare",
+                    1..=100 => "common medium",
+                    _ => "common",
+                },
+            );
+            r.fields
+                .insert("lang".into(), if i == 1 { "go" } else { "rs" }.into());
+            r.vectors.insert("v".into(), vec![1., 2.]);
+            oracle.upsert(r.clone()).expect("row");
+            r
+        })
+        .collect();
+    let hot = view(rows, weights)
+        .configured(options())
+        .expect("configure");
+    for (query, strategy, visited) in [
+        (json!({"text":"rare"}), "sparse", 1),
+        (json!({"text":"missing"}), "sparse", 0),
+        (json!({"text":"medium"}), "dense", 100),
+        (json!({"text":"common"}), "scan", 256),
+        (json!({"text":"id"}), "scan", 256),
+        (json!({"text":"rare | missing","syntax":true}), "sparse", 1),
+        (
+            json!({"text":"common","filter":{"eq":["lang","go"]}}),
+            "sparse",
+            1,
+        ),
+        (
+            json!({"text":"rare","vector":{"field":"v","values":[1,2],"metric":"dot"}}),
+            "scan",
+            256,
+        ),
+    ] {
+        let q: Request = serde_json::from_value(query.clone()).expect("query");
+        let expected = to_value(oracle.search(&q, |_, _| true).expect("oracle")).expect("json");
+        let mut stats = Diagnostics::default();
+        let auto = Selection::default();
+        let got = hot
+            .search_with(&q, &auto, Some(&mut stats))
+            .expect("search");
+        assert_eq!(to_value(got).expect("json"), expected, "{query}");
+        assert_eq!(stats.rows_visited, visited, "{query}");
+        let actual = to_value(stats).expect("stats");
+        let explain = to_value(hot.explain(&q, &auto).expect("plan")).expect("stats");
+        assert_eq!(actual["strategy"], strategy, "{query}");
+        assert_eq!(explain["strategy"], strategy);
+        assert_eq!(explain["estimated_rows"], visited);
+        assert_eq!(
+            actual["mask_positions_examined"],
+            if strategy == "dense" { 256 } else { 0 }
+        );
+        if query == json!({"text":"common"}) {
+            assert_eq!(actual["postings_read"], 0);
+            assert!(
+                actual["fallback"]
+                    .as_array()
+                    .expect("reasons")
+                    .contains(&json!("broad"))
+            );
+            let mut forced = Diagnostics::default();
+            let result = hot
+                .search_with(
+                    &q,
+                    &Selection {
+                        engines: vec![Engine::Trigram],
+                        ..Selection::default()
+                    },
+                    Some(&mut forced),
+                )
+                .expect("forced");
+            assert_eq!(to_value(result).expect("result"), expected);
+            assert_eq!(forced.postings_read, 256);
+        }
+    }
+}
+
+#[test]
+fn cancel_preparation_and_posting_traversal() {
+    let raw = view(
+        (0..200)
+            .map(|i| Record::new("ns", i.to_string(), "alpha"))
+            .collect(),
+        Weights::default(),
+    );
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 4
+    };
+    assert!(matches!(
+        raw.configured_until(options(), stop),
+        Err(Error::Cancelled)
+    ));
+    let hot = raw.configured(options()).expect("retry");
+    polls.set(0);
+    let mut stats = Diagnostics::default();
+    assert!(matches!(
+        hot.search_with_until(
+            &Request::literal("alpha"),
+            &Selection {
+                engines: vec![Engine::Trigram],
+                ..Selection::default()
+            },
+            Some(&mut stats),
+            stop
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(stats.rows_visited, 0);
+}
