@@ -1,0 +1,8 @@
+[
+ {"q":"GCS","names":["GetContainingSymbol","graphcacheStore","GCS","G_C_S","GCS"],"want":["2","4","3","0","1"],"first":[[0,1],[1,2],[2,3]]},
+ {"q":"GCS","names":["GetContainingSymbol","graphcacheStore","GatewayCachingServer","GoneCold"],"want":["0","2","1"],"first":[[0,1],[3,4],[13,14]]},
+ {"q":"ALF","names":["APIListFindings","applicationLogfile","AccessLogFormatter"],"want":["0","2","1"],"first":[[0,1],[3,4],[7,8]]},
+ {"q":"λS","names":["Λookup_Symbol","λ","SymbolΛ"],"want":["0"],"first":[[0,2],[8,9]]},
+ {"q":"tt","names":["test","T_tree","t","ttt"],"want":["1","3","0"],"first":[[0,1],[2,3]]},
+ {"q":"zz","names":["z","Zap"],"want":[],"first":[]}
+]

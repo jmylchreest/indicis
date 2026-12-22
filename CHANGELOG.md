@@ -10,6 +10,7 @@
 - Resident collections can share memory limits, choose sparse execution by selectivity and cancel active Rust work from Go contexts.
 - Rust and Go support per-field trigram selection and optional analysed term postings.
 - Go callers can publish host revisions, commit durable edits, pin snapshots and schedule bounded compaction.
+- Search supports optional ordered subsequences, per-hit explanations and indexed path, presence and range filters.
 
 ### Changed
 

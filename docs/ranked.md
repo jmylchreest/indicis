@@ -42,12 +42,14 @@ Without `weights.policy`, the existing flexible schema and request-wide analyser
 | --- | --- |
 | Search | Positive boost in `weights.fields` for text, keyword or path. Each fragment can select a different winning field. |
 | Tokenise | Omit `analyzer` for case-sensitive literals. Use a [versioned analyser](usage.md) for folded token prefixes. A policy rejects a request-wide analyser override. |
-| Filter | Enable `filter` for existence checks, string equality, numeric ranges or context predicates. Nested conditions must all be allowed. |
+| Filter | Enable `filter` for existence checks, string equality, literal prefixes and substrings, numeric ranges or context predicates. Nested conditions must all be allowed. |
 | Sort | Enable `sort` for descending integer, timestamp or duration order. Native recent order always uses record time. |
 | Aggregate | Enable `aggregate` for numeric statistics or public string groups. Group values are disclosed. Primary content cannot be grouped this way. |
 | Project | Enable `project` to allow raw values in `select`. Vectors are excluded. |
 | Vector | Set `"kind":{"vector":3}` for three coordinates and enable `similarity` for queries. |
 | Highlight | Enable `highlight` on permitted search fields and request `"highlight":true`. |
+
+For paths, `{"prefix":["path","src/"]}` matches a literal leading string. Use `{"contains":["path","pkg/"]}` for an interior fragment such as `src/pkg/code.go`. Both operators are case-sensitive and accept a string or any matching tag. They apply no path normalisation or glob expansion. In Go, pass these objects through `Query.Filter` and enable `filter` in the field policy on `NativeClient.Weights`. See [indexed predicate measurements](benchmarks/predicates.md).
 
 Missing optional attributes fail positive matches. See [typed arrays, nulls and retrieval](embedded.md) for multivalued fields and missing values. Duration values must be nonnegative. A replicated install must also satisfy its producer allowlist. A field omitted from the search boosts can still be filterable. Searchability and filtering disclose information about a value even if no offsets are returned.
 

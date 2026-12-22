@@ -1,5 +1,6 @@
 //! Optional exact candidate restrictions over authorised resident chunks.
 mod memory;
+mod predicates;
 mod terms;
 use super::{
     Arc, Candidate, Chunk, Error, Filter, HashMap, Request, Resident, Results, Weights, finish,
@@ -46,7 +47,11 @@ pub fn capabilities() -> [Capability; 4] {
     [
         (Engine::Scan, "all", "all"),
         (Engine::Trigram, "weighted text", "substring, token prefix"),
-        (Engine::Equality, "keyword, tags, text", "eq, all, any"),
+        (
+            Engine::Equality,
+            "labels, integers, attributes",
+            "eq, prefix, contains, exists, missing, null, range, all, any, not",
+        ),
         (Engine::Terms, "analysed text", "token prefix"),
     ]
     .map(|(engine, fields, operators)| Capability {
@@ -54,7 +59,7 @@ pub fn capabilities() -> [Capability; 4] {
         fields,
         operators,
         exact: true,
-        version: 1,
+        version: if engine == Engine::Equality { 2 } else { 1 },
     })
 }
 
@@ -97,6 +102,12 @@ pub struct Diagnostics {
     pub estimated_rows: usize,
     /// Positions inspected while combining and traversing dense masks.
     pub mask_positions_examined: usize,
+    /// Local predicate matches before scope and scoring in indexed chunks.
+    pub filter_rows: usize,
+    /// Sparse intersections seeded from predicate postings.
+    pub filter_first_chunks: usize,
+    /// Sparse intersections seeded from lexical postings.
+    pub lexical_first_chunks: usize,
     /// Collection generation.
     pub generation: u64,
     /// Retained derived data charge.
@@ -156,6 +167,7 @@ struct Derived {
     field_count: usize,
     hash: RandomState,
     lists: HashMap<u64, Vec<u16>>,
+    columns: HashMap<String, predicates::Column>,
     prepared: Vec<Vec<Option<Prepared>>>,
     charge_guard: Option<memory::Charge>,
     bytes: usize,
@@ -203,15 +215,7 @@ impl Derived {
             let row = c.row(i);
             let pos = u16::try_from(i).ok()?;
             if options.engines.contains(&Engine::Equality) {
-                derived.post(derived.hash.hash_one(("text", row.text)), pos, left)?;
-                for (k, v) in &row.attrs.fields {
-                    derived.post(derived.hash.hash_one((k.as_str(), v.as_str())), pos, left)?;
-                }
-                for (k, values) in &row.attrs.tags {
-                    for v in values {
-                        derived.post(derived.hash.hash_one((k.as_str(), v.as_str())), pos, left)?;
-                    }
-                }
+                derived.index_fields(row, w, pos, c.rows.len(), left)?;
             }
             let mut fields = Vec::new();
             if options.prepare {
@@ -339,31 +343,11 @@ impl Derived {
         }
         Restriction::combine(branches, true)
     }
-
-    fn filter(&self, f: &Filter) -> Option<Restriction<'_>> {
-        match f {
-            Filter::Eq(k, v) => Some(Restriction::List(
-                self.list(self.hash.hash_one((k.as_str(), v.as_str()))),
-            )),
-            Filter::All(fs) | Filter::Any(fs) => {
-                let union = matches!(f, Filter::Any(_));
-                let mut children = Vec::new();
-                for sub in fs {
-                    if let Some(child) = self.filter(sub) {
-                        children.push(child);
-                    } else if union {
-                        return None;
-                    }
-                }
-                (!children.is_empty()).then(|| Restriction::combine(children, union))
-            }
-            _ => None,
-        }
-    }
 }
 
 enum Restriction<'a> {
     List(&'a [u16]),
+    Owned(Vec<u16>),
     Group {
         children: Vec<Self>,
         union: bool,
@@ -371,7 +355,7 @@ enum Restriction<'a> {
     },
 }
 
-impl<'a> Restriction<'a> {
+impl Restriction<'_> {
     fn combine(mut children: Vec<Self>, union: bool) -> Self {
         if children.len() == 1 {
             return children.remove(0);
@@ -392,12 +376,14 @@ impl<'a> Restriction<'a> {
     const fn estimate(&self) -> usize {
         match self {
             Self::List(ids) => ids.len(),
+            Self::Owned(ids) => ids.len(),
             Self::Group { estimate, .. } => *estimate,
         }
     }
 
     fn contains(&self, id: u16, reads: &mut usize) -> bool {
         match self {
+            Self::Owned(ids) => Restriction::List(ids).contains(id, reads),
             Self::List(ids) => ids
                 .binary_search_by(|v| {
                     *reads += 1;
@@ -417,11 +403,15 @@ impl<'a> Restriction<'a> {
         &self,
         reads: &mut usize,
         cancel: &impl Fn() -> bool,
-    ) -> Result<std::borrow::Cow<'a, [u16]>, Error> {
+    ) -> Result<std::borrow::Cow<'_, [u16]>, Error> {
         if cancel() {
             return Err(Error::Cancelled);
         }
         Ok(match self {
+            Self::Owned(ids) => {
+                *reads += ids.len();
+                std::borrow::Cow::Borrowed(ids.as_slice())
+            }
             Self::List(ids) => {
                 *reads += ids.len();
                 std::borrow::Cow::Borrowed(ids)
@@ -466,6 +456,7 @@ impl<'a> Restriction<'a> {
             return Err(Error::Cancelled);
         }
         Ok(match self {
+            Self::Owned(ids) => Restriction::List(ids).dense(n, reads, positions, cancel)?,
             Self::List(ids) => {
                 let mut bits = vec![false; n];
                 *reads += ids.len();
@@ -510,16 +501,23 @@ impl<'a> ChunkPlan<'a> {
         stats: Option<&mut Diagnostics>,
     ) -> Self {
         let mut restrictions = Vec::new();
+        let mut predicate = None;
         if let Some(d) = data {
             for engine in engines {
                 match engine {
                     Engine::Trigram => restrictions.push(d.lexical(groups)),
                     Engine::Terms => restrictions.extend(d.dictionary.candidates(groups)),
-                    Engine::Equality => restrictions.extend(d.filter(&q.filter)),
+                    Engine::Equality => {
+                        let filter = d.filter(&q.filter, n);
+                        predicate = Some((restrictions.len(), filter.estimate()));
+                        restrictions.push(filter);
+                    }
                     Engine::Scan => {}
                 }
             }
         }
+        let filter_leads = predicate
+            .is_some_and(|(i, count)| restrictions[..i].iter().all(|r| r.estimate() > count));
         let restriction =
             (!restrictions.is_empty()).then(|| Restriction::combine(restrictions, selection.union));
         let estimate = restriction.as_ref().map_or(n, Restriction::estimate).min(n);
@@ -532,6 +530,16 @@ impl<'a> ChunkPlan<'a> {
             "dense"
         };
         if let Some(d) = stats {
+            if let Some((_, count)) = predicate {
+                d.filter_rows += count;
+                if strategy == "sparse" && engines.len() > 1 && !selection.union {
+                    if count == estimate && filter_leads {
+                        d.filter_first_chunks += 1;
+                    } else {
+                        d.lexical_first_chunks += 1;
+                    }
+                }
+            }
             d.strategy = match d.strategy {
                 "" => strategy,
                 s if s == strategy => s,
@@ -674,14 +682,6 @@ impl Resident {
 fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
-fn equality(f: &Filter) -> bool {
-    match f {
-        Filter::Eq(..) => true,
-        Filter::All(v) => v.iter().any(equality),
-        Filter::Any(v) => !v.is_empty() && v.iter().all(equality),
-        _ => false,
-    }
-}
 impl Resident {
     /// Explain a plan without reading document contents or scoring rows.
     /// # Errors
@@ -796,7 +796,10 @@ impl Resident {
             } else if matches!(engine, Engine::Trigram | Engine::Terms) && q.vector.is_some() {
                 Some("hybrid")
             } else if matches!(engine, Engine::Trigram | Engine::Terms)
-                && (q.fuzzy || q.analyser.is_some() || q.syntax && self.weights.policy.is_some())
+                && (q.subsequence
+                    || q.fuzzy
+                    || q.analyser.is_some()
+                    || q.syntax && self.weights.policy.is_some())
             {
                 Some("analysis")
             } else if engine == Engine::Trigram
@@ -809,7 +812,7 @@ impl Resident {
                 && (q.syntax || groups.is_empty() || groups.iter().any(Vec::is_empty))
             {
                 Some("analysis")
-            } else if engine == Engine::Equality && !equality(&q.filter) {
+            } else if engine == Engine::Equality && matches!(q.filter, Filter::AnyRecord) {
                 Some("filter")
             } else {
                 None

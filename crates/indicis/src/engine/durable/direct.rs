@@ -54,6 +54,9 @@ fn retain<'a>(top: &mut BinaryHeap<Ranked<'a>>, row: Ranked<'a>, k: usize) {
 }
 impl<S: Storage> Database<S> {
     pub(super) fn direct(&self, q: &Request) -> bool {
+        if q.explain || q.subsequence {
+            return false;
+        }
         if q.vector.is_some() {
             return q.text.trim().is_empty()
                 && q.order == Order::Relevance
@@ -245,6 +248,7 @@ impl<S: Storage> Database<S> {
             .into_iter()
             .skip(q.offset)
             .map(|r| Hit {
+                explanation: None,
                 fields: Map::new(),
                 spans: Vec::new(),
                 context: None,
@@ -330,6 +334,7 @@ impl Ranked<'_> {
             record.project(q, budget)?
         };
         Ok(Hit {
+            explanation: None,
             fields,
             spans: Vec::new(),
             context: None,
@@ -386,6 +391,7 @@ impl<S: Storage> Database<S> {
         q.plan_for(&self.head.weights)?;
         if q.order != Order::Recent
             || q.has_output()
+            || q.explain
             || q.highlight
             || q.context.is_some()
             || q.vector.is_some()
@@ -460,6 +466,7 @@ impl<S: Storage> Database<S> {
                 // Match ranked time scores, preserving integer ordering.
                 let score = time as f64;
                 hits.push(Hit {
+                    explanation: None,
                     fields: Map::new(),
                     spans: Vec::new(),
                     context: None,

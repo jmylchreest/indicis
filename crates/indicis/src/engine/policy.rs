@@ -164,7 +164,9 @@ impl Weights {
         };
         match filter {
             Filter::AnyRecord => true,
-            Filter::Eq(k, _) => fields.get(k).is_some_and(|f| f.filter && f.kind.labels()),
+            Filter::Eq(k, _) | Filter::Prefix(k, _) | Filter::Contains(k, _) => {
+                fields.get(k).is_some_and(|f| f.filter && f.kind.labels())
+            }
             Filter::Range(k, _, _) => fields.get(k).is_some_and(|f| f.filter && f.kind.measure()),
             Filter::Exists(k) | Filter::Missing(k) | Filter::Null(k) => {
                 fields.get(k).is_some_and(|f| f.filter)

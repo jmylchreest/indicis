@@ -12,6 +12,8 @@ use std::{
     },
 };
 use zeroize::Zeroize;
+mod explanation;
+pub use explanation::Explanation;
 mod analytics;
 pub use analytics::*;
 mod durable;
@@ -157,6 +159,9 @@ impl Default for Weights {
 /// A result without any raw field content.
 #[derive(Serialize, Deserialize)]
 pub struct Hit {
+    /// Opt-in description of this hit's ranking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<Box<Explanation>>,
     /// Explicitly requested public field values.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub fields: Map<String, Value>,
@@ -407,6 +412,7 @@ impl Row<'_> {
 }
 struct Candidate<'a> {
     r: Row<'a>,
+    ranks: [u32; 2],
     proximity: f64,
     lexical: Option<f64>,
     similarity: Option<f64>,
@@ -420,18 +426,24 @@ impl Candidate<'_> {
         w: &Weights,
         plan: &query::Plan,
         budget: &mut usize,
+        previous: Option<&Self>,
     ) -> Result<Hit, Error> {
+        let spans = if (q.highlight || q.explain) && self.lexical.is_some() {
+            plan.evaluate(q, self.r, w, true)
+                .map_or_else(Vec::new, |e| e.spans)
+        } else {
+            Vec::new()
+        };
+        let context = w
+            .ranking(q)
+            .map(|ctx| ctx.contributions(self.r, self.frequency, w.half_life, self.proximity));
         Ok(Hit {
+            explanation: q
+                .explain
+                .then(|| Box::new(self.explain(q, w, context.as_ref(), &spans, previous))),
             fields: self.r.attrs.project_row(self.r, q, budget)?,
-            spans: if q.highlight && self.lexical.is_some() {
-                plan.evaluate(q, self.r, w, true)
-                    .map_or_else(Vec::new, |e| e.spans)
-            } else {
-                Vec::new()
-            },
-            context: w
-                .ranking(q)
-                .map(|ctx| ctx.contributions(self.r, self.frequency, w.half_life, self.proximity)),
+            spans: if q.highlight { spans } else { Vec::new() },
+            context,
             namespace: self.r.namespace.into(),
             id: self.r.id.into(),
             frequency: self.frequency,
@@ -489,21 +501,29 @@ fn tie(a: &Candidate<'_>, b: &Candidate<'_>) -> std::cmp::Ordering {
         .cmp(b.r.namespace)
         .then_with(|| a.r.id.cmp(b.r.id))
 }
-fn rank(rows: &mut [Candidate<'_>], weight: f64, k: f64, value: fn(&Candidate<'_>) -> Option<f64>) {
+fn rank(
+    rows: &mut [Candidate<'_>],
+    weight: f64,
+    k: f64,
+    slot: usize,
+    value: fn(&Candidate<'_>) -> Option<f64>,
+) -> Result<(), Error> {
     rows.sort_unstable_by(|a, b| {
         value(b)
             .unwrap_or(f64::NEG_INFINITY)
             .total_cmp(&value(a).unwrap_or(f64::NEG_INFINITY))
             .then_with(|| tie(a, b))
     });
-    let mut pos = 0.;
+    let mut pos = 0_u32;
     for c in rows {
         if value(c).is_none() {
             break;
         }
-        pos += 1.;
-        c.score += weight / (pos + k);
+        pos = pos.checked_add(1).ok_or(Error::Limit)?;
+        c.ranks[slot] = pos;
+        c.score += weight / (f64::from(pos) + k);
     }
+    Ok(())
 }
 #[allow(clippy::cast_precision_loss)] // Floating metrics are approximate. Counts, order keys and sums stay integral.
 fn summary(mut values: zeroize::Zeroizing<Vec<i64>>, width: i64) -> Option<Summary> {
@@ -564,8 +584,8 @@ fn finish(
     }
     let hybrid = q.vector.is_some() && !q.text.trim().is_empty();
     if hybrid && q.order == Order::Relevance {
-        rank(&mut rows, w.lexical, w.fusion, |c| c.lexical);
-        rank(&mut rows, w.vector, w.fusion, |c| c.similarity);
+        rank(&mut rows, w.lexical, w.fusion, 0, |c| c.lexical)?;
+        rank(&mut rows, w.vector, w.fusion, 1, |c| c.similarity)?;
     }
     for c in &mut rows {
         let (n, decay, _) = counts[c.r.text];
@@ -619,10 +639,14 @@ fn finish(
     paginate(&mut rows, offset, q.limit, compare);
     let mut budget = 16 << 20;
     let hits = rows
-        .into_iter()
+        .iter()
+        .enumerate()
         .skip(offset)
         .take(q.limit)
-        .map(|c| c.hit(q, w, plan, &mut budget))
+        .map(|(i, c)| {
+            let previous = i.checked_sub(1).and_then(|j| rows.get(j));
+            c.hit(q, w, plan, &mut budget, previous)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Results {
         facets,
@@ -682,6 +706,7 @@ impl Index {
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<Key>, Error> {
         if q.has_output()
+            || q.explain
             || q.highlight
             || q.context.is_some()
             || q.order != Order::Recent

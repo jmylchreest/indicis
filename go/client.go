@@ -32,6 +32,8 @@ type Record struct {
 
 // Query uses literal matching by default.
 type Query struct {
+	// Explain requests per-hit score accounting for a page of at most 128 hits.
+	Explain   bool           `json:"explain,omitempty"`
 	Select    []string       `json:"select,omitempty"`
 	Facets    []string       `json:"facets,omitempty"`
 	Aggregate *Aggregate     `json:"aggregate,omitempty"`
@@ -39,7 +41,9 @@ type Query struct {
 	Context   map[string]any `json:"context,omitempty"`
 	Offset    int            `json:"offset,omitempty"`
 	Analyser  any            `json:"analyzer,omitempty"`
-	Fuzzy     bool           `json:"fuzzy,omitempty"`
+	// Subsequence ranks ordered identifier abbreviations against primary text.
+	Subsequence bool `json:"subsequence,omitempty"`
+	Fuzzy       bool `json:"fuzzy,omitempty"`
 
 	Text       string   `json:"text"`
 	Syntax     bool     `json:"syntax,omitempty"`
@@ -80,6 +84,7 @@ type Span struct {
 
 // Hit contains keys and scores, with optional offsets and contextual contributions.
 type Hit struct {
+	Explanation   *Explanation `json:"explanation,omitempty"`
 	Fields        map[string]json.RawMessage
 	Spans         []Span
 	Context       map[string]float64
