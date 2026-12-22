@@ -1,0 +1,63 @@
+name: Paired benchmarks
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - run: python3 -B benches/test_regression.py
+      - name: Compare against the previous release on this runner
+        run: |
+          python3 benches/regression.py
+          cat target/comparison/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Check durable growth with forced and conditional maintenance
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+          INDICIS_SOAK_ROWS: '20000'
+          INDICIS_SOAK_EDITS: '50'
+          INDICIS_SOAK_INTERVAL: 75ms
+        run: |
+          if ! grep -q 'INDICIS_SOAK_MIN_RECLAIM' maintenance_soak_test.go; then
+            echo 'Conditional maintenance unavailable on this revision.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          go test -count=1 -run '^TestMaintenanceSoak$' -v . > ../target/comparison/forced.txt
+          INDICIS_SOAK_MIN_RECLAIM=65536 go test -count=1 -run '^TestMaintenanceSoak$' -v . > ../target/comparison/conditional.txt
+          {
+            echo '## Durable edits on the current revision'
+            echo 'Pinned directory growth in bytes for 50 commits, forced then conditional.'
+            echo '```'
+            grep 'edits=' ../target/comparison/{forced,conditional}.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmarks-${{ github.sha }}
+          path: target/comparison/
+          if-no-files-found: error
+          retention-days: 90
