@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "indicis"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "crc32fast",
  "flate2",
