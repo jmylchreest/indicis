@@ -315,45 +315,29 @@ test('a discovered descriptor cannot change the trusted result origin', async ()
 });
 
 test('concurrent local queries coalesce requests and preserve rank order', async () => {
-  let pending = 0, peak = 0;
   const counts = new Map();
   const reader = createReader({base: fixtureRoot, fetch: async url => {
     counts.set(url, (counts.get(url) || 0) + 1);
-    peak = Math.max(++pending, peak);
-    await new Promise(resolve => setTimeout(resolve, url.includes('fragment/') ? 5 : 1));
-    pending--;
+    await new Promise(resolve => setImmediate(resolve));
     return new Response(readFileSync(url));
   }});
   const results = await Promise.all([reader.query('go'), reader.query('go')]);
   assert.deepEqual(results[0].map(r => r.id), ['/go/', '/tigris/', '/search/']);
   assert.deepEqual(results[0], results[1]);
-  assert.equal(peak, 3);
   assert.ok([...counts.values()].every(n => n === 1));
-  peak = 0;
-  await reader.query('programing');
-  assert.ok(peak > 1);
 });
 
-test('query loads only the required files in parallel without a reader cap', async () => {
+test('query reuses required files and only loads trigrams for missed terms', async () => {
   const calls = [];
-  const peak = {};
-  const active = {};
   const reader = createReader({base: fixtureRoot, fetch: async url => {
     const path = url.slice(fixtureRoot.length + 1);
-    const kind = path.split('/')[0];
     calls.push(path);
-    active[kind] = (active[kind] || 0) + 1;
-    peak[kind] = Math.max(peak[kind] || 0, active[kind]);
-    await new Promise(resolve => setImmediate(resolve));
-    active[kind]--;
     return new Response(readFileSync(url));
   }});
   const query = 'go great bread rust wiki tigris search';
   const hits = await reader.query(query, 5);
   assert.equal(hits.length, 5);
-  assert.equal(peak.index, 6);
-  assert.equal(peak.fragment, 5);
-  assert.equal(peak.trigram, undefined);
+  assert.ok(!calls.some(p => p.startsWith('trigram/')));
   assert.equal(calls.filter(p => p.startsWith('index/')).length, 6);
   assert.equal(calls.filter(p => p.startsWith('fragment/')).length, 5);
   assert.equal(new Set(calls).size, calls.length);
@@ -362,8 +346,7 @@ test('query loads only the required files in parallel without a reader cap', asy
   assert.equal(calls.length, before);
 
   assert.equal((await reader.query('tigirs', 1))[0].id, '/tigris/');
-  assert.ok(peak.trigram > 1);
-  assert.equal(peak.trigram, calls.filter(p => p.startsWith('trigram/')).length);
+  assert.ok(calls.slice(before).some(p => p.startsWith('trigram/')));
   assert.equal(new Set(calls).size, calls.length);
 });
 

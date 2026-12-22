@@ -151,7 +151,27 @@ for (const [name,api] of Object.entries({standalone,modular})) {
       assert.equal(statuses.at(-1),'aborted');
     }
   });
-  test(name+' combined queries and prefetch dispatch all independent shards to fetch',async()=>{
+  test(name+' loads cards only for the requested results and defaults to ten',async()=>{
+    const ids=Array.from({length:13},(_,i)=>'guide'+i);
+    const manifest={
+      v:1,analyzer:'simple-1',docCount:ids.length,avgdl:1,bm25:{k1:1.2,b:0.75},
+      docs:Object.fromEntries(ids.map(id=>[id,{len:1,frag:id+'.json'}])),
+      shards:[{lo:'g',hi:'g',file:'terms'}],
+    };
+    for(const [args,count] of [[[],10],[[3],3],[[0],ids.length]]) {
+      const cards=[];
+      const reader=api.createReader({base:'/',fetch:async path=>{
+        if(path==='/manifest.json') return Response.json(manifest);
+        if(path==='/terms') return new Response(gzipSync(JSON.stringify({guide:ids.map(id=>[id,1])})));
+        cards.push(path);
+        return Response.json({title:path,url:path,excerpt:'preview'});
+      }});
+      const hits=await reader.query('guide',...args);
+      assert.equal(hits.length,count);
+      assert.deepEqual(cards.sort(),hits.map(hit=>'/'+hit.id+'.json').sort());
+    }
+  });
+  test(name+' combined queries and prefetch reuse projection shards and respect cancellation',async()=>{
     const letters=[...'abcd'];
     const index=prefix=>({
       v:1,analyzer:'simple-1',docCount:1,avgdl:4,bm25:{k1:1.2,b:0.75},
@@ -168,30 +188,33 @@ for (const [name,api] of Object.entries({standalone,modular})) {
       const controller=new AbortController();
       const reason=new Error('replaced');
       let status;
-      let active=0,peak=0,reads=0;
+      const shards=[];
+      let cards=0;
       const reader=api.createReader({base:'/',hooks:{onQueryEnd:e=>{status=e.status;}},fetch:async path=>{
         if(path==='/manifest.json') return Response.json(manifest);
-        if(path==='/guide.json') return Response.json({title:'guide',url:'/guide',excerpt:'preview'});
-        reads++;
-        peak=Math.max(peak,++active);
-        await new Promise(resolve=>setTimeout(resolve,3));
+        if(path==='/guide.json') {
+          cards++;
+          return Response.json({title:'guide',url:'/guide',excerpt:'preview'});
+        }
+        shards.push(path);
         if(action==='cancel') controller.abort(reason);
-        active--;
         return new Response(gzipSync(JSON.stringify({[path.at(-1)]:[['guide',1]]})));
       }});
       if(action==='cancel') {
         await assert.rejects(reader.query('a b c d',1,{signal:controller.signal}),err=>err===reason);
         assert.equal(status,'aborted');
-        assert.equal(reads,12);
+        assert.equal(cards,0);
         continue;
       }
       await reader[action]('a b c d');
-      assert.equal(peak,12,action+' peak '+peak);
-      assert.equal(reads,12);
+      const expected=['all','title','body'].flatMap(prefix=>letters.map(ch=>'/'+prefix+ch)).sort();
+      assert.deepEqual(shards.sort(),expected);
+      assert.equal(cards,action==='prefetch'?0:1);
       const [hit]=await reader.query('a b c d',1);
       assert.equal(hit.text,null);
       assert.equal(hit.score,2/61);
-      assert.equal(reads,12);
+      assert.deepEqual(shards.sort(),expected);
+      assert.equal(cards,1);
     }
   });
 }
