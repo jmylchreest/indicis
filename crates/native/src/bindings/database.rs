@@ -1,0 +1,281 @@
+mod maintenance;
+use super::{Host, Object, object, store};
+use indicis::{
+    Batch, Changes, Database, Error, FileStore, Options, Record, Request, Resident, Weights,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(super) enum Action {
+    Maintenance {
+        id: u64,
+        work: maintenance::Work,
+    },
+    Create {
+        path: String,
+        #[serde(default)]
+        weights: Box<Weights>,
+    },
+    Open {
+        path: String,
+    },
+    Host {
+        revision: u64,
+        #[serde(default)]
+        weights: Box<Weights>,
+        #[serde(default)]
+        records: Vec<Record>,
+    },
+    Read {
+        id: u64,
+        query: Box<Request>,
+    },
+    Stats {
+        id: u64,
+    },
+    Refresh {
+        id: u64,
+    },
+    Commit {
+        id: u64,
+        expected: u64,
+        changes: Changes,
+    },
+    Publish {
+        id: u64,
+        expected: u64,
+        revision: u64,
+        changes: Changes,
+    },
+}
+
+#[derive(Serialize, Clone, Copy)]
+struct Stats {
+    generation: u64,
+    revision: u64,
+    #[serde(rename = "chunksReused")]
+    chunks_reused: usize,
+}
+
+#[derive(Serialize)]
+struct Reply {
+    result: indicis::Results,
+    stats: Stats,
+}
+
+struct Replay {
+    expected: u64,
+    changes: Zeroizing<Vec<u8>>,
+}
+
+pub(super) struct State {
+    db: Option<Database<FileStore>>,
+    view: Resident,
+    stats: Stats,
+    replay: Option<Replay>,
+    uncertain: bool,
+    job: Option<(u64, indicis::PreparedCompaction)>,
+    pin: Option<indicis::Pinned>,
+}
+
+fn cancelled(host: &Host) -> bool {
+    host.send(4, "", &[]) != 0
+}
+fn failure(host: &Host, code: &str) -> Result<(), Error> {
+    host.reply(&serde_json::json!({"failure":code}))
+}
+
+fn open(host: &Host, path: String, create: Option<Weights>) -> Result<(), Error> {
+    let store = match FileStore::open(path) {
+        Err(Error::Cancelled) => return failure(host, "busy"),
+        other => other?,
+    };
+    let db = if let Some(w) = create {
+        match Database::create(store, w, Options::default()) {
+            Err(Error::Unavailable | Error::AlreadyExists) => return failure(host, "ambiguous"),
+            other => other?,
+        }
+    } else {
+        Database::open(store, Options::default())?
+    };
+    let view = db.resident(|_, _| true)?;
+    let generation = db.generation();
+    register(host, Some(db), view, generation, 0)
+}
+
+fn register(
+    host: &Host,
+    db: Option<Database<FileStore>>,
+    view: Resident,
+    generation: u64,
+    revision: u64,
+) -> Result<(), Error> {
+    let state = State {
+        db,
+        view,
+        stats: Stats {
+            generation,
+            revision,
+            chunks_reused: 0,
+        },
+        replay: None,
+        uncertain: false,
+        job: None,
+        pin: None,
+    };
+    store(host, Object::Database(Box::new(Mutex::new(state))))
+}
+
+impl State {
+    fn commit(&mut self, host: &Host, expected: u64, changes: Changes) -> Result<(), Error> {
+        self.advance(host, |db| db.commit(expected, changes))
+    }
+
+    fn advance(
+        &mut self,
+        host: &Host,
+        apply: impl FnOnce(&mut Database<FileStore>) -> Result<u64, Error>,
+    ) -> Result<(), Error> {
+        let db = self.db.as_mut().ok_or(Error::Invalid)?;
+        // A failed sync or post-commit refresh may leave a newer manifest on disk.
+        // Block reads until the caller reopens and reconciles the generation.
+        self.uncertain = true;
+        match apply(db) {
+            Ok(generation) => self.stats.generation = generation,
+            Err(Error::Unavailable | Error::AlreadyExists) => return failure(host, "ambiguous"),
+            Err(e) => {
+                self.uncertain = false;
+                return Err(e);
+            }
+        }
+        self.job = None;
+        let Ok(reused) = db.refresh(&mut self.view, |_, _| true) else {
+            return failure(host, "ambiguous");
+        };
+        self.stats.chunks_reused = reused;
+        self.uncertain = false;
+        host.reply(&self.stats)
+    }
+
+    fn publish(
+        &mut self,
+        host: &Host,
+        expected: u64,
+        revision: u64,
+        changes: Changes,
+    ) -> Result<(), Error> {
+        if self.db.is_some() || self.pin.is_some() {
+            return Err(Error::Invalid);
+        }
+        let encoded = Zeroizing::new(serde_json::to_vec(&changes).map_err(|_| Error::Invalid)?);
+        if revision == self.stats.revision
+            && self
+                .replay
+                .as_ref()
+                .is_some_and(|r| r.expected == expected && r.changes == encoded)
+        {
+            return host.reply(&self.stats);
+        }
+        if expected != self.stats.revision || revision <= expected {
+            return Err(Error::Cancelled);
+        }
+        let (next, reused) = self.view.edited_until(changes, || cancelled(host))?;
+        self.view = next;
+        self.stats.revision = revision;
+        self.stats.generation += 1;
+        self.stats.chunks_reused = reused;
+        self.replay = Some(Replay {
+            expected,
+            changes: encoded,
+        });
+        host.reply(&self.stats)
+    }
+}
+
+pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
+    if cancelled(host) {
+        return Err(Error::Cancelled);
+    }
+    let id = match action {
+        Action::Maintenance { id, work } => return maintenance::run(host, id, work),
+        Action::Open { path } => return open(host, path, None),
+        Action::Create { path, weights } => return open(host, path, Some(*weights)),
+        Action::Host {
+            revision,
+            weights,
+            records,
+        } => {
+            let view = Resident::from_batch(Batch {
+                version: 1,
+                weights: *weights,
+                records,
+                queries: vec![],
+            })?;
+            return register(host, None, view, 1, revision);
+        }
+        Action::Read { id, .. }
+        | Action::Stats { id }
+        | Action::Refresh { id }
+        | Action::Commit { id, .. }
+        | Action::Publish { id, .. } => id,
+    };
+    let obj = object(id)?;
+    let Object::Database(state) = &*obj else {
+        return Err(Error::Invalid);
+    };
+    let mut state = state.lock().map_err(|_| Error::Unavailable)?;
+    if state.uncertain {
+        return failure(host, "ambiguous");
+    }
+    match action {
+        Action::Read { query, .. } => {
+            let view = state.view.clone();
+            let snapshot = state.stats;
+            drop(state);
+            let polls = std::cell::Cell::new(0_u32);
+            let result = view.search_until(&query, || {
+                let n = polls.get();
+                polls.set(n.wrapping_add(1));
+                n.is_multiple_of(64) && cancelled(host)
+            })?;
+            let bytes = Zeroizing::new(
+                serde_json::to_vec(&Reply {
+                    result,
+                    stats: snapshot,
+                })
+                .map_err(|_| Error::Invalid)?,
+            );
+            if bytes.len() > 64 << 20 {
+                return Err(Error::Limit);
+            }
+            if host.send(0, "", &bytes) != 0 {
+                return Err(Error::Unavailable);
+            }
+            Ok(())
+        }
+        Action::Stats { .. } => host.reply(&state.stats),
+        Action::Refresh { .. } => {
+            let State {
+                db, view, stats, ..
+            } = &mut *state;
+            stats.chunks_reused = db
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .refresh(view, |_, _| true)?;
+            host.reply(stats)
+        }
+        Action::Commit {
+            expected, changes, ..
+        } => state.commit(host, expected, changes),
+        Action::Publish {
+            expected,
+            revision,
+            changes,
+            ..
+        } => state.publish(host, expected, revision, changes),
+        _ => Err(Error::Invalid),
+    }
+}

@@ -16,7 +16,9 @@ mod ranked_codec;
 pub use ranked_codec::RankedCodec;
 mod direct;
 mod fragments;
+mod maintenance;
 mod resident;
+pub use maintenance::*;
 pub use resident::*;
 #[cfg(feature = "encrypted")]
 mod encrypted;
@@ -760,6 +762,9 @@ impl<S: Storage> Database<S> {
     /// # Errors
     /// Refuses zero retention, stale writes and malformed retained manifests.
     pub fn collect(&mut self, expected: u64, keep: usize, apply: bool) -> Result<usize, Error> {
+        if apply && Arc::strong_count(&self.owner) > 1 {
+            return Err(Error::Unavailable);
+        }
         self.check(expected)?;
         if keep == 0 {
             return Err(Error::Invalid);

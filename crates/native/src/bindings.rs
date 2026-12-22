@@ -1,4 +1,5 @@
 //! Shared synchronous host callbacks for static publications and history.
+mod database;
 mod ranked;
 use indicis::{
     Analyser, CandidateQuery, Document, Error, Key, LoadedReader, PublicationOptions, Reader,
@@ -74,6 +75,7 @@ impl Host {
 }
 
 enum Object {
+    Database(Box<Mutex<database::State>>),
     Index(LoadedReader),
     Batch(Arc<Segment>),
     History(Mutex<Segments>),
@@ -108,6 +110,7 @@ fn store(host: &Host, obj: Object) -> Result<(), Error> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    DatabaseV1(database::Action),
     Ranked(ranked::Action),
     Analyse {
         profile: String,
@@ -296,6 +299,7 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
     let open = |name: &str| Reader::open_manifest(|path| host.file(path), name);
     match request {
         Request::Ranked(action) => ranked::run(host, action),
+        Request::DatabaseV1(action) => database::run(host, action),
         Request::Analyse {
             profile: name,
             text,

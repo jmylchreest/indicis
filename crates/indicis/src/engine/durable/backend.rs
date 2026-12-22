@@ -38,7 +38,7 @@ pub trait Storage {
 /// File-backed exclusive lease on a trusted private directory.
 pub struct FileStore {
     root: PathBuf,
-    _lease: File,
+    lease: File,
 }
 
 fn io<T>(_: T) -> Error {
@@ -46,6 +46,19 @@ fn io<T>(_: T) -> Error {
 }
 
 impl FileStore {
+    pub(super) fn share(&self) -> Result<Self, Error> {
+        Ok(Self {
+            root: self.root.clone(),
+            lease: self.lease.try_clone().map_err(io)?,
+        })
+    }
+    pub(super) fn size(&self, name: &str) -> Result<u64, Error> {
+        let m = fs::symlink_metadata(self.path(name)?).map_err(io)?;
+        if !m.is_file() {
+            return Err(Error::Invalid);
+        }
+        Ok(m.len())
+    }
     /// Acquire an exclusive lock. The caller must own the directory.
     /// # Errors
     /// Fails when a lease is held or the directory is unavailable.
@@ -59,10 +72,7 @@ impl FileStore {
             .open(root.join(".indicis-lock"))
             .map_err(io)?;
         lease.try_lock().map_err(|_| Error::Cancelled)?;
-        Ok(Self {
-            root,
-            _lease: lease,
-        })
+        Ok(Self { root, lease })
     }
     fn path(&self, name: &str) -> Result<PathBuf, Error> {
         if name.is_empty()
