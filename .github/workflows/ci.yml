@@ -146,7 +146,7 @@ jobs:
       - name: Benchmark Rust and Go search
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
-          cargo bench --locked -p indicis --bench publication --bench candidates
+          cargo bench --locked -p indicis --bench publication --bench candidates --bench resident
           cd go
           CGO_ENABLED=0 go test -run '^$' -bench . -benchmem -benchtime=250ms -count=1 -p 1 ./...
   verify-go-libraries:
