@@ -235,7 +235,6 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     return pending.get(key);
   }
 
-  const batchSize = 4;
   const fragCache = new Map();
   let manifest = null;
 
@@ -270,7 +269,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
 
   let configuration;
   const instances = new Map();
-  const context = {notify, opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies, batchSize};
+  const context = {notify, opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies};
   async function select(name = 'default', signal) {
     await getManifest(signal);
     const ids = configuration.plans.get(name)?.engines;
@@ -293,8 +292,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
   }
 
   function dispatch(engines, method, q, signal) {
-    const pool = {free:batchSize, waiting:[]};
-    return Promise.all(engines.map(engine => engine[method](q, signal, pool)));
+    return Promise.all(engines.map(engine => engine[method](q, signal)));
   }
   async function rank(q, signal, name = 'default') {
     const engines = await select(name, signal);

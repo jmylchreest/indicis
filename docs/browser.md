@@ -135,9 +135,9 @@ ranking remains portable across languages. Application callbacks are local
 JavaScript configuration and cannot be supplied in an index.
 
 1. Execute the named plan, including any fusion within the publication.
-   The built-in engines share up to four concurrent shard reads per query
-   or prefetch across all fields and engines. Independent sources have
-   independent limits.
+   The built-in engines submit independent reads together during queries
+   and prefetch. The browser or your custom `fetch` implementation controls
+   network concurrency across fields, engines and sources.
 2. Filter IDs and scores before the limit. Return a boolean. Filtering is
    a display policy. Publish only public data.
 3. Return a finite score from `rerank`. Ties retain plan order. Both

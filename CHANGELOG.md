@@ -6,6 +6,10 @@
 
 - Removed `go/search/browser`. Go publishers now import `github.com/jmylchreest/indicis/embed/go` as `assets`. Replace `browser.Bytes()` with [a bundle of files](docs/browser.md#embed-in-a-publisher) from `assets.Standalone()` or `assets.FromManifests`. Native indexing and queries stay in `go/search`.
 
+### Changed
+
+- JavaScript readers now let the browser or custom `fetch` schedule independent shard and result card requests without a four-file batch limit.
+
 ### Added
 
 - Both JavaScript readers expose lazy text tools, match ranges and terms, query and resource hooks, result callbacks, reader inspection and cache lifecycle methods. TypeScript declarations cover both package entry points.

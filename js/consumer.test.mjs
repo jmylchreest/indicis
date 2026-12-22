@@ -151,7 +151,7 @@ for (const [name,api] of Object.entries({standalone,modular})) {
       assert.equal(statuses.at(-1),'aborted');
     }
   });
-  test(name+' combined queries and prefetch share four shard slots across all projections',async()=>{
+  test(name+' combined queries and prefetch dispatch all independent shards to fetch',async()=>{
     const letters=[...'abcd'];
     const index=prefix=>({
       v:1,analyzer:'simple-1',docCount:1,avgdl:4,bm25:{k1:1.2,b:0.75},
@@ -182,11 +182,11 @@ for (const [name,api] of Object.entries({standalone,modular})) {
       if(action==='cancel') {
         await assert.rejects(reader.query('a b c d',1,{signal:controller.signal}),err=>err===reason);
         assert.equal(status,'aborted');
-        assert.equal(reads,4);
+        assert.equal(reads,12);
         continue;
       }
       await reader[action]('a b c d');
-      assert.equal(peak,4,action+' peak '+peak);
+      assert.equal(peak,12,action+' peak '+peak);
       assert.equal(reads,12);
       const [hit]=await reader.query('a b c d',1);
       assert.equal(hit.text,null);

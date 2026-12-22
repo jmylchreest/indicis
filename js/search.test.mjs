@@ -314,7 +314,7 @@ test('a discovered descriptor cannot change the trusted result origin', async ()
   await assert.rejects(reader.loadManifest(), /origin/);
 });
 
-test('concurrent local queries coalesce requests, preserve rank order and bound batches', async () => {
+test('concurrent local queries coalesce requests and preserve rank order', async () => {
   let pending = 0, peak = 0;
   const counts = new Map();
   const reader = createReader({base: fixtureRoot, fetch: async url => {
@@ -331,10 +331,10 @@ test('concurrent local queries coalesce requests, preserve rank order and bound 
   assert.ok([...counts.values()].every(n => n === 1));
   peak = 0;
   await reader.query('programing');
-  assert.ok(peak > 1 && peak <= 4);
+  assert.ok(peak > 1);
 });
 
-test('query loads only the required files in bounded parallel batches', async () => {
+test('query loads only the required files in parallel without a reader cap', async () => {
   const calls = [];
   const peak = {};
   const active = {};
@@ -351,8 +351,8 @@ test('query loads only the required files in bounded parallel batches', async ()
   const query = 'go great bread rust wiki tigris search';
   const hits = await reader.query(query, 5);
   assert.equal(hits.length, 5);
-  assert.equal(peak.index, 4);
-  assert.equal(peak.fragment, 4);
+  assert.equal(peak.index, 6);
+  assert.equal(peak.fragment, 5);
   assert.equal(peak.trigram, undefined);
   assert.equal(calls.filter(p => p.startsWith('index/')).length, 6);
   assert.equal(calls.filter(p => p.startsWith('fragment/')).length, 5);
@@ -362,11 +362,12 @@ test('query loads only the required files in bounded parallel batches', async ()
   assert.equal(calls.length, before);
 
   assert.equal((await reader.query('tigirs', 1))[0].id, '/tigris/');
-  assert.ok(peak.trigram > 1 && peak.trigram <= 4);
+  assert.ok(peak.trigram > 1);
+  assert.equal(peak.trigram, calls.filter(p => p.startsWith('trigram/')).length);
   assert.equal(new Set(calls).size, calls.length);
 });
 
-test('a failed shard batch can be retried before fetching result cards', async () => {
+test('a failed shard read can be retried before fetching result cards', async () => {
   let fail = true;
   let cards = 0;
   const reader = createReader({base: fixtureRoot, fetch: async url => {

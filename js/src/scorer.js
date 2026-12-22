@@ -298,7 +298,7 @@ export function maxEditDist(term) {
 
 
 export function open(manifest, context) {
-  const {opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies, batchSize} = context;
+  const {opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies} = context;
   const getManifest = () => manifest;
   function shardFor(shards, term) {
     const first = term.codePointAt(0);
@@ -313,7 +313,7 @@ export function open(manifest, context) {
 
   // fuzzyCandidates returns index terms within the edit-distance budget of a query token, gathered
   // from the trigram shards — the same set the Go engine derives in-memory, so results match.
-  async function fuzzyCandidates(m, qt, signal, pool) {
+  async function fuzzyCandidates(m, qt, signal) {
     const cand = new Set();
     const groups = new Map();
     for (const g of trigrams(qt)) {
@@ -323,13 +323,10 @@ export function open(manifest, context) {
       groups.get(sh.file).push(g);
     }
     const files = [...groups.keys()];
-    for (let i = 0; i < files.length; i += batchSize) {
-      const chunk = files.slice(i, i + batchSize);
-      const data = await Promise.all(chunk.map(file => loadShard(file, signal, pool)));
-      for (const [j, file] of chunk.entries()) {
-        for (const g of groups.get(file)) {
-          for (const t of data[j][g] || []) cand.add(t);
-        }
+    const data = await Promise.all(files.map(file => loadShard(file, signal)));
+    for (const [j, file] of files.entries()) {
+      for (const g of groups.get(file)) {
+        for (const t of data[j][g] || []) cand.add(t);
       }
     }
     const budget = maxEditDist(qt);
@@ -340,39 +337,22 @@ export function open(manifest, context) {
 
   // A term's first code point determines its postings file before scoring.
   // Deduplicate within the query even when the caller supplies its own signal.
-  async function loadPostings(m, terms, signal, pool) {
+  async function loadPostings(m, terms, signal) {
     const files = new Set();
     for (const term of terms) {
       const shard = shardFor(m.shards, term);
       if (shard && !shardCache.has(shard.file)) files.add(shard.file);
     }
-    const pendingFiles = [...files];
-    for (let i = 0; i < pendingFiles.length; i += batchSize) {
-      const group = pendingFiles.slice(i, i + batchSize);
-      await Promise.all(group.map(file => loadShard(file, signal, pool)));
-    }
+    await Promise.all(Array.from(files, file => loadShard(file, signal)));
   }
 
-  function loadShard(file, signal, pool) {
+  function loadShard(file, signal) {
     signal?.throwIfAborted();
     if (shardCache.has(file)) {
       context.notify('onCacheHit', {kind:'shard'});
       return shardCache.get(file);
     }
-    // Fields and engines share one queue per operation. Hold the slot until
-    // the response body has been consumed, including decompression.
-    return once('shard:' + file, signal, async () => {
-      if (pool.free) pool.free--;
-      else await new Promise(resolve => pool.waiting.push(resolve));
-      try {
-        signal?.throwIfAborted();
-        return shardCache.get(file) ?? await readShard(file, signal);
-      } finally {
-        const next = pool.waiting.shift();
-        if (next) next();
-        else pool.free++;
-      }
-    });
+    return once('shard:' + file, signal, () => readShard(file, signal));
   }
 
   async function readShard(file, signal) {
@@ -404,9 +384,9 @@ export function open(manifest, context) {
     return data;
   }
 
-  async function prefetch(q, signal, pool = {free:batchSize, waiting:[]}) {
+  async function prefetch(q, signal) {
     const m = await getManifest(signal);
-    await loadPostings(m, queryTerms(q, m.analyzer), signal, pool);
+    await loadPostings(m, queryTerms(q, m.analyzer), signal);
   }
 
   // V1 writers sort IDs by scalar value. Verify once per fuzzy posting list
@@ -443,7 +423,7 @@ export function open(manifest, context) {
     return Object.freeze({analyser: plan.analyser, terms: Object.freeze(terms)});
   }
 
-  async function rank(q, signal, pool = {free:batchSize, waiting:[]}) {
+  async function rank(q, signal) {
     const m = await getManifest(signal);
     const terms = queryTerms(q, m.analyzer);
     const N = m.docCount;
@@ -456,7 +436,7 @@ export function open(manifest, context) {
     // each, in sorted order — identical to the Go engine.
     let fuzzy;
     const matched = new Map(); // index term → postings
-    await loadPostings(m, terms, signal, pool);
+    await loadPostings(m, terms, signal);
     for (const term of terms) {
       const s = shardFor(m.shards, term);
       let hit = false;
@@ -482,8 +462,8 @@ export function open(manifest, context) {
       }
       // Fuzzy fallback: only when the token had no exact/prefix match and the index has trigrams.
       if (!hit && m.trigrams && m.trigrams.length) {
-        const candidates = await fuzzyCandidates(m, term, signal, pool);
-        await loadPostings(m, candidates, signal, pool);
+        const candidates = await fuzzyCandidates(m, term, signal);
+        await loadPostings(m, candidates, signal);
         const alternatives = new Map();
         for (const cand of candidates) {
           const cs = shardFor(m.shards, cand);
@@ -582,13 +562,12 @@ export function open(manifest, context) {
     const results = [];
     // Preserve rank order and refill the window if a remote URL is rejected.
     for (let i = 0; i < ranked.length;) {
-      const remaining = limit > 0 ? Math.ceil(limit) - results.length : batchSize;
+      const remaining = limit > 0 ? Math.ceil(limit) - results.length : ranked.length - i;
       if (remaining <= 0) break;
-      const group = ranked.slice(i, i + Math.min(batchSize, remaining));
+      const group = ranked.slice(i, i + remaining);
       i += group.length;
-      const fragments = await Promise.all(group.map(([id]) => loadFragment(m.docs[id].frag, signal)));
-      const selected = await Promise.all(group.map(async ([docId, score], j) => {
-        const frag = fragments[j];
+      const selected = await Promise.all(group.map(async ([docId, score]) => {
+        const frag = await loadFragment(m.docs[docId].frag, signal);
         const url = remote ? resultURL(frag.url, site) : frag.url;
         if (remote && !url) return null;
         const match = resolveMatches(plan.byID?.get(docId) ?? plan, docId);
