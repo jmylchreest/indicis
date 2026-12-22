@@ -57,6 +57,11 @@ jobs:
           go_commit=$(git rev-parse --verify "refs/tags/go/v$VERSION^{commit}")
           test "$go_commit" = "$commit"
           git cat-file -e "$commit:go/go.mod"
+          # The portable asset module has its own Go version namespace.
+          if git cat-file -e "$commit:embed/go/go.mod" 2>/dev/null; then
+            embed_commit=$(git rev-parse --verify "refs/tags/embed/go/v$VERSION^{commit}")
+            test "$embed_commit" = "$commit"
+          fi
           # Historical releases before the native migration had no bundled artifacts.
           if git cat-file -e "$commit:go/internal/native/native.go" 2>/dev/null; then
             for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64; do

@@ -1,0 +1,11 @@
+[
+  {"engines":[]},
+  {"engines":["missing"]},
+  {"engines":["plain"],"fusion":"rrf-v1"},
+  {"engines":["plain","plain"],"fusion":"rrf-v1"},
+  {"engines":["plain","fields"],"fusion":"unknown"},
+  {"engines":["plain","fields"],"fusion":"rrf-v1","weights":[1,1]},
+  {"engines":["plain","fields"],"fusion":"weighted-rrf-v1","weights":[0,1]},
+  {"engines":["plain","fields"],"fusion":"max-v1","weights":[101,1]},
+  {"engines":["plain","fields"],"fusion":"sum-v1","weights":[1]}
+]

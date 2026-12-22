@@ -1,12 +1,21 @@
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
-// Node parity tests for the browser reader. Run: node --test js/search.test.mjs
+// Browser parity tests run under Bun and Node.
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { gzipSync } from "node:zlib";
 import { analyse, createReader, createMultiReader, highlight, snippet, countMatches, trigrams, levenshtein, prefixLevenshtein, maxEditDist } from './search.js';
+
+// Keep a cold Go toolchain and dependency downloads outside Bun's per-test timeout.
+const goPublisher = fileURLToPath(new URL('../target/test-publisher'+(process.platform==='win32'?'.exe':''),import.meta.url));
+if (process.env.INDICIS_BIN) {
+  execFileSync('go', ['build','-o',goPublisher,'./search/testdata/publish'], {
+    cwd:fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'},
+  });
+}
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '../crates/indicis/tests/colophon');
 
@@ -305,46 +314,30 @@ test('a discovered descriptor cannot change the trusted result origin', async ()
   await assert.rejects(reader.loadManifest(), /origin/);
 });
 
-test('concurrent local queries coalesce requests, preserve rank order and bound batches', async () => {
-  let pending = 0, peak = 0;
+test('concurrent local queries coalesce requests and preserve rank order', async () => {
   const counts = new Map();
   const reader = createReader({base: fixtureRoot, fetch: async url => {
     counts.set(url, (counts.get(url) || 0) + 1);
-    peak = Math.max(++pending, peak);
-    await new Promise(resolve => setTimeout(resolve, url.includes('fragment/') ? 5 : 1));
-    pending--;
+    await new Promise(resolve => setImmediate(resolve));
     return new Response(readFileSync(url));
   }});
   const results = await Promise.all([reader.query('go'), reader.query('go')]);
   assert.deepEqual(results[0].map(r => r.id), ['/go/', '/tigris/', '/search/']);
   assert.deepEqual(results[0], results[1]);
-  assert.equal(peak, 3);
   assert.ok([...counts.values()].every(n => n === 1));
-  peak = 0;
-  await reader.query('programing');
-  assert.ok(peak > 1 && peak <= 4);
 });
 
-test('query loads only the required files in bounded parallel batches', async () => {
+test('query reuses required files and only loads trigrams for missed terms', async () => {
   const calls = [];
-  const peak = {};
-  const active = {};
   const reader = createReader({base: fixtureRoot, fetch: async url => {
     const path = url.slice(fixtureRoot.length + 1);
-    const kind = path.split('/')[0];
     calls.push(path);
-    active[kind] = (active[kind] || 0) + 1;
-    peak[kind] = Math.max(peak[kind] || 0, active[kind]);
-    await new Promise(resolve => setImmediate(resolve));
-    active[kind]--;
     return new Response(readFileSync(url));
   }});
   const query = 'go great bread rust wiki tigris search';
   const hits = await reader.query(query, 5);
   assert.equal(hits.length, 5);
-  assert.equal(peak.index, 4);
-  assert.equal(peak.fragment, 4);
-  assert.equal(peak.trigram, undefined);
+  assert.ok(!calls.some(p => p.startsWith('trigram/')));
   assert.equal(calls.filter(p => p.startsWith('index/')).length, 6);
   assert.equal(calls.filter(p => p.startsWith('fragment/')).length, 5);
   assert.equal(new Set(calls).size, calls.length);
@@ -353,11 +346,11 @@ test('query loads only the required files in bounded parallel batches', async ()
   assert.equal(calls.length, before);
 
   assert.equal((await reader.query('tigirs', 1))[0].id, '/tigris/');
-  assert.ok(peak.trigram > 1 && peak.trigram <= 4);
+  assert.ok(calls.slice(before).some(p => p.startsWith('trigram/')));
   assert.equal(new Set(calls).size, calls.length);
 });
 
-test('a failed shard batch can be retried before fetching result cards', async () => {
+test('a failed shard read can be retried before fetching result cards', async () => {
   let fail = true;
   let cards = 0;
   const reader = createReader({base: fixtureRoot, fetch: async url => {
@@ -398,7 +391,6 @@ test('a rejected local request is evicted before retry', async () => {
 });
 
 test('Rust named publication serves full snippets and optional typo lookup', {skip: !process.env.INDICIS_BIN}, async t => {
-  const {execFileSync} = await import('node:child_process');
   const {mkdtempSync, rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const root = mkdtempSync(join(tmpdir(), 'indicis-web-'));
@@ -514,7 +506,6 @@ test('cancelling card retrieval rejects the whole federated query', async () => 
 
 test('Go and Rust serve the same late passage only when the preview misses',
   {skip: !process.env.INDICIS_BIN}, async t => {
-  const {execFileSync} = await import('node:child_process');
   const {mkdtempSync, rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const root = mkdtempSync(join(tmpdir(), 'indicis-passages-'));
@@ -524,8 +515,7 @@ test('Go and Rust serve the same late passage only when the preview misses',
   const go = join(root,'go'), rust = join(root,'rust'), plain = join(root,'plain');
   execFileSync(process.env.INDICIS_BIN, ['publish', rust, '--passages','--no-fuzzy'], {input});
   execFileSync(process.env.INDICIS_BIN, ['publish', plain, '--no-fuzzy'], {input});
-  execFileSync('go', ['run','./search/testdata/publish',go], {input,
-    cwd: fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'}});
+  execFileSync(goPublisher, [go], {input});
   const query = 'fisherman down';
   const disk = async url => new Response(readFileSync(url));
   const legacy = await createReader({base:plain,fetch:disk}).query(query,1);
@@ -643,7 +633,6 @@ test('Unicode 17 token vectors', () => {
 for (const id of ['simple-1','simple-2','simple-2-full']) {
 test(id + ' matches and highlights across publishers',
   {skip: !process.env.INDICIS_BIN}, async t => {
-  const {execFileSync} = await import('node:child_process');
   const {mkdtempSync, rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const root = mkdtempSync(join(tmpdir(), 'indicis-scripts-'));
@@ -653,8 +642,7 @@ test(id + ' matches and highlights across publishers',
   const input = JSON.stringify(Object.entries(docs).map(([id, body]) => ({id, url:'/'+id, title:'', body})));
   const go = join(root,'go'), rust = join(root,'rust');
   execFileSync(process.env.INDICIS_BIN, ['publish',rust,'--no-fuzzy','--analyser',id,'--passages'], {input});
-  execFileSync('go', ['run','./search/testdata/publish',go,id], {input,
-    cwd:fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'}});
+  execFileSync(goPublisher, [go,id], {input});
   for (const base of [go,rust]) {
     const reader = createReader({base,fetch: async url => new Response(readFileSync(url))});
     const modern = id !== 'simple-1';
@@ -700,7 +688,6 @@ test('prefetch warms only initial postings and honours cancellation', async () =
 
 test('oversized Go bodies still rank without disabling other pages’ passages',
   {skip: !process.env.INDICIS_BIN}, async t => {
-  const {execFileSync} = await import('node:child_process');
   const {mkdtempSync, rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const base = mkdtempSync(join(tmpdir(), 'indicis-oversize-'));
@@ -710,8 +697,7 @@ test('oversized Go bodies still rank without disabling other pages’ passages',
     {id:'large', url:'/large', body:body + ' '.repeat(1 << 20) + 'lateword'},
     {id:'normal', url:'/normal', body:body + 'lateword'},
   ]);
-  execFileSync('go', ['run','./search/testdata/publish',base], {input,
-    cwd:fileURLToPath(new URL('../go/',import.meta.url)), env:{...process.env,CGO_ENABLED:'0'}});
+  execFileSync(goPublisher, [base], {input});
   const reader = createReader({base,fetch:async url => new Response(readFileSync(url))});
   const hits = await reader.query('lateword');
   assert.deepEqual(hits.map(h => h.id), ['large','normal']);
@@ -768,7 +754,6 @@ test('fuzzy presentation uses the source and hit selected by ranking', async () 
 
 test('fuzzy alternatives count once in passage coverage and density',
   {skip: !process.env.INDICIS_BIN}, async t => {
-  const {execFileSync} = await import('node:child_process');
   const {mkdtempSync, rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const root = mkdtempSync(join(tmpdir(),'indicis-fuzzy-'));

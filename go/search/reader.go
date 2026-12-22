@@ -1,7 +1,6 @@
 package search
 
 import (
-	"encoding/json"
 	"fmt"
 	"io/fs"
 
@@ -61,16 +60,8 @@ func openReader(name string, mode OpenMode, files objects, fsys fs.FS) (*Reader,
 		return nil, err
 	}
 	ix.reader = reader
-	r := &Reader{base: ix}
-	var header struct {
-		Count int `json:"docCount"`
-	}
-	if err := json.Unmarshal(files[name], &header); err != nil {
-		reader.Close()
-		return nil, err
-	}
-	ix.count = header.Count
-	return r, nil
+	ix.count = reader.Count
+	return &Reader{base: ix}, nil
 }
 
 // Close releases the shared reader. Active native calls retain their snapshot.
@@ -82,7 +73,12 @@ func (r *Reader) Close() {
 
 // PostingFiles resolves posting paths without reading any shards.
 func (r *Reader) PostingFiles(query string) ([]string, error) {
-	return r.base.reader.PostingFiles(query, r.base.files[r.base.name])
+	return r.PostingFilesForPlan(query, "default")
+}
+
+// PostingFilesForPlan resolves the selected plan's posting paths without fetching shards.
+func (r *Reader) PostingFilesForPlan(query, plan string) ([]string, error) {
+	return r.base.reader.PostingFiles(query, plan, r.base.files[r.base.name])
 }
 
 // ErrInvalid indicates malformed input or index data.
@@ -99,6 +95,16 @@ var ErrLimit = native.ErrLimit
 
 // Search queries the snapshot. Lazy readers read only the objects needed for this query.
 func (r *Reader) Search(query string, limit int) ([]Result, error) {
+	return r.Query(query, limit, "default")
+}
+
+// Query searches a named publication plan. Version 1 has only "default".
+func (ix *Index) Query(query string, limit int, plan string) ([]Result, error) {
+	return (&Reader{base: ix}).Query(query, limit, plan)
+}
+
+// Query searches a named publication plan. A non-positive limit returns all hits.
+func (r *Reader) Query(query string, limit int, plan string) ([]Result, error) {
 	ix := r.base
 	if ix.reader.Closed() {
 		return nil, ErrClosed
@@ -107,7 +113,7 @@ func (r *Reader) Search(query string, limit int) ([]Result, error) {
 	if ix.custom != nil {
 		terms = append([]string{}, ix.custom(query)...)
 	}
-	hits, err := native.Search[Result](ix.reader, query, limit, terms)
+	hits, err := native.Search[Result](ix.reader, query, limit, terms, plan)
 	if err != nil {
 		return nil, err
 	}

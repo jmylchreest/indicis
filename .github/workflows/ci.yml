@@ -123,13 +123,25 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        with:
+          bun-version: "1.4.5"
       - name: Check binary interchange and static readers against Rust
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
           cargo build --locked -p indicis-cli
           export INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis"
           python3 spec/check.py "$INDICIS_BIN"
-          node --test js/search.test.mjs
+          bun install --frozen-lockfile --ignore-scripts
+          bun run test
+          bun examples/composition/reader.mjs
+          cargo run --locked -p indicis --example composition
+          node --test js/*.test.mjs
+          (cd embed/go && CGO_ENABLED=0 go test -count=1 ./...)
+          for feature in bm25 fields unicode; do
+            cargo test --locked -p indicis-js --no-default-features --features "$feature"
+          done
           cd go
           CGO_ENABLED=0 go test -count=1 ./...
           go test -race -count=1 ./search/...

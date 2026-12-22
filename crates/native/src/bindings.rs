@@ -99,12 +99,15 @@ fn batch(id: u64) -> Result<Arc<Segment>, Error> {
     }
 }
 fn store(host: &Host, obj: Object) -> Result<(), Error> {
+    host.reply(&register(obj)?)
+}
+fn register(obj: Object) -> Result<u64, Error> {
     let id = super::NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     OBJECTS
         .lock()
         .map_err(|_| Error::Unavailable)?
         .insert(id, Arc::new(obj));
-    host.reply(&id)
+    Ok(id)
 }
 
 #[derive(Deserialize)]
@@ -120,8 +123,12 @@ enum Request {
     Open {
         manifest: String,
         eager: bool,
+        #[serde(default)]
+        metadata: bool,
     },
+    #[serde(alias = "query")]
     Search {
+        plan: Option<String>,
         id: u64,
         manifest: String,
         query: String,
@@ -129,6 +136,7 @@ enum Request {
         terms: Option<Vec<String>>,
     },
     Routes {
+        plan: Option<String>,
         manifest: String,
         query: String,
     },
@@ -295,6 +303,21 @@ fn append(host: &Host, id: u64, delta: u64) -> Result<(), Error> {
     })
 }
 
+fn open_static(host: &Host, manifest: &str, eager: bool, metadata: bool) -> Result<(), Error> {
+    let reader = Reader::open_manifest(|path| host.file(path), manifest)?;
+    let count = reader.document_count();
+    let id = if eager {
+        register(Object::Index(reader.into_eager()?))?
+    } else {
+        0
+    };
+    if metadata {
+        host.reply(&serde_json::json!({"id":id,"count":count}))
+    } else {
+        host.reply(&id)
+    }
+}
+
 fn run(host: &Host, request: Request) -> Result<(), Error> {
     let open = |name: &str| Reader::open_manifest(|path| host.file(path), name);
     match request {
@@ -308,33 +331,42 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             host.reply(&tokens.iter().map(|t| &t.term).collect::<Vec<_>>())
         }
         Request::Publish(settings) => publish(host, settings),
-        Request::Open { manifest, eager } => {
-            let reader = open(&manifest)?;
-            if eager {
-                store(host, Object::Index(reader.into_eager()?))
-            } else {
-                host.reply(&0)
-            }
-        }
-        Request::Routes { manifest, query } => host.reply(&open(&manifest)?.posting_files(&query)?),
+        Request::Open {
+            manifest,
+            eager,
+            metadata,
+        } => open_static(host, &manifest, eager, metadata),
+        Request::Routes {
+            manifest,
+            query,
+            plan,
+        } => host.reply(
+            &open(&manifest)?
+                .posting_files_for_plan(&query, plan.as_deref().unwrap_or("default"))?,
+        ),
         Request::Search {
+            plan,
             id,
             manifest,
             query,
             limit,
             terms,
         } => {
+            let plan = plan.as_deref().unwrap_or("default");
             if id == 0 {
-                return host.reply(&open(&manifest)?.search(&query, limit, true)?);
+                return host.reply(&open(&manifest)?.query(&query, limit, plan)?);
             }
             let obj = object(id)?;
             let Object::Index(index) = &*obj else {
                 return Err(Error::Invalid);
             };
             let hits = if let Some(terms) = terms {
+                if plan != "default" {
+                    return Err(Error::Invalid);
+                }
                 index.search_terms(terms.iter().map(String::as_str), limit, true)?
             } else {
-                index.search(&query, limit, true)?
+                index.query(&query, limit, plan)?
             };
             host.reply(&hits)
         }

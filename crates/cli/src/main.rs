@@ -96,6 +96,7 @@ fn index(batch: Batch) -> Result<Index, Error> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lookup {
+    plan: Option<String>,
     text: String,
     limit: usize,
     #[serde(default)]
@@ -156,7 +157,12 @@ fn static_index(
         .map_err(|_| Error::Unavailable)?;
     let reader = Reader::open_manifest(|p| dir.open(p), options.manifest)?;
     let q: Lookup = decode(stdin)?;
-    emit(&reader.search(&q.text, q.limit, q.fuzzy)?)
+    emit(&reader.search_plan(
+        &q.text,
+        q.limit,
+        q.fuzzy,
+        q.plan.as_deref().unwrap_or("default"),
+    )?)
 }
 
 fn execute() -> Result<(), Error> {
@@ -307,7 +313,7 @@ Use already authorised, screened records. No automatic secrets scan.
   db compression DIR   Show the effective codec for the next write
   compact IN OUT    Write the last entry for each namespace and ID
   publish DIR [--analyser ID] [--passages] [--no-fuzzy] [--manifest NAME]    Publish public v1 documents
-  colophon DIR [--manifest NAME]    Search a v1 publication with text, limit and optional fuzzy
+  colophon DIR [--manifest NAME]    Search v1/v2 with text, limit and optional fuzzy and plan
 
 See docs/usage.md for request examples.",
         env!("CARGO_PKG_VERSION")

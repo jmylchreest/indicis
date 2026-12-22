@@ -103,7 +103,7 @@ The compatibility boundary includes the version 1 JSON batch, the bounded Rust f
 
 ## Go and Colophon
 
-Use [go/search](static.md) for public documentation and [Segments](segments.md#go-history) for previously authorised history. Both use the same Rust library as ranked queries. The [browser reader](../go/search/browser) embeds JavaScript independently.
+Use [go/search](static.md) for public documentation and [Segments](segments.md#go-history) for previously authorised history. Both use the same Rust library as ranked queries. The [Go asset module](../embed/go) embeds JavaScript independently.
 
 ### Embedded Rust with CGO disabled
 

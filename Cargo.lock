@@ -400,6 +400,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "indicis-js"
+version = "0.0.9"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "indicis-native"
 version = "0.0.9"
 dependencies = [
@@ -644,6 +651,16 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "static-example"
+version = "0.0.9"
+dependencies = [
+ "cap-std",
+ "indicis",
+ "indicis-js",
+ "serde_json",
+]
 
 [[package]]
 name = "syn"

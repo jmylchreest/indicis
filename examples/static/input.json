@@ -1,0 +1,11 @@
+{
+  "analyzer": "simple-1",
+  "repeat": 1,
+  "documents": [
+    {"id":"b","title":"Browser search","url":"/browser/","body":"Publish a static search index with Rust."},
+    {"id":"a","title":"Rust bindings","url":"/rust/","body":"Query browser search from Go. Search the browser."},
+    {"id":"c","title":"Unicode guide","url":"/unicode/","body":"Straße and café."},
+    {"id":"d","title":"Rust bindings","url":"/more/","body":"Query browser search from Go. Search the browser."}
+  ],
+  "queries": ["browser","browser search","rust","brow","browzer","café","strasse","absent"]
+}

@@ -23,6 +23,7 @@ pub mod secrets;
 pub mod providers;
 
 mod analysis;
+pub mod composition;
 mod engine;
 mod reader;
 mod unicode17;

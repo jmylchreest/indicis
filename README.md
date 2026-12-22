@@ -43,7 +43,10 @@ The callback decides which records the caller may search. Use the returned IDs t
 
 ## Publish a static index in Go
 
-Install the latest released module with `go get github.com/jmylchreest/indicis/go/search`. Since v0.0.8, Go uses the [embedded Rust engine](docs/embedded.md#embedded-rust-with-cgo-disabled). This program writes an index and the matching browser module to `public/search/`.
+Use `go/search` for the [embedded Rust engine](docs/embedded.md#embedded-rust-with-cgo-disabled)
+and the [separate Go asset module](docs/browser.md#embed-in-a-publisher) for
+browser files. The example uses the unreleased module split. See the
+[local module replacements](examples/static/go/go.mod) to try it from a checkout.
 
 ```go
 package main
@@ -51,8 +54,9 @@ package main
 import (
     "log"
 
+    assets "github.com/jmylchreest/indicis/embed/go"
+    "github.com/jmylchreest/indicis/embed/go/engines"
     "github.com/jmylchreest/indicis/go/search"
-    "github.com/jmylchreest/indicis/go/search/browser"
 )
 
 func main() {
@@ -61,16 +65,26 @@ func main() {
     }
     dst := search.DirWriter("public/search")
     opts := search.BuildOptions{AnalyserID: search.Simple2ID}
-    if _, err := search.Build(docs, dst, opts); err != nil {
+    manifest, err := search.Build(docs, dst, opts)
+    if err != nil {
         log.Fatal(err)
     }
-    if err := dst.Put("search.js", browser.Bytes()); err != nil {
+    files, err := assets.FromManifests(engines.All, manifest)
+    if err != nil {
         log.Fatal(err)
+    }
+    for name, data := range files {
+        if err := dst.Put(name, []byte(data)); err != nil {
+            log.Fatal(err)
+        }
     }
 }
 ```
 
-Only publish public content. Distribute the [browser licence](go/search/LICENSE) with the module. Go can also [query the index](docs/static.md#loading-shards) with `search.OpenLazy` or `search.Open`.
+Serve the returned files together under a versioned directory in production.
+For a single script, use `assets.Standalone()` and import `search.js` instead.
+
+Only publish public content. Distribute the [browser licence](embed/go/LICENSE) with the module. Go can also [query the index](docs/static.md#loading-shards) with `search.OpenLazy` or `search.Open`.
 
 ### Read the index in Rust
 
@@ -95,13 +109,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Serve `public/` as your site root. Run this in a browser module. Both readers print `Deployment guide`.
 
 ```js
-import { createReader } from '/search/search.js';
+import { createReader } from '/search/reader.js';
 
 const reader = createReader({ base: '/search/' });
 for (const hit of await reader.query('roll', 5)) {
   console.log(hit.title);
 }
 ```
+
+Try the [multi-engine example](examples/static/README.md) to compare BM25, weighted fields and reciprocal rank fusion. The [modular browser reader](docs/browser.md) loads only the selected engines.
 
 ## Benchmarks
 
@@ -123,6 +139,7 @@ For local Rust search, an [earlier million-record benchmark](docs/benchmarks/cpu
 | I want to… | Start here |
 | --- | --- |
 | Search a website with Go or JavaScript | [Static search](docs/static.md) |
+| Fuse engine rankings or federate collections | [Fusion and federation](docs/composition.md) |
 | Filter records or combine text and vectors | [Local search](docs/usage.md) |
 | Find the newest matching commands | [History indexes](docs/segments.md) |
 | Save an index and update it over time | [Embedded storage](docs/embedded.md) |

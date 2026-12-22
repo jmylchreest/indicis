@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Removed `go/search/browser`. Go publishers now import `github.com/jmylchreest/indicis/embed/go` as `assets`. Replace `browser.Bytes()` with [a bundle of files](docs/browser.md#embed-in-a-publisher) from `assets.Standalone()` or `assets.FromManifests`. Native indexing and queries stay in `go/search`.
+
+### Changed
+
+- JavaScript readers now let the browser or custom `fetch` schedule independent shard and result card requests without a four-file batch limit.
+
+### Added
+
+- Both JavaScript readers expose lazy text tools, match ranges and terms, query and resource hooks, result callbacks, reader inspection and cache lifecycle methods. TypeScript declarations cover both package entry points.
+- Rust, Go and the CLI now query the same experimental v2 static plans as JavaScript, including best-field ranking and four fusion rules. Existing v1 searches use the default plan.
+- CI benchmarks fusion and federation and reports ranking quality separately for the Rust, Go and JavaScript readers.
+- Rust, Go and JavaScript can fuse engine rankings within a collection and interleave independent collections with per-engine score contributions.
+- Added a modular browser reader, independent Go and Rust asset packages, and a runnable example for BM25, experimental best-field ranking and reciprocal rank fusion.
+- Bun builds and validates the browser modules and their embedded copies, serves the demo and runs the browser benchmarks.
+
 ## [0.0.9] - 2026-12-22
 
 ### Added

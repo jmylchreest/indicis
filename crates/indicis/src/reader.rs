@@ -1,3 +1,6 @@
+mod plans;
+use crate::composition::Candidate;
+use plans::Publication;
 mod writer;
 use crate::{Analyser, Error, analysis::fuzzy};
 use flate2::read::GzDecoder;
@@ -55,20 +58,20 @@ pub struct Card {
     #[serde(default)]
     pub meta: Map<String, String>,
 }
-/// A scored v1 match.
+/// A scored static search match.
 #[derive(Serialize)]
 pub struct Match {
     /// Document key.
     pub id: String,
-    /// Reference BM25 score.
+    /// Score within the selected search plan.
     pub score: f64,
     /// Display metadata.
     pub card: Card,
 }
-/// Lazy Colophon v1 reader over caller-owned, confined object access.
+/// Lazy v1 and v2 static reader over caller-owned, confined object access.
 pub struct Reader<F> {
     get: F,
-    m: Manifest,
+    publication: Publication,
     analyser: Analyser,
     eager: Option<Box<Loaded>>,
 }
@@ -129,11 +132,8 @@ where
     F: Fn(&str) -> io::Result<R>,
     R: Read,
 {
-    fn terms(&mut self, t: &str) -> Result<Option<&Postings>, Error> {
-        let Some(path) = shard(
-            &self.reader.m.shards,
-            t.chars().next().ok_or(Error::Invalid)?,
-        ) else {
+    fn terms(&mut self, m: &Manifest, t: &str) -> Result<Option<&Postings>, Error> {
+        let Some(path) = shard(&m.shards, t.chars().next().ok_or(Error::Invalid)?) else {
             return Ok(None);
         };
         if let Some(index) = &self.reader.eager {
@@ -145,9 +145,15 @@ where
         }
         Ok(self.lex.get(path))
     }
-    fn expand(&mut self, q: &str, typos: bool, matched: &mut Set<String>) -> Result<(), Error> {
+    fn expand(
+        &mut self,
+        m: &Manifest,
+        q: &str,
+        typos: bool,
+        matched: &mut Set<String>,
+    ) -> Result<(), Error> {
         let mut found = false;
-        if let Some(terms) = self.terms(q)? {
+        if let Some(terms) = self.terms(m, q)? {
             for (t, _) in terms
                 .range::<str, _>((std::ops::Bound::Included(q), std::ops::Bound::Unbounded))
                 .take_while(|(t, _)| t.starts_with(q))
@@ -156,7 +162,7 @@ where
                 found = true;
             }
         }
-        if found || !typos || self.reader.m.trigrams.is_empty() {
+        if found || !typos || m.trigrams.is_empty() {
             return Ok(());
         }
         let padded = Zeroizing::new(
@@ -167,7 +173,7 @@ where
         );
         let mut seen = Set::new();
         for gram in padded.windows(3) {
-            let Some(path) = shard(&self.reader.m.trigrams, gram[0]) else {
+            let Some(path) = shard(&m.trigrams, gram[0]) else {
                 continue;
             };
             if self.reader.eager.is_none() && !self.tri.contains_key(path) {
@@ -214,30 +220,19 @@ where
         if !valid_manifest(name) {
             return Err(Error::Invalid);
         }
-        let m: Manifest = parse(get(name).map_err(|_| Error::Unavailable)?, &mut (16 << 20))?;
-        let analyser = Analyser::from_static_id(&m.analyser).ok_or(Error::Invalid)?;
-        if m.v != 1
-            || m.count as usize != m.docs.len()
-            || m.bm25.k1 < 0.0
-            || !(0.0..=1.0).contains(&m.bm25.b)
-            || m.docs.values().any(|d| !safe(&d.frag))
-            || m.avgdl < 0.0
-        {
-            return Err(Error::Invalid);
-        }
-        for list in [&m.shards, &m.trigrams] {
-            if list.iter().any(|s| s.lo > s.hi || !safe(&s.file))
-                || list.windows(2).any(|w| w[0].hi >= w[1].lo)
-            {
-                return Err(Error::Invalid);
-            }
-        }
+        let data = parse(get(name).map_err(|_| Error::Unavailable)?, &mut (16 << 20))?;
+        let (publication, analyser) = Publication::parse(data)?;
         Ok(Self {
             get,
-            m,
+            publication,
             analyser,
             eager: None,
         })
+    }
+
+    /// Number of documents in the shared collection.
+    pub fn document_count(&self) -> u32 {
+        self.publication.indexes[0].count
     }
 
     /// Decode all objects and detach from the source filesystem.
@@ -257,25 +252,34 @@ where
         }
         let mut index = Loaded::default();
         let mut budget = 256 << 20;
-        for s in &self.m.shards {
-            let data: Postings = self.load(&s.file, &mut budget)?;
-            for (id, n) in data.values().flatten() {
-                if *n == 0 || self.m.docs.get(id).is_none_or(|d| *n > d.len) {
-                    return Err(Error::Invalid);
+        for m in &self.publication.indexes {
+            for s in &m.shards {
+                if !index.lex.contains_key(&s.file) {
+                    index
+                        .lex
+                        .insert(s.file.clone(), self.load(&s.file, &mut budget)?);
+                }
+
+                let data = &index.lex[&s.file];
+                for (id, n) in data.values().flatten() {
+                    if *n == 0 || m.docs.get(id).is_none_or(|d| *n > d.len) {
+                        return Err(Error::Invalid);
+                    }
                 }
             }
-            index.lex.insert(s.file.clone(), data);
-        }
-        for s in &self.m.trigrams {
-            index
-                .tri
-                .insert(s.file.clone(), self.load(&s.file, &mut budget)?);
+            for s in &m.trigrams {
+                if !index.tri.contains_key(&s.file) {
+                    index
+                        .tri
+                        .insert(s.file.clone(), self.load(&s.file, &mut budget)?);
+                }
+            }
         }
         // The host caches the bytes for re-publication. Visit each referenced
         // object once, under the same path and aggregate limits as the cards.
         let mut directories = Set::new();
         let mut texts = Set::new();
-        for d in self.m.docs.values() {
+        for d in self.publication.indexes[0].docs.values() {
             if !index.cards.contains_key(&d.frag) {
                 let Fragment { card, passages } = parse(
                     (self.get)(&d.frag).map_err(|_| Error::Unavailable)?,
@@ -308,7 +312,7 @@ where
         }
         Ok(Reader {
             get: |_| Err(io::ErrorKind::NotFound.into()),
-            m: self.m,
+            publication: self.publication,
             analyser: self.analyser,
             eager: Some(Box::new(index)),
         })
@@ -333,98 +337,157 @@ where
     /// # Errors
     /// Rejects queries exceeding the search token budget.
     pub fn posting_files(&self, q: &str) -> Result<Vec<&str>, Error> {
+        self.posting_files_for_plan(q, "default")
+    }
+
+    /// Initial posting paths for every projection used by a named plan.
+    /// # Errors
+    /// Rejects unknown plans and excessive queries.
+    pub fn posting_files_for_plan(&self, q: &str, plan: &str) -> Result<Vec<&str>, Error> {
         let mut paths = Vec::new();
+        let indexes = self.publication.routes(plan)?;
         for token in self.query_tokens(q)? {
-            if let Some(path) = token
-                .term
-                .chars()
-                .next()
-                .and_then(|c| shard(&self.m.shards, c))
-                && !paths.contains(&path)
-            {
-                paths.push(path);
+            for index in &indexes {
+                if let Some(path) = token
+                    .term
+                    .chars()
+                    .next()
+                    .and_then(|c| shard(&index.shards, c))
+                    && !paths.contains(&path)
+                {
+                    paths.push(path);
+                }
             }
         }
         Ok(paths)
     }
 
-    /// Match prefixes with optional per-token fallback. Zero limit returns all hits.
+    /// Match the default plan with optional per-token typo fallback.
     /// # Errors
     /// Rejects corrupt or missing objects and queries exceeding the read or token budget.
-    #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
     pub fn search(&self, q: &str, limit: usize, typos: bool) -> Result<Vec<Match>, Error> {
-        let terms = self.query_tokens(q)?;
-        self.search_terms(terms.iter().map(|t| t.term.as_str()), limit, typos)
+        self.search_plan(q, limit, typos, "default")
+    }
+
+    /// Execute a named plan with typo fallback when available. Zero returns all hits.
+    /// # Errors
+    /// Rejects unknown plans, corrupt objects and excessive queries.
+    pub fn query(&self, q: &str, limit: usize, plan: &str) -> Result<Vec<Match>, Error> {
+        self.search_plan(q, limit, true, plan)
+    }
+
+    /// Execute a named plan with explicit control over typo fallback.
+    /// # Errors
+    /// Rejects unknown plans, corrupt objects and excessive queries.
+    pub fn search_plan(
+        &self,
+        q: &str,
+        limit: usize,
+        typos: bool,
+        plan: &str,
+    ) -> Result<Vec<Match>, Error> {
+        let tokens = self.query_tokens(q)?;
+        self.execute(tokens.iter().map(|t| t.term.as_str()), limit, typos, plan)
     }
 
     /// Search with terms supplied by an in-memory host analyser.
     /// # Errors
     /// Rejects malformed postings and unavailable objects.
-    #[allow(clippy::suboptimal_flops)]
     pub fn search_terms<'a>(
         &self,
         terms: impl IntoIterator<Item = &'a str>,
         limit: usize,
         typos: bool,
     ) -> Result<Vec<Match>, Error> {
+        self.execute(terms, limit, typos, "default")
+    }
+
+    fn execute<'a>(
+        &self,
+        terms: impl IntoIterator<Item = &'a str>,
+        limit: usize,
+        typos: bool,
+        plan: &str,
+    ) -> Result<Vec<Match>, Error> {
+        let terms: Vec<_> = terms.into_iter().collect();
         let mut cache = Cache {
             reader: self,
             budget: 64 << 20,
             lex: Map::new(),
             tri: Map::new(),
         };
-        let mut matched = Set::new();
-        for term in terms {
-            cache.expand(term, typos, &mut matched)?;
-        }
-        let mut scores = Map::<String, f64>::new();
-        let Params { k1, b } = self.m.bm25;
-        for term in matched {
-            let postings = cache
-                .terms(&term)?
-                .and_then(|m| m.get(&term))
-                .ok_or(Error::Invalid)?;
-            let df = f64::from(u32::try_from(postings.len()).map_err(|_| Error::Limit)?);
-            if df > f64::from(self.m.count) || self.m.avgdl <= 0.0 {
-                return Err(Error::Invalid);
-            }
-            let idf = ((f64::from(self.m.count) + 1.0) / (df + 0.5)).ln();
-            let mut seen = Set::new();
-            for (id, n) in postings {
-                let d = self.m.docs.get(id).ok_or(Error::Invalid)?;
-                if *n == 0 || *n > d.len || !seen.insert(id) {
-                    return Err(Error::Invalid);
-                }
-                let tf = f64::from(*n);
-                let score = scores.entry(id.clone()).or_default();
-                *score += idf * tf * (k1 + 1.0)
-                    / (tf + k1 * (1.0 - b + b * f64::from(d.len) / self.m.avgdl));
-                if !score.is_finite() {
-                    return Err(Error::Invalid);
-                }
-            }
-        }
-        let mut rows: Vec<_> = scores.into_iter().collect();
-        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // All branches share one byte budget and immutable object cache.
+        // Keep every candidate until the outermost fusion has completed.
+        let mut rows = self.publication.plan(plan)?.run(|engine| {
+            self.publication.engines[engine]
+                .run(|slot| Self::rank(&self.publication.indexes[slot], &mut cache, &terms, typos))
+        })?;
+        let docs = &self.publication.indexes[0].docs;
         if limit > 0 {
             rows.truncate(limit);
         }
         rows.into_iter()
-            .map(|(id, score)| {
+            .map(|Candidate { id, score }| {
                 let card = if let Some(index) = &self.eager {
                     index
                         .cards
-                        .get(&self.m.docs[&id].frag)
+                        .get(&docs[&id].frag)
                         .ok_or(Error::Invalid)?
                         .clone()
                 } else {
                     parse(
-                        (self.get)(&self.m.docs[&id].frag).map_err(|_| Error::Unavailable)?,
+                        (self.get)(&docs[&id].frag).map_err(|_| Error::Unavailable)?,
                         &mut cache.budget,
                     )?
                 };
                 Ok(Match { id, score, card })
             })
             .collect()
+    }
+
+    #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
+    fn rank(
+        m: &Manifest,
+        cache: &mut Cache<'_, F>,
+        terms: &[&str],
+        typos: bool,
+    ) -> Result<Vec<Candidate>, Error> {
+        let mut matched = Set::new();
+        for term in terms {
+            cache.expand(m, term, typos, &mut matched)?;
+        }
+        let mut scores = Map::<String, f64>::new();
+        let Params { k1, b } = m.bm25;
+        for term in matched {
+            let postings = cache
+                .terms(m, &term)?
+                .and_then(|m| m.get(&term))
+                .ok_or(Error::Invalid)?;
+            let df = f64::from(u32::try_from(postings.len()).map_err(|_| Error::Limit)?);
+            if df > f64::from(m.count) || m.avgdl <= 0.0 {
+                return Err(Error::Invalid);
+            }
+            let idf = ((f64::from(m.count) + 1.0) / (df + 0.5)).ln();
+            let mut seen = Set::new();
+            for (id, n) in postings {
+                let d = m.docs.get(id).ok_or(Error::Invalid)?;
+                if *n == 0 || *n > d.len || !seen.insert(id) {
+                    return Err(Error::Invalid);
+                }
+                let tf = f64::from(*n);
+                let score = scores.entry(id.clone()).or_default();
+                *score +=
+                    idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * f64::from(d.len) / m.avgdl));
+                if !score.is_finite() {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+        let mut rows: Vec<_> = scores
+            .into_iter()
+            .map(|(id, score)| Candidate { id, score })
+            .collect();
+        rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        Ok(rows)
     }
 }

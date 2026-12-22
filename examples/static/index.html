@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Indicis search demo</title>
+<h1>Search the guides</h1>
+<form>
+  <input type="search" aria-label="Search" value="browser">
+  <select aria-label="Ranking">
+    <option value="default">BM25</option>
+    <option value="fields">Best field</option>
+    <option value="combined">Reciprocal rank fusion</option>
+    <option value="weighted-rrf-v1">Weighted reciprocal rank fusion</option>
+    <option value="sum-v1">Weighted sum</option>
+    <option value="max-v1">Weighted maximum</option>
+  </select>
+  <button>Search</button>
+</form>
+<ol></ol>
+<script type="module">
+  import {createReader, loadTextTools} from './reader.js';
+  const reader = createReader({base:'./'});
+  const tools = loadTextTools();
+  const form = document.querySelector('form');
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const [input, choice] = form.elements;
+    const hits = await reader.query(input.value, 10, {plan:choice.value});
+    const text = await tools;
+    document.querySelector('ol').replaceChildren(...hits.map(hit => {
+      const item = document.createElement('li');
+      for (const part of text.highlight(hit.title, hit.match)) {
+        const node = document.createElement(part.mark ? 'mark' : 'span');
+        node.textContent = part.text;
+        item.append(node);
+      }
+      item.append(' — '+hit.score.toFixed(4));
+      return item;
+    }));
+  };
+  form.requestSubmit();
+</script>

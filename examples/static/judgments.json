@@ -1,0 +1,12 @@
+{
+  "static search": ["static", "static-format"],
+  "manifest": ["static-format", "static"],
+  "document extraction": ["extraction"],
+  "zeroisation": ["privacy"],
+  "go platforms": ["go-platforms"],
+  "ranked hits": ["hit-explanations"],
+  "identifier abbreviation": ["subsequence"],
+  "compact history": ["segments"],
+  "resident": ["resident"],
+  "mutble collections": ["mutable"]
+}

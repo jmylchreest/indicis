@@ -93,3 +93,50 @@ up to four buckets within 8 MiB, then close and reopen. The scan reference
 starts from the expected final records. Durability timings include API
 overhead and each binding's refresh work. See [maintenance](maintenance.md)
 for the separate concurrent writer and reader comparison.
+
+## Fusion and federation
+
+Run `bun run bench:fusion` for the PR sample or add `--full` for the release
+matrix. The [runner](../../benches/fusion.mjs) feeds the same three partially
+overlapping rankings to Rust, Go and modular JavaScript under Bun. It exercises
+RRF, weighted RRF, weighted sum, weighted maximum and federation of two
+collections using different fusion rules. Both collections reuse IDs.
+
+Each PR case measures 25 calls at 100 and 1,000 candidates per engine.
+Full runs measure 101 calls and add 5,000 candidates. After five warmups the
+workers time composition through the public API, including Go's purego
+transport. Retrieval, startup and fixture I/O are excluded. The workflow
+reports p50 and p95 in microseconds in the job summary and archives
+`target/matrix/fusion.md` and `target/matrix/fusion.json` with raw nanosecond
+samples. Compare timings within the same runtime and workload.
+
+CI fails if the top ten disagree with an independent reference on source,
+document ID, rank order, scores or per-engine contributions. Floating-point
+scores and contributions use an absolute tolerance of 1e-9. Timing changes
+are reported without a fixed pass threshold.
+
+### Ranking quality
+
+The fusion job also evaluates the [labelled documentation queries](../../examples/static/judgments.json)
+used by the static demo. The quality table compares BM25 and best field with
+four ways of combining those lists. Weighted rules use weights 1 and 2
+respectively. For federation, the benchmark indexes manuals and reference
+pages separately and interleaves their results, manuals first. Source order
+therefore affects the first hit. Each guide belongs to exactly one partition.
+
+Top 1 and Hits@5 count queries with a relevant result in the first one or
+five positions. MRR@10 credits the reciprocal rank of the first relevant
+result. Binary nDCG@10 rewards putting all labelled answers near the top.
+Recall@5 measures the fraction of each query's labelled answers found in
+five results. All averages include misses as zero.
+
+The report has one row per strategy and reader, with separate top ten IDs
+under `relevance.rankings[strategy][language]` in the JSON artifact. Each
+reader executes the same six plans from the same v2 manifest. Go calls
+Rust through purego. The federation check interleaves two separately
+published collections after each reader executes its own local plans.
+CI compares ordered IDs, sources and scores across all three languages. The
+latency table measures composition alone, separately from these reader checks.
+These are small-sample diagnostics. The corpus changes with the guides and
+unlabelled answers receive no credit. Only invalid fixtures or disagreement
+with the ranking reference fail the quality check.

@@ -9,7 +9,7 @@ cargo test --locked --workspace --all-features
 
 For changes to the Rust engine or native ABI, [rebuild the embedded libraries](crates/native/README.md#updating-libraries) before testing Go. Run `(cd go && CGO_ENABLED=0 go test ./... && go test -race ./...)`. The Go module ships the five compressed libraries in `go/internal/native/lib`. Run `./scripts/package-purego --check` on the pinned Linux builder before tagging. CI compares all five archives and runs the Go suite on stable and the minimum Go version.
 
-After editing `js/search.js`, run `(cd go && go generate ./search/browser)` and commit the matching embedded copy. For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
+Edit browser sources in `js/src/`. Install Bun 1.4.5 and run `bun install --frozen-lockfile --ignore-scripts`, `bun run build` and `bun run test` at the repository root. Commit the generated JavaScript and matching Go and Rust copies. For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
 
 ## Git hooks
 
@@ -35,7 +35,12 @@ Run `cargo publish --dry-run --locked --registry crates-io -p indicis` from a cl
 
 ## Publish a release
 
-Create `go/vX.Y.Z` and `vX.Y.Z` at the same tested commit and push both together with `git push --atomic origin go/vX.Y.Z vX.Y.Z`. Publication checks that both tags resolve to that commit. Pushing a stable `vX.Y.Z` tag at the tip of `main` starts [the publishing workflow](.github/workflows/publish.yml). It checks the tagged commit against main CI, packages the crate and tests the extracted archive with all features. For a registered crate it then publishes through OIDC. Go tags, pre-releases and tag deletions do not publish. A new crate requires a manual first upload.
+Create `go/vX.Y.Z`, `embed/go/vX.Y.Z` and `vX.Y.Z` at the same tested commit.
+Push all three together with `git push --atomic origin go/vX.Y.Z embed/go/vX.Y.Z vX.Y.Z`.
+Publication checks that the Go tags match the root tag. Historical commits
+without `embed/go/go.mod` require only the original two tags.
+
+Pushing a stable `vX.Y.Z` tag at the tip of `main` starts [the publishing workflow](.github/workflows/publish.yml). It checks the tagged commit against main CI, packages the crate and tests the extracted archive with all features. For a registered crate it then publishes through OIDC. Go tags, pre-releases and tag deletions do not publish. A new crate requires a manual first upload.
 
 For a manual release, dispatch [the publishing workflow](.github/workflows/publish.yml) on `main` with the version number without the `v` prefix. By default the release tag must point at the dispatch commit and main CI must have passed for that commit. Restrict the GitHub environment `crates-io` to the `main` branch.
 
@@ -45,7 +50,12 @@ For the first upload, choose a new version and select `first_upload`. Only this 
 
 Once the crate exists, add a [trusted publisher](https://crates.io/docs/trusted-publishing) in its settings. Select GitHub, owner `jmylchreest`, repository `indicis`, workflow filename `publish.yml` and environment `crates-io-trusted`. Restrict that separate, secret-free environment to the `main` branch and `v*` tags. Remove the initial environment secret and revoke its token after switching. Leave `first_upload` unchecked for subsequent releases. The default job uses OIDC and stops if authentication fails.
 
-The Go module uses a separate `go/vX.Y.Z` tag on the release commit. Verify it from outside the checkout with `GOPROXY=https://proxy.golang.org go list -m github.com/jmylchreest/indicis/go@vX.Y.Z`. No Go registry token is needed.
+Verify both modules outside the checkout. No Go registry token is needed.
+
+```sh
+GOPROXY=https://proxy.golang.org go list -m github.com/jmylchreest/indicis/go@vX.Y.Z github.com/jmylchreest/indicis/embed/go@vX.Y.Z
+```
+
 
 ## Repository settings
 

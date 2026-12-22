@@ -2,6 +2,19 @@
 
 Build once with either the [Go binding](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three default to simple-1 and use BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
 
+## Named search plans
+
+Rust, Go, JavaScript and the CLI can read the same experimental v2
+publication. See [query examples](composition.md#query-a-published-plan)
+and the [demo publisher](../examples/static/go/main.go). The standard
+publishers still produce v1 indexes. The demo embeds them in a v2 manifest.
+
+After running `bun run smoke --out target/demo`, query its combined plan with
+
+```sh
+printf '%s\n' '{"text":"browser","limit":10,"plan":"combined","fuzzy":true}' | target/release/indicis colophon target/demo
+```
+
 ## Publish
 
 Run these commands from the repository root in a POSIX shell. The prefix `roll` finds the guide because its body contains `Rollback`.
@@ -57,14 +70,22 @@ In JavaScript, call `await reader.loadManifest()` on focus if appropriate. After
 
 ## Browser
 
-Go publishers can write the matching module with the [optional browser package](../go/search/browser). In a function returning an error, use the same `search.Writer` as the publisher.
+For modular loading, follow the [Go embed migration](browser.md#embed-in-a-publisher).
+The separate `embed/go` module lets a publisher ship just the engines and
+analysers used by its indexes.
+
+For a self-contained reader, write the script and licence from the
+[Go asset module](../embed/go) using the same `search.Writer` as the publisher.
 
 ```go
-// import "github.com/jmylchreest/indicis/go/search/browser"
-return dst.Put("search.js", browser.Bytes())
+// import assets "github.com/jmylchreest/indicis/embed/go"
+for name, data := range assets.Standalone() {
+    if err := dst.Put(name, []byte(data)); err != nil { return err }
+}
+return nil
 ```
 
-This needs only Go. Importing `search` alone leaves the script out of your binary. Keep the script’s attribution and distribute its [Apache-2.0 licence](../go/search/LICENSE).
+This needs only Go. Importing `search` alone leaves the script out of your binary. Keep the script’s attribution and distribute its [Apache-2.0 licence](../embed/go/LICENSE).
 
 Alternatively, copy [search.js](../js/search.js) and the generated `public-index/` directory to your web root. Run this code in a module at the root.
 
@@ -76,7 +97,7 @@ const hits = await reader.query('rollback', 8, {signal: controller.signal});
 const previews = hits.map(h => snippet(h.text || h.excerpt, h.match));
 ```
 
-Render segments as text nodes. Abort superseded requests with the controller. The reader caches decoded objects, sorts keys once per accessed shard and requests up to four files per batch per query. It loads independent postings shards together, fetches trigram shards only for missed terms and loads result cards after ranking. Concurrent local lookups without cancellation share pending requests. Independently cancellable requests share completed data. Remote sources retain per-site deadlines and URL checks. Multiple readers can be composed with `createMultiReader` or `createHybridReader`. Hybrid retrieval requires a caller-supplied semantic reader.
+Render segments as text nodes. Abort superseded requests with the controller. The reader caches decoded objects, sorts keys once per accessed shard and leaves request scheduling to the browser or custom `fetch` implementation. It loads independent postings shards together, fetches trigram shards only for missed terms and loads result cards after ranking. Concurrent local lookups without cancellation share pending requests. Independently cancellable requests share completed data. Remote sources retain per-site deadlines and URL checks. Multiple readers can be composed with `createMultiReader` or `createHybridReader`. Hybrid retrieval requires a caller-supplied semantic reader.
 
 ### Rank before fetching cards
 
@@ -154,7 +175,9 @@ From the repository root, run the following commands. Tests use the [pinned fixt
 ```sh
 cargo build --locked -p indicis-cli
 export INDICIS_BIN="$PWD/target/debug/indicis"
-node --test js/search.test.mjs
+bun install --frozen-lockfile --ignore-scripts
+bun run test
+node --test js/*.test.mjs
 (cd go && CGO_ENABLED=0 go test ./search/... && go test -race ./search/...)
 ```
 

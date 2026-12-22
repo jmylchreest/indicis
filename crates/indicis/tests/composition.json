@@ -1,0 +1,19 @@
+{
+  "collections": [
+    {"source":"docs","fusion":"weighted-rrf-v1","inputs":[
+      {"engine":"title","weight":3,"ranked":[{"id":"same","score":0.01},{"id":"a","score":0.001}]},
+      {"engine":"body","weight":1,"ranked":[{"id":"a","score":900},{"id":"same","score":200}]}
+    ]},
+    {"source":"other","fusion":"rrf-v1","inputs":[
+      {"engine":"lexical","weight":1,"ranked":[{"id":"z","score":2},{"id":"same","score":1}]},
+      {"engine":"custom","weight":1,"ranked":[{"id":"same","score":100},{"id":"z","score":90}]}
+    ]},
+    {"source":"empty","fusion":"rrf-v1","inputs":[{"engine":"none","weight":1,"ranked":[]}]}
+  ],
+  "expected":[
+    {"source":"docs","id":"same","score":0.06530936012691697},
+    {"source":"other","id":"same","score":0.03252247488101534},
+    {"source":"docs","id":"a","score":0.06478053939714437},
+    {"source":"other","id":"z","score":0.03252247488101534}
+  ]
+}

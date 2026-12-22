@@ -1,0 +1,22 @@
+{
+  "name": "indicis-browser-tools",
+  "private": true,
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "build": "bun js/build.ts",
+    "check": "bun js/build.ts --check",
+    "lint": "oxlint --deny-warnings js/src js/build.ts js/*.test.mjs examples/composition/*.mjs examples/static/*.ts examples/static/check.mjs benches/browser.mjs benches/fusion.mjs",
+    "typecheck": "bun --bun tsc --noEmit",
+    "test": "bun run check && bun run lint && bun run typecheck && bun test js ./examples/static/relevance.test.ts",
+    "demo": "bun examples/static/run.ts --serve",
+    "smoke": "bun examples/static/run.ts",
+    "bench:fusion": "bun benches/fusion.mjs",
+    "bench": "bun examples/static/run.ts --bench --docs"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "oxlint": "1.56.0",
+    "playwright-core": "1.62.1",
+    "typescript": "5.9.3"
+  }
+}
