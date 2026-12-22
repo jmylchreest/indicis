@@ -21,12 +21,6 @@ func check(err error) {
 
 type object = map[string]any
 
-func encode(v any) []byte {
-	b, err := json.Marshal(v)
-	check(err)
-	return b
-}
-
 func main() {
 	var input struct {
 		Documents []search.Doc
@@ -38,51 +32,24 @@ func main() {
 	root := os.Args[1]
 	check(os.Mkdir(root, 0755))
 	dst := search.DirWriter(root)
-	indexes := map[string]*search.Manifest{}
-
-	for _, name := range []string{"full", "title", "body"} {
-		docs := append([]search.Doc(nil), input.Documents...)
-		for i := range docs {
-			switch name {
-			case "body":
-				docs[i].Title = ""
-			case "title":
-				docs[i].Body = ""
-			}
-		}
-		filename := name + ".json"
-		index, err := search.Build(docs, dst, search.BuildOptions{ManifestName: filename, Fuzzy: true, AnalyserID: input.Analyzer})
-		check(err)
-		// Score each field independently but always hydrate the original document.
-		if name != "full" {
-			for id, d := range index.Docs {
-				d.Frag = indexes["full"].Docs[id].Frag
-				index.Docs[id] = d
-			}
-			check(dst.Put(filename, encode(index)))
-		}
-		indexes[name] = index
-	}
-	plans := object{
-		"default":  object{"engines": []string{"general"}},
-		"fields":   object{"engines": []string{"structured"}},
-		"combined": object{"engines": []string{"general", "structured"}, "fusion": "rrf-v1"},
+	pair := []string{"general", "structured"}
+	plans := map[string]search.Plan{
+		"default":  {Engines: []string{"general"}},
+		"fields":   {Engines: []string{"structured"}},
+		"combined": {Engines: pair, Fusion: "rrf-v1"},
 	}
 	for _, fusion := range []string{"weighted-rrf-v1", "sum-v1", "max-v1"} {
-		plans[fusion] = object{"engines": []string{"general", "structured"}, "fusion": fusion, "weights": []int{1, 2}}
+		plans[fusion] = search.Plan{Engines: pair, Fusion: fusion, Weights: []float64{1, 2}}
 	}
-	manifest := object{
-		"v": 2, "analyzer": input.Analyzer,
-		"engines": object{
-			"general": object{"type": "bm25-v1", "ranking": "bm25-v1", "index": indexes["full"]},
-			"structured": object{"type": "fields-v1", "ranking": "best-field-v1", "fields": []object{
-				{"name": "title", "weight": 4, "index": indexes["title"]},
-				{"name": "body", "weight": 1, "index": indexes["body"]},
-			}},
-		},
-		"plans": plans,
-	}
-	check(dst.Put("manifest.json", encode(manifest)))
+	collection := search.Collection{Plans: plans, Engines: map[string]search.Engine{
+		"general": {Type: "bm25-v1"},
+		"structured": {Type: "fields-v1", Fields: []search.Field{
+			{Name: "title", Weight: 4, Source: "title"},
+			{Name: "body", Weight: 1, Source: "body"},
+		}},
+	}}
+	manifest, err := search.BuildCollection(input.Documents, dst, search.BuildOptions{Fuzzy: true, AnalyserID: input.Analyzer}, collection)
+	check(err)
 	files, err := assets.FromManifests(engines.All, manifest)
 	check(err)
 	for path, data := range files {

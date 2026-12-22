@@ -68,7 +68,7 @@ impl Stage {
     }
 }
 
-fn identifier(id: &str) -> bool {
+pub(super) fn identifier(id: &str) -> bool {
     id.len() <= 64
         && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && id
@@ -263,16 +263,7 @@ impl Publication {
                     slots.insert(id.clone(), engines.len());
                     engines.push(engine(spec, &profile, &mut indexes)?);
                 }
-                let choices = data["plans"]
-                    .as_object()
-                    .filter(|m| m.contains_key("default") && m.len() <= 32)
-                    .ok_or(Error::Invalid)?;
-                for (name, choice) in choices {
-                    if !identifier(name) {
-                        return Err(Error::Invalid);
-                    }
-                    plans.insert(name.clone(), plan(choice, &slots)?);
-                }
+                plans = compile_plans(&data["plans"], &slots)?;
             }
             _ => return Err(Error::Invalid),
         }
@@ -297,4 +288,22 @@ impl Publication {
             .map(|slot| &self.indexes[slot])
             .collect())
     }
+}
+
+pub(super) fn compile_plans(
+    choices: &Value,
+    slots: &Map<String, usize>,
+) -> Result<Map<String, Stage>, Error> {
+    let mut plans = Map::new();
+    let choices = choices
+        .as_object()
+        .filter(|m| m.contains_key("default") && m.len() <= 32)
+        .ok_or(Error::Invalid)?;
+    for (name, choice) in choices {
+        if !identifier(name) {
+            return Err(Error::Invalid);
+        }
+        plans.insert(name.clone(), plan(choice, slots)?);
+    }
+    Ok(plans)
 }

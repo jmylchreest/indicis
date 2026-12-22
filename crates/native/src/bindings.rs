@@ -120,6 +120,10 @@ enum Request {
         text: String,
     },
     Publish(Publication),
+    PublishCollection {
+        publication: Publication,
+        collection: indicis::StaticCollection,
+    },
     Open {
         manifest: String,
         eager: bool,
@@ -179,7 +183,11 @@ struct Publication {
     tokens: Option<BTreeMap<String, Vec<String>>>,
 }
 
-fn publish(host: &Host, settings: Publication) -> Result<(), Error> {
+fn publish(
+    host: &Host,
+    settings: Publication,
+    collection: Option<&indicis::StaticCollection>,
+) -> Result<(), Error> {
     let Publication {
         docs,
         manifest,
@@ -201,18 +209,18 @@ fn publish(host: &Host, settings: Publication) -> Result<(), Error> {
         allow_large,
         tokens: tokens.unwrap_or_default(),
     };
-    publish_configured(
-        &docs,
-        options,
-        profile(&name)?,
-        passages,
-        &settings,
-        |path, bytes| {
-            if host.send(1, path, bytes) == 0 {
-                Ok(())
-            } else {
-                Err(Error::Unavailable)
-            }
+    let put = |path: &str, bytes: &[u8]| {
+        if host.send(1, path, bytes) == 0 {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
+    };
+    let analyser = profile(&name)?;
+    collection.map_or_else(
+        || publish_configured(&docs, options, analyser, passages, &settings, put),
+        |spec| {
+            indicis::publish_collection(&docs, options, analyser, passages, &settings, spec, put)
         },
     )
 }
@@ -330,7 +338,11 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             let tokens = profile(&name)?.tokens(&text);
             host.reply(&tokens.iter().map(|t| &t.term).collect::<Vec<_>>())
         }
-        Request::Publish(settings) => publish(host, settings),
+        Request::Publish(settings) => publish(host, settings, None),
+        Request::PublishCollection {
+            publication,
+            collection,
+        } => publish(host, publication, Some(&collection)),
         Request::Open {
             manifest,
             eager,

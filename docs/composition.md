@@ -37,6 +37,47 @@ duplicate identities within a list and invalid weights fail the call.
 See the [shared cases](../crates/indicis/tests/composition.json) and
 [static plan format](browser.md).
 
+## Publish a collection
+
+Use Go `search.BuildCollection` or Rust `indicis::publish_collection` to
+publish one experimental v2 manifest. Supply the original public documents
+once. A fields-only site can omit the full-document BM25 engine entirely.
+
+```go
+collection := search.Collection{
+    Engines: map[string]search.Engine{
+        "parts": {Type: "fields-v1", Fields: []search.Field{
+            {Name: "title", Source: "title", Weight: 4},
+            {Name: "heading", Source: "custom", Text: headingsByID, Weight: 3},
+            {Name: "body", Source: "body", Weight: 1},
+        }},
+    },
+    Plans: map[string]search.Plan{"default": {Engines: []string{"parts"}}},
+}
+manifest, err := search.BuildCollection(docs, dst, search.BuildOptions{Fuzzy: true}, collection)
+if err != nil { return err }
+files, err := assets.FromManifests(engines.All, manifest)
+```
+
+For a custom field, supply exactly one string per original ID. Use an empty
+string for a missing heading. All indexed terms are public. Each field has
+its own lengths and postings. The original document supplies the result
+card regardless of which field wins. Enabling [passages](static.md#matches-beyond-the-preview)
+also publishes the full normalised body for eligible documents.
+
+The [Go example](../examples/static/go/main.go) adds a `bm25-v1` engine and
+shows all four fusion rules. The [Rust example in the integration test](../crates/indicis/tests/static_collection.rs)
+constructs a `StaticCollection` with `StaticEngine`, `StaticField` and
+`StaticPlan`. Use `FieldSource::Custom { text }` for an ID-to-text map.
+Each engine must appear in a plan. Include a `default` plan and use a
+single analyser for the collection. Custom analyser callbacks and private
+token overrides are unsupported.
+
+Write to a fresh staging directory. The publisher writes shared objects
+once and the manifest last. Discard partial output on error. Switch the
+deployment only after writing the [browser assets](browser.md#embed-in-a-publisher).
+There are no intermediate v1 manifests. Existing v1 publication APIs remain available.
+
 ## Query a published plan
 
 The [static example](../examples/static/README.md) publishes one experimental

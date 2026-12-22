@@ -98,10 +98,10 @@ func Build(docs []Doc, dst Writer, opts BuildOptions) (*Manifest, error) {
 	if opts.Analyser != nil {
 		return nil, fmt.Errorf("%w: custom analysers cannot be published", ErrInvalid)
 	}
-	return publish(docs, dst, opts.withDefaults(), nil)
+	return publish(docs, dst, opts.withDefaults(), nil, nil)
 }
 
-func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]string) (*Manifest, error) {
+func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]string, collection json.RawMessage) (*Manifest, error) {
 	rows := make([]native.Document, len(docs))
 	for i, d := range docs {
 		if !utf8.ValidString(d.ID) {
@@ -121,11 +121,17 @@ func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]stri
 		}
 		return dst.Put(name, data)
 	}
-	err := native.Publish(native.Publication{
+	request := native.Publication{
 		Docs: rows, Profile: opts.AnalyserID, Manifest: opts.ManifestName,
 		K1: opts.BM25.K1, B: opts.BM25.B, Fuzzy: opts.Fuzzy,
 		Passages: opts.Passages, AllowLarge: true, Tokens: tokens,
-	}, put)
+	}
+	var err error
+	if collection == nil {
+		err = native.Publish(request, put)
+	} else {
+		err = native.PublishCollection(request, collection, put)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +157,7 @@ func NewIndex(docs []Doc, opts BuildOptions) (*Index, error) {
 	}
 	opts = opts.withDefaults()
 	files := objects{}
-	if _, err := publish(docs, files, opts, tokens); err != nil {
+	if _, err := publish(docs, files, opts, tokens, nil); err != nil {
 		return nil, err
 	}
 	reader, err := openReader(opts.ManifestName, Eager, files, nil)

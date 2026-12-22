@@ -686,6 +686,22 @@ test('prefetch warms only initial postings and honours cancellation', async () =
   assert.match(calls[2], /^fragment\//);
 });
 
+test('fields-only Go publications share original cards and late passages in both readers',
+  {skip: !process.env.INDICIS_BIN}, async t => {
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const base = mkdtempSync(join(tmpdir(), 'indicis-fields-'));
+  t.after(() => rmSync(base, {recursive:true, force:true}));
+  const input = JSON.stringify([{id:'guide',title:'Original',url:'/guide',body:'intro '.repeat(300)+'lateword'}]);
+  execFileSync(goPublisher, [base,'simple-1','fields'], {input});
+  for (const open of [createReader,(await import('./dist/reader.js')).createReader]) {
+    const reader = open({base,fetch:async url => new Response(readFileSync(url))});
+    const [hit] = await reader.query('lateword');
+    assert.equal(hit.title,'Original');
+    assert.ok(hit.text.includes('lateword'));
+  }
+});
+
 test('oversized Go bodies still rank without disabling other pages’ passages',
   {skip: !process.env.INDICIS_BIN}, async t => {
   const {mkdtempSync, rmSync} = await import('node:fs');

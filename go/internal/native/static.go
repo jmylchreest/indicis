@@ -1,5 +1,7 @@
 package native
 
+import "encoding/json"
+
 // The tagged requests here and in history.go mirror Request in crates/native/src/bindings.rs.
 func Analyse(profile, text string) ([]string, error) {
 	req := struct {
@@ -37,6 +39,16 @@ func Publish(p Publication, put func(string, []byte) error) error {
 		Op string `json:"op"`
 		Publication
 	}{"publish", p}
+	return call(req, &host{Put: put}, nil)
+}
+
+// PublishCollection requires explicit native support. Older libraries reject this operation.
+func PublishCollection(p Publication, collection json.RawMessage, put func(string, []byte) error) error {
+	req := struct {
+		Op          string          `json:"op"`
+		Publication Publication     `json:"publication"`
+		Collection  json.RawMessage `json:"collection"`
+	}{"publish_collection", p, collection}
 	return call(req, &host{Put: put}, nil)
 }
 

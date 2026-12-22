@@ -13,8 +13,9 @@ page with repeated body matches. Switching to **Best field** puts the title
 match first. **Reciprocal rank fusion** combines both lists. Use a fresh
 directory with `bun run demo --out target/demo` to keep an export. Without `--out` the runner cleans up its sites.
 
-- [Go](go/main.go) calls the Rust-backed static publisher for three projections,
-  writes the plan manifest, selects assets and measures native lazy queries.
+- [Go](go/main.go) calls `search.BuildCollection` once for three
+  projections, selects assets from the returned manifest and measures native
+  lazy queries. The full, title and body indexes share one set of cards.
 - [Rust](main.rs) checks its embedded files against Go, then queries each named plan.
   The runner also exercises `indicis colophon` on the combined plan.
 - [JavaScript](check.mjs) checks both builds against Rust for every plan and
