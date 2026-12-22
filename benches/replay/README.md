@@ -18,8 +18,22 @@ checking the reopened generation. Drop optional data on idle checkouts and
 bound concurrent rebuilds. Defer automatic migration of storage, persistence
 of derived data, approximate vectors and global ranking changes.
 
-This is an Indicis-side recommendation. Production rollout needs the
-host maintainers' decision and a repeat against the merged revision.
+**Defer changing the host default.** The evidence supports opt-in use
+for selected checkouts. The integration study leaves production routing
+to the host maintainers. It makes no change to downstream deployments.
+
+| Workload | Decision | Risk and rollback |
+| --- | --- | --- |
+| Exact and interior names | Offer literal trigrams | Short and broad requests can scan. Disable optional indexes under memory pressure. |
+| Analysed signatures and prose | Offer prepared trigrams. Evaluate term lists per collection. | Splitting identifiers can lose interior fragments. Retain literal mode for those queries. |
+| Ambiguous definitions | Keep contextual ranking opt-in | A role preference can suppress the desired declaration. Remove preferences for unknown intent. |
+| Live edits | Keep the authoritative store and batch updates | Frequent compaction amplifies writes. Pause maintenance, release pins and reopen at the last verified revision. |
+| Vector and hybrid retrieval | Keep exact search | Approximate hybrid recall fell on synthetic data. Defer HNSW and retain the exhaustive scorer. |
+
+See [target support](../../docs/go-platforms.md), [context judgements](../../docs/benchmarks/context.md),
+[durable maintenance](../../docs/benchmarks/maintenance.md) and
+[shared memory](../../docs/benchmarks/resident-memory.md) for the separate
+platform, ranking, recovery and checkout tests.
 
 ## Replay without changing the downstream checkout
 
@@ -46,13 +60,38 @@ go test -overlay="$TMPDIR/overlay.json" ./aide/pkg/codeindex -run '^TestResident
 go test -tags indicis_no_native -overlay="$TMPDIR/overlay.json" ./aide/pkg/codeindex -run '^TestResidentContract$' -count=1 -v
 ```
 
-The combined worktree at 99b283b with the platform changes from 379d0e1
-indexed 5,164 symbols. Sixteen requests per plan matched complete forced
-scan results at depth 20 with trigram, term and combined selection.
-With native loading disabled the same workload hydrated 141 hits from
-Bolt. A separate judged replay measured 10/16 top-five hits for Bleve,
-11/16 for identifier and 14/16 for lowercase literal. These targets
-measure the host workload only. No production service was changed.
+## Merged revision results
+
+The manual replay at Indicis 4bc591ea00b419a0af0e74a3538aa8e7c1b2789b
+indexed 5,164 symbols across 772 files. All 48 comparisons matched
+complete forced scan results at depth 20. One process selected trigrams,
+terms, then both engines. With native loading disabled the fallback
+hydrated all 141 returned hits through Bolt.
+
+The separate [judged comparison](../tantivy/README.md) used the same
+16 labels and 160 timed lookups per profile, including Bolt hydration.
+Times below are microseconds on a shared Linux amd64 Ryzen AI 5 340
+with a one-minute starting load of 4.87. Timings vary with load. Bleve
+rank order also varied across runs. The manual contract test above
+checks parity and fallback only.
+
+| Profile | Hits@5 of 16 | MRR@10 | Median | p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Bleve | 10 | .485 | 3581 | 6363 |
+| Literal | 14 | .505 | 2790 | 4605 |
+| Literal trigrams | 14 | .505 | 67 | 231 |
+| Identifier | 11 | .431 | 19561 | 32976 |
+| Prepared trigrams | 11 | .431 | 75 | 296 |
+| Prepared terms | 11 | .431 | 127 | 3085 |
+| Prepared terms and trigrams | 11 | .431 | 95 | 311 |
+
+Literal top-ten recovery was 4/4 for exact names, 4/4 for prefixes,
+4/4 for interior fragments and 3/4 for multiword requests. Identifier
+recovery was 4/4, 4/4, 0/4 and 3/4 respectively. These small families
+do not estimate overall relevance. Prepared terms visited up to 4,096
+rows on these requests. The combined plan visited at most 93 and used
+11,234,163 accounted bytes. Every accelerated result matched its own
+unconfigured profile.
 
 ## Scale endpoints
 
