@@ -1,5 +1,7 @@
-//! Deterministic v1 publication for public documents.
+//! Deterministic static publication for public documents.
+mod collection;
 use super::{Analyser, Card, Doc, Error, Manifest, Map, Params, Set, Shard};
+pub use collection::*;
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -285,103 +287,162 @@ pub fn publish_configured(
     settings: &StaticSettings,
     mut put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if !settings.k1.is_finite() || settings.k1 < 0.0 || !(0.0..=1.0).contains(&settings.b) {
-        return Err(Error::Invalid);
-    }
-    let id = match analyser {
-        Analyser::Simple => "simple-1",
-        Analyser::Simple2 => "simple-2",
-        Analyser::Simple2Full => "simple-2-full",
-        _ => return Err(Error::Invalid),
-    };
-    options.validate()?;
-    let mut sorted = Map::new();
-    let mut budget = 64usize << 20;
-    for d in docs {
-        if d.id.is_empty() || sorted.insert(d.id.as_str(), d).is_some() {
+    let source = Source::prepare(docs, options, analyser, settings)?;
+    let cards = source.cards(passages, &mut put)?;
+    let m = source.project(&cards, None, &mut put)?;
+    put(options.manifest, &encode(&m)?)
+}
+
+struct Source<'a> {
+    docs: Map<&'a str, &'a Document>,
+    settings: &'a StaticSettings,
+    analyser: Analyser,
+    profile: &'static str,
+    fuzzy: bool,
+    budget: usize,
+}
+
+impl<'a> Source<'a> {
+    fn prepare(
+        docs: &'a [Document],
+        options: PublicationOptions<'_>,
+        analyser: Analyser,
+        settings: &'a StaticSettings,
+    ) -> Result<Self, Error> {
+        if !settings.k1.is_finite() || settings.k1 < 0.0 || !(0.0..=1.0).contains(&settings.b) {
             return Err(Error::Invalid);
         }
-        budget = budget
-            .checked_sub(d.title.len() + d.body.len() + d.id.len() + d.url.len() + 128)
-            .ok_or(Error::Limit)?;
-    }
-    let count = u32::try_from(docs.len()).map_err(|_| Error::Limit)?;
-    let mut metadata = Map::new();
-    let mut fragments = Set::new();
-    let mut postings = Map::<char, Map<String, Vec<(&str, u32)>>>::new();
-    let mut total = 0u32;
-    let mut terms_left = 4_000_000usize;
-    for (id, d) in sorted {
-        if !settings.allow_large && d.body.len() + d.title.len() > 1 << 20 {
+        let id = match analyser {
+            Analyser::Simple => "simple-1",
+            Analyser::Simple2 => "simple-2",
+            Analyser::Simple2Full => "simple-2-full",
+            _ => return Err(Error::Invalid),
+        };
+        options.validate()?;
+        let mut sorted = Map::new();
+        let mut budget = 64usize << 20;
+        for d in docs {
+            if d.id.is_empty() || sorted.insert(d.id.as_str(), d).is_some() {
+                return Err(Error::Invalid);
+            }
+            budget = budget
+                .checked_sub(d.title.len() + d.body.len() + d.id.len() + d.url.len() + 128)
+                .ok_or(Error::Limit)?;
+        }
+        if !settings.allow_large && docs.iter().any(|d| d.body.len() + d.title.len() > 1 << 20) {
             return Err(Error::Limit);
         }
-        let tokens = settings.terms(d, analyser);
-        terms_left = terms_left.checked_sub(tokens.len()).ok_or(Error::Limit)?;
-        let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
-        total = total.checked_add(len).ok_or(Error::Limit)?;
-        let mut freq = Map::new();
-        for t in tokens {
-            *freq.entry(t).or_insert(0u32) += 1;
-        }
-        for (term, n) in freq {
-            budget = budget
-                .checked_sub(id.len() + term.len() + 16)
-                .ok_or(Error::Limit)?;
-            let c = term.chars().next().ok_or(Error::Invalid)?;
-            postings
-                .entry(c)
-                .or_default()
-                .entry(term)
-                .or_default()
-                .push((id, n));
-        }
-        let frag = fragment(
-            d,
+        Ok(Self {
+            docs: sorted,
+            settings,
             analyser,
-            passages && d.body.len() <= 1 << 20,
-            &mut fragments,
-            &mut put,
-        )?;
-        metadata.insert(id.into(), Doc { len, frag });
+            profile: id,
+            fuzzy: options.fuzzy,
+            budget,
+        })
     }
-    let mut grams = Map::<char, Map<String, Vec<&str>>>::new();
-    if options.fuzzy {
-        let mut remaining = 4_000_000usize;
-        for term in postings.values().flat_map(|p| p.keys()) {
-            let padded: Vec<_> = std::iter::once('$')
-                .chain(term.chars())
-                .chain(['$'])
-                .collect();
-            remaining = remaining
-                .checked_sub(padded.len() - 2)
-                .ok_or(Error::Limit)?;
-            let mut seen = Set::new();
-            for gram in padded.windows(3) {
-                if !seen.insert(gram) {
-                    continue;
-                }
-                let list = grams
-                    .entry(gram[0])
+    fn cards(&self, passages: bool, put: &mut Sink<'_>) -> Result<Map<&'a str, String>, Error> {
+        let mut seen = Set::new();
+        self.docs
+            .iter()
+            .map(|(&id, &d)| {
+                Ok((
+                    id,
+                    fragment(
+                        d,
+                        self.analyser,
+                        passages && d.body.len() <= 1 << 20,
+                        &mut seen,
+                        put,
+                    )?,
+                ))
+            })
+            .collect()
+    }
+    fn project(
+        &self,
+        cards: &Map<&str, String>,
+        field: Option<&FieldSource>,
+        put: &mut Sink<'_>,
+    ) -> Result<Manifest, Error> {
+        let settings = self.settings;
+        let mut budget = self.budget;
+        let count = u32::try_from(self.docs.len()).map_err(|_| Error::Limit)?;
+        let mut metadata = Map::new();
+        let mut postings = Map::<char, Map<String, Vec<(&str, u32)>>>::new();
+        let mut total = 0u32;
+        let mut terms_left = 4_000_000usize;
+        for (&id, &d) in &self.docs {
+            let tokens = match field {
+                None => settings.terms(d, self.analyser),
+                Some(source) => self
+                    .analyser
+                    .tokens(source.text(d)?)
+                    .into_iter()
+                    .map(|mut t| std::mem::take(&mut t.term))
+                    .collect(),
+            };
+            terms_left = terms_left.checked_sub(tokens.len()).ok_or(Error::Limit)?;
+            let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
+            total = total.checked_add(len).ok_or(Error::Limit)?;
+            let mut freq = Map::new();
+            for t in tokens {
+                *freq.entry(t).or_insert(0u32) += 1;
+            }
+            for (term, n) in freq {
+                budget = budget
+                    .checked_sub(id.len() + term.len() + 16)
+                    .ok_or(Error::Limit)?;
+                let c = term.chars().next().ok_or(Error::Invalid)?;
+                postings
+                    .entry(c)
                     .or_default()
-                    .entry(gram.iter().collect())
-                    .or_default();
-                budget = budget.checked_sub(term.len() + 8).ok_or(Error::Limit)?;
-                list.push(term);
+                    .entry(term)
+                    .or_default()
+                    .push((id, n));
+            }
+            let frag = cards[id].clone();
+            metadata.insert(id.into(), Doc { len, frag });
+        }
+        let mut grams = Map::<char, Map<String, Vec<&str>>>::new();
+        if self.fuzzy {
+            let mut remaining = 4_000_000usize;
+            for term in postings.values().flat_map(|p| p.keys()) {
+                let padded: Vec<_> = std::iter::once('$')
+                    .chain(term.chars())
+                    .chain(['$'])
+                    .collect();
+                remaining = remaining
+                    .checked_sub(padded.len() - 2)
+                    .ok_or(Error::Limit)?;
+                let mut seen = Set::new();
+                for gram in padded.windows(3) {
+                    if !seen.insert(gram) {
+                        continue;
+                    }
+                    let list = grams
+                        .entry(gram[0])
+                        .or_default()
+                        .entry(gram.iter().collect())
+                        .or_default();
+                    budget = budget.checked_sub(term.len() + 8).ok_or(Error::Limit)?;
+                    list.push(term);
+                }
             }
         }
+        let m = Manifest {
+            v: 1,
+            analyser: self.profile.into(),
+            bm25: Params {
+                k1: settings.k1,
+                b: settings.b,
+            },
+            count,
+            avgdl: f64::from(total) / f64::from(count.max(1)),
+            docs: metadata,
+            shards: shards("index", &postings, put)?,
+            trigrams: shards("trigram", &grams, put)?,
+        };
+        Ok(m)
     }
-    let m = Manifest {
-        v: 1,
-        analyser: id.into(),
-        bm25: Params {
-            k1: settings.k1,
-            b: settings.b,
-        },
-        count,
-        avgdl: f64::from(total) / f64::from(count.max(1)),
-        docs: metadata,
-        shards: shards("index", &postings, &mut put)?,
-        trigrams: shards("trigram", &grams, &mut put)?,
-    };
-    put(options.manifest, &encode(&m)?)
 }

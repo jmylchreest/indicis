@@ -1,0 +1,132 @@
+//! A fields-only publication should contain exactly the objects reachable from its manifest.
+use indicis::{
+    Analyser, Document, Error, FieldSource, PublicationOptions, Reader, StaticCollection,
+    StaticEngine, StaticField, StaticPlan, StaticSettings, publish_collection, publish_static,
+};
+use serde_json::Value;
+use std::{collections::BTreeMap, io};
+
+fn fields() -> StaticCollection {
+    StaticCollection {
+        engines: BTreeMap::from([(
+            "parts".into(),
+            StaticEngine::Fields {
+                fields: vec![
+                    StaticField {
+                        name: "title".into(),
+                        weight: 3.,
+                        source: FieldSource::Title,
+                    },
+                    StaticField {
+                        name: "body".into(),
+                        weight: 1.,
+                        source: FieldSource::Body,
+                    },
+                ],
+            },
+        )]),
+        plans: BTreeMap::from([(
+            "default".into(),
+            StaticPlan {
+                engines: vec!["parts".into()],
+                fusion: None,
+                weights: vec![],
+            },
+        )]),
+    }
+}
+
+fn doc() -> Document {
+    Document {
+        id: "guide".into(),
+        url: "/guide".into(),
+        title: "Orbits".into(),
+        body: format!("{}lateword", "orbits ".repeat(300)),
+        meta: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn shared_cards_and_projection_parity() -> Result<(), Box<dyn std::error::Error>> {
+    let mut files = BTreeMap::new();
+    let mut order = Vec::new();
+    let opts = PublicationOptions::default();
+    publish_collection(
+        &[doc()],
+        opts,
+        Analyser::Simple,
+        true,
+        &StaticSettings::default(),
+        &fields(),
+        |path, data| {
+            order.push(path.to_owned());
+            assert!(
+                files.insert(path.to_owned(), data.to_vec()).is_none(),
+                "duplicate {path}"
+            );
+            Ok(())
+        },
+    )?;
+    assert_eq!(order.pop().as_deref(), Some(opts.manifest));
+    let manifest: Value = serde_json::from_slice(&files[opts.manifest])?;
+    let parts = manifest["engines"]["parts"]["fields"]
+        .as_array()
+        .ok_or(Error::Invalid)?;
+    assert_eq!(parts.len(), 2);
+    let mut expected = BTreeMap::new();
+    publish_static(&[doc()], opts, Analyser::Simple, true, |path, data| {
+        if path.starts_with("fragment/") || path.starts_with("passage/") {
+            expected.insert(path.to_owned(), data.to_vec());
+        }
+        Ok(())
+    })?;
+    assert!(expected.keys().any(|p| p.starts_with("passage/")));
+    for field in parts {
+        let mut d = doc();
+        if field["name"] == "title" {
+            d.body.clear();
+        } else {
+            d.title.clear();
+        }
+        let mut index = Vec::new();
+        publish_static(&[d], opts, Analyser::Simple, false, |path, data| {
+            if path == opts.manifest {
+                index = data.to_vec();
+            } else if !path.starts_with("fragment/") {
+                expected.insert(path.to_owned(), data.to_vec());
+            }
+            Ok(())
+        })?;
+        let mut reference: Value = serde_json::from_slice(&index)?;
+        let card = &field["index"]["docs"]["guide"]["frag"];
+        assert!(expected.contains_key(card.as_str().ok_or(Error::Invalid)?));
+        reference["docs"]["guide"]["frag"] = card.clone();
+        assert_eq!(field["index"], reference);
+    }
+    expected.insert(opts.manifest.into(), files[opts.manifest].clone());
+    assert_eq!(files, expected);
+    let reader = Reader::open(|path| Ok(io::Cursor::new(&files[path])))?;
+    assert_eq!(
+        reader.query("lateword", 1, "default")?[0].card.title,
+        "Orbits"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_collection_does_not_write() {
+    let mut bad = fields();
+    bad.plans.clear();
+    for (docs, config) in [(vec![doc()], bad), (vec![doc(), doc()], fields())] {
+        let result = publish_collection(
+            &docs,
+            PublicationOptions::default(),
+            Analyser::Simple,
+            false,
+            &StaticSettings::default(),
+            &config,
+            |_, _| panic!("invalid input wrote files"),
+        );
+        assert!(matches!(result, Err(Error::Invalid)));
+    }
+}
