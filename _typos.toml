@@ -11,3 +11,7 @@ extend-exclude = [
     "benches/results/flames.html",
     "benches/flames.html.in",
 ]
+
+[default]
+# Immutable Go pseudo-version in the isolated BM25F benchmark.
+extend-ignore-re = ["f7279a603ede"]
