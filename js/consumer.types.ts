@@ -16,8 +16,12 @@ const multi = createMultiReader([{name:'local',reader}]);
 const {results} = await multi.queryWithStatus('deploy');
 text.highlight(results[0].label,results[0].match);
 standalone.createReader({base:'/'}).highlight(hit.title,hit.match);
-standalone.snippet(hit.text,hit.match);
+standalone.snippet(hit.text ?? hit.excerpt,hit.match);
 // @ts-expect-error A filter is synchronous and must return a boolean.
 createReader({base:'/',filter:async()=>true});
 // @ts-expect-error Synchronous text helpers require the standalone entry.
 reader.highlight('deploy','dep');
+// Historical fragments may provide only an excerpt.
+text.snippet(hit.text ?? hit.excerpt,hit.match);
+// @ts-expect-error A preview must be checked for null before using string methods.
+hit.text.toLowerCase();

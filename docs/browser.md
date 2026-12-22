@@ -67,6 +67,7 @@ for (const hit of await reader.query(query, 8)) {
 }
 ```
 
+Historical cards can have `hit.text === null`. Fall back to `hit.excerpt` as above.
 Pass each hit's own `match` to respect its source analyser and accepted fuzzy
 spellings. The helpers are synchronous after loading. A query loads any
 Unicode tables it needs. For raw strings before a query, specify
@@ -86,7 +87,8 @@ A custom snippet strategy receives the matching spans and original text.
 Return the zero-based index of the match to centre the window on. For example,
 `text.snippet(preview, match, {snippetStrategy: spans => spans.length - 1})`
 selects the final occurrence. Use `first`, `coverage` or `density` for the
-built-in strategies. No callback runs for empty matches.
+built-in strategies. No callback runs for empty matches. On the standalone
+reader, a per-call `snippetStrategy` overrides the reader default for that call.
 
 ### Observe a search
 
@@ -108,6 +110,7 @@ const all = createMultiReader([{name: 'local', reader: local}], {hooks});
 Use the `createMultiReader` export for federation. Query events wrap a public
 `query` or `queryWithStatus` call. Hybrid readers also accept `hooks` alongside
 `lexical` and `semantic`. The end status is `success`, `aborted` or `error`.
+An aborted caller signal reports `aborted` even with a custom reason.
 A successful federated call can report unavailable sources through
 `onSourceError` and `queryWithStatus`. Resource events on individual readers
 cover manifest, engine instance, shard, fragment and passage loads and reuse.
@@ -132,6 +135,9 @@ ranking remains portable across languages. Application callbacks are local
 JavaScript configuration and cannot be supplied in an index.
 
 1. Execute the named plan, including any fusion within the publication.
+   The built-in engines share up to four concurrent shard reads per query
+   or prefetch across all fields and engines. Independent sources have
+   independent limits.
 2. Filter IDs and scores before the limit. Return a boolean. Filtering is
    a display policy. Publish only public data.
 3. Return a finite score from `rerank`. Ties retain plan order. Both

@@ -8,7 +8,7 @@ function observer(hooks) {
   };
 }
 
-async function observed(notify, operation) {
+async function observed(notify, signal, operation) {
   const start = performance.now();
   notify('onQueryStart', {});
   let count = 0, status = 'error';
@@ -18,7 +18,7 @@ async function observed(notify, operation) {
     status = 'success';
     return value;
   } catch (error) {
-    if (error?.name === 'AbortError') status = 'aborted';
+    if (signal?.aborted || error?.name === 'AbortError') status = 'aborted';
     throw error;
   } finally {
     notify('onQueryEnd', {status, count, durationMs:performance.now()-start});
@@ -32,8 +32,8 @@ export function hybridReader(scorer, {lexical, semantic, hooks}) {
   if (readers.some(reader => typeof reader?.query !== 'function')) {
     throw new TypeError('Hybrid search requires lexical and semantic readers');
   }
-  async function query(...args) {
-    return observed(notify, async () => (await scorer()).hybrid(prepare, readers, ...args));
+  async function query(q, limit, options) {
+    return observed(notify, options?.signal, async () => (await scorer()).hybrid(prepare, readers, q, limit, options));
   }
   return {query};
 }
@@ -51,9 +51,9 @@ export function multiReader(scorer, sources, {hooks} = {}) {
     return {name, reader};
   });
 
-  function queryWithStatus(...args) {
-    return observed(notify, async () => {
-      const value = await (await scorer()).federate(prepare, sites, ...args);
+  function queryWithStatus(q, limit, options) {
+    return observed(notify, options?.signal, async () => {
+      const value = await (await scorer()).federate(prepare, sites, q, limit, options);
       for (const source of value.unavailable) notify('onSourceError', {source});
       return value;
     });
@@ -206,11 +206,11 @@ export function reader(opts, registry, helpers, unicode, scorer) {
         },
       };
     },
-    query: (q, limit = 10, {signal, plan: name = opts.plan} = {}) => observed(notify, () => run((current, token) => current.query(q, limit, token, name), signal)),
+    query: (q, limit = 10, {signal, plan: name = opts.plan} = {}) => observed(notify, signal, () => run((current, token) => current.query(q, limit, token, name), signal)),
     prefetch: (q, {signal, plan: name = opts.plan} = {}) => run((current, token) => current.prefetch(q, token, name), signal),
     loadManifest: () => run((current, signal) => current.loadManifest(signal)),
     ...(helpers && {
-      snippet: (text, query, options) => helpers.snippet(text, query, {...options, snippetStrategy: strategy, analyser:index?.analyser}),
+      snippet: (text, query, options) => helpers.snippet(text, query, {...options, snippetStrategy: options?.snippetStrategy ?? strategy, analyser:index?.analyser}),
       analyse: text => helpers.analyse(text, index?.analyser),
       highlight: (text, query) => helpers.highlight(text, query, index?.analyser),
       countMatches: (text, query) => helpers.countMatches(text, query, index?.analyser),
@@ -292,9 +292,13 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     }));
   }
 
+  function dispatch(engines, method, q, signal) {
+    const pool = {free:batchSize, waiting:[]};
+    return Promise.all(engines.map(engine => engine[method](q, signal, pool)));
+  }
   async function rank(q, signal, name = 'default') {
     const engines = await select(name, signal);
-    const lists = await Promise.all(engines.map(e => e.rank(q, signal)));
+    const lists = await dispatch(engines, 'rank', q, signal);
     signal?.throwIfAborted();
     const result = lists.length === 1 ? lists[0] : (await scorer()).combine(lists, configuration.plans.get(name ?? 'default'));
     const info = opts.filter || opts.rerank || opts.transform ? Object.freeze({query:q,plan:name}) : null;
@@ -313,7 +317,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
   }
   async function prefetch(q, signal, name) {
     const engines = await select(name, signal);
-    await Promise.all(engines.map(e => e.prefetch(q, signal)));
+    await dispatch(engines, 'prefetch', q, signal);
   }
   async function describe(signal) {
     const m = await getManifest(signal);

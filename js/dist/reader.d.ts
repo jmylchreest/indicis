@@ -29,7 +29,7 @@ export interface Hit extends Candidate {
   title: string;
   url: string;
   excerpt: string;
-  text: string;
+  text: string | null;
   meta: Record<string,string>;
   match: Match;
 }

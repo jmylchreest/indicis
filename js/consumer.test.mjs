@@ -1,3 +1,4 @@
+import {gzipSync} from 'node:zlib';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -125,5 +126,72 @@ for (const [name,api] of Object.entries({standalone,modular})) {
     assert.ok(events.some(e=>e.source==='offline'));
     assert.ok(!JSON.stringify(events).includes('secret'));
     assert.ok(events.every(e=>!('query' in e)));
+  });
+}
+
+test('standalone snippet prefers the per-call strategy and keeps the reader default',()=>{
+  const reader=standalone.createReader({...site(),snippetStrategy:()=>0});
+  const preview='go '+'x '.repeat(40)+'gone';
+  const options={max:12,radius:6};
+  const marked=opts=>reader.snippet(preview,'go',opts).find(p=>p.mark)?.text;
+  assert.equal(marked({...options,snippetStrategy:()=>1}),'gone');
+  assert.equal(marked(options),'go');
+});
+
+for (const [name,api] of Object.entries({standalone,modular})) {
+  test(name+' custom abort reasons survive direct, hybrid and federated queries',async()=>{
+    const statuses=[];
+    const hooks={onQueryEnd:({status})=>statuses.push(status)};
+    const reader=api.createReader({...site(),hooks});
+    const multi=api.createMultiReader([{name:'site',reader}],{hooks});
+    const hybrid=api.createHybridReader({lexical:reader,semantic:reader,hooks});
+    for(const target of [reader,multi,hybrid]) {
+      const reason=new Error('superseded');
+      await assert.rejects(target.query('go',1,{signal:AbortSignal.abort(reason)}),err=>err===reason);
+      assert.equal(statuses.at(-1),'aborted');
+    }
+  });
+  test(name+' combined queries and prefetch share four shard slots across all projections',async()=>{
+    const letters=[...'abcd'];
+    const index=prefix=>({
+      v:1,analyzer:'simple-1',docCount:1,avgdl:4,bm25:{k1:1.2,b:0.75},
+      docs:{guide:{len:4,frag:'guide.json'}},
+      shards:letters.map(ch=>({lo:ch,hi:ch,file:prefix+ch})),
+    });
+    const manifest={v:2,analyzer:'simple-1',engines:{
+      all:{type:'bm25-v1',ranking:'bm25-v1',index:index('all')},
+      parts:{type:'fields-v1',ranking:'best-field-v1',fields:['title','body'].map(name=>({
+        name,weight:1,index:index(name),
+      }))},
+    },plans:{default:{engines:['all','parts'],fusion:'rrf-v1'}}};
+    for (const action of ['query','prefetch','cancel']) {
+      const controller=new AbortController();
+      const reason=new Error('replaced');
+      let status;
+      let active=0,peak=0,reads=0;
+      const reader=api.createReader({base:'/',hooks:{onQueryEnd:e=>{status=e.status;}},fetch:async path=>{
+        if(path==='/manifest.json') return Response.json(manifest);
+        if(path==='/guide.json') return Response.json({title:'guide',url:'/guide',excerpt:'preview'});
+        reads++;
+        peak=Math.max(peak,++active);
+        await new Promise(resolve=>setTimeout(resolve,3));
+        if(action==='cancel') controller.abort(reason);
+        active--;
+        return new Response(gzipSync(JSON.stringify({[path.at(-1)]:[['guide',1]]})));
+      }});
+      if(action==='cancel') {
+        await assert.rejects(reader.query('a b c d',1,{signal:controller.signal}),err=>err===reason);
+        assert.equal(status,'aborted');
+        assert.equal(reads,4);
+        continue;
+      }
+      await reader[action]('a b c d');
+      assert.equal(peak,4,action+' peak '+peak);
+      assert.equal(reads,12);
+      const [hit]=await reader.query('a b c d',1);
+      assert.equal(hit.text,null);
+      assert.equal(hit.score,2/61);
+      assert.equal(reads,12);
+    }
   });
 }
