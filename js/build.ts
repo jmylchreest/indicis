@@ -70,7 +70,7 @@ async function emit(path:string,source:string) {
   }
 }
 await emit('js/search.js',standalone);
-await emit('go/search/browser/search.js',standalone);
+await emit('embed/go/search.js',standalone);
 for (const [name,source] of files) {
   await emit('js/dist/'+name,source);
   await emit('embed/go/'+(goDirs[name] ?? '')+name,source);

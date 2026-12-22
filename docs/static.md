@@ -74,14 +74,18 @@ For modular loading, follow the [Go embed migration](browser.md#embed-in-a-publi
 The separate `embed/go` module lets a publisher ship just the engines and
 analysers used by its indexes.
 
-Go publishers can write the matching standalone module with the [optional browser package](../go/search/browser). In a function returning an error, use the same `search.Writer` as the publisher.
+For a self-contained reader, write the script and licence from the
+[Go asset module](../embed/go) using the same `search.Writer` as the publisher.
 
 ```go
-// import "github.com/jmylchreest/indicis/go/search/browser"
-return dst.Put("search.js", browser.Bytes())
+// import assets "github.com/jmylchreest/indicis/embed/go"
+for name, data := range assets.Standalone() {
+    if err := dst.Put(name, []byte(data)); err != nil { return err }
+}
+return nil
 ```
 
-This needs only Go. Importing `search` alone leaves the script out of your binary. Keep the script’s attribution and distribute its [Apache-2.0 licence](../go/search/LICENSE).
+This needs only Go. Importing `search` alone leaves the script out of your binary. Keep the script’s attribution and distribute its [Apache-2.0 licence](../embed/go/LICENSE).
 
 Alternatively, copy [search.js](../js/search.js) and the generated `public-index/` directory to your web root. Run this code in a module at the root.
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Removed `go/search/browser`. Go publishers now import `github.com/jmylchreest/indicis/embed/go` as `assets`. Replace `browser.Bytes()` with [a bundle of files](docs/browser.md#embed-in-a-publisher) from `assets.Standalone()` or `assets.FromManifests`. Native indexing and queries stay in `go/search`.
+
 ### Added
 
 - Rust, Go and the CLI now query the same experimental v2 static plans as JavaScript, including best-field ranking and four fusion rules. Existing v1 searches use the default plan.

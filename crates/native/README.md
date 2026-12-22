@@ -2,7 +2,7 @@
 
 The Rust engines live in [indicis](../indicis). The synchronous ABI preserves `indicis_batch_v1` and `indicis_resident_v1`. Go uses `indicis_resident_v2`, which writes one status byte on failure before returning zero. Batch and `indicis_call_v1` return status directly. Zero indicates success, 1 invalid input, 2 a stale generation, 3 a resource limit and 4 unavailability. The [ranked and resident entry points](src/lib.rs) accept v1 JSON. [Static and history calls](src/bindings.rs) use a separate tagged request with callbacks for data transfer. Only this crate permits linker export attributes. It contains no unsafe blocks.
 
-The [internal Go transport](../../go/internal/native) selects a compressed library using Go platform filenames. It loads the library once and retains the callback trampolines for the process lifetime. Public Go packages own API adaptation and user callbacks. The browser package requires no native library.
+The [internal Go transport](../../go/internal/native) selects a compressed library using Go platform filenames. It loads the library once and retains the callback trampolines for the process lifetime. Public Go packages own API adaptation and user callbacks. The [Go asset module](../../embed/go) requires no native library.
 
 ## Updating libraries
 

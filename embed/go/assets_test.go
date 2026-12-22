@@ -1,13 +1,31 @@
 package assets_test
 
 import (
+	"os"
+	"testing"
+
 	assets "github.com/jmylchreest/indicis/embed/go"
 	"github.com/jmylchreest/indicis/embed/go/engines"
 	"github.com/jmylchreest/indicis/embed/go/engines/bm25"
 	"github.com/jmylchreest/indicis/embed/go/engines/fields"
-	"os"
-	"testing"
 )
+
+func TestStandalone(t *testing.T) {
+	files := assets.Standalone()
+	if len(files) != 2 {
+		t.Fatalf("unexpected standalone file count: %d", len(files))
+	}
+	for _, name := range []string{"search.js", "LICENSE"} {
+		data, err := os.ReadFile("../../js/" + name)
+		if err != nil || len(data) == 0 || files[name] != string(data) {
+			t.Fatalf("standalone asset %s differs: %v", name, err)
+		}
+	}
+	delete(files, "search.js")
+	if assets.Standalone()["search.js"] == "" {
+		t.Fatal("caller changed the next bundle")
+	}
+}
 
 func TestSelection(t *testing.T) {
 	type object = map[string]any

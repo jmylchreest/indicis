@@ -6,8 +6,8 @@ checks it against Rust and runs JavaScript in Bun and Chrome.
 
 ## Pick the distribution
 
-- Existing sites can keep `js/search.js` or `go/search/browser.Bytes()`.
-  They remain self-contained and include the synchronous text helpers.
+- The self-contained `js/search.js` includes the synchronous text helpers.
+  Go publishers can distribute it with its licence using `assets.Standalone()`.
 - For lazy loading, serve [js/dist](../js/dist) under one directory with JavaScript
   MIME types. Keep relative file names, LICENSE and Unicode notices intact.
   Use a versioned URL for the directory and deploy it atomically. The entry
@@ -47,11 +47,14 @@ rejected remote URLs. Use `createMultiReader` for independent sources and
 | Use case | Go import | Files to serve |
 |---|---|---|
 | Build or query a native index | `github.com/jmylchreest/indicis/go/search` | Index files only |
-| Keep one self-contained script | `github.com/jmylchreest/indicis/go/search/browser` | `browser.Bytes()` as `search.js` and its licence |
+| Keep one self-contained script | `github.com/jmylchreest/indicis/embed/go` | Both files from `assets.Standalone()` |
 | Load browser engines on demand | `github.com/jmylchreest/indicis/embed/go` | All files returned by the asset selector |
 
-Existing standalone callers can keep their imports. For modular delivery,
-replace the `browser.Bytes()` write and update the browser import to
+**Breaking Go change.** Remove the `go/search/browser` import and add
+`assets "github.com/jmylchreest/indicis/embed/go"`. Replace the single
+`browser.Bytes()` write with a loop over the returned bundle. For one
+script, use `files := assets.Standalone()` and keep the browser import of
+`search.js`. For modular delivery, use the selector below and import
 `./assets/reader.js`. The `createReader(...).query(...)` call stays the same.
 The [Go asset module](../embed/go) works independently of the native binding.
 It first ships after v0.0.9. For an unreleased checkout use the

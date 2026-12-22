@@ -11,7 +11,6 @@ browzer = "browzer"
 extend-exclude = [
     "js/dist/**",
     "embed/**/*.js",
-    "go/search/browser/search.js",
     "js/search.js",
     "js/src/unicode.js",
     "crates/indicis/tests/colophon/**",

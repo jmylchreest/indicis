@@ -7,6 +7,9 @@ import (
 	"fmt"
 )
 
+//go:embed search.js
+var standalone string
+
 //go:embed reader.js
 var reader string
 
@@ -23,6 +26,12 @@ type Module struct {
 
 // Bundle is a set of files to publish in one directory.
 type Bundle map[string]string
+
+// Standalone returns the self-contained search.js and its licence.
+// Publish both files together. No other JavaScript modules are needed.
+func Standalone() Bundle {
+	return Bundle{"search.js": standalone, "LICENSE": license}
+}
 
 // Files resolves the shared dependencies of explicitly linked modules.
 func Files(modules ...Module) Bundle {
