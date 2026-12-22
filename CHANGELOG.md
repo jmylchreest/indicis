@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-22
+
 ### Added
 
 - Rust and Go resident collections support engine discovery, per-query plan selection, explanations, optional diagnostics and budgeted trigram, equality and analysed-field indexes.
