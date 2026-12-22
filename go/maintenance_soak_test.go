@@ -66,13 +66,32 @@ func TestMaintenanceSoak(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pin.Close()
+	threshold := os.Getenv("INDICIS_SOAK_MIN_RECLAIM")
+	var minReclaim uint64
+	if threshold != "" {
+		minReclaim, err = strconv.ParseUint(threshold, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var interval time.Duration
+	if raw := os.Getenv("INDICIS_SOAK_INTERVAL"); raw != "" {
+		interval, err = time.ParseDuration(raw)
+		if err != nil || interval < 0 {
+			t.Fatal("invalid edit interval")
+		}
+	}
+	var markers sync.Map
+	head := s.Generation
+	markers.Store(head, "0")
 	q := Query{Text: "marker"}
 	check := func(db *Database) error {
 		got, st, e := db.Search(ctx, q)
 		if e != nil {
 			return e
 		}
-		if got.Total != 1 || len(got.Hits) != 1 || got.Hits[0].ID != strconv.FormatUint((st.Generation-1)/2, 10) {
+		want, ok := markers.Load(st.Generation)
+		if !ok || got.Total != 1 || len(got.Hits) != 1 || got.Hits[0].ID != want {
 			return fmt.Errorf("inconsistent result generation %d", st.Generation)
 		}
 		return nil
@@ -115,15 +134,19 @@ func TestMaintenanceSoak(t *testing.T) {
 	var rewritten uint64
 	var logical int
 	retries := 0
+	schedule := time.Now()
 	for i := 1; i <= edits; i++ {
+		time.Sleep(time.Until(schedule))
+		schedule = schedule.Add(interval)
 		delta := Changes{Records: []Record{marker(i)}, Delete: []Key{{"edit", strconv.Itoa(i - 1)}}}
 		bytes, e := json.Marshal(delta)
 		if e != nil {
 			t.Fatal(e)
 		}
 		logical += len(bytes)
+		markers.Store(head+1, strconv.Itoa(i))
 		before := time.Now()
-		update, e := d.Commit(ctx, uint64(i)*2, delta)
+		update, e := d.Commit(ctx, head, delta)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -134,15 +157,33 @@ func TestMaintenanceSoak(t *testing.T) {
 			}
 			retries++
 		}
+		head = update.Generation
+		markers.Store(head+1, strconv.Itoa(i))
+		if threshold != "" {
+			budget.Force = false
+			before = time.Now()
+			job, e := d.CompactIfNeeded(ctx, budget, minReclaim)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if job.Completed != 0 {
+				rewritten += job.WrittenBytes
+				publishes = append(publishes, time.Since(before))
+			}
+			head = job.Generation
+			continue
+		}
 		prepared, e := d.Prepare(ctx, update.Generation, budget, nil)
 		if e != nil {
 			t.Fatal(e)
 		}
 		rewritten += prepared.WrittenBytes
 		before = time.Now()
-		if _, e = d.PublishCompaction(ctx, prepared.Ticket); e != nil {
+		published, e := d.PublishCompaction(ctx, prepared.Ticket)
+		if e != nil {
 			t.Fatal(e)
 		}
+		head = published.Generation
 		publishes = append(publishes, time.Since(before))
 	}
 	stop()
@@ -151,7 +192,7 @@ func TestMaintenanceSoak(t *testing.T) {
 		t.Fatal(err)
 	}
 	peak := disk()
-	head := uint64(2*edits + 2)
+
 	if _, err = d.Collect(ctx, head, 1, true); err != ErrBusy {
 		t.Fatal(err)
 	}
@@ -173,6 +214,12 @@ func TestMaintenanceSoak(t *testing.T) {
 	if len(readers) == 0 {
 		t.Fatal("no reader progress")
 	}
-	quantile := func(a []time.Duration, p int) time.Duration { slices.Sort(a); return a[(len(a)*p-1)/100] }
-	t.Logf("edits=%d elapsed=%v reads=%d p50=%v p95=%v p99=%v commit95=%v publish95=%v retries=%d logical=%d new=%d staged=%d before=%d peak=%d after=%d reclaimed=%d", edits, elapsed, len(readers), quantile(readers, 50), quantile(readers, 95), quantile(readers, 99), quantile(commits, 95), quantile(publishes, 95), retries, logical, peak-base, rewritten, base, peak, final, peak-final)
+	quantile := func(a []time.Duration, p int) time.Duration {
+		if len(a) == 0 {
+			return 0
+		}
+		slices.Sort(a)
+		return a[(len(a)*p-1)/100]
+	}
+	t.Logf("edits=%d publications=%d elapsed=%v reads=%d p50=%v p95=%v p99=%v commit95=%v publish95=%v retries=%d logical=%d new=%d staged=%d before=%d peak=%d after=%d reclaimed=%d", edits, len(publishes), elapsed, len(readers), quantile(readers, 50), quantile(readers, 95), quantile(readers, 99), quantile(commits, 95), quantile(publishes, 95), retries, logical, peak-base, rewritten, base, peak, final, peak-final)
 }

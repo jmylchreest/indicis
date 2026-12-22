@@ -146,16 +146,39 @@ func (d *Database) Pin(ctx context.Context) (*Database, error) {
 // Compact reserves one writer turn for a bounded retry after stale preparations.
 // Readers still run during the rewrite. Use one maintenance scheduler per handle.
 func (d *Database) Compact(ctx context.Context, b CompactionBudget) (MaintenanceStats, error) {
+	return d.compact(ctx, b, nil)
+}
+
+// CompactIfNeeded reserves one writer turn and publishes only if the Rust
+// planner finds work with at least minReclaim estimated reclaimable bytes.
+// A skipped call returns the plan with Completed zero and preserves the
+// generation. Use Force=false for routine maintenance. The estimate does
+// not include manifest overhead or account for pinned generations.
+func (d *Database) CompactIfNeeded(ctx context.Context, b CompactionBudget, minReclaim uint64) (MaintenanceStats, error) {
+	return d.compact(ctx, b, &minReclaim)
+}
+
+func (d *Database) compact(ctx context.Context, b CompactionBudget, minReclaim *uint64) (MaintenanceStats, error) {
 	if d == nil || d.state == nil {
 		return MaintenanceStats{}, ErrClosed
 	}
 	d.state.writer.Lock()
 	defer d.state.writer.Unlock()
-	snapshot, err := d.Stats(ctx)
-	if err != nil {
-		return MaintenanceStats{}, err
+	var generation uint64
+	if minReclaim != nil {
+		plan, err := d.Plan(ctx, b)
+		if err != nil || plan.Buckets == 0 || plan.ReclaimableBytes < *minReclaim {
+			return plan, err
+		}
+		generation = plan.Generation
+	} else {
+		snapshot, err := d.Stats(ctx)
+		if err != nil {
+			return MaintenanceStats{}, err
+		}
+		generation = snapshot.Generation
 	}
-	job, err := d.Prepare(ctx, snapshot.Generation, b, nil)
+	job, err := d.Prepare(ctx, generation, b, nil)
 	if err != nil {
 		return MaintenanceStats{}, err
 	}
