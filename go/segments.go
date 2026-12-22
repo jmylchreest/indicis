@@ -209,7 +209,15 @@ func (s *Segments) Candidates(ctx context.Context, q CandidateQuery, allow, yiel
 			if ok == 0 {
 				continue
 			}
-			for j, end := first[i], block.End(start+i); j < end; j++ {
+			// The first visible key already passed allow in this batch.
+			// Check freshness once before yielding it. Later keys also need
+			// a check after allow, which can cancel or update the view.
+			j := first[i]
+			if !current() || !yield(Key(block.Keys[j])) {
+				return false
+			}
+			for end := block.End(start + i); j+1 < end; {
+				j++
 				if !current() {
 					return false
 				}
@@ -217,7 +225,7 @@ func (s *Segments) Candidates(ctx context.Context, q CandidateQuery, allow, yiel
 					continue
 				}
 				k := Key(block.Keys[j])
-				if j != first[i] && !allow(k) {
+				if !allow(k) {
 					continue
 				}
 				if !current() || !yield(k) {

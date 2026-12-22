@@ -319,3 +319,33 @@ func TestAppendProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelDuringDuplicateAuthorization(t *testing.T) {
+	seg, err := BuildSegment([]Record{
+		{Namespace: "a", ID: "1", Text: "git"},
+		{Namespace: "a", ID: "2", Text: "git"},
+		{Namespace: "a", ID: "3", Text: "git"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+	view, err := FromDisjoint(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	checked, emitted := 0, 0
+	err = view.Candidates(ctx, Prefix("git"), func(Key) bool {
+		checked++
+		if checked == 3 {
+			cancel()
+		}
+		return checked != 1
+	}, func(Key) bool { emitted++; return true })
+	if err != context.Canceled || checked != 3 || emitted != 1 {
+		t.Fatalf("checks=%d emitted=%d err=%v", checked, emitted, err)
+	}
+}
