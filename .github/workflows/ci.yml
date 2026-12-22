@@ -206,6 +206,29 @@ jobs:
           go mod download
           go mod verify
           go test -count=1 ./...
+      - name: Link consumer tests for all six targets and exercise host fallback
+        if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              GOOS="$os" GOARCH="$arch" go test -c -o "$RUNNER_TEMP/$os-$arch.test" .
+            done
+          done
+          go test -tags indicis_no_native -run '^TestNativeAvailability$' .
+      - name: Exercise Linux fallback with executable mappings denied
+        if: matrix.os == 'ubuntu-latest' && matrix.go == 'stable'
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go test -c -tags indicis_test_unavailable -o "$RUNNER_TEMP/noexec.test" .
+          dir=$(mktemp -d "$RUNNER_TEMP/indicis.XXXXXXXX")
+          sudo mount -t tmpfs -o "noexec,nodev,nosuid,mode=0700,uid=$(id -u)" tmpfs "$dir"
+          trap 'sudo umount "$dir" && rmdir "$dir"' EXIT
+          TMPDIR="$dir" "$RUNNER_TEMP/noexec.test" -test.run '^TestNativeAvailability$'
   deny:
     runs-on: ubuntu-latest
     permissions:

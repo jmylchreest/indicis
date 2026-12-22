@@ -12,6 +12,9 @@ import (
 )
 
 func TestNativeSymbolLookup(t *testing.T) {
+	if err := NativeAvailable(); err != nil {
+		t.Fatal(err)
+	}
 	weights := map[string]any{"policy": map[string]any{"text": map[string]any{"kind": "text", "analyzer": "identifier-1"}, "language": map[string]any{"kind": "keywords", "project": true, "aggregate": true}}}
 	native := NativeClient{Weights: weights}
 	records := []Record{{Namespace: "aide", ID: "1", Text: "HTTPClient", Tags: map[string][]string{"language": {"go", "go"}}}}
