@@ -18,7 +18,10 @@ compiled. On a miss, the backing store supplies a complete object. The cache
 retains decoded postings, fuzzy dictionaries, external metadata columns and
 cards. It evicts the least recently used idle objects. An oversized object
 or one that cannot fit beside pinned entries is used for the query and
-bypasses retention. Concurrent misses can read the same object twice. The
+bypasses retention. To bound time spent scanning busy objects under the
+cache lock, admission also bypasses retention after encountering 64 pinned
+entries. A failed admission leaves idle objects in place. Explicit trimming
+still checks the whole cache. Concurrent misses can read the same object twice. The
 loader runs outside cache locks. Failed reads can be retried.
 
 **The byte limit covers estimated retained object charges.** It includes a
@@ -149,3 +152,13 @@ The report includes a 4,096-document broad query alongside selective queries.
 Check bypasses and evictions when latency rises. Frequent bypasses suggest
 that objects exceed the budget or that concurrent readers pin available space.
 Observe process RSS separately before setting a production budget.
+
+To exercise contention, run the following from the repository root.
+
+```sh
+cargo test --release -p indicis --lib pinned_contention -- --ignored --nocapture
+```
+
+Four workers issue 2,000 misses in total while 1,024 entries stay pinned.
+The test reports elapsed time and checks that every miss bypassed retention.
+Compare repeated runs on the same machine.

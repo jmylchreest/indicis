@@ -159,8 +159,10 @@ try {
   }
   // Force a single common term across more rows than the small cache can retain.
   const broad = Array.from({length:4096},(_,i)=>({...docs[i%docs.length],id:'wide-'+i}));
+  const baseline=build(broad,{bm25,fields});
+  const reference=measure(baseline.root,'bm25+fields (4096)','v2');
   const site=build(broad,{bm25,fields},{inline_bytes:1});
-  measure(site.root,'bm25+fields (4096)','v3 external');
+  measure(site.root,'bm25+fields (4096)','v3 external',reference);
   const report=['## Static readers — lazy, eager and budgeted',
     samples+' fresh opens per mode after warmup. Median open and first top-10 query on a warm filesystem. Repeat queries mix selective, broad, prefix, typo and miss cases. All rankings and card titles and URLs checked against Rust lazy v2.',
     '',...timings,'','## Retained cache per reader after six searches',

@@ -85,7 +85,7 @@ impl StaticSnapshot {
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.make_room(0);
+        cache.make_room(0, true);
     }
 }
 
@@ -168,21 +168,42 @@ impl Objects {
         }
     }
 
-    fn make_room(&mut self, target: u64) {
-        let mut pinned = Vec::new();
-        while self.stats.used > target {
-            let Some((stamp, key)) = self.order.pop_first() else {
+    fn make_room(&mut self, target: u64, trim: bool) {
+        const MAX_PINNED: usize = 64;
+        if self.stats.used <= target {
+            return;
+        }
+        // Bound fruitless work under the shared lock. Admission is optional,
+        // whereas an explicit trim must visit every idle entry.
+        let mut pinned = 0;
+        let mut remaining = self.stats.used;
+        let mut victims = Vec::new();
+        for (&stamp, key) in &self.order {
+            let entry = &self.entries[key];
+            if Arc::strong_count(&entry.data) > 1 {
+                pinned += 1;
+                if !trim && pinned >= MAX_PINNED {
+                    return;
+                }
+                continue;
+            }
+            victims.push(stamp);
+            remaining -= entry.charge;
+            if remaining <= target {
                 break;
-            };
-            if Arc::strong_count(&self.entries[&key].data) > 1 {
-                pinned.push((stamp, key));
-            } else if let Some(entry) = self.entries.remove(&key) {
-                self.stats.used -= entry.charge;
-                self.stats.evictions += 1;
-                self.stats.entries -= 1;
             }
         }
-        self.order.extend(pinned);
+        // Do not evict useful objects for an admission that will fail.
+        if !trim && remaining > target {
+            return;
+        }
+        for stamp in victims {
+            let key = self.order.remove(&stamp).expect("selected LRU entry");
+            self.entries.remove(&key);
+            self.stats.evictions += 1;
+            self.stats.entries -= 1;
+        }
+        self.stats.used = remaining;
     }
 
     pub(super) fn load<T: Payload>(
@@ -218,7 +239,7 @@ impl Objects {
             return entry.data.clone().downcast().map_err(|_| Error::Invalid);
         }
         if let Some(target) = state.stats.limit.checked_sub(charge) {
-            state.make_room(target);
+            state.make_room(target, false);
             if state.stats.used <= target {
                 state.clock += 1;
                 let stamp = state.clock;
@@ -240,5 +261,67 @@ impl Objects {
         state.stats.bypasses += 1;
         drop(state);
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn load(cache: &Mutex<Objects>, path: &str) -> Result<Arc<Vec<u32>>, Error> {
+        Objects::load(cache, path, &mut 1024, |_| Ok(vec![1]))
+    }
+
+    #[test]
+    fn pinned_admission_and_trim() -> Result<(), Error> {
+        let mut cache = Mutex::new(Objects::new(u64::MAX));
+        drop(load(&cache, "old")?);
+        let pins = (0..64)
+            .map(|i| load(&cache, &format!("{i:03}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(load(&cache, "new")?);
+        let stats = &mut cache.get_mut().expect("exclusive access").stats;
+        stats.limit = stats.used;
+        drop(load(&cache, "larger")?);
+        let objects = cache.get_mut().expect("exclusive access");
+        assert_eq!(objects.stats.bypasses, 1);
+        assert_eq!(objects.stats.evictions, 0);
+        objects.make_room(0, true);
+        assert_eq!(objects.stats.entries, pins.len());
+        assert_eq!(objects.stats.evictions, 2);
+        drop(pins);
+        objects.make_room(0, true);
+        assert_eq!(objects.stats.used, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "contention benchmark, run with --release --ignored --nocapture"]
+    fn pinned_contention() -> Result<(), Error> {
+        let mut cache = Mutex::new(Objects::new(u64::MAX));
+        let pins = (0..1024)
+            .map(|i| load(&cache, &format!("{i:04}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let stats = &mut cache.get_mut().expect("exclusive access").stats;
+        stats.limit = stats.used;
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        load(&cache, "miss").expect("bypass");
+                    }
+                });
+            }
+        });
+        println!(
+            "2000 misses, four workers, 1024 pinned entries in {:?}",
+            start.elapsed()
+        );
+        let stats = cache.into_inner().expect("workers joined").stats;
+        assert_eq!(stats.bypasses, 2000);
+        assert_eq!(stats.entries, pins.len());
+        Ok(())
     }
 }
