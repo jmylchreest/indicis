@@ -1,6 +1,9 @@
 //! A cache belongs to exactly one immutable, authorised publication.
 use super::{Analyser, Card, Error, Map, Postings, Publication, Reader};
+use crate::{MemoryBudget, memory::Charge as PoolCharge};
 use serde::Serialize;
+mod flights;
+use flights::{Flight, Waiters};
 use std::{
     any::{Any, TypeId},
     io::{self, Read},
@@ -30,6 +33,14 @@ pub struct StaticCacheStats {
     pub pinned: u64,
     /// Decoded bytes of successfully loaded objects, excluding cache hits.
     pub decoded: u64,
+    /// Loads served by another concurrent query for this snapshot.
+    pub coalesced: u64,
+    /// Number of outstanding object loads that another query can join.
+    pub loading: usize,
+    /// Pending subscriptions to outstanding loads.
+    pub waiting: usize,
+    /// Total shared charges including other snapshots and resident indexes.
+    pub pool_used: usize,
     /// Configured retention limit in charged bytes.
     pub limit: u64,
     /// Bytes currently retained.
@@ -46,7 +57,18 @@ pub struct StaticCacheStats {
     pub bypasses: u64,
 }
 
-/// A compiled static manifest with an initially empty, byte-budgeted object cache.
+/// Per-snapshot cap and optional shared allowance for static object retention.
+#[derive(Default, Clone)]
+pub struct StaticCacheOptions {
+    /// Local cap on retained charges. Zero disables retention.
+    pub limit: u64,
+    /// Attempt to preload the collection if it fits.
+    pub automatic: bool,
+    /// Additional host-wide limit. Only charges are shared across snapshots.
+    pub shared: Option<Arc<MemoryBudget>>,
+}
+
+/// A compiled static manifest with a byte-budgeted object cache.
 ///
 /// Keep the backing files immutable and available until all readers have finished.
 /// Open a separate snapshot for every publication or change in access rights.
@@ -65,12 +87,14 @@ impl StaticSnapshot {
         F: Fn(&str) -> io::Result<R>,
         R: Read,
     {
-        let reader = Reader::open_manifest(get, name)?;
-        Ok(Self {
-            publication: reader.publication,
-            analyser: reader.analyser,
-            cache: Arc::new(Mutex::new(Objects::new(limit))),
-        })
+        Self::open_with(
+            get,
+            name,
+            StaticCacheOptions {
+                limit,
+                ..Default::default()
+            },
+        )
     }
 
     /// Prefill the cache when the collection may fit. Zero keeps only the manifest.
@@ -82,7 +106,37 @@ impl StaticSnapshot {
         F: Fn(&str) -> io::Result<R>,
         R: Read,
     {
-        let snapshot = Self::open(&get, name, limit)?;
+        Self::open_with(
+            get,
+            name,
+            StaticCacheOptions {
+                limit,
+                automatic: true,
+                shared: None,
+            },
+        )
+    }
+
+    /// Apply both local and shared limits. Each open isolates its data and concurrent loads.
+    /// # Errors
+    /// Returns manifest errors and errors reading prefetched objects.
+    pub fn open_with<F, R>(get: F, name: &str, options: StaticCacheOptions) -> Result<Self, Error>
+    where
+        F: Fn(&str) -> io::Result<R>,
+        R: Read,
+    {
+        let manifest = Reader::open_manifest(&get, name)?;
+        let mut objects = Objects::new(options.limit);
+        objects.pool = options.shared;
+        let limit = objects.capacity();
+        let snapshot = Self {
+            publication: manifest.publication,
+            analyser: manifest.analyser,
+            cache: Arc::new(Mutex::new(objects)),
+        };
+        if !options.automatic {
+            return Ok(snapshot);
+        }
         let reader = snapshot.reader(get);
         // Skip speculative I/O when even one card charge per document is unlikely to fit.
         if limit == 0 || u64::from(reader.document_count()) * OVERHEAD > limit {
@@ -129,6 +183,9 @@ impl StaticSnapshot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stats = cache.stats;
+        stats.loading = cache.flights.len();
+        stats.waiting = cache.flights.values().map(Waiters::len).sum();
+        stats.pool_used = cache.pool.as_ref().map_or(0, |pool| pool.used());
         stats.pinned = cache
             .entries
             .values()
@@ -244,6 +301,7 @@ impl Payload for Card {
 // Include the decoder type because external data can reuse a path in different roles.
 type Key = (TypeId, Arc<str>);
 struct Entry {
+    _reservation: Option<PoolCharge>,
     data: Arc<dyn Any + Send + Sync>,
     stamp: u64,
     charge: u64,
@@ -253,6 +311,8 @@ struct Entry {
 const OVERHEAD: u64 = 192;
 
 pub(super) struct Objects {
+    pool: Option<Arc<MemoryBudget>>,
+    flights: Map<Key, Waiters>,
     warming: bool,
     stats: StaticCacheStats,
     entries: Map<Key, Entry>,
@@ -263,6 +323,8 @@ pub(super) struct Objects {
 impl Objects {
     fn new(limit: u64) -> Self {
         Self {
+            pool: None,
+            flights: Map::new(),
             warming: false,
             stats: StaticCacheStats {
                 mode: if limit == 0 {
@@ -277,6 +339,14 @@ impl Objects {
             order: Map::new(),
             clock: 0,
         }
+    }
+
+    fn capacity(&self) -> u64 {
+        self.pool.as_ref().map_or(self.stats.limit, |pool| {
+            self.stats
+                .limit
+                .min(self.stats.used.saturating_add(pool.available() as u64))
+        })
     }
 
     fn make_room(&mut self, target: u64, trim: bool) {
@@ -324,7 +394,7 @@ impl Objects {
         read: impl FnOnce(&mut u64) -> Result<T, Error>,
     ) -> Result<Arc<T>, Error> {
         let key = (TypeId::of::<T>(), Arc::<str>::from(path));
-        {
+        let flight = loop {
             let mut guard = cache.lock().map_err(|_| Error::Unavailable)?;
             let state = &mut *guard;
             if let Some(entry) = state.entries.get_mut(&key) {
@@ -337,35 +407,81 @@ impl Objects {
                 state.order.insert(entry.stamp, key);
                 return entry.data.clone().downcast().map_err(|_| Error::Invalid);
             }
+            if let Some(waiters) = state.flights.get_mut(&key).filter(|_| !Flight::nested()) {
+                let rx = waiters.subscribe();
+                drop(guard);
+                let Ok((data, decoded)) = rx.recv() else {
+                    // A failed call may have a different remaining budget or host error.
+                    // Retry independently rather than sharing its failure.
+                    continue;
+                };
+                *budget = budget.checked_sub(decoded).ok_or(Error::Limit)?;
+                cache
+                    .lock()
+                    .map_err(|_| Error::Unavailable)?
+                    .stats
+                    .coalesced += 1;
+                return data.downcast().map_err(|_| Error::Invalid);
+            }
             state.stats.misses += 1;
-            drop(guard);
-        }
-        // Never hold a lock across a host callback. A competing miss may win admission.
+            break Flight::begin(cache, state, &key);
+        };
+        // Never hold a lock across a host callback or a wait.
         let before = *budget;
         let data = Arc::new(read(budget)?);
         let decoded = before - *budget;
         let charge =
             decoded.max((data.bytes() + size_of::<T>()) as u64) + path.len() as u64 + OVERHEAD;
         let mut state = cache.lock().map_err(|_| Error::Unavailable)?;
+        let result = state.admit(key, &data, decoded, charge);
+        drop(state);
+        let result = result?;
+        flight.complete(&result, decoded);
+        Ok(result)
+    }
+
+    fn admit<T: Payload>(
+        &mut self,
+        key: Key,
+        data: &Arc<T>,
+        decoded: u64,
+        charge: u64,
+    ) -> Result<Arc<T>, Error> {
+        let state = self;
         state.stats.decoded = state.stats.decoded.saturating_add(decoded);
         // During automatic open, stop at the first object that cannot fit.
         // Evicting earlier entries would turn a failed preload into a full scan.
-        if state.warming && charge > state.stats.limit - state.stats.used {
+        if state.warming && charge > state.capacity() - state.stats.used {
             state.stats.bypasses += 1;
             return Err(Error::Limit);
         }
         if let Some(entry) = state.entries.get(&key) {
             return entry.data.clone().downcast().map_err(|_| Error::Invalid);
         }
-        if let Some(target) = state.stats.limit.checked_sub(charge) {
+        if let Some(target) = state.capacity().checked_sub(charge) {
             state.make_room(target, false);
             if state.stats.used <= target {
+                let reservation = if let Some(pool) = &state.pool {
+                    let Some(ticket) =
+                        pool.claim(usize::try_from(charge).map_err(|_| Error::Limit)?)
+                    else {
+                        if state.warming {
+                            return Err(Error::Limit);
+                        }
+                        state.stats.bypasses += 1;
+                        return Ok(data.clone());
+                    };
+                    Some(ticket)
+                } else {
+                    None
+                };
                 state.clock += 1;
                 let stamp = state.clock;
                 state.order.insert(stamp, key.clone());
                 state.entries.insert(
                     key,
                     Entry {
+                        _reservation: reservation,
                         data: data.clone(),
                         stamp,
                         charge,
@@ -374,12 +490,14 @@ impl Objects {
                 );
                 state.stats.used += charge;
                 state.stats.entries += 1;
-                return Ok(data);
+                return Ok(data.clone());
             }
         }
         state.stats.bypasses += 1;
-        drop(state);
-        Ok(data)
+        if state.warming {
+            return Err(Error::Limit);
+        }
+        Ok(data.clone())
     }
 }
 
@@ -390,6 +508,56 @@ mod tests {
 
     fn load(cache: &Mutex<Objects>, path: &str) -> Result<Arc<Vec<u32>>, Error> {
         Objects::load(cache, path, &mut 1024, |_| Ok(vec![1]))
+    }
+
+    #[test]
+    fn nested_load_and_unwind() -> Result<(), Error> {
+        let cache = Mutex::new(Objects::new(0));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Objects::load(&cache, "x", &mut 10, |_| -> Result<Vec<u32>, Error> {
+                panic!("loader")
+            })
+        }));
+        assert!(failed.is_err());
+        assert!(cache.lock().expect("cache mutex").flights.is_empty());
+        let result = Objects::load(&cache, "x", &mut 10, |_| {
+            Ok(load(&cache, "x")?.as_ref().clone())
+        })?;
+        assert_eq!(*result, vec![1]);
+        Ok(())
+    }
+
+    #[test]
+    fn joining_query_has_its_own_limit() {
+        let cache = Mutex::new(Objects::new(0));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cache = &cache;
+            let leader = scope.spawn(move || {
+                Objects::load(cache, "x", &mut 10, |budget| {
+                    tx.send(()).expect("notify follower");
+                    let start = std::time::Instant::now();
+                    while !cache
+                        .lock()
+                        .expect("cache mutex")
+                        .flights
+                        .values()
+                        .any(|w| w.len() == 1)
+                    {
+                        assert!(start.elapsed().as_secs() < 10);
+                        std::thread::yield_now();
+                    }
+                    *budget -= 2;
+                    Ok(vec![1_u32])
+                })
+            });
+            rx.recv().expect("leader started");
+            let result = Objects::load(cache, "x", &mut 1, |_| -> Result<Vec<u32>, Error> {
+                panic!("duplicate")
+            });
+            assert!(matches!(result, Err(Error::Limit)));
+            assert!(leader.join().expect("leader exited").is_ok());
+        });
     }
 
     #[test]
@@ -439,7 +607,7 @@ mod tests {
             start.elapsed()
         );
         let stats = cache.into_inner().expect("workers joined").stats;
-        assert_eq!(stats.bypasses, 2000);
+        assert_eq!(stats.bypasses + stats.coalesced, 2000);
         assert_eq!(stats.entries, pins.len());
         Ok(())
     }

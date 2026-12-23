@@ -4,9 +4,52 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/jmylchreest/indicis/go/search"
+	"os"
 	"testing"
 	"time"
 )
+
+func TestStaticAndResidentPool(t *testing.T) {
+	ctx := context.Background()
+	pool := NewMemoryBudget(64 << 20)
+	dir := t.TempDir()
+	if _, err := search.Build([]search.Doc{{ID: "a", Body: "rust"}}, search.DirWriter(dir), search.BuildOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := search.OpenWithCache(os.DirFS(dir), "manifest.json", search.CacheOptions{Limit: 1 << 20, Automatic: true, Shared: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	stats, err := s.CacheStats()
+	if err != nil || stats.Used == 0 {
+		t.Fatal(stats, err)
+	}
+	r, err := symbolClient(true).Open(ctx, symbolRows(256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := r.Configure(ctx, ResidentOptions{Shared: pool, Engines: []Engine{Trigram}, Prepare: true, Budget: 1 << 24}); err != nil {
+		t.Fatal(err)
+	}
+	mem, err := r.Memory()
+	if err != nil || mem.Postings == 0 {
+		t.Fatal(mem, err)
+	}
+	check := func(want uint64) {
+		t.Helper()
+		if n, e := pool.Used(); e != nil || n != want {
+			t.Fatal(n, e, want)
+		}
+	}
+	check(stats.Used + mem.Prepared + mem.Postings)
+	s.Close()
+	check(mem.Prepared + mem.Postings)
+	r.Close()
+	check(0)
+}
 
 func TestBudget(t *testing.T) {
 	for _, n := range []int{1, 5, 20} {

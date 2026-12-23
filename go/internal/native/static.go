@@ -143,16 +143,26 @@ func Search[Card any](r *Reader, query string, limit int, terms []string, plan s
 
 // OpenCached keeps a native snapshot but supplies a fresh callback for each
 // query. Rust never keeps a pointer into Go memory after the call returns.
-func OpenCached(manifest string, budget uint64, get func(string) ([]byte, error), auto bool) (*Reader, error) {
+func OpenCached(manifest string, budget uint64, get func(string) ([]byte, error), auto bool, shared *Budget) (*Reader, error) {
+	var poolSpec *pool
 	op := "open_budgeted"
 	if auto {
 		op = "open_auto"
 	}
+	if shared != nil {
+		if shared.p.ID == 0 {
+			return nil, ErrInvalid
+		}
+		op = "open_pooled"
+		poolSpec = &shared.p
+	}
 	req := struct {
-		Op       string `json:"op"`
-		Manifest string `json:"manifest"`
-		Budget   uint64 `json:"budget"`
-	}{op, manifest, budget}
+		Op        string `json:"op"`
+		Manifest  string `json:"manifest"`
+		Budget    uint64 `json:"budget"`
+		Automatic bool   `json:"automatic,omitempty"`
+		Pool      *pool  `json:"pool,omitempty"`
+	}{op, manifest, budget, auto, poolSpec}
 	var info struct {
 		ID    uint64
 		Count int
@@ -167,6 +177,10 @@ func OpenCached(manifest string, budget uint64, get func(string) ([]byte, error)
 }
 
 type StaticCacheStats struct {
+	Coalesced uint64 `json:"coalesced"`
+	Loading   uint64 `json:"loading"`
+	Waiting   uint64 `json:"waiting"`
+	PoolUsed  uint64 `json:"pool_used"`
 	Mode      string `json:"mode"`
 	Pinned    uint64 `json:"pinned"`
 	Decoded   uint64 `json:"decoded"`

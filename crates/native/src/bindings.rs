@@ -130,6 +130,12 @@ enum Request {
         manifest: String,
         budget: u64,
     },
+    OpenPooled {
+        manifest: String,
+        budget: u64,
+        automatic: bool,
+        pool: ranked::Pool,
+    },
     OpenBudgeted {
         manifest: String,
         budget: u64,
@@ -428,13 +434,24 @@ fn search_static(
     host.reply(&hits)
 }
 
-fn open_cached(host: &Host, manifest: &str, budget: u64, auto: bool) -> Result<(), Error> {
+fn open_cached(
+    host: &Host,
+    manifest: &str,
+    budget: u64,
+    automatic: bool,
+    pool: Option<ranked::Pool>,
+) -> Result<(), Error> {
     let get = |path: &str| host.file(path);
-    let snapshot = if auto {
-        indicis::StaticSnapshot::open_auto(get, manifest, budget)?
-    } else {
-        indicis::StaticSnapshot::open(get, manifest, budget)?
-    };
+    let shared = pool.map(ranked::Pool::resolve).transpose()?;
+    let snapshot = indicis::StaticSnapshot::open_with(
+        get,
+        manifest,
+        indicis::StaticCacheOptions {
+            limit: budget,
+            automatic,
+            shared,
+        },
+    )?;
     let count = snapshot.reader(get).document_count();
     let id = register(Object::Budgeted(snapshot))?;
     host.reply(&serde_json::json!({"id":id,"count":count}))
@@ -463,8 +480,16 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             publication,
             collection,
         } => publish(host, publication, Some(&collection), None),
-        Request::OpenBudgeted { manifest, budget } => open_cached(host, &manifest, budget, false),
-        Request::OpenAuto { manifest, budget } => open_cached(host, &manifest, budget, true),
+        Request::OpenBudgeted { manifest, budget } => {
+            open_cached(host, &manifest, budget, false, None)
+        }
+        Request::OpenAuto { manifest, budget } => open_cached(host, &manifest, budget, true, None),
+        Request::OpenPooled {
+            manifest,
+            budget,
+            automatic,
+            pool,
+        } => open_cached(host, &manifest, budget, automatic, Some(pool)),
         Request::StaticCache { id, trim } => static_cache(host, id, trim),
         Request::Open {
             manifest,

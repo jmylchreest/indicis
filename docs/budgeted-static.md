@@ -22,15 +22,27 @@ or one that cannot fit beside pinned entries is used for the query and
 bypasses retention. To bound time spent scanning busy objects under the
 cache lock, admission also bypasses retention after encountering 64 pinned
 entries. A failed admission leaves idle objects in place. Explicit trimming
-still checks the whole cache. Concurrent misses can read the same object twice. The
-loader runs outside cache locks. Failed reads can be retried.
+still checks the whole cache. Concurrent misses on one snapshot share a successful
+decode, even for objects too large to retain. Each caller pays its own query
+byte charge. If loading fails, waiting queries retry using their own loader.
+Callbacks run outside cache locks. Synchronous nested reads bypass waiting.
+Avoid callbacks that wait on other threads querying the same snapshot.
 
 **The byte limit covers estimated retained object charges.** It includes a
 payload estimate, path and bookkeeping allowance. The manifest, allocator
 overhead, concurrent decoding, query-local data, results and filesystem page
 cache are separate. A zero limit keeps only the compiled manifest between
-queries. This is a per-snapshot setting, independent of the
-[derived resident memory pool](benchmarks/resident-memory.md).
+queries. Each snapshot has its own limit. To also cap retention across
+snapshots and [resident indexes](benchmarks/resident-memory.md), pass the
+same pool to each reader. For example, in Go use
+`pool := search.NewMemoryBudget(64 << 20)` and pass
+`search.CacheOptions{Limit: 32 << 20, Shared: pool}` to
+`search.OpenWithCache` or `search.OpenSourceWithCache`. Rust accepts
+`StaticCacheOptions { limit: 32 << 20, shared: Some(pool.clone()), automatic: false }`
+in `StaticSnapshot::open_with`, where the pool is an `Arc<MemoryBudget>`.
+Readers only evict their own entries. When another reader holds the available
+space, queries can bypass retention. Trimming or dropping a snapshot releases
+its retained charges. The pool shares accounting only, keeping objects isolated.
 
 A publication larger than the cache can work if its manifest and individual
 query working sets still fit. Existing object and query resource limits

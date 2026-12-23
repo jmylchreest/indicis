@@ -1,69 +1,7 @@
 //! Shared accounting for retained optional indexes.
 use super::{Acceleration, Arc, Derived, Prepared, Resident};
+pub use crate::memory::MemoryBudget;
 use serde::Serialize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Host-owned limit for optional data. No implicit eviction or worker thread.
-pub struct MemoryBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-impl MemoryBudget {
-    /// Initialise a fixed target in charged bytes.
-    #[must_use]
-    pub const fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-    /// Includes builds in progress and snapshots pinned by old readers.
-    #[must_use]
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-    fn reserve(self: &Arc<Self>, maximum: usize) -> Option<Charge> {
-        let mut used = self.used();
-        loop {
-            let bytes = maximum.min(self.limit - used);
-            if bytes == 0 {
-                return None;
-            }
-            match self.used.compare_exchange_weak(
-                used,
-                used + bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(Charge {
-                        pool: self.clone(),
-                        bytes,
-                    });
-                }
-                Err(current) => used = current,
-            }
-        }
-    }
-}
-
-pub(super) struct Charge {
-    pool: Arc<MemoryBudget>,
-    bytes: usize,
-}
-impl Charge {
-    fn shrink(&mut self, bytes: usize) {
-        self.pool
-            .used
-            .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
-        self.bytes = bytes;
-    }
-}
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.shrink(0);
-    }
-}
 
 // Reserve once per chunk. Error, cancellation and unwinding release the
 // reservation. Successful chunks transfer ownership to their last reader.
