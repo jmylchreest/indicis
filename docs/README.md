@@ -10,6 +10,7 @@ Start with [a search in memory](../README.md#try-it). The [architecture guide](d
 - [History indexes](segments.md) covers files, commands, multiple writers and recovery.
 - [Ranked search](ranked.md) covers field permissions, highlighting, scoring and pagination.
 - [Embedded storage](embedded.md) covers commits, snapshots, encryption and Go bindings.
+- [Residency architecture](residency-architecture.md) maps retrieval, storage, residency and mutability capabilities across SDKs.
 - [Providers](extraction.md#rust-providers) shows how to plug in application code.
 - [Privacy](privacy.md) and [secret scanning](secrets.md) explain what the application must protect.
 
