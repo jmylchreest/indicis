@@ -50,9 +50,11 @@ type Query struct {
 	Namespaces []string `json:"namespaces"`
 	Order      string   `json:"order,omitempty"`
 	Distinct   bool     `json:"distinct,omitempty"`
-	Filter     any      `json:"filter,omitempty"`
-	Limit      int      `json:"limit,omitempty"`
-	Vector     *Vector  `json:"vector,omitempty"`
+	// A typed nil map[string]any is equivalent to an omitted filter.
+	// An allocated but empty predicate remains invalid.
+	Filter any     `json:"filter,omitempty"`
+	Limit  int     `json:"limit,omitempty"`
+	Vector *Vector `json:"vector,omitempty"`
 }
 
 // Aggregate groups matching records by successive public fields.
@@ -128,6 +130,28 @@ func (c Client) Search(ctx context.Context, records []Record, queries ...Query) 
 	return decode(output.Bytes(), len(queries))
 }
 
+// An interface holding a nil map otherwise serialises as filter:null,
+// which is not a valid Rust predicate. Never discard a non-nil predicate.
+func (q Query) wire() Query {
+	if m, ok := q.Filter.(map[string]any); ok && m == nil {
+		q.Filter = nil
+	}
+	return q
+}
+
+func wireQueries(queries []Query) []Query {
+	for i, q := range queries {
+		if q.Filter != nil && q.wire().Filter == nil {
+			out := append([]Query(nil), queries...)
+			for j := i; j < len(out); j++ {
+				out[j] = out[j].wire()
+			}
+			return out
+		}
+	}
+	return queries
+}
+
 func encode(weights map[string]any, records []Record, queries []Query) ([]byte, error) {
 	if len(queries) > 128 {
 		return nil, ErrLimit
@@ -143,7 +167,7 @@ func encode(weights map[string]any, records []Record, queries []Query) ([]byte, 
 		Records []Record        `json:"records"`
 		Version int             `json:"version"`
 		Weights *map[string]any `json:"weights,omitempty"`
-	}{Queries: queries, Records: records, Version: 1}
+	}{Queries: wireQueries(queries), Records: records, Version: 1}
 	if weights != nil {
 		request.Weights = &weights
 	}

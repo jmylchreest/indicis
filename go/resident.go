@@ -54,7 +54,7 @@ func (r *Resident) SearchWith(ctx context.Context, q Query, s Selection, diagnos
 	if r == nil || r.state == nil {
 		return Result{}, nil, ErrClosed
 	}
-	result, stats, err := native.SearchWith[Query, Result](ctx, r.state, q, s, diagnostics)
+	result, stats, err := native.SearchWith[Query, Result](ctx, r.state, q.wire(), s, diagnostics)
 	if ctx.Err() != nil {
 		return Result{}, nil, ctx.Err()
 	}
@@ -98,5 +98,5 @@ func (r *Resident) Explain(ctx context.Context, q Query, s Selection) (Diagnosti
 	if r == nil || r.state == nil {
 		return Diagnostics{}, ErrClosed
 	}
-	return native.Explain(r.state, q, s)
+	return native.Explain(r.state, q.wire(), s)
 }

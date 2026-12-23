@@ -144,6 +144,7 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 
 // Search returns results and metadata for the same snapshot.
 func (d *Database) Search(ctx context.Context, q Query) (Result, DatabaseStats, error) {
+	q = q.wire()
 	return d.run(ctx, dbRequest{Action: "read", Query: &q})
 }
 

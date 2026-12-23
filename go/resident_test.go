@@ -201,3 +201,34 @@ func TestTermAndFieldPlans(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedNilFilter(t *testing.T) {
+	ctx := context.Background()
+	rows := symbolRows(5)
+	c := symbolClient(true)
+	r, err := c.Open(ctx, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	qs := []Query{{Text: "GetHTTPClient"}, {Text: "GetHTTPClient", Filter: map[string]any(nil)}}
+	results, err := r.Search(ctx, qs...)
+	if err != nil || len(results) != 2 || len(results[0].Hits) == 0 || !reflect.DeepEqual(results[0], results[1]) {
+		t.Fatal(results, err)
+	}
+	if qs[1].Filter == nil {
+		t.Fatal("modified caller's query")
+	}
+	if _, err = r.Explain(ctx, qs[1], Selection{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = r.SearchWith(ctx, qs[1], Selection{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Search(ctx, rows, qs...); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.Search(ctx, Query{Text: "GetHTTPClient", Filter: map[string]any{}}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+}
