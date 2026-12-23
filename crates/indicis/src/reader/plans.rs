@@ -8,6 +8,7 @@ use serde_json::Value;
 
 pub(super) struct Publication {
     pub indexes: Vec<Manifest>,
+    pub equality: Map<String, Map<String, String>>,
     pub layout: Option<super::compact::Layout>,
     pub engines: Vec<Stage>,
     plans: Map<String, Stage>,
@@ -240,6 +241,7 @@ impl Publication {
         capabilities(&data)?;
         let profile = data["analyzer"].as_str().ok_or(Error::Invalid)?.to_owned();
         let analyser = Analyser::from_static_id(&profile).ok_or(Error::Invalid)?;
+        let mut equality = Map::<String, Map<String, String>>::new();
         let mut indexes = Vec::new();
         let mut engines = Vec::new();
         let mut layout = None;
@@ -289,12 +291,30 @@ impl Publication {
                     return Err(Error::Invalid);
                 }
                 plans = compile_plans(&data["plans"], &slots)?;
+                if let Some(columns) = data.get_mut("equality") {
+                    equality =
+                        serde_json::from_value(columns.take()).map_err(|_| Error::Invalid)?;
+                    let known = |id: &String| {
+                        layout.as_ref().map_or_else(
+                            || indexes[0].docs.contains_key(id),
+                            |l| l.ordinals.contains_key(id),
+                        )
+                    };
+                    if equality.len() > 32
+                        || equality
+                            .iter()
+                            .any(|(name, rows)| !identifier(name) || !rows.keys().all(known))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
             }
             _ => return Err(Error::Invalid),
         }
         Ok((
             Self {
                 indexes,
+                equality,
                 layout,
                 engines,
                 plans,

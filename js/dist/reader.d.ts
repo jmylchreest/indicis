@@ -1,4 +1,4 @@
-export type Analyser = 'simple' | 'unicode' | 'unicode-full' | 'simple-1' | 'simple-2' | 'simple-2-full';
+export type Analyser = 'identifier' | 'simple' | 'unicode' | 'unicode-full' | 'identifier-1' | 'simple-1' | 'simple-2' | 'simple-2-full';
 export type Fusion = 'rrf' | 'weighted-rrf' | 'sum' | 'max' | 'rrf-v1' | 'weighted-rrf-v1' | 'sum-v1' | 'max-v1';
 export interface Match {
   readonly analyser: Analyser;
@@ -47,6 +47,7 @@ export interface Features { required?: string[]; optional?: string[] }
 export interface Plan { engines: string[]; fusion?: Fusion; weights?: number[] }
 export interface Engine extends Features { type: string; ranking: string }
 export interface Description extends Required<Features> {
+  equality:string[];
   version: 1 | 2 | 3;
   analyser: Analyser;
   plan: string;
@@ -62,16 +63,19 @@ export interface Projection extends Features {
 }
 export type EngineSpec = Engine & Record<string,unknown>;
 export interface CompactManifest extends Features {
-  v: 3; analyzer: 'simple' | 'unicode' | 'unicode-full';
+  v: 3; analyzer: 'identifier' | 'simple' | 'unicode' | 'unicode-full';
   documents:string[]; fragments:string[] | string;
   projections:{lengths:number[] | string; avgdl:number; shards:Projection['shards']; trigrams:Projection['shards']}[];
+  equality?:Record<string,Record<string,string>>;
   engines:Record<string,EngineSpec>; plans:Record<string,Plan>;
 }
 export type Manifest = CompactManifest | Projection | (Features & {
+  equality?:Record<string,Record<string,string>>;
   v: 2; analyzer: Analyser; engines: Record<string,EngineSpec>; plans: Record<string,Plan>;
 });
 export interface EngineReader {
-  rank(query:string, signal:AbortSignal): Promise<{
+  equality?:boolean;
+  rank(query:string, signal:AbortSignal, analysis?:Map<string,string[]>, accepts?:(id:string)=>boolean): Promise<{
     manifest:Projection; ranked:[string,number][]; plan:unknown;
   }>;
   cards(manifest:Projection, rows:[string,number][], limit:number, signal:AbortSignal, plan:unknown): Promise<Hit[]>;
@@ -103,14 +107,14 @@ export type ReaderOptions<Extra extends object = {}> = (
   rerank?:(hit:Candidate, context:Context)=>number;
   transform?:(hit:Hit, context:Context)=>Extra;
 };
-export interface QueryOptions {signal?:AbortSignal; plan?:string}
+export interface QueryOptions {signal?:AbortSignal; plan?:string; equality?:Readonly<Record<string,string>>}
 export interface QueryReader<T = Hit> {
   query(query:string, limit?:number, options?:QueryOptions): Promise<T[]>;
 }
 export interface Reader<T = Hit> extends QueryReader<T> {
   rank(query:string, limit?:number, options?:QueryOptions): Promise<Candidate[]>;
   hydrate(hits:readonly Candidate[], options?:{signal?:AbortSignal}): Promise<T[]>;
-  prefetch(query:string, options?:QueryOptions): Promise<void>;
+  prefetch(query:string, options?:Omit<QueryOptions,'equality'>): Promise<void>;
   loadManifest(): Promise<Manifest>;
   describe(): Promise<Description>;
   clearCache(): void;

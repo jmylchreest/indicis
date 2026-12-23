@@ -1,6 +1,6 @@
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
 function profile(id) {
-  if (id === 'simple-1' || id === 'simple-2' || id === 'simple-2-full') return id;
+  if (id === 'identifier-1' || id === 'simple-1' || id === 'simple-2' || id === 'simple-2-full') return id;
   throw new Error('Unsupported search index format');
 }
 

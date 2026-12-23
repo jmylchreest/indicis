@@ -73,6 +73,7 @@ impl Analyser {
     pub fn from_static_id(id: &str) -> Option<Self> {
         match id {
             "simple-1" => Some(Self::Simple),
+            "identifier-1" => Some(Self::Identifier),
             "simple-2" => Some(Self::Simple2),
             "simple-2-full" => Some(Self::Simple2Full),
             _ => None,

@@ -169,8 +169,8 @@ export function reader(opts, registry, helpers, unicode, scorer) {
       return run((current, signal) => current.loadManifest(signal));
     },
     describe: () => run((current, signal) => current.describe(signal)),
-    rank: (q, limit = 10, {signal, plan: name = opts.plan} = {}) => run(async (current, token) => {
-      const {manifest, ranked, plan} = await current.rank(q, token, name);
+    rank: (q, limit = 10, {signal, plan: name = opts.plan, equality} = {}) => run(async (current, token) => {
+      const {manifest, ranked, plan} = await current.rank(q, token, name, equality);
       const revision = {manifest, plan};
       return ranked.slice(0, limit > 0 ? limit : undefined).map(([id, score]) => {
         const hit = Object.freeze({id, score});
@@ -190,9 +190,9 @@ export function reader(opts, registry, helpers, unicode, scorer) {
       return run((current, token) => current.cards(revision.manifest, rows, 0, token, revision.plan), signal);
     },
     // Charge this source for ranking and refills, excluding time waiting for other sites.
-    async [prepare](q, limit, {signal, plan: name = opts.plan} = {}) {
+    async [prepare](q, limit, {signal, plan: name = opts.plan, equality} = {}) {
       const start = performance.now();
-      const {manifest, ranked, plan} = await run((current, token) => current.rank(q, token, name), signal);
+      const {manifest, ranked, plan} = await run((current, token) => current.rank(q, token, name, equality), signal);
       let budget = timeout - (performance.now() - start);
       return {
         length: ranked.length,
@@ -206,7 +206,7 @@ export function reader(opts, registry, helpers, unicode, scorer) {
         },
       };
     },
-    query: (q, limit = 10, {signal, plan: name = opts.plan} = {}) => observed(notify, signal, () => run((current, token) => current.query(q, limit, token, name), signal)),
+    query: (q, limit = 10, {signal, plan: name = opts.plan, equality} = {}) => observed(notify, signal, () => run((current, token) => current.query(q, limit, token, name, equality), signal)),
     prefetch: (q, {signal, plan: name = opts.plan} = {}) => run((current, token) => current.prefetch(q, token, name), signal),
     loadManifest: () => run((current, signal) => current.loadManifest(signal)),
     ...(helpers && {
@@ -258,6 +258,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
       const res = await request(manifestURL, signal);
       const data = remote ? await readRemoteJSON(res.body) : await res.json();
       const config = negotiate(data.v === 3 ? (await scorer()).compact(data,layouts,capabilities) : data, registry);
+      if (data.v !== 1 && 'equality' in data) config.predicate = (await scorer()).compileEquality(data, config.docs);
       if (!manifest) {
         configuration = config;
         manifest = data;
@@ -280,7 +281,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
       else {
         const {spec, load} = configuration.engines.get(id);
         const [module, tables] = await cancellable(signal, Promise.all([shared(load),
-          configuration.analyzer === 'simple-1' ? null : shared(unicode)]));
+          ['simple-1','identifier-1'].includes(configuration.analyzer) ? null : shared(unicode)]));
         signal?.throwIfAborted();
         if (tables) module.installUnicode(tables.scan17);
         if (!instances.has(id)) {
@@ -292,13 +293,15 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     }));
   }
 
-  function dispatch(engines, method, q, signal) {
+  function dispatch(engines, method, q, signal, accepts) {
     const analysis = new Map();
-    return Promise.all(engines.map(engine => engine[method](q, signal, analysis)));
+    return Promise.all(engines.map(engine => engine[method](q, signal, analysis, accepts)));
   }
-  async function rank(q, signal, name = 'default') {
+  async function rank(q, signal, name = 'default', equality) {
     const engines = await select(name, signal);
-    const lists = await dispatch(engines, 'rank', q, signal);
+    if (equality !== undefined) check(configuration.predicate && engines.every(e => e.equality));
+    const accepts = equality === undefined ? null : configuration.predicate(equality);
+    const lists = await dispatch(engines, 'rank', q, signal, accepts);
     signal?.throwIfAborted();
     const result = lists.length === 1 ? lists[0] : (await scorer()).combine(lists, configuration.plans.get(name ?? 'default'));
     const info = opts.filter || opts.rerank || opts.transform ? Object.freeze({query:q,plan:name}) : null;
@@ -311,8 +314,8 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     const hits = await engine.cards(result.manifest, rows, limit, signal, result.plan);
     return opts.transform ? (await scorer()).transformCards(hits, opts.transform, info) : hits;
   }
-  async function query(q, limit, signal, name) {
-    const result = await rank(q, signal, name);
+  async function query(q, limit, signal, name, equality) {
+    const result = await rank(q, signal, name, equality);
     return cards(manifest, result.ranked, limit, signal, result.plan);
   }
   async function prefetch(q, signal, name) {
@@ -321,15 +324,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
   }
   async function describe(signal) {
     const m = await getManifest(signal);
-    return structuredClone({
-      version:m.v, analyser:m.analyzer, plan:opts.plan ?? 'default',
-      plans:m.plans ?? Object.fromEntries(configuration.plans),
-      engines:Object.fromEntries([...configuration.engines].map(([name,{spec}]) => [name,{
-        type:m.engines?.[name]?.type ?? 'bm25-v1', ranking:m.engines?.[name]?.ranking ?? 'bm25-v1',
-        required:spec.required ?? [], optional:spec.optional ?? [],
-      }])),
-      required:m.required ?? [], optional:m.optional ?? [],
-    });
+    return (await scorer()).describe(m,configuration,opts);
   }
   return {describe, query, rank, cards, prefetch, get analyser() { return configuration?.analyzer; },
     current: m => m === manifest, loadManifest:getManifest};
@@ -378,6 +373,7 @@ function capabilities(data) {
 const identifier = id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(id);
 
 function negotiate(data, registry) {
+  let docs;
   capabilities(data);
   profile(data.analyzer);
   const engines = new Map(), plans = new Map();
@@ -390,7 +386,6 @@ function negotiate(data, registry) {
     check(data.v === 2 && record(data.engines) && record(data.plans));
     const entries = Object.entries(data.engines ?? {});
     check(entries.length && entries.length <= 16);
-    let docs;
     for (const [id,spec] of entries) {
       capabilities(spec);
       check(identifier(id) && identifier(spec.type) && Object.hasOwn(registry,spec.type));
@@ -427,5 +422,5 @@ function negotiate(data, registry) {
     }
     check(plans.has('default'));
   }
-  return {engines,plans,analyzer:data.analyzer};
+  return {engines,plans,docs,analyzer:data.analyzer};
 }

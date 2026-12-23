@@ -3,6 +3,7 @@ package search
 import "github.com/jmylchreest/indicis/go/internal/native"
 
 const (
+	IdentifierID     = "identifier-1"
 	SimpleAnalyserID = "simple-1"
 	Simple2ID        = "simple-2"
 	Simple2FullID    = "simple-2-full"
@@ -10,7 +11,7 @@ const (
 
 func builtin(id string) Analyser {
 	switch id {
-	case SimpleAnalyserID, Simple2ID, Simple2FullID:
+	case IdentifierID, SimpleAnalyserID, Simple2ID, Simple2FullID:
 		return func(text string) []string {
 			terms, err := native.Analyse(id, text)
 			if err != nil {

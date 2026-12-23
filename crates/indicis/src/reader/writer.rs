@@ -308,6 +308,7 @@ impl<'a> Source<'a> {
         }
         let id = match analyser {
             Analyser::Simple => "simple-1",
+            Analyser::Identifier => "identifier-1",
             Analyser::Simple2 => "simple-2",
             Analyser::Simple2Full => "simple-2-full",
             _ => return Err(Error::Invalid),

@@ -140,6 +140,7 @@ enum Request {
         #[serde(default)]
         metadata: bool,
     },
+    QueryEqual(QueryEqual),
     #[serde(alias = "query")]
     Search {
         plan: Option<String>,
@@ -358,6 +359,35 @@ fn open_static(host: &Host, manifest: &str, eager: bool, metadata: bool) -> Resu
     }
 }
 
+#[derive(Deserialize)]
+struct QueryEqual {
+    id: u64,
+    manifest: String,
+    query: String,
+    limit: usize,
+    plan: String,
+    equality: BTreeMap<String, String>,
+}
+
+impl QueryEqual {
+    fn run(&self, host: &Host) -> Result<(), Error> {
+        search_static(
+            host,
+            self.id,
+            &self.manifest,
+            &self.query,
+            self.limit,
+            &self.plan,
+            SearchInput::Equal(&self.equality),
+        )
+    }
+}
+
+enum SearchInput<'a> {
+    Terms(Option<&'a [String]>),
+    Equal(&'a BTreeMap<String, String>),
+}
+
 fn search_static(
     host: &Host,
     id: u64,
@@ -365,34 +395,31 @@ fn search_static(
     query: &str,
     limit: usize,
     plan: &str,
-    terms: Option<&[String]>,
+    input: SearchInput<'_>,
 ) -> Result<(), Error> {
     if id == 0 {
-        return host.reply(
-            &Reader::open_manifest(|path| host.file(path), manifest)?.query(query, limit, plan)?,
-        );
+        let reader = Reader::open_manifest(|path| host.file(path), manifest)?;
+        return host.reply(&match input {
+            SearchInput::Equal(equal) => reader.query_equal(query, limit, plan, equal)?,
+            SearchInput::Terms(_) => reader.query(query, limit, plan)?,
+        });
     }
     let obj = object(id)?;
-    if let Object::Budgeted(snapshot) = &*obj {
-        if terms.is_some() {
-            return Err(Error::Invalid);
+    let hits = match (&*obj, input) {
+        (Object::Budgeted(snapshot), SearchInput::Equal(equal)) => snapshot
+            .reader(|path| host.file(path))
+            .query_equal(query, limit, plan, equal)?,
+        (Object::Budgeted(snapshot), SearchInput::Terms(None)) => snapshot
+            .reader(|path| host.file(path))
+            .query(query, limit, plan)?,
+        (Object::Index(index), SearchInput::Equal(equal)) => {
+            index.query_equal(query, limit, plan, equal)?
         }
-        return host.reply(
-            &snapshot
-                .reader(|path| host.file(path))
-                .query(query, limit, plan)?,
-        );
-    }
-    let Object::Index(index) = &*obj else {
-        return Err(Error::Invalid);
-    };
-    let hits = if let Some(terms) = terms {
-        if plan != "default" {
-            return Err(Error::Invalid);
+        (Object::Index(index), SearchInput::Terms(Some(terms))) if plan == "default" => {
+            index.search_terms(terms.iter().map(String::as_str), limit, true)?
         }
-        index.search_terms(terms.iter().map(String::as_str), limit, true)?
-    } else {
-        index.query(query, limit, plan)?
+        (Object::Index(index), SearchInput::Terms(None)) => index.query(query, limit, plan)?,
+        _ => return Err(Error::Invalid),
     };
     host.reply(&hits)
 }
@@ -455,8 +482,9 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             &query,
             limit,
             plan.as_deref().unwrap_or("default"),
-            terms.as_deref(),
+            SearchInput::Terms(terms.as_deref()),
         ),
+        Request::QueryEqual(req) => req.run(host),
         Request::Batch { records, deleted } => {
             let rows = records
                 .into_iter()

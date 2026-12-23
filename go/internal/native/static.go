@@ -116,21 +116,26 @@ type Hit[Card any] struct {
 
 // A nil terms slice selects Rust tokenisation. An empty slice is a custom
 // analyser's explicit decision that the query has no terms.
-func Search[Card any](r *Reader, query string, limit int, terms []string, plan string) ([]Hit[Card], error) {
+func Search[Card any](r *Reader, query string, limit int, terms []string, plan string, equal map[string]string) ([]Hit[Card], error) {
 	id, err := r.snapshot.acquire()
 	if err != nil {
 		return nil, err
 	}
 	defer r.snapshot.release()
+	op := "query"
+	if equal != nil {
+		op = "query_equal"
+	}
 	req := struct {
-		Op       string   `json:"op"`
-		ID       uint64   `json:"id"`
-		Manifest string   `json:"manifest"`
-		Query    string   `json:"query"`
-		Limit    int      `json:"limit"`
-		Terms    []string `json:"terms"`
-		Plan     string   `json:"plan"`
-	}{"query", id, r.manifest, query, max(0, limit), terms, plan}
+		Op       string            `json:"op"`
+		Equality map[string]string `json:"equality,omitempty"`
+		ID       uint64            `json:"id"`
+		Manifest string            `json:"manifest"`
+		Query    string            `json:"query"`
+		Limit    int               `json:"limit"`
+		Terms    []string          `json:"terms"`
+		Plan     string            `json:"plan"`
+	}{op, equal, id, r.manifest, query, max(0, limit), terms, plan}
 	var hits []Hit[Card]
 	err = call(req, &host{Get: r.get}, &hits)
 	return hits, err

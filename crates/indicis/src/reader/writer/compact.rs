@@ -139,7 +139,10 @@ impl CompactOptions {
             .0;
         let mut plans = json!(spec.plans);
         super::super::compact::translate_plans(&mut plans, true)?;
-        let manifest = json!({"v":3,"analyzer":profile_name,"documents":documents,"fragments":fragments,"projections":projections,"engines":engines,"plans":plans});
+        let mut manifest = json!({"v":3,"analyzer":profile_name,"documents":documents,"fragments":fragments,"projections":projections,"engines":engines,"plans":plans});
+        if !spec.equality.is_empty() {
+            manifest["equality"] = json!(spec.columns(&source));
+        }
         sink(options.manifest, &encode(&manifest)?)
     }
 }

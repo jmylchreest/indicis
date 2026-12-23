@@ -40,7 +40,7 @@ pub fn from_manifests(manifests: &[Value]) -> Result<Bundle, &'static str> {
     for m in manifests {
         let compact = m["v"] == 3;
         match (compact, m["analyzer"].as_str()) {
-            (false, Some("simple-1")) | (true, Some("simple")) => (),
+            (false, Some("simple-1" | "identifier-1")) | (true, Some("simple" | "identifier")) => {}
             (false, Some("simple-2" | "simple-2-full"))
             | (true, Some("unicode" | "unicode-full")) => add("unicode.js")?,
             _ => return Err("unsupported analyzer"),

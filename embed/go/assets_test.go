@@ -37,6 +37,8 @@ func TestSelection(t *testing.T) {
 		want    []string
 	}{
 		{[]assets.Module{bm25.Module}, []any{v1}, []string{"bm25.js"}},
+		{[]assets.Module{bm25.Module}, []any{object{"v": 1, "analyzer": "identifier-1"}}, []string{"bm25.js"}},
+		{[]assets.Module{bm25.Module}, []any{object{"v": 3, "analyzer": "identifier", "engines": object{"plain": object{"type": "bm25"}}}}, []string{"bm25.js"}},
 		{engines.All, []any{v2}, []string{"fields.js", "unicode.js"}},
 		{engines.All, []any{v1, v2, v1}, []string{"bm25.js", "fields.js", "unicode.js"}},
 		{[]assets.Module{fields.Module}, []any{v2}, nil},

@@ -22,7 +22,7 @@ export async function compose(collections,limit) {
 export async function loadTextTools({analyser = 'simple-1'} = {}) {
   const tools = await scorer();
   const api = tools.textTools({analyser});
-  if (analyser !== 'simple-1' && analyser !== 'simple') tools.installUnicode((await unicode()).scan17);
+  if (!['simple-1','simple','identifier-1','identifier'].includes(analyser)) tools.installUnicode((await unicode()).scan17);
   return api;
 }
 export const createMultiReader = (sources, options) => multiReader(scorer, sources, options);
