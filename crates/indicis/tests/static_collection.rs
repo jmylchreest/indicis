@@ -265,3 +265,50 @@ fn identifier_equality_before_limit() -> Result<(), Box<dyn std::error::Error>> 
     assert!(Reader::open(|path| Ok(io::Cursor::new(&files[path]))).is_err());
     Ok(())
 }
+
+#[test]
+fn auto_cache_prefill_and_pins() -> Result<(), Box<dyn std::error::Error>> {
+    use indicis::{StaticResidency, StaticSnapshot};
+    let mut files = BTreeMap::new();
+    indicis::CompactOptions {
+        inline_bytes: 1,
+        ..Default::default()
+    }
+    .publish(
+        &[doc()],
+        PublicationOptions::default(),
+        Analyser::Simple,
+        &StaticSettings::default(),
+        &fields(),
+        |path, bytes| {
+            files.insert(path.to_owned(), bytes.to_vec());
+            Ok(())
+        },
+    )?;
+    let get = |path: &str| Ok(io::Cursor::new(&files[path]));
+    let full = StaticSnapshot::open_auto(get, "manifest.json", 1 << 20)?;
+    let initial = full.stats();
+    assert_eq!(initial.mode, StaticResidency::Full);
+    let no_io = full.reader(|_| -> io::Result<io::Empty> { panic!("full reader missed") });
+    assert_eq!(no_io.query("orbits", 1, "default")?[0].id, "guide");
+    assert_eq!(initial.decoded, full.stats().decoded);
+    let partial = StaticSnapshot::open_auto(get, "manifest.json", initial.used - 1)?;
+    let stats = partial.stats();
+    assert_eq!(stats.mode, StaticResidency::Budgeted);
+    assert_eq!(stats.evictions, 0);
+    assert_eq!(stats.bypasses, 1);
+    assert!(stats.used > 0 && stats.used <= stats.limit);
+    full.trim();
+    assert_eq!(full.stats().mode, StaticResidency::Budgeted);
+    let pinned = std::cell::Cell::new(0);
+    let reader = full.reader(|path| {
+        let stats = full.stats();
+        assert!(stats.pinned <= stats.used);
+        pinned.set(pinned.get().max(stats.pinned));
+        get(path)
+    });
+    assert_eq!(reader.query("orbits", 1, "default")?[0].id, "guide");
+    assert!(pinned.get() > 0);
+    assert_eq!(full.stats().pinned, 0);
+    Ok(())
+}

@@ -4,6 +4,7 @@
 
 ### Added
 
+- [Automatic static residency](docs/budgeted-static.md#let-the-reader-choose-retention) selects lazy, budgeted or full retention within a caller-supplied cache limit. Rust and Go expose effective mode, pinned charges and cumulative decoded bytes.
 - [Static identifier analysis and pre-ranking metadata equality](docs/static-v3.md#search-code-and-filter-by-metadata) work across Rust, Go and JavaScript. Rust callers constructing experimental `StaticCollection` literals must add `equality: vec![]` to keep the previous behaviour.
 - [Budgeted static readers](docs/budgeted-static.md) retain decoded objects across Rust and Go queries. Go can read immutable snapshots from a filesystem or a host object loader.
 - Go treats a typed nil `map[string]any` query filter as omitted. Allocated empty predicates remain invalid.

@@ -126,6 +126,10 @@ enum Request {
         publication: Publication,
         collection: indicis::StaticCollection,
     },
+    OpenAuto {
+        manifest: String,
+        budget: u64,
+    },
     OpenBudgeted {
         manifest: String,
         budget: u64,
@@ -424,6 +428,18 @@ fn search_static(
     host.reply(&hits)
 }
 
+fn open_cached(host: &Host, manifest: &str, budget: u64, auto: bool) -> Result<(), Error> {
+    let get = |path: &str| host.file(path);
+    let snapshot = if auto {
+        indicis::StaticSnapshot::open_auto(get, manifest, budget)?
+    } else {
+        indicis::StaticSnapshot::open(get, manifest, budget)?
+    };
+    let count = snapshot.reader(get).document_count();
+    let id = register(Object::Budgeted(snapshot))?;
+    host.reply(&serde_json::json!({"id":id,"count":count}))
+}
+
 fn static_cache(host: &Host, id: u64, trim: bool) -> Result<(), Error> {
     let obj = object(id)?;
     let Object::Budgeted(snapshot) = &*obj else {
@@ -447,13 +463,8 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             publication,
             collection,
         } => publish(host, publication, Some(&collection), None),
-        Request::OpenBudgeted { manifest, budget } => {
-            let snapshot =
-                indicis::StaticSnapshot::open(|path| host.file(path), &manifest, budget)?;
-            let count = snapshot.reader(|path| host.file(path)).document_count();
-            let id = register(Object::Budgeted(snapshot))?;
-            host.reply(&serde_json::json!({"id":id,"count":count}))
-        }
+        Request::OpenBudgeted { manifest, budget } => open_cached(host, &manifest, budget, false),
+        Request::OpenAuto { manifest, budget } => open_cached(host, &manifest, budget, true),
         Request::StaticCache { id, trim } => static_cache(host, id, trim),
         Request::Open {
             manifest,

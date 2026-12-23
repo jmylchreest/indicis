@@ -11,6 +11,7 @@ fuzzy matching and ranking rules come from the publication.
 |---|---|---|
 | Occasional query | `OpenLazy` | `Reader::open` |
 | Repeated queries, enough space for all objects | `OpenWithMode` with `Eager` | `Reader::into_eager` |
+| Unknown collection size, allow reads during open | `OpenAuto` or `OpenAutoSource` | `StaticSnapshot::open_auto` then `reader` |
 | Repeated queries with limited cache space | `OpenBudgeted` or `OpenBudgetedSource` | `StaticSnapshot::open` then `reader` |
 
 Keep one reader per authorised immutable generation. The manifest stays
@@ -35,6 +36,52 @@ A publication larger than the cache can work if its manifest and individual
 query working sets still fit. Existing object and query resource limits
 continue to apply on hits and misses. An oversized query can return a limit
 error. The reader does not truncate candidates to fit the cache.
+
+## Let the reader choose retention
+
+Supply a cache budget in bytes. Automatic mode never guesses how much RAM
+the host can spare. It reports its effective selection through `stats().mode`
+in Rust and `CacheStats().Mode` in Go (check the error first).
+
+| Mode | What happens at open |
+|---|---|
+| `lazy` | Zero budget compiles only the manifest. |
+| `budgeted` | A small budget skips preload or keeps a partial working set. Further queries populate the cache on demand. |
+| `full` | All query objects fit. Queries reuse the decoded data without backing reads until a trim. |
+
+The reader skips speculative loads when 192 bytes per document (the cache
+entry bookkeeping allowance) would exceed the budget. Otherwise it loads
+projection lengths, postings, fuzzy dictionaries, fragment routes and cards.
+It stops before evicting an earlier entry. The final object may be decoded
+and discarded. The 256 MiB logical preload ceiling also selects budgeted
+mode if exceeded. Ordinary per-query limits still apply. Missing or malformed
+objects found during preload can fail open. Use explicit budgeted mode for a
+remote store when startup requests are expensive.
+
+Keep the loader available. Trimming a full snapshot can switch it to budgeted
+mode. Automatic preload covers search objects only. Use the explicit eager
+reader for detached operation or validation of separate passage objects.
+
+```go
+r, err := search.OpenAutoSource(get, "manifest.json", 8<<20)
+if err != nil { return err }
+defer r.Close()
+stats, err := r.CacheStats()
+if err != nil { return err }
+fmt.Println(stats.Mode, stats.Used, stats.Pinned, stats.Decoded)
+```
+
+```rust
+let snapshot = indicis::StaticSnapshot::open_auto(|p| site.open(p), "manifest.json", 8 << 20)?;
+let reader = snapshot.reader(|p| site.open(p));
+let hits = reader.query("rust", 10, "default")?;
+println!("{:?} {} hits", snapshot.stats().mode, hits.len());
+```
+
+Pinned bytes are a subset of used charges held by active references.
+Reading stats scans the retained entries. Decoded bytes count successful
+object loads, including preloads and bypasses, excluding cache hits and
+the manifest. Compressed transfer sizes and process RSS are separate.
 
 ## Try the same site with Go and Rust
 
@@ -147,7 +194,9 @@ authorisation boundary.
 
 ## Measure the trade-off
 
-`bun run bench:publication` compares eager, lazy, 16 KiB and 256 KiB caches.
+`bun run bench:publication` compares eager, lazy, budgeted and automatic readers.
+Both cache policies run at 16 KiB and 256 KiB. An 8 MiB automatic run checks
+full retention on the supplied corpora.
 The report includes a 4,096-document broad query alongside selective queries.
 Check bypasses and evictions when latency rises. Frequent bypasses suggest
 that objects exceed the budget or that concurrent readers pin available space.

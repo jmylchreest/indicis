@@ -42,12 +42,16 @@ fn main() -> Run<()> {
     let site = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     for _ in 0..samples {
         let start = Instant::now();
-        if let Some(budget) = mode.strip_prefix("budget-") {
-            let snapshot = indicis::StaticSnapshot::open(
-                |path| site.open(path),
-                "manifest.json",
-                budget.parse()?,
-            )?;
+        if let Some(budget) = mode
+            .strip_prefix("budget-")
+            .or_else(|| mode.strip_prefix("auto-"))
+        {
+            let get = |path: &str| site.open(path);
+            let snapshot = if mode.starts_with("auto-") {
+                indicis::StaticSnapshot::open_auto(get, "manifest.json", budget.parse()?)?
+            } else {
+                indicis::StaticSnapshot::open(get, "manifest.json", budget.parse()?)?
+            };
             let reader = snapshot.reader(|path| site.open(path));
             measure(
                 start,

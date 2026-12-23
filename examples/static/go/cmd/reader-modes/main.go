@@ -21,6 +21,11 @@ func main() {
 	root := os.DirFS(os.Args[1])
 	mode, ok := map[string]search.OpenMode{"lazy": search.Lazy, "eager": search.Eager}[os.Args[2]]
 	limit, budgeted := strings.CutPrefix(os.Args[2], "budget-")
+	open := search.OpenBudgeted
+	if strings.HasPrefix(os.Args[2], "auto-") {
+		limit, budgeted = strings.CutPrefix(os.Args[2], "auto-")
+		open = search.OpenAuto
+	}
 	var budget uint64
 	if budgeted {
 		n, err := strconv.ParseUint(limit, 10, 64)
@@ -38,7 +43,7 @@ func main() {
 		start := time.Now()
 		var reader *search.Reader
 		if budgeted {
-			reader, err = search.OpenBudgeted(root, "manifest.json", budget)
+			reader, err = open(root, "manifest.json", budget)
 		} else {
 			reader, err = search.OpenWithMode(root, "manifest.json", mode)
 		}

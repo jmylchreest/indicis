@@ -10,7 +10,9 @@ import (
 )
 
 // CacheStats describes the decoded object cache. Used and Limit are charged
-// bytes. Hits, Misses, Evictions (including trims) and Bypasses are cumulative.
+// bytes. Mode is "lazy", "budgeted" or "full". Pinned is the portion of Used
+// held by active references. Decoded totals successful object decodes in bytes.
+// Hits, Misses, Evictions (including trims) and Bypasses are cumulative.
 type CacheStats = native.StaticCacheStats
 
 // OpenBudgeted compiles a static manifest once and retains decoded objects up
@@ -33,6 +35,25 @@ type ObjectLoader func(path string) ([]byte, error)
 // OpenBudgetedSource is OpenBudgeted for object stores. Bind get to a single
 // authorised generation. Load the manifest from the same generation as its shards.
 func OpenBudgetedSource(get ObjectLoader, name string, budget uint64) (*Reader, error) {
+	return openCached(get, name, budget, false)
+}
+
+// OpenAuto preloads query objects if the publication fits the supplied cache
+// budget. Keep fsys immutable and available even after a full preload.
+func OpenAuto(fsys fs.FS, name string, budget uint64) (*Reader, error) {
+	if fsys == nil {
+		return nil, ErrInvalid
+	}
+	return OpenAutoSource(func(path string) ([]byte, error) { return readObject(fsys, path) }, name, budget)
+}
+
+// OpenAutoSource selects lazy, budgeted or full retention for a single generation.
+// Unlike OpenBudgetedSource it may call the loader for objects during open.
+func OpenAutoSource(get ObjectLoader, name string, budget uint64) (*Reader, error) {
+	return openCached(get, name, budget, true)
+}
+
+func openCached(get ObjectLoader, name string, budget uint64, auto bool) (*Reader, error) {
 	if get == nil {
 		return nil, ErrInvalid
 	}
@@ -56,7 +77,7 @@ func OpenBudgetedSource(get ObjectLoader, name string, budget uint64) (*Reader, 
 		}
 		return data, nil
 	}
-	reader, err := native.OpenBudgeted(name, budget, load)
+	reader, err := native.OpenCached(name, budget, load, auto)
 	if err != nil {
 		return nil, err
 	}

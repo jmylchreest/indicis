@@ -1,6 +1,6 @@
 mod residency;
 use residency::{Objects, Payload};
-pub use residency::{StaticCacheStats, StaticSnapshot};
+pub use residency::{StaticCacheStats, StaticResidency, StaticSnapshot};
 mod compact;
 use compact::Column;
 use std::sync::Arc;
@@ -568,12 +568,8 @@ where
                 };
                 let card = if let Some(index) = &self.eager {
                     index.cards.get(path).ok_or(Error::Invalid)?.clone()
-                } else if let Some(retained) = &self.retained {
-                    Objects::load::<Card>(retained, path, &mut cache.budget, |budget| {
-                        parse((self.get)(path).map_err(|_| Error::Unavailable)?, budget)
-                    })?
-                    .as_ref()
-                    .clone()
+                } else if self.retained.is_some() {
+                    self.cached_card(path, &mut cache.budget)?.as_ref().clone()
                 } else {
                     parse(
                         (self.get)(path).map_err(|_| Error::Unavailable)?,
