@@ -77,6 +77,7 @@ impl Host {
 enum Object {
     Database(Box<Mutex<database::State>>),
     Index(LoadedReader),
+    Budgeted(indicis::StaticSnapshot),
     Batch(Arc<Segment>),
     History(Mutex<Segments>),
 }
@@ -124,6 +125,14 @@ enum Request {
     PublishCollection {
         publication: Publication,
         collection: indicis::StaticCollection,
+    },
+    OpenBudgeted {
+        manifest: String,
+        budget: u64,
+    },
+    StaticCache {
+        id: u64,
+        trim: bool,
     },
     Open {
         manifest: String,
@@ -349,6 +358,56 @@ fn open_static(host: &Host, manifest: &str, eager: bool, metadata: bool) -> Resu
     }
 }
 
+fn search_static(
+    host: &Host,
+    id: u64,
+    manifest: &str,
+    query: &str,
+    limit: usize,
+    plan: &str,
+    terms: Option<&[String]>,
+) -> Result<(), Error> {
+    if id == 0 {
+        return host.reply(
+            &Reader::open_manifest(|path| host.file(path), manifest)?.query(query, limit, plan)?,
+        );
+    }
+    let obj = object(id)?;
+    if let Object::Budgeted(snapshot) = &*obj {
+        if terms.is_some() {
+            return Err(Error::Invalid);
+        }
+        return host.reply(
+            &snapshot
+                .reader(|path| host.file(path))
+                .query(query, limit, plan)?,
+        );
+    }
+    let Object::Index(index) = &*obj else {
+        return Err(Error::Invalid);
+    };
+    let hits = if let Some(terms) = terms {
+        if plan != "default" {
+            return Err(Error::Invalid);
+        }
+        index.search_terms(terms.iter().map(String::as_str), limit, true)?
+    } else {
+        index.query(query, limit, plan)?
+    };
+    host.reply(&hits)
+}
+
+fn static_cache(host: &Host, id: u64, trim: bool) -> Result<(), Error> {
+    let obj = object(id)?;
+    let Object::Budgeted(snapshot) = &*obj else {
+        return Err(Error::Invalid);
+    };
+    if trim {
+        snapshot.trim();
+    }
+    host.reply(&snapshot.stats())
+}
+
 fn run(host: &Host, request: Request) -> Result<(), Error> {
     let open = |name: &str| Reader::open_manifest(|path| host.file(path), name);
     match request {
@@ -361,6 +420,14 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             publication,
             collection,
         } => publish(host, publication, Some(&collection), None),
+        Request::OpenBudgeted { manifest, budget } => {
+            let snapshot =
+                indicis::StaticSnapshot::open(|path| host.file(path), &manifest, budget)?;
+            let count = snapshot.reader(|path| host.file(path)).document_count();
+            let id = register(Object::Budgeted(snapshot))?;
+            host.reply(&serde_json::json!({"id":id,"count":count}))
+        }
+        Request::StaticCache { id, trim } => static_cache(host, id, trim),
         Request::Open {
             manifest,
             eager,
@@ -381,25 +448,15 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             query,
             limit,
             terms,
-        } => {
-            let plan = plan.as_deref().unwrap_or("default");
-            if id == 0 {
-                return host.reply(&open(&manifest)?.query(&query, limit, plan)?);
-            }
-            let obj = object(id)?;
-            let Object::Index(index) = &*obj else {
-                return Err(Error::Invalid);
-            };
-            let hits = if let Some(terms) = terms {
-                if plan != "default" {
-                    return Err(Error::Invalid);
-                }
-                index.search_terms(terms.iter().map(String::as_str), limit, true)?
-            } else {
-                index.query(&query, limit, plan)?
-            };
-            host.reply(&hits)
-        }
+        } => search_static(
+            host,
+            id,
+            &manifest,
+            &query,
+            limit,
+            plan.as_deref().unwrap_or("default"),
+            terms.as_deref(),
+        ),
         Request::Batch { records, deleted } => {
             let rows = records
                 .into_iter()

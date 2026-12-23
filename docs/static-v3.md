@@ -1,5 +1,7 @@
 # Compact static collections
 
+See [budgeted static readers](budgeted-static.md) for filesystem, object loader and Bolt examples.
+
 Use a compact collection for new sites. Deploy the matching reader and assets
 before switching the manifest. Applications select a plan by name and use the
 same query API for all supported formats. Older readers may reject v3.

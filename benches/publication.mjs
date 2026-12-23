@@ -90,9 +90,11 @@ function comparePages(actual,expected) {
     }
   }
 }
+const cacheRows=['| Engines | Layout | SDK | Budget B | Used B | Hits | Misses | Evictions | Bypasses | Broad p95 µs |',
+  '|---|---|---|---:|---:|---:|---:|---:|---:|---:|'];
 function measure(root,name,layout,reference) {
   for (const [sdk,worker] of Object.entries(workers)) {
-    for (const mode of ['lazy','eager']) {
+    for (const mode of ['lazy','eager','budget-16384','budget-262144']) {
       const output=execFileSync(worker,[root,mode,String(samples+1)],{
         input:JSON.stringify(queries),encoding:'utf8',maxBuffer:8<<20,
       });
@@ -105,7 +107,17 @@ function measure(root,name,layout,reference) {
         assert.ok([row.open,...row.times].every(n=>Number.isFinite(n) && n>=0));
       }
       // Exclude native library initialisation and the first filesystem warmup.
-      const runs=rows.slice(1).map(({open,times})=>({open,times}));
+      const runs=rows.slice(1).map(({open,times,cache})=>({open,times,cache}));
+      if (mode.startsWith('budget-')) {
+        const {limit,used,hits,misses,evictions,bypasses}=runs[0].cache;
+        assert.equal(limit,Number(mode.slice(7)));
+        for (const run of runs) {
+          assert.ok(run.cache.used<=limit && run.cache.misses>0);
+          assert.deepEqual(run.cache,runs[0].cache);
+        }
+        cacheRows.push('| '+[name,layout,sdk,limit,used,hits,misses,evictions,bypasses,
+          micros(runs.map(r=>r.times[2]),0.95)].join(' | ')+' |');
+      }
       observations.push({name,layout,sdk,mode,runs});
       const repeat=runs.flatMap(r=>r.times.slice(1));
       timings.push('| '+[name,layout,sdk,mode,micros(runs.map(r=>r.open)),
@@ -145,9 +157,15 @@ try {
       }
     }
   }
-  const report=['## Static readers — lazy and eager',
+  // Force a single common term across more rows than the small cache can retain.
+  const broad = Array.from({length:4096},(_,i)=>({...docs[i%docs.length],id:'wide-'+i}));
+  const site=build(broad,{bm25,fields},{inline_bytes:1});
+  measure(site.root,'bm25+fields (4096)','v3 external');
+  const report=['## Static readers — lazy, eager and budgeted',
     samples+' fresh opens per mode after warmup. Median open and first top-10 query on a warm filesystem. Repeat queries mix selective, broad, prefix, typo and miss cases. All rankings and card titles and URLs checked against Rust lazy v2.',
-    '',...timings,'','## Static publication size','192 documents, fuzzy search and passages. Zero orphan bytes. Index totals exclude browser assets. Gzip estimates retain precompressed files. Inline columns count towards the manifest.','',...sizes,'','## Reuse after one document changes','Same path and bytes in the new snapshot, excluding assets. Each change starts from the original corpus.','',...reuse,''].join('\n');
+    '',...timings,'','## Retained cache per reader after six searches',
+    'Broad p95 measures guide, which matches every document. Used is estimated cache charge, excluding the manifest and query workspace.',
+    '',...cacheRows,'','## Static publication size','192 documents, fuzzy search and passages. Zero orphan bytes. Index totals exclude browser assets. Gzip estimates retain precompressed files. Inline columns count towards the manifest.','',...sizes,'','## Reuse after one document changes','Same path and bytes in the new snapshot, excluding assets. Each change starts from the original corpus.','',...reuse,''].join('\n');
   mkdirSync('target/matrix',{recursive:true});
   writeFileSync('target/matrix/reader-modes.json',JSON.stringify({queries,samples,unit:'ns',observations})+'\n');
   writeFileSync('target/matrix/publication.md',report);

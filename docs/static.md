@@ -1,5 +1,7 @@
 # Static search for public documentation
 
+See [budgeted static readers](budgeted-static.md) for filesystem, object loader and Bolt examples.
+
 Build once with either the [Go binding](../go/search) or Rust. The [browser module](../js/search.js) reads the same [v1 format](static-format.md). All three default to simple-1 and use BM25, prefix expansion, optional per-token typo fallback and stable ID ties. This path is independent of the general ranked store and its compression choices.
 
 ## Named search plans

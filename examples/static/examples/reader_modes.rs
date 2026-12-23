@@ -11,6 +11,7 @@ fn measure(
     start: Instant,
     query: impl Fn(&str) -> Result<Vec<Match>, indicis::Error>,
     requests: &[String],
+    snapshot: Option<&indicis::StaticSnapshot>,
 ) -> Run<()> {
     let open = start.elapsed().as_nanos();
     let mut times = Vec::new();
@@ -25,7 +26,10 @@ fn measure(
                 .collect::<Vec<_>>(),
         );
     }
-    println!("{}", json!({"open":open,"times":times,"pages":pages}));
+    println!(
+        "{}",
+        json!({"open":open,"times":times,"pages":pages,"cache":snapshot.map(indicis::StaticSnapshot::stats)})
+    );
     Ok(())
 }
 
@@ -38,12 +42,27 @@ fn main() -> Run<()> {
     let site = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     for _ in 0..samples {
         let start = Instant::now();
+        if let Some(budget) = mode.strip_prefix("budget-") {
+            let snapshot = indicis::StaticSnapshot::open(
+                |path| site.open(path),
+                "manifest.json",
+                budget.parse()?,
+            )?;
+            let reader = snapshot.reader(|path| site.open(path));
+            measure(
+                start,
+                |q| reader.query(q, 10, "default"),
+                &requests,
+                Some(&snapshot),
+            )?;
+            continue;
+        }
         let reader = Reader::open(|path| site.open(path))?;
         match mode.as_str() {
-            "lazy" => measure(start, |q| reader.query(q, 10, "default"), &requests)?,
+            "lazy" => measure(start, |q| reader.query(q, 10, "default"), &requests, None)?,
             "eager" => {
                 let loaded = reader.into_eager()?;
-                measure(start, |q| loaded.query(q, 10, "default"), &requests)?;
+                measure(start, |q| loaded.query(q, 10, "default"), &requests, None)?;
             }
             _ => return Err("unknown open mode".into()),
         }

@@ -27,7 +27,7 @@ impl<T: DeserializeOwned> Column<T> {
         &self,
         count: usize,
         valid: impl Fn(&T) -> bool,
-        load: impl FnOnce(&str) -> Result<Vec<T>, Error>,
+        load: impl FnOnce(&str) -> Result<Arc<Vec<T>>, Error>,
     ) -> Result<Arc<Vec<T>>, Error> {
         match self {
             Self::Inline(rows) => Ok(Arc::clone(rows)),
@@ -36,7 +36,7 @@ impl<T: DeserializeOwned> Column<T> {
                 if rows.len() != count || !rows.iter().all(valid) {
                     return Err(Error::Invalid);
                 }
-                Ok(Arc::new(rows))
+                Ok(rows)
             }
         }
     }
