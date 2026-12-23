@@ -30,6 +30,7 @@ type StaticQueryLimits struct {
 
 // ResourceUsage reports current retention charges and query reservations.
 type ResourceUsage struct {
+	Primary     uint64
 	StaticCache uint64 `json:"static_cache"`
 	Derived     uint64
 	Decoded     uint64

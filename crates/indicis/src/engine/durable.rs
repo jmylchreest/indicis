@@ -15,6 +15,7 @@ mod ranked_codec;
 #[cfg(feature = "providers")]
 pub use ranked_codec::RankedCodec;
 mod direct;
+pub use direct::*;
 mod fragments;
 mod maintenance;
 mod resident;

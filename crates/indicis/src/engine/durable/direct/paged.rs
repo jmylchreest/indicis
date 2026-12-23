@@ -1,0 +1,451 @@
+//! Read a committed generation without constructing a resident view.
+use super::super::{Block, Bytes, Options, read_block};
+use super::{
+    Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
+};
+use crate::{MemoryBudget, engine::analytics::Accumulator, memory::Charge};
+use serde::Serialize;
+use std::{
+    borrow::Borrow,
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap},
+    sync::Arc,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Primary page retention and ranking scratch limits, in bytes.
+#[derive(Clone)]
+pub struct PageOptions {
+    /// Local ceiling for retained decoded primary bytes. Zero streams without caching.
+    pub cache: usize,
+    /// Per-query estimate for exact frequency keys and ranking data.
+    pub workspace: usize,
+    /// Optional aggregate retention pool shared with static and resident readers.
+    pub shared: Option<Arc<MemoryBudget>>,
+}
+
+/// Per-reader primary page accounting. Counters persist across trims.
+#[derive(Default, Clone, Copy, Serialize)]
+pub struct PageStats {
+    /// Current decoded bytes retained.
+    pub used: usize,
+    /// Reads satisfied without fetching a block.
+    pub hits: u64,
+    /// Reads requiring a fetch, including failed attempts.
+    pub misses: u64,
+    /// Total successful decoded bytes read.
+    pub decoded: u64,
+    /// Pages removed due to space or trim.
+    pub evictions: u64,
+    /// Pages used without retention.
+    pub bypasses: u64,
+}
+
+struct Cached {
+    bytes: Bytes,
+    _charge: Option<Charge>,
+    stamp: u64,
+}
+
+struct Pages {
+    options: PageOptions,
+    stats: PageStats,
+    blocks: Map<String, Cached>,
+    order: Map<u64, String>,
+}
+
+impl Pages {
+    fn evict(&mut self) -> Result<(), Error> {
+        let (_, key) = self.order.pop_first().ok_or(Error::Invalid)?;
+        let page = self.blocks.remove(&key).ok_or(Error::Invalid)?;
+        self.stats.used -= page.bytes.len();
+        self.stats.evictions += 1;
+        Ok(())
+    }
+    fn load(&mut self, store: &impl Storage, block: &Block) -> Result<Bytes, Error> {
+        let stamp = self.stats.hits + self.stats.misses;
+        if let Some(page) = self.blocks.get_mut(&block.name) {
+            self.stats.hits += 1;
+            self.order.remove(&page.stamp);
+            page.stamp = stamp;
+            self.order.insert(stamp, block.name.clone());
+            return Ok(page.bytes.clone());
+        }
+        self.stats.misses += 1;
+        let bytes = Arc::new(read_block(store, block)?);
+        let size = bytes.len();
+        self.stats.decoded = self.stats.decoded.saturating_add(size as u64);
+        let capacity = self
+            .options
+            .shared
+            .as_ref()
+            .map_or(self.options.cache, |pool| {
+                self.options
+                    .cache
+                    .min(self.stats.used.saturating_add(pool.primary_available()))
+            });
+        if size > capacity {
+            self.stats.bypasses += 1;
+            return Ok(bytes);
+        }
+        while self.stats.used > capacity - size {
+            self.evict()?;
+        }
+        let charge = if let Some(pool) = &self.options.shared {
+            let Some(charge) = pool.claim_primary(size) else {
+                self.stats.bypasses += 1;
+                return Ok(bytes);
+            };
+            Some(charge)
+        } else {
+            None
+        };
+        self.stats.used += size;
+        self.order.insert(stamp, block.name.clone());
+        self.blocks.insert(
+            block.name.clone(),
+            Cached {
+                bytes: bytes.clone(),
+                _charge: charge,
+                stamp,
+            },
+        );
+        Ok(bytes)
+    }
+}
+
+/// Read-only, exclusive lease on a durable generation. Authorise each search.
+/// Queries outside the direct primary-column plans return `Error::Unavailable`.
+pub struct PagedReader<S: Storage> {
+    db: Database<S>,
+    pages: Pages,
+}
+
+impl<S: Storage> PagedReader<S> {
+    /// Open the latest manifest. No primary records are read until search.
+    /// # Errors
+    /// Rejects missing, invalid or inaccessible manifests.
+    pub fn open(store: S, options: PageOptions) -> Result<Self, Error> {
+        Ok(Self {
+            db: Database::open(store, Options::default())?,
+            pages: Pages {
+                options,
+                stats: PageStats::default(),
+                blocks: Map::new(),
+                order: Map::new(),
+            },
+        })
+    }
+    /// Current page charges and cumulative reads.
+    #[must_use]
+    pub const fn stats(&self) -> PageStats {
+        self.pages.stats
+    }
+    /// Drop retained pages without closing the lease.
+    pub fn trim(&mut self) {
+        self.db.store.clear_cache();
+        let pages = &mut self.pages;
+        pages.stats.evictions += pages.blocks.len() as u64;
+        pages.blocks.clear();
+        pages.order.clear();
+        pages.stats.used = 0;
+    }
+    /// Search one page at a time. A failed query never returns a partial page.
+    /// # Errors
+    /// Reports invalid requests, unsupported plans, cancellation, resource or storage errors.
+    pub fn search_until(
+        &mut self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Results, Error> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let w = &self.db.head.weights;
+        q.plan_for(w)?;
+        if !self.db.direct(q) || !q.minimum_revisions.is_empty() {
+            return Err(Error::Unavailable);
+        }
+        let terms: Vec<_> = q.text.split_whitespace().collect();
+        let mut acc = Accumulator::new(q);
+        let mut matches = Matches::new(q, self.pages.options.workspace);
+        for block in self
+            .db
+            .head
+            .blocks
+            .values()
+            .flatten()
+            .filter(|b| b.possible(q, w))
+        {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let bytes = self.pages.load(&self.db.store, block)?;
+            let page = Page::open(&bytes, block.count)?;
+            let eligible = |row: Row<'_>| {
+                q.namespaces.as_ref().is_none_or(|ns| ns.contains(row.ns)) && allow(row.ns, row.id)
+            };
+            if let Some(v) = &q.vector {
+                page.column(&v.field, |i, values| {
+                    if i % 64 == 0 && cancel() {
+                        return Err(Error::Cancelled);
+                    }
+                    let row = page.rows[i];
+                    if !eligible(row) {
+                        return Ok(());
+                    }
+                    if values.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Invalid);
+                    }
+                    let lexical = v.score_slice(values)?;
+                    matches.push(
+                        Ranked {
+                            row,
+                            lexical,
+                            score: lexical.mul_add(w.vector, 0.),
+                            recent: false,
+                            position: (0, i),
+                        },
+                        block,
+                    )
+                })?;
+                continue;
+            }
+            let mask = page.mask(&terms);
+            if mask == 0 {
+                continue;
+            }
+            let (bits, exact) = page.fragments.restrict(&terms, block.count);
+            let attrs = attributes(&page, q)?;
+            for (i, row) in page.rows.into_iter().enumerate() {
+                if i % 64 == 0 && cancel() {
+                    return Err(Error::Cancelled);
+                }
+                if bits[i / 64] >> (i % 64) & 1 == 0
+                    || !Page::selected(mask, i)
+                    || !eligible(row)
+                    || !exact && !terms.iter().all(|term| row.text.contains(term))
+                {
+                    continue;
+                }
+                if let Some(records) = &attrs {
+                    if !q.filter.accepts_text(&records[i], row.text) {
+                        continue;
+                    }
+                    acc.add(&records[i], q)?;
+                }
+                matches.push(
+                    ranked(row, &terms, w, q.order == Order::Recent, (0, i)),
+                    block,
+                )?;
+            }
+        }
+        let total = matches.total;
+        let unique = matches.counts.len();
+        let hits = matches.finish(q, &mut self.pages, &self.db.store, &cancel)?;
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        Ok(Results {
+            facets: acc.facets,
+            aggregate: acc.root,
+            generations: Vec::new(),
+            generation: self.db.generation(),
+            total,
+            unique,
+            hits,
+            summary: None,
+            groups: Map::new(),
+        })
+    }
+}
+
+// Keep exact text equality across blocks without keeping any block alive.
+#[derive(Hash, Eq, PartialEq)]
+struct Text(String);
+impl Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+impl Drop for Text {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+struct Winner<'a> {
+    block: &'a Block,
+    index: usize,
+    group: usize,
+    ns: Zeroizing<String>,
+    id: Zeroizing<String>,
+    time: i64,
+    score: f64,
+    lexical: f64,
+    recent: bool,
+}
+impl Winner<'_> {
+    fn rank(&self) -> Ranked<'_> {
+        Ranked {
+            row: Row {
+                ns: &self.ns,
+                id: &self.id,
+                text: "",
+                time: self.time,
+            },
+            position: (0, self.index),
+            score: self.score,
+            lexical: self.lexical,
+            recent: self.recent,
+        }
+    }
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.ns.len() + self.id.len()
+    }
+}
+impl Ord for Winner<'_> {
+    fn cmp(&self, b: &Self) -> Ordering {
+        self.rank().cmp(&b.rank())
+    }
+}
+impl PartialOrd for Winner<'_> {
+    fn partial_cmp(&self, b: &Self) -> Option<Ordering> {
+        Some(self.cmp(b))
+    }
+}
+impl PartialEq for Winner<'_> {
+    fn eq(&self, b: &Self) -> bool {
+        self.cmp(b).is_eq()
+    }
+}
+impl Eq for Winner<'_> {}
+
+struct Matches<'a> {
+    total: usize,
+    ids: HashMap<Text, usize>,
+    counts: Vec<usize>,
+    distinct: Option<HashMap<usize, Winner<'a>>>,
+    top: BinaryHeap<Winner<'a>>,
+    k: usize,
+    left: usize,
+}
+impl<'a> Matches<'a> {
+    fn new(q: &Request, workspace: usize) -> Self {
+        Self {
+            total: 0,
+            ids: HashMap::new(),
+            counts: Vec::new(),
+            distinct: q.distinct.then(HashMap::new),
+            top: BinaryHeap::new(),
+            k: if q.limit == 0 {
+                0
+            } else {
+                q.offset.saturating_add(q.limit)
+            },
+            left: workspace,
+        }
+    }
+    fn push(&mut self, item: Ranked<'_>, block: &'a Block) -> Result<(), Error> {
+        self.total += 1;
+        if self.total > 4_000_000 {
+            return Err(Error::Limit);
+        }
+        let row = item.row;
+        let group = if let Some(&id) = self.ids.get(row.text) {
+            id
+        } else {
+            // Include the frequency slot and an allowance for the table entry.
+            self.left = self
+                .left
+                .checked_sub(96 + row.text.len())
+                .ok_or(Error::Limit)?;
+            let i = self.counts.len();
+            self.ids.insert(Text(row.text.to_owned()), i);
+            self.counts.push(0);
+            i
+        };
+        self.counts[group] += 1;
+        if self.k == 0 {
+            return Ok(());
+        }
+        let old = if let Some(best) = &self.distinct {
+            best.get(&group)
+        } else if self.top.len() == self.k {
+            self.top.peek()
+        } else {
+            None
+        };
+        if let Some(previous) = old {
+            if item >= previous.rank() {
+                return Ok(());
+            }
+            self.left += previous.bytes();
+        }
+        self.left = self
+            .left
+            .checked_sub(size_of::<Winner<'_>>() + row.ns.len() + row.id.len())
+            .ok_or(Error::Limit)?;
+        let winner = Winner {
+            block,
+            index: item.position.1,
+            group,
+            ns: Zeroizing::new(row.ns.to_owned()),
+            id: Zeroizing::new(row.id.to_owned()),
+            time: row.time,
+            score: item.score,
+            lexical: item.lexical,
+            recent: item.recent,
+        };
+        if let Some(best) = &mut self.distinct {
+            best.insert(group, winner);
+        } else {
+            super::retain(&mut self.top, winner, self.k);
+        }
+        Ok(())
+    }
+    fn finish(
+        mut self,
+        q: &Request,
+        pages: &mut Pages,
+        store: &impl Storage,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Vec<crate::Hit>, Error> {
+        drop(self.ids);
+        if let Some(best) = self.distinct {
+            for winner in best.into_values() {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                super::retain(&mut self.top, winner, self.k);
+            }
+        }
+        let mut budget = 16 << 20;
+        self.top
+            .into_sorted_vec()
+            .into_iter()
+            .skip(q.offset)
+            .map(|winner| {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                let frequency = self.counts[winner.group];
+                let mut rank = winner.rank();
+                if q.select.is_empty() {
+                    let mut hit = rank.hit(q, &[], frequency, &mut budget)?;
+                    if q.vector.is_some() {
+                        hit.similarity = hit.lexical.take();
+                    }
+                    return Ok(hit);
+                }
+                // Project attributes only for winners, reloading evicted primary data.
+                let raw = pages.load(store, winner.block)?;
+                let buffer = [(raw, winner.block.count)];
+                let page = Page::open(&buffer[0].0, winner.block.count)?;
+                rank.row = page.rows[winner.index];
+                rank.hit(q, &buffer, frequency, &mut budget)
+            })
+            .collect()
+    }
+}

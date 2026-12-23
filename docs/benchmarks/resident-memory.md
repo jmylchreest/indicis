@@ -73,3 +73,61 @@ if err == nil && len(result.Hits) == 0 {
     result, _, err = resident.SearchWith(ctx, q, indicis.Selection{}, false)
 }
 ```
+
+## When the primary records exceed RAM
+
+Use a paged reader for a committed, pre-authorised durable database. Close the writer
+first. The file reader takes the same exclusive lease as a writer and pins one
+generation until close. Opening reads the manifest. Searches load and verify
+candidate blocks on demand, so corruption in a cold block can surface at query time.
+
+In Go, given a context, database path and shared memory budget, open one reader
+and reuse it across queries. Searches on that handle run serially.
+
+```go
+reader, err := indicis.OpenPagedDatabase(ctx, path, indicis.PageOptions{
+    Cache: 32 << 20, Workspace: 8 << 20, Shared: pool,
+})
+if err != nil { return err }
+defer reader.Close()
+result, _, err := reader.Search(ctx, indicis.Query{Text: "parser", Limit: 10})
+if err != nil { return err }
+stats, err := reader.CacheStats(ctx)
+if err != nil { return err }
+fmt.Println(result.Total, stats.Used, stats.Bypasses)
+_, err = reader.TrimCache(ctx)
+return err
+```
+
+In Rust, supply a storage implementation, an optional shared budget and a
+per-query authorisation predicate. Here the host permits all rows in one namespace.
+
+```rust
+use indicis::{FileStore, PageOptions, PagedReader, Request};
+
+let mut reader = PagedReader::open(FileStore::open(path)?, PageOptions {
+    cache: 32 << 20, workspace: 8 << 20, shared: Some(pool.clone()),
+})?;
+let mut query = Request::literal("parser");
+query.limit = 10;
+let results = reader.search_until(&query, |ns, _| ns == "docs", || false)?;
+println!("{} matches, {} retained bytes", results.total, reader.stats().used);
+reader.trim();
+```
+
+- The cache holds decoded primary bytes in least-recently-used order.
+  Zero disables retention. A block larger than the available budget streams
+  through without retention. Shared usage reports these bytes under `primary`.
+- Workspace estimates exact frequency tracking (96 bytes plus text per unique
+  match) and candidate storage. Ordinary searches keep up to offset plus limit
+  candidates. Distinct searches can keep one per unique text. Large or broad
+  queries can exceed the estimate allowance and return `Error::Limit` or
+  `ErrLimit` without partial results. A zero allowance cannot track any matches.
+- Budget separately for the manifest, storage buffers, active block decoding,
+  analytics, response data and allocator overhead. These settings do not cap RSS.
+  Projecting fields may fetch evicted blocks again.
+- Supported plans include direct single-text literal search and exact vector-only
+  search on binary blocks. Syntax queries, custom ranking, hybrid search and
+  legacy blocks require another reader. Unsupported plans return unavailable.
+  Use the existing resident API for writes or accelerated repeated searches.
+  Browser readers consume static publications and do not open durable databases.

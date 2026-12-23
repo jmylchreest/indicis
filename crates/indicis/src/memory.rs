@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
-    /// Combined static and derived retention including in-progress builds.
+    /// Combined primary, static and derived retention including in-progress builds.
     pub retained: usize,
     /// Decoded static objects within the retained allowance.
     pub static_cache: usize,
@@ -33,6 +33,8 @@ pub struct StaticQueryLimits {
 /// Point-in-time byte charges shared by all collections in the pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ResourceUsage {
+    /// Decoded primary pages retained by paged readers.
+    pub primary: usize,
     /// Retained static objects.
     pub static_cache: usize,
     /// Resident acceleration and builds in progress.
@@ -65,6 +67,7 @@ impl MemoryBudget {
         Self {
             limits,
             usage: Mutex::new(ResourceUsage {
+                primary: 0,
                 static_cache: 0,
                 derived: 0,
                 decoded: 0,
@@ -81,7 +84,7 @@ impl MemoryBudget {
     #[must_use]
     pub fn used(&self) -> usize {
         let usage = self.lock();
-        usage.static_cache + usage.derived
+        usage.static_cache + usage.derived + usage.primary
     }
     /// Read all categories under the same lock.
     #[must_use]
@@ -90,7 +93,7 @@ impl MemoryBudget {
     }
 
     const fn free(&self, usage: &ResourceUsage) -> usize {
-        self.limits.retained - usage.static_cache - usage.derived
+        self.limits.retained - usage.static_cache - usage.derived - usage.primary
     }
     fn static_free(&self, usage: &ResourceUsage) -> usize {
         self.free(usage)
@@ -98,6 +101,22 @@ impl MemoryBudget {
     }
     pub(crate) fn available(&self) -> usize {
         self.static_free(&self.lock())
+    }
+    pub(crate) fn primary_available(&self) -> usize {
+        self.free(&self.lock())
+    }
+    pub(crate) fn claim_primary(self: &Arc<Self>, bytes: usize) -> Option<Charge> {
+        let mut usage = self.lock();
+        if bytes > self.free(&usage) {
+            return None;
+        }
+        usage.primary += bytes;
+        drop(usage);
+        Some(Charge {
+            pool: self.clone(),
+            bytes,
+            kind: Kind::Primary,
+        })
     }
     pub(crate) fn claim(self: &Arc<Self>, bytes: usize) -> Option<Charge> {
         let mut usage = self.lock();
@@ -166,6 +185,7 @@ impl Drop for QueryCharge {
 }
 
 enum Kind {
+    Primary,
     Static,
     Derived,
 }
@@ -178,6 +198,7 @@ impl Charge {
     pub(crate) fn shrink(&mut self, bytes: usize) {
         let mut usage = self.pool.lock();
         let counter = match self.kind {
+            Kind::Primary => &mut usage.primary,
             Kind::Static => &mut usage.static_cache,
             Kind::Derived => &mut usage.derived,
         };
