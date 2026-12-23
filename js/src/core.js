@@ -30,7 +30,7 @@ export function hybridReader(scorer, {lexical, semantic, hooks}) {
   const notify = observer(hooks);
   const readers = [lexical, semantic];
   if (readers.some(reader => typeof reader?.query !== 'function')) {
-    throw new TypeError('Hybrid search requires lexical and semantic readers');
+    throw new TypeError('Invalid hybrid readers');
   }
   async function query(q, limit, options) {
     return observed(notify, options?.signal, async () => (await scorer()).hybrid(prepare, readers, q, limit, options));
@@ -45,7 +45,7 @@ export function multiReader(scorer, sources, {hooks} = {}) {
   const names = new Set();
   const sites = sources.map(({name, reader}) => {
     if (typeof name !== 'string' || !name.trim() || names.has(name) || typeof reader?.query !== 'function') {
-      throw new TypeError('Search sources require unique names and a reader');
+      throw new TypeError('Invalid or duplicate source name or reader');
     }
     names.add(name);
     return {name, reader};
@@ -99,13 +99,13 @@ export function reader(opts, registry, helpers, unicode, scorer) {
   const fetch = opts.fetch || ((url, init) => globalThis.fetch(url, init));
   const discovery = opts.discover === undefined ? null : httpURL(opts.discover);
   if (discovery && (opts.url !== undefined || opts.base !== undefined || /[?#]/u.test(discovery.href))) {
-    throw new TypeError('discover requires a site directory and excludes url and base');
+    throw new TypeError('Invalid discovery options');
   }
   if (discovery && !discovery.pathname.endsWith('/')) discovery.pathname += '/';
   const remote = opts.url === undefined ? null : httpURL(opts.url);
   const timeout = opts.timeoutMs ?? 5000;
   if ((remote || discovery) && (!Number.isInteger(timeout) || timeout <= 0 || timeout > 2147483647)) {
-    throw new RangeError('timeoutMs must be a positive timer duration');
+    throw new RangeError('Invalid timeoutMs');
   }
   const notify = observer(opts.hooks);
   let lifetime = new AbortController();
@@ -126,7 +126,7 @@ export function reader(opts, registry, helpers, unicode, scorer) {
     const descriptor = await readRemoteJSON(response.body);
     const site = httpURL(opts.siteURL ?? (descriptor.site_url || discovery.href));
     if (!opts.siteURL && site.origin !== discovery.origin) {
-      throw new TypeError('Discovered result site must share the configured origin');
+      throw new TypeError('Cross-origin discovery site');
     }
     const manifest = httpURL(descriptor.url, discovery);
     signal.throwIfAborted();
@@ -209,12 +209,7 @@ export function reader(opts, registry, helpers, unicode, scorer) {
     query: (q, limit = 10, {signal, plan: name = opts.plan, equality} = {}) => observed(notify, signal, () => run((current, token) => current.query(q, limit, token, name, equality), signal)),
     prefetch: (q, {signal, plan: name = opts.plan} = {}) => run((current, token) => current.prefetch(q, token, name), signal),
     loadManifest: () => run((current, signal) => current.loadManifest(signal)),
-    ...(helpers && {
-      snippet: (text, query, options) => helpers.snippet(text, query, {...options, snippetStrategy: options?.snippetStrategy ?? strategy, analyser:index?.analyser}),
-      analyse: text => helpers.analyse(text, index?.analyser),
-      highlight: (text, query) => helpers.highlight(text, query, index?.analyser),
-      countMatches: (text, query) => helpers.countMatches(text, query, index?.analyser),
-    }),
+    ...helpers?.(() => index?.analyser, strategy),
   };
 }
 
@@ -324,7 +319,16 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
   }
   async function describe(signal) {
     const m = await getManifest(signal);
-    return (await scorer()).describe(m,configuration,opts);
+    return structuredClone({
+      equality:Object.keys(m.equality ?? {}),
+      version:m.v, analyser:m.analyzer, plan:opts.plan ?? 'default',
+      plans:m.plans ?? Object.fromEntries(configuration.plans),
+      engines:Object.fromEntries([...configuration.engines].map(([name,{spec}]) => [name,{
+        type:m.engines?.[name]?.type ?? 'bm25-v1', ranking:m.engines?.[name]?.ranking ?? 'bm25-v1',
+        required:spec.required ?? [], optional:spec.optional ?? [],
+      }])),
+      required:m.required ?? [], optional:m.optional ?? [],
+    });
   }
   return {describe, query, rank, cards, prefetch, get analyser() { return configuration?.analyzer; },
     current: m => m === manifest, loadManifest:getManifest};

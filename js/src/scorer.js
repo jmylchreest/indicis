@@ -676,16 +676,3 @@ export function compileEquality(data, docs) {
     return id => tests.every(test => test(id));
   };
 }
-
-export function describe(m,configuration,opts) {
-  return structuredClone({
-    equality:Object.keys(m.equality ?? {}),
-    version:m.v, analyser:m.analyzer, plan:opts.plan ?? 'default',
-    plans:m.plans ?? Object.fromEntries(configuration.plans),
-    engines:Object.fromEntries([...configuration.engines].map(([name,{spec}]) => [name,{
-      type:m.engines?.[name]?.type ?? 'bm25-v1', ranking:m.engines?.[name]?.ranking ?? 'bm25-v1',
-      required:spec.required ?? [], optional:spec.optional ?? [],
-    }])),
-    required:m.required ?? [], optional:m.optional ?? [],
-  });
-}
