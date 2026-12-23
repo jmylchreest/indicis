@@ -86,6 +86,7 @@ fn stream_multiple_blocks() {
 struct CountingStore {
     inner: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    dir_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     block_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -94,14 +95,20 @@ impl CountingStore {
         Self {
             inner: std::sync::Arc::default(),
             reads: std::sync::Arc::default(),
+            dir_reads: std::sync::Arc::default(),
             block_reads: std::sync::Arc::default(),
         }
+    }
+    fn dir_reads(&self) -> usize {
+        self.dir_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn block_reads(&self) -> usize {
         self.block_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn reset_reads(&self) {
         self.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.dir_reads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.block_reads
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
@@ -114,6 +121,10 @@ impl indicis::Storage for CountingStore {
     fn get(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if name.starts_with("dir-") {
+            self.dir_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if name.starts_with("block-") {
             self.block_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -451,4 +462,70 @@ fn shared_pool_contention_and_eviction() {
     drop(reader);
     assert_eq!(tight.usage().primary, 0);
     let _ = pool;
+}
+
+#[test]
+fn paged_directory_v2_open_reads_only_root_and_matches_reference() {
+    use indicis::Order;
+    use std::collections::BTreeSet;
+
+    let store = CountingStore::new();
+    let rows: Vec<Record> = (0..150)
+        .map(|i| {
+            let mut r = Record::new(
+                if i % 2 == 0 { "ns-a" } else { "ns-b" },
+                format!("{i:04}"),
+                format!("alpha {}", i % 13),
+            );
+            r.time = 2000 + i64::from(i);
+            r
+        })
+        .collect();
+    let mut db = Database::import(store.clone(), Weights::default(), Options::default(), rows)
+        .expect("import");
+    let generation = db.publish_directory(1).expect("publish v2");
+    assert_eq!(generation, 2);
+
+    let mut recent = Request::literal("alpha");
+    recent.order = Order::Recent;
+    recent.limit = 10;
+    let mut distinct = Request::literal("alpha");
+    distinct.distinct = true;
+    let mut empty_ns = Request::literal("alpha");
+    empty_ns.namespaces = Some(BTreeSet::new());
+    let queries = [Request::literal("alpha"), recent, distinct, empty_ns];
+    let allow = |ns: &str, _: &str| ns == "ns-a";
+    let expected: Vec<_> = queries
+        .iter()
+        .map(|q| serde_json::to_value(db.search(q, allow).expect("ref")).expect("json"))
+        .collect();
+    drop(db);
+
+    store.reset_reads();
+    let mut reader = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open v2");
+    assert_eq!(store.dir_reads(), 0, "open must not read dir-* pages");
+    assert_eq!(store.block_reads(), 0, "open must not read block-* pages");
+
+    // Empty namespaces skips both dir-* and block-* reads.
+    let empty = reader
+        .search_until(&queries[3], allow, || false)
+        .expect("empty ns");
+    assert_eq!(serde_json::to_value(empty).expect("json"), expected[3]);
+    assert_eq!(store.dir_reads(), 0);
+    assert_eq!(store.block_reads(), 0);
+
+    for (q, want) in queries.iter().zip(&expected) {
+        let got = reader.search_until(q, allow, || false).expect("paged v2");
+        assert_eq!(serde_json::to_value(got).expect("json"), *want);
+    }
+    assert!(store.dir_reads() > 0);
+    assert!(store.block_reads() > 0);
 }

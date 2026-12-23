@@ -130,12 +130,12 @@ pub struct PagedReader<S: Storage> {
 }
 
 impl<S: Storage> PagedReader<S> {
-    /// Open the latest manifest. No primary records are read until search.
+    /// Open the latest manifest. No directory pages or primary records are read until search.
     /// # Errors
     /// Rejects missing, invalid or inaccessible manifests.
     pub fn open(store: S, options: PageOptions) -> Result<Self, Error> {
         Ok(Self {
-            db: Database::open(store, Options::default())?,
+            db: Database::open_root(store, Options::default())?,
             pages: Pages {
                 options,
                 stats: PageStats::default(),
@@ -184,52 +184,48 @@ impl<S: Storage> PagedReader<S> {
         let terms: Vec<_> = q.text.split_whitespace().collect();
         let mut acc = Accumulator::new(q);
         let mut matches = Matches::new(q, self.pages.options.workspace);
-        for block in self
-            .db
-            .head
-            .blocks
-            .values()
-            .flatten()
-            .filter(|b| b.possible(q, w))
-        {
-            if cancel() {
-                return Err(Error::Cancelled);
-            }
-            let bytes = self.pages.load(&self.db.store, block)?;
-            let page = Page::open(&bytes, block.count)?;
-            let eligible = |row: Row<'_>| {
-                q.namespaces.as_ref().is_none_or(|ns| ns.contains(row.ns)) && allow(row.ns, row.id)
-            };
-            if let Some(v) = &q.vector {
-                scan_vector(&page, block, v, w.vector, &eligible, &cancel, &mut matches)?;
-                continue;
-            }
-            let mask = page.mask(&terms);
-            if mask == 0 {
-                continue;
-            }
-            let (bits, exact) = page.fragments.restrict(&terms, block.count);
-            let attrs = attributes(&page, q)?;
-            for (i, row) in page.rows.into_iter().enumerate() {
-                if i % 64 == 0 && cancel() {
+        if self.db.head.version == 2 {
+            // Stream one bucket directory page at a time without materialising the full directory.
+            for entry in self.db.head.directory.values() {
+                if cancel() {
                     return Err(Error::Cancelled);
                 }
-                if bits[i / 64] >> (i % 64) & 1 == 0
-                    || !Page::selected(mask, i)
-                    || !eligible(row)
-                    || !exact && !terms.iter().all(|term| row.text.contains(term))
-                {
-                    continue;
+                let blocks = super::super::directory::read(&self.db.store, entry)?;
+                for block in blocks.into_iter().filter(|b| b.possible(q, w)) {
+                    visit_block(
+                        &mut self.pages,
+                        &self.db.store,
+                        block,
+                        q,
+                        w,
+                        &terms,
+                        &allow,
+                        &cancel,
+                        &mut acc,
+                        &mut matches,
+                    )?;
                 }
-                if let Some(records) = &attrs {
-                    if !q.filter.accepts_text(&records[i], row.text) {
-                        continue;
-                    }
-                    acc.add(&records[i], q)?;
-                }
-                matches.push(
-                    ranked(row, &terms, w, q.order == Order::Recent, (0, i)),
-                    block,
+            }
+        } else {
+            for block in self
+                .db
+                .head
+                .blocks
+                .values()
+                .flatten()
+                .filter(|b| b.possible(q, w))
+            {
+                visit_block(
+                    &mut self.pages,
+                    &self.db.store,
+                    block.clone(),
+                    q,
+                    w,
+                    &terms,
+                    &allow,
+                    &cancel,
+                    &mut acc,
+                    &mut matches,
                 )?;
             }
         }
@@ -253,14 +249,70 @@ impl<S: Storage> PagedReader<S> {
     }
 }
 
-fn scan_vector<'a>(
+#[allow(clippy::too_many_arguments)]
+fn visit_block(
+    pages: &mut Pages,
+    store: &impl Storage,
+    block: Block,
+    q: &Request,
+    w: &super::super::Weights,
+    terms: &[&str],
+    allow: &impl Fn(&str, &str) -> bool,
+    cancel: &impl Fn() -> bool,
+    acc: &mut Accumulator,
+    matches: &mut Matches,
+) -> Result<(), Error> {
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let bytes = pages.load(store, &block)?;
+    let page = Page::open(&bytes, block.count)?;
+    let block = Arc::new(block);
+    let eligible = |row: Row<'_>| {
+        q.namespaces.as_ref().is_none_or(|ns| ns.contains(row.ns)) && allow(row.ns, row.id)
+    };
+    if let Some(v) = &q.vector {
+        return scan_vector(&page, &block, v, w.vector, &eligible, cancel, matches);
+    }
+    let mask = page.mask(terms);
+    if mask == 0 {
+        return Ok(());
+    }
+    let (bits, exact) = page.fragments.restrict(terms, block.count);
+    let attrs = attributes(&page, q)?;
+    for (i, row) in page.rows.into_iter().enumerate() {
+        if i % 64 == 0 && cancel() {
+            return Err(Error::Cancelled);
+        }
+        if bits[i / 64] >> (i % 64) & 1 == 0
+            || !Page::selected(mask, i)
+            || !eligible(row)
+            || !exact && !terms.iter().all(|term| row.text.contains(term))
+        {
+            continue;
+        }
+        if let Some(records) = &attrs {
+            if !q.filter.accepts_text(&records[i], row.text) {
+                continue;
+            }
+            acc.add(&records[i], q)?;
+        }
+        matches.push(
+            ranked(row, terms, w, q.order == Order::Recent, (0, i)),
+            &block,
+        )?;
+    }
+    Ok(())
+}
+
+fn scan_vector(
     page: &Page<'_>,
-    block: &'a Block,
+    block: &Arc<Block>,
     v: &crate::Vector,
     weight: f64,
     eligible: &impl Fn(Row<'_>) -> bool,
     cancel: &impl Fn() -> bool,
-    matches: &mut Matches<'a>,
+    matches: &mut Matches,
 ) -> Result<(), Error> {
     page.column(&v.field, |i, values| {
         if i % 64 == 0 && cancel() {
@@ -315,8 +367,8 @@ impl Drop for Text {
     }
 }
 
-struct Winner<'a> {
-    block: &'a Block,
+struct Winner {
+    block: Arc<Block>,
     index: usize,
     group: usize,
     ns: Zeroizing<String>,
@@ -326,7 +378,7 @@ struct Winner<'a> {
     lexical: f64,
     recent: bool,
 }
-impl Winner<'_> {
+impl Winner {
     fn rank(&self) -> Ranked<'_> {
         Ranked {
             row: Row {
@@ -345,33 +397,33 @@ impl Winner<'_> {
         size_of::<Self>() + self.ns.len() + self.id.len()
     }
 }
-impl Ord for Winner<'_> {
+impl Ord for Winner {
     fn cmp(&self, b: &Self) -> Ordering {
         self.rank().cmp(&b.rank())
     }
 }
-impl PartialOrd for Winner<'_> {
+impl PartialOrd for Winner {
     fn partial_cmp(&self, b: &Self) -> Option<Ordering> {
         Some(self.cmp(b))
     }
 }
-impl PartialEq for Winner<'_> {
+impl PartialEq for Winner {
     fn eq(&self, b: &Self) -> bool {
         self.cmp(b).is_eq()
     }
 }
-impl Eq for Winner<'_> {}
+impl Eq for Winner {}
 
-struct Matches<'a> {
+struct Matches {
     total: usize,
     ids: HashMap<Text, usize>,
     counts: Vec<usize>,
-    distinct: Option<HashMap<usize, Winner<'a>>>,
-    top: BinaryHeap<Winner<'a>>,
+    distinct: Option<HashMap<usize, Winner>>,
+    top: BinaryHeap<Winner>,
     k: usize,
     left: usize,
 }
-impl<'a> Matches<'a> {
+impl Matches {
     fn new(q: &Request, workspace: usize) -> Self {
         Self {
             total: 0,
@@ -387,7 +439,7 @@ impl<'a> Matches<'a> {
             left: workspace,
         }
     }
-    fn push(&mut self, item: Ranked<'_>, block: &'a Block) -> Result<(), Error> {
+    fn push(&mut self, item: Ranked<'_>, block: &Arc<Block>) -> Result<(), Error> {
         self.total += 1;
         if self.total > 4_000_000 {
             return Err(Error::Limit);
@@ -425,10 +477,10 @@ impl<'a> Matches<'a> {
         }
         self.left = self
             .left
-            .checked_sub(size_of::<Winner<'_>>() + row.ns.len() + row.id.len())
+            .checked_sub(size_of::<Winner>() + row.ns.len() + row.id.len())
             .ok_or(Error::Limit)?;
         let winner = Winner {
-            block,
+            block: block.clone(),
             index: item.position.1,
             group,
             ns: Zeroizing::new(row.ns.to_owned()),
@@ -485,11 +537,11 @@ impl<'a> Matches<'a> {
                 .collect();
         }
         // Group projected winners by block so each evicted page is loaded and opened once.
-        let mut by_block: Map<&str, (&Block, Vec<usize>)> = Map::new();
+        let mut by_block: Map<&str, (&Arc<Block>, Vec<usize>)> = Map::new();
         for (pos, winner) in winners.iter().enumerate() {
             by_block
                 .entry(winner.block.name.as_str())
-                .or_insert_with(|| (winner.block, Vec::new()))
+                .or_insert_with(|| (&winner.block, Vec::new()))
                 .1
                 .push(pos);
         }
