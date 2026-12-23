@@ -25,6 +25,7 @@ pub mod providers;
 mod analysis;
 pub mod composition;
 mod engine;
+mod memory;
 mod reader;
 mod unicode17;
 pub mod v1;

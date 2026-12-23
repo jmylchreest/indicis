@@ -12,6 +12,8 @@ import (
 // CacheStats describes the decoded object cache. Used and Limit are charged
 // bytes. Mode is "lazy", "budgeted" or "full". Pinned is the portion of Used
 // held by active references. Decoded totals successful object decodes in bytes.
+// Coalesced counts successful concurrent joins. Loading and Waiting are current
+// loads and pending subscriptions. PoolUsed includes other collections.
 // Hits, Misses, Evictions (including trims) and Bypasses are cumulative.
 type CacheStats = native.StaticCacheStats
 
@@ -35,7 +37,7 @@ type ObjectLoader func(path string) ([]byte, error)
 // OpenBudgetedSource is OpenBudgeted for object stores. Bind get to a single
 // authorised generation. Load the manifest from the same generation as its shards.
 func OpenBudgetedSource(get ObjectLoader, name string, budget uint64) (*Reader, error) {
-	return openCached(get, name, budget, false)
+	return OpenSourceWithCache(get, name, CacheOptions{Limit: budget})
 }
 
 // OpenAuto preloads query objects if the publication fits the supplied cache
@@ -50,10 +52,33 @@ func OpenAuto(fsys fs.FS, name string, budget uint64) (*Reader, error) {
 // OpenAutoSource selects lazy, budgeted or full retention for a single generation.
 // Unlike OpenBudgetedSource it may call the loader for objects during open.
 func OpenAutoSource(get ObjectLoader, name string, budget uint64) (*Reader, error) {
-	return openCached(get, name, budget, true)
+	return OpenSourceWithCache(get, name, CacheOptions{Limit: budget, Automatic: true})
 }
 
-func openCached(get ObjectLoader, name string, budget uint64, auto bool) (*Reader, error) {
+// MemoryBudget is the same pool accepted by indicis.ResidentOptions.Shared.
+type MemoryBudget = native.Budget
+
+// NewMemoryBudget limits total retained charges across all attached collections.
+func NewMemoryBudget(limit uint64) *MemoryBudget { return native.NewBudget(limit) }
+
+// CacheOptions limits a single snapshot and optionally attaches a host pool.
+type CacheOptions struct {
+	Limit     uint64
+	Automatic bool
+	Shared    *MemoryBudget
+}
+
+// OpenWithCache opens an immutable filesystem snapshot under both limits.
+func OpenWithCache(fsys fs.FS, name string, opts CacheOptions) (*Reader, error) {
+	if fsys == nil {
+		return nil, ErrInvalid
+	}
+	return OpenSourceWithCache(func(path string) ([]byte, error) { return readObject(fsys, path) }, name, opts)
+}
+
+// OpenSourceWithCache isolates each generation's objects and pending reads.
+// Only accounting is shared. See ObjectLoader for lifetime requirements.
+func OpenSourceWithCache(get ObjectLoader, name string, opts CacheOptions) (*Reader, error) {
 	if get == nil {
 		return nil, ErrInvalid
 	}
@@ -77,7 +102,7 @@ func openCached(get ObjectLoader, name string, budget uint64, auto bool) (*Reade
 		}
 		return data, nil
 	}
-	reader, err := native.OpenCached(name, budget, load, auto)
+	reader, err := native.OpenCached(name, opts.Limit, load, opts.Automatic, opts.Shared)
 	if err != nil {
 		return nil, err
 	}

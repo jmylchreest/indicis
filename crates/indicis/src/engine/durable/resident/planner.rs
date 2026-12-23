@@ -169,7 +169,7 @@ struct Derived {
     lists: HashMap<u64, Vec<u16>>,
     columns: HashMap<String, predicates::Column>,
     prepared: Vec<Vec<Option<Prepared>>>,
-    charge_guard: Option<memory::Charge>,
+    charge_guard: Option<crate::memory::Charge>,
     bytes: usize,
 }
 impl Derived {

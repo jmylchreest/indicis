@@ -1,6 +1,6 @@
 mod residency;
 use residency::{Objects, Payload};
-pub use residency::{StaticCacheStats, StaticResidency, StaticSnapshot};
+pub use residency::{StaticCacheOptions, StaticCacheStats, StaticResidency, StaticSnapshot};
 mod compact;
 use compact::Column;
 use std::sync::Arc;

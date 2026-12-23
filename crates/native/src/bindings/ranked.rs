@@ -52,7 +52,7 @@ pub(super) struct Pool {
     limit: usize,
 }
 impl Pool {
-    fn resolve(self) -> Result<Arc<indicis::MemoryBudget>, Error> {
+    pub(super) fn resolve(self) -> Result<Arc<indicis::MemoryBudget>, Error> {
         use std::{
             collections::BTreeMap,
             sync::{Mutex, Weak},
