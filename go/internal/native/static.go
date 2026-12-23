@@ -160,7 +160,7 @@ func OpenCached(manifest string, budget uint64, get func(string) ([]byte, error)
 		Op        string `json:"op"`
 		Manifest  string `json:"manifest"`
 		Budget    uint64 `json:"budget"`
-		Automatic bool   `json:"automatic,omitempty"`
+		Automatic bool   `json:"automatic"`
 		Pool      *pool  `json:"pool,omitempty"`
 	}{op, manifest, budget, auto, poolSpec}
 	var info struct {

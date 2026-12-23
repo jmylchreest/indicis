@@ -15,6 +15,9 @@ pub(super) enum Action {
     Memory {
         id: u64,
     },
+    Resources {
+        pool: Pool,
+    },
     Usage {
         pool: Pool,
     },
@@ -49,7 +52,8 @@ pub(super) enum Action {
 #[derive(Deserialize)]
 pub(super) struct Pool {
     id: u64,
-    limit: usize,
+    limit: Option<usize>,
+    limits: Option<indicis::ResourceLimits>,
 }
 impl Pool {
     pub(super) fn resolve(self) -> Result<Arc<indicis::MemoryBudget>, Error> {
@@ -61,12 +65,17 @@ impl Pool {
         // in-progress requests own the allocation, never this lookup table.
         static POOLS: Mutex<BTreeMap<u64, Weak<indicis::MemoryBudget>>> =
             Mutex::new(BTreeMap::new());
+        let budget = match (self.limit, self.limits) {
+            (Some(limit), None) => indicis::MemoryBudget::new(limit),
+            (None, Some(limits)) => indicis::MemoryBudget::with_limits(limits),
+            _ => return Err(Error::Invalid),
+        };
         let mut pools = POOLS.lock().map_err(|_| Error::Unavailable)?;
         pools.retain(|_, v| v.strong_count() != 0);
         let pool = pools
             .get(&self.id)
             .and_then(Weak::upgrade)
-            .unwrap_or_else(|| Arc::new(indicis::MemoryBudget::new(self.limit)));
+            .unwrap_or_else(|| Arc::new(budget));
         pools.insert(self.id, Arc::downgrade(&pool));
         drop(pools);
         Ok(pool)
@@ -89,6 +98,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             host.reply(&indicis::composition::compose(&collections, limit)?)
         }
         Action::Memory { id } => host.reply(&snapshot(id)?.memory()),
+        Action::Resources { pool } => host.reply(&pool.resolve()?.usage()),
         Action::Usage { pool } => host.reply(&pool.resolve()?.used()),
         Action::Configure {
             id,

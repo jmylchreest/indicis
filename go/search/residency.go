@@ -58,6 +58,21 @@ func OpenAutoSource(get ObjectLoader, name string, budget uint64) (*Reader, erro
 // MemoryBudget is the same pool accepted by indicis.ResidentOptions.Shared.
 type MemoryBudget = native.Budget
 
+// ResourceLimits caps combined retention, static cache and derived data in bytes.
+// A nil Queries leaves the existing per-query limits in effect.
+type ResourceLimits = native.ResourceLimits
+
+// StaticQueryLimits sets the shared workspace and per-query decoded input
+// and result allowances for static snapshots. All values are bytes.
+type StaticQueryLimits = native.StaticQueryLimits
+
+// ResourceUsage reports retained and reserved bytes across attached collections.
+type ResourceUsage = native.ResourceUsage
+
+// NewResources creates a shared pool. Zero disables the corresponding resource.
+// Inspect Usage for the breakdown. Used counts only retained data and builds.
+func NewResources(limits ResourceLimits) *MemoryBudget { return native.NewResources(limits) }
+
 // NewMemoryBudget limits total retained charges across all attached collections.
 func NewMemoryBudget(limit uint64) *MemoryBudget { return native.NewBudget(limit) }
 

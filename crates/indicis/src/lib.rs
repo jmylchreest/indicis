@@ -31,6 +31,7 @@ mod unicode17;
 pub mod v1;
 pub use analysis::{Analyser, Token};
 pub use engine::*;
+pub use memory::{ResourceLimits, ResourceUsage, StaticQueryLimits};
 pub use reader::*;
 
 // Keep lower-case content-addressed paths stable across digest crate versions.

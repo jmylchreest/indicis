@@ -321,6 +321,10 @@ pub(super) struct Objects {
 }
 
 impl Objects {
+    pub(super) fn query(&self) -> Result<Option<crate::memory::QueryCharge>, Error> {
+        self.pool.as_ref().map_or(Ok(None), MemoryBudget::query)
+    }
+
     fn new(limit: u64) -> Self {
         Self {
             pool: None,
