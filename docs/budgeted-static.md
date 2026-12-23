@@ -223,3 +223,12 @@ cargo test --release -p indicis --lib pinned_contention -- --ignored --nocapture
 Four workers issue 2,000 misses in total while 1,024 entries stay pinned.
 The test reports elapsed time and checks that every miss bypassed retention.
 Compare repeated runs on the same machine.
+
+## Broad queries
+
+A limited single-stage BM25 query with up to 256 expanded terms and strictly
+ID-sorted posting lists merges in ID order. It keeps one cursor per term and
+at most twice the requested number of completed scores. It still checks each
+posting and applies predicates before selection. Decoded objects, metadata
+and returned cards have separate costs. Unsorted historical lists, wider
+expansion, unlimited queries and fusion use exhaustive accumulation.

@@ -48,3 +48,28 @@ An empty options value drops acceleration. A nil shared pool preserves the
 current attachment. Use a new view to detach. These methods apply to
 `OpenHost` only. Base records remain in memory. For larger immutable data use
 the [static object loader](../budgeted-static.md).
+
+## Resident typo and OR queries
+
+Configure an analysed text policy and enable `Trigram` and `Terms`. Use
+`indicis.Query{Text: "antigravtiy plugin_data", Fuzzy: true}` for a typo or
+``indicis.Query{Text: `"antigravity" | "observability"`, Syntax: true}`` for OR.
+Long fuzzy spellings can use three disjoint trigrams because at most two
+edits are allowed. A short alternative, phrase or anchor may require a scan.
+The verifier still checks the complete query, including negative terms.
+Use automatic selection to allow fallback and inspect `RowsVisited` with
+`SearchWith`. Enabling an index alone does not enable fuzzy matching.
+
+When every word matters, try a literal query first. Retrying with fuzzy
+matching only after an empty result avoids broadening successful searches.
+This changes recall compared with OR. Use the same authorised snapshot for
+both calls, preserve filters and only retry the first page.
+
+```go
+q := indicis.Query{Text: input, Limit: 10}
+result, _, err := resident.SearchWith(ctx, q, indicis.Selection{}, false)
+if err == nil && len(result.Hits) == 0 {
+    q.Fuzzy = true
+    result, _, err = resident.SearchWith(ctx, q, indicis.Selection{}, false)
+}
+```

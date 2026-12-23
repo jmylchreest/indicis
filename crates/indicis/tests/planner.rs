@@ -730,3 +730,71 @@ fn abbreviation_explanations_bypass_literal_postings() -> Result<(), Box<dyn std
     assert_eq!(to_value(indexed)?, to_value(raw.search(&prefix)?)?);
     Ok(())
 }
+
+#[test]
+fn indexed_or_and_fuzzy_match_scan() {
+    let w = serde_json::from_value(
+        json!({"policy":{"text":{"kind":"text","analyzer":"identifier-1"}}}),
+    )
+    .expect("weights");
+    let raw = view(
+        (0..512)
+            .map(|i| {
+                Record::new(
+                    "n",
+                    i.to_string(),
+                    match i {
+                        0 => "antigravity",
+                        1 => "observability",
+                        2 => "antigravity forbidden",
+                        _ => "ordinary",
+                    },
+                )
+            })
+            .collect(),
+        w,
+    );
+    let hot = raw
+        .configured(ResidentOptions {
+            engines: vec![Engine::Trigram, Engine::Terms],
+            ..options()
+        })
+        .expect("configured");
+    for (text, fuzzy, engine) in [
+        (
+            r#""antigravity" | "observability" -forbidden"#,
+            false,
+            Engine::Terms,
+        ),
+        ("antigravtiy", true, Engine::Trigram),
+        (
+            "antigravtiy -forbidden | obzervability",
+            true,
+            Engine::Trigram,
+        ),
+        ("antigravtiy | or", true, Engine::Scan),
+        ("^antigravity | ordinary$", false, Engine::Scan),
+        (r#""antigravity forbidden" | missing"#, false, Engine::Scan),
+    ] {
+        let mut q = Request::parse(text).expect("expression");
+        q.fuzzy = fuzzy;
+        let mut d = Diagnostics::default();
+        let selection = if engine == Engine::Scan {
+            Selection::default()
+        } else {
+            Selection {
+                engines: vec![engine],
+                ..Selection::default()
+            }
+        };
+        let got = hot.search_with(&q, &selection, Some(&mut d)).expect("hot");
+        assert_eq!(
+            to_value(got).expect("actual"),
+            to_value(raw.search(&q).expect("scan")).expect("expected"),
+            "{text}"
+        );
+        if engine != Engine::Scan {
+            assert!(d.rows_visited <= 3, "{text}: {}", d.rows_visited);
+        }
+    }
+}

@@ -312,3 +312,44 @@ fn auto_cache_prefill_and_pins() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(full.stats().pinned, 0);
     Ok(())
 }
+
+#[test]
+fn bounded_merge_matches_exhaustive_scores() -> Result<(), Box<dyn std::error::Error>> {
+    let mut spec = fields();
+    spec.engines.insert("parts".into(), StaticEngine::Bm25);
+    spec.equality = vec!["kind".into()];
+    let docs: Vec<_> = (0..4097)
+        .map(|i| Document {
+            id: format!("doc-{i}"),
+            url: format!("/{i}"),
+            title: "common".into(),
+            body: format!("commonplace {}", "common ".repeat(i % 5)),
+            meta: BTreeMap::from([("kind".into(), (i % 3).to_string())]),
+        })
+        .collect();
+    let mut files = BTreeMap::new();
+    indicis::CompactOptions::default().publish(
+        &docs,
+        PublicationOptions::default(),
+        Analyser::Simple,
+        &StaticSettings::default(),
+        &spec,
+        |path, data| {
+            files.insert(path.to_owned(), data.to_vec());
+            Ok(())
+        },
+    )?;
+    let reader = Reader::open(|path| Ok(io::Cursor::new(&files[path])))?;
+    let predicate = BTreeMap::from([("kind".into(), "2".into())]);
+    let all = reader.query_equal("comm", 0, "default", &predicate)?;
+    assert!(all.len() > 1000);
+    for k in [1, 7, 200, 1500] {
+        let got = reader.query_equal("comm", k, "default", &predicate)?;
+        assert_eq!(got.len(), k.min(all.len()));
+        for (a, b) in got.iter().zip(&all) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+        }
+    }
+    Ok(())
+}
