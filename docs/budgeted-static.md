@@ -5,6 +5,24 @@ be expensive to keep resident. Rust and Go share one implementation. The same
 v1, v2 or v3 files work with lazy, eager and budgeted readers. Plan names,
 fuzzy matching and ranking rules come from the publication.
 
+## SDK coverage
+
+Rust and Go expose native storage and cache controls. The JavaScript reader
+consumes the same publications with its own cache lifecycle. See the
+[browser API](browser.md) for reader configuration.
+
+| Capability | Rust and Go through purego | JavaScript |
+|---|---|---|
+| Static BM25, fields, fuzzy and fusion | Lazy, budgeted, automatic and eager readers | Published plans through `createReader` |
+| Static cache management | Inspect charges, trim idle objects and share a pool | Observe cache events, clear, refresh or dispose |
+| Mutable scan, terms, trigram, equality and vector search | Primary data stays resident. Optional derived indexes can have a budget. | Host-side operation |
+
+When adding a Rust capability, expose it through Go in the same change.
+For published data or query behaviour shared with the browser, update the
+JavaScript reader and types, regenerate embedded assets and run the same
+fixtures across all applicable SDKs. Keep residency independent of engine
+choice. A change of policy must preserve results or report a resource error.
+
 ## Choose a reader
 
 | Workload | Go | Rust |
@@ -209,7 +227,21 @@ authorisation boundary.
 `bun run bench:publication` compares eager, lazy, budgeted and automatic readers.
 Both cache policies run at 16 KiB and 256 KiB. An 8 MiB automatic run checks
 full retention on the supplied corpora.
-The report includes a 4,096-document broad query alongside selective queries.
+For the 4,096-document v3 publication with external metadata, the benchmark
+also runs at 1%, 5%, 10%, 25%, 50% and 100% of the charge observed after
+automatic full retention and six queries. Each budgeted reader starts empty.
+The denominator includes preloaded objects that the queries may never request.
+A 100% budget therefore need not fill the cache. The benchmark checks that
+Rust and CGO-disabled Go agree on cache statistics for every native mode.
+
+The modular JavaScript reader runs the same v2 and v3 queries under Bun with
+local file responses. It reports requests, object bytes and cache events.
+The harness compares IDs, order, scores (within 1e-9), titles and URLs with
+Rust lazy v2. JavaScript timing includes manifest description during open.
+Run `bun run bench:publication --full` for repeat p99. Raw observations are
+in `target/matrix/reader-modes.json`. These timings exclude network latency.
+
+The report includes a broad query alongside selective queries.
 Check bypasses and evictions when latency rises. Frequent bypasses suggest
 that objects exceed the budget or that concurrent readers pin available space.
 Observe process RSS separately before setting a production budget.

@@ -4,6 +4,7 @@
 
 ### Changed
 
+- The static publication matrix checks Rust, purego and JavaScript results together. Rust and Go also compare cache accounting at six memory budget ratios.
 - Limited single-stage static queries can stream sorted postings. Resident token indexes support unanchored OR and trigrams can prune long fuzzy alternatives.
 - Static ranking reuses document lengths and filter results across matching terms and skips unused fusion explanations.
 
