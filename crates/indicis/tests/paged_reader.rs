@@ -566,3 +566,180 @@ fn paged_directory_v2_open_reads_only_root_and_matches_reference() {
         1
     );
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn general_paged_plans_match_reference() {
+    use indicis::{Analyser, FieldPolicy, Filter, Kind, Metric, Order, Vector};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let store = CountingStore::new();
+    let mut policy = BTreeMap::new();
+    policy.insert(
+        "text".into(),
+        FieldPolicy {
+            kind: Kind::Text,
+            analyser: Some(Analyser::default()),
+            filter: true,
+            sort: false,
+            aggregate: false,
+            project: true,
+            highlight: true,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "title".into(),
+        FieldPolicy {
+            kind: Kind::Text,
+            analyser: Some(Analyser::default()),
+            filter: true,
+            sort: false,
+            aggregate: false,
+            project: true,
+            highlight: true,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "kind".into(),
+        FieldPolicy {
+            kind: Kind::Keyword,
+            analyser: None,
+            filter: true,
+            sort: false,
+            aggregate: true,
+            project: true,
+            highlight: false,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "v".into(),
+        FieldPolicy {
+            kind: Kind::Vector(2),
+            analyser: None,
+            filter: false,
+            sort: false,
+            aggregate: false,
+            project: false,
+            highlight: false,
+            similarity: true,
+        },
+    );
+    let mut fields = BTreeMap::new();
+    fields.insert("text".into(), 1.0);
+    fields.insert("title".into(), 2.0);
+    let weights = Weights {
+        policy: Some(policy),
+        fields,
+        ..Weights::default()
+    };
+
+    let samples = [
+        (
+            "doc",
+            "Parser Guide",
+            "antigravity parser observability",
+            vec![1.0, 0.0],
+        ),
+        (
+            "doc",
+            "Plugin Data",
+            "plugin_data loader runtime",
+            vec![0.8, 0.2],
+        ),
+        ("note", "Alpha Beta", "alpha beta gamma", vec![0.0, 1.0]),
+        ("note", "Exclude Me", "alpha delta", vec![0.1, 0.9]),
+    ];
+    let rows: Vec<Record> = (0_u16..80)
+        .map(|i| {
+            let (kind, title, text, v) = &samples[usize::from(i) % samples.len()];
+            let mut r = Record::new("ns", format!("{i:04}"), *text);
+            r.time = 5000 + i64::from(i);
+            r.fields.insert("title".into(), (*title).into());
+            r.fields.insert("kind".into(), (*kind).into());
+            r.vectors.insert("v".into(), v.clone());
+            r
+        })
+        .collect();
+
+    let mut db =
+        Database::import(store.clone(), weights, Options::default(), rows).expect("import");
+    db.publish_directory(1).expect("publish v2");
+
+    let mut syntax_or = Request::parse(r#""antigravity" | "alpha" -delta"#).expect("syntax");
+    syntax_or.highlight = true;
+    syntax_or.select = BTreeSet::from(["title".into(), "kind".into()]);
+    syntax_or.limit = 12;
+
+    let mut fuzzy = Request::literal("antigravtiy plugin");
+    fuzzy.fuzzy = true;
+    fuzzy.highlight = true;
+    fuzzy.limit = 10;
+
+    let mut fuzzy_or = Request::parse(r#""antigravtiy" | "observability""#).expect("syntax");
+    fuzzy_or.fuzzy = true;
+    fuzzy_or.limit = 10;
+
+    let mut recent_syntax = Request::parse(r#""alpha" | "plugin_data""#).expect("syntax");
+    recent_syntax.order = Order::Recent;
+    recent_syntax.limit = 10;
+
+    let mut filtered_vec = Request::default();
+    filtered_vec.filter = Filter::Eq("kind".into(), "doc".into());
+    filtered_vec.vector = Some(Vector {
+        field: "v".into(),
+        values: vec![1.0, 0.0],
+        metric: Metric::Cosine,
+    });
+    filtered_vec.select = BTreeSet::from(["title".into()]);
+    filtered_vec.limit = 8;
+
+    let queries = [syntax_or, fuzzy, fuzzy_or, recent_syntax, filtered_vec];
+    let expected: Vec<_> = queries
+        .iter()
+        .map(|q| serde_json::to_value(db.search(q, |_, _| true).expect("ref")).expect("json"))
+        .collect();
+    drop(db);
+
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open v2");
+    for (q, want) in queries.iter().zip(&expected) {
+        let got = reader
+            .search_until(q, |_, _| true, || false)
+            .expect("paged general");
+        assert_eq!(serde_json::to_value(got).expect("json"), *want);
+    }
+
+    // Still-unsupported plans must fail explicitly with Error::Unavailable.
+    let mut explain = Request::literal("alpha");
+    explain.explain = true;
+    assert!(matches!(
+        reader.search_until(&explain, |_, _| true, || false),
+        Err(Error::Unavailable)
+    ));
+    let mut freq = Request::literal("alpha");
+    freq.order = Order::Frequency;
+    assert!(matches!(
+        reader.search_until(&freq, |_, _| true, || false),
+        Err(Error::Unavailable)
+    ));
+    let mut hybrid = Request::literal("alpha");
+    hybrid.vector = Some(Vector {
+        field: "v".into(),
+        values: vec![1.0, 0.0],
+        metric: Metric::Dot,
+    });
+    assert!(matches!(
+        reader.search_until(&hybrid, |_, _| true, || false),
+        Err(Error::Unavailable)
+    ));
+}

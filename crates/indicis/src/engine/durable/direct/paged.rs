@@ -171,8 +171,9 @@ impl<S: Storage> PagedReader<S> {
             return Err(Error::Cancelled);
         }
         let w = &self.db.head.weights;
-        q.plan_for(w)?;
-        if !self.db.direct(q) || !q.minimum_revisions.is_empty() {
+        let plan = q.plan_for(w)?;
+        let is_direct = self.db.direct(q);
+        if !q.minimum_revisions.is_empty() || (!is_direct && !self.general_supported(q)) {
             return Err(Error::Unavailable);
         }
         if q.namespaces
@@ -192,10 +193,12 @@ impl<S: Storage> PagedReader<S> {
                 }
                 let blocks = super::super::directory::read(&self.db.store, entry)?;
                 for block in blocks.into_iter().filter(|b| b.possible(q, w)) {
-                    visit_block(
+                    visit_one(
                         &mut self.pages,
                         &self.db.store,
                         block,
+                        is_direct,
+                        &plan,
                         q,
                         w,
                         &terms,
@@ -215,10 +218,13 @@ impl<S: Storage> PagedReader<S> {
                 .flatten()
                 .filter(|b| b.possible(q, w))
             {
-                visit_block(
+                let block = block.clone();
+                visit_one(
                     &mut self.pages,
                     &self.db.store,
-                    block.clone(),
+                    block,
+                    is_direct,
+                    &plan,
                     q,
                     w,
                     &terms,
@@ -231,7 +237,7 @@ impl<S: Storage> PagedReader<S> {
         }
         let total = matches.total;
         let unique = matches.counts.len();
-        let hits = matches.finish(q, &mut self.pages, &self.db.store, &cancel)?;
+        let hits = matches.finish(q, w, &plan, &mut self.pages, &self.db.store, &cancel)?;
         if cancel() {
             return Err(Error::Cancelled);
         }
@@ -247,6 +253,115 @@ impl<S: Storage> PagedReader<S> {
             groups: Map::new(),
         })
     }
+    fn general_supported(&self, q: &Request) -> bool {
+        let hybrid = q.vector.is_some() && !q.text.trim().is_empty();
+        self.db.all_binary()
+            && matches!(q.order, Order::Relevance | Order::Recent)
+            && self.db.head.weights.ranking(q).is_none()
+            && q.stats.is_none()
+            && q.group.is_none()
+            && !q.explain
+            && !hybrid
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_one(
+    pages: &mut Pages,
+    store: &impl Storage,
+    block: Block,
+    is_direct: bool,
+    plan: &crate::engine::Plan,
+    q: &Request,
+    w: &super::super::Weights,
+    terms: &[&str],
+    allow: &impl Fn(&str, &str) -> bool,
+    cancel: &impl Fn() -> bool,
+    acc: &mut Accumulator,
+    matches: &mut Matches,
+) -> Result<(), Error> {
+    if is_direct {
+        visit_block(
+            pages, store, block, q, w, terms, allow, cancel, acc, matches,
+        )
+    } else {
+        visit_general_block(pages, store, block, plan, q, w, allow, cancel, acc, matches)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_general_block(
+    pages: &mut Pages,
+    store: &impl Storage,
+    block: Block,
+    plan: &crate::engine::Plan,
+    q: &Request,
+    w: &super::super::Weights,
+    allow: &impl Fn(&str, &str) -> bool,
+    cancel: &impl Fn() -> bool,
+    acc: &mut Accumulator,
+    matches: &mut Matches,
+) -> Result<(), Error> {
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let bytes = pages.load(store, &block)?;
+    let page = Page::open(&bytes, block.count)?;
+    let records = page.materialise()?;
+    let block = Arc::new(block);
+    let recent = q.order == Order::Recent;
+    for (i, r) in records.iter().enumerate() {
+        if i % 64 == 0 && cancel() {
+            return Err(Error::Cancelled);
+        }
+        if q.namespaces
+            .as_ref()
+            .is_some_and(|ns| !ns.contains(&r.namespace))
+            || !allow(&r.namespace, &r.id)
+            || !q.filter.accepts(r)
+        {
+            continue;
+        }
+        let evidence = plan.evaluate(q, r.into(), w, false);
+        let similarity = q.vector.as_ref().map(|v| v.score(r)).transpose()?.flatten();
+        if evidence.is_none() && similarity.is_none() {
+            continue;
+        }
+        acc.add(r, q)?;
+        let has_lexical = evidence.is_some();
+        let lexical = evidence.map_or(0., |e| e.score);
+        #[allow(clippy::cast_precision_loss)]
+        let rank_score = if recent {
+            r.time as f64
+        } else {
+            similarity
+                .unwrap_or_default()
+                .mul_add(w.vector, lexical * w.lexical)
+        };
+        let row = Row {
+            ns: &r.namespace,
+            id: &r.id,
+            text: &r.text,
+            time: r.time,
+        };
+        matches.push_general(
+            Ranked {
+                row,
+                lexical: if has_lexical {
+                    lexical
+                } else {
+                    similarity.unwrap_or_default()
+                },
+                score: rank_score,
+                recent,
+                position: (0, i),
+            },
+            &block,
+            has_lexical,
+            similarity,
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -326,7 +441,7 @@ fn scan_vector(
             return Err(Error::Invalid);
         }
         let lexical = v.score_slice(values)?;
-        matches.push(
+        matches.push_general(
             Ranked {
                 row,
                 lexical,
@@ -335,6 +450,8 @@ fn scan_vector(
                 position: (0, i),
             },
             block,
+            false,
+            Some(lexical),
         )
     })
 }
@@ -376,6 +493,8 @@ struct Winner {
     time: i64,
     score: f64,
     lexical: f64,
+    has_lexical: bool,
+    similarity: Option<f64>,
     recent: bool,
 }
 impl Winner {
@@ -440,6 +559,15 @@ impl Matches {
         }
     }
     fn push(&mut self, item: Ranked<'_>, block: &Arc<Block>) -> Result<(), Error> {
+        self.push_general(item, block, true, None)
+    }
+    fn push_general(
+        &mut self,
+        item: Ranked<'_>,
+        block: &Arc<Block>,
+        has_lexical: bool,
+        similarity: Option<f64>,
+    ) -> Result<(), Error> {
         self.total += 1;
         if self.total > 4_000_000 {
             return Err(Error::Limit);
@@ -488,6 +616,8 @@ impl Matches {
             time: row.time,
             score: item.score,
             lexical: item.lexical,
+            has_lexical,
+            similarity,
             recent: item.recent,
         };
         if let Some(best) = &mut self.distinct {
@@ -500,6 +630,8 @@ impl Matches {
     fn finish(
         mut self,
         q: &Request,
+        w: &super::super::Weights,
+        plan: &crate::engine::Plan,
         pages: &mut Pages,
         store: &impl Storage,
         cancel: &impl Fn() -> bool,
@@ -520,7 +652,7 @@ impl Matches {
             .into_iter()
             .skip(q.offset)
             .collect();
-        if q.select.is_empty() {
+        if q.select.is_empty() && !q.highlight {
             return winners
                 .into_iter()
                 .map(|winner| {
@@ -529,14 +661,17 @@ impl Matches {
                     }
                     let frequency = self.counts[winner.group];
                     let mut hit = winner.rank().hit(q, &[], frequency, &mut budget)?;
-                    if q.vector.is_some() {
-                        hit.similarity = hit.lexical.take();
+                    if winner.similarity.is_some() {
+                        hit.similarity = winner.similarity;
+                    }
+                    if !winner.has_lexical {
+                        hit.lexical = None;
                     }
                     Ok(hit)
                 })
                 .collect();
         }
-        // Group projected winners by block so each evicted page is loaded and opened once.
+        // Group projected/highlighted winners by block so each evicted page is loaded and opened once.
         let mut by_block: Map<&str, (&Arc<Block>, Vec<usize>)> = Map::new();
         for (pos, winner) in winners.iter().enumerate() {
             by_block
@@ -552,6 +687,11 @@ impl Matches {
             }
             let raw = pages.load(store, block)?;
             let page = Page::open(&raw, block.count)?;
+            let records = if q.highlight {
+                Some(page.materialise()?)
+            } else {
+                None
+            };
             for pos in positions {
                 if cancel() {
                     return Err(Error::Cancelled);
@@ -560,7 +700,24 @@ impl Matches {
                 let frequency = self.counts[winner.group];
                 let mut rank = winner.rank();
                 rank.row = page.rows[winner.index];
-                hits[pos] = Some(rank.hit_from_page(&page, q, frequency, &mut budget)?);
+                let mut hit = if q.select.is_empty() {
+                    rank.hit(q, &[], frequency, &mut budget)?
+                } else {
+                    rank.hit_from_page(&page, q, frequency, &mut budget)?
+                };
+                if winner.similarity.is_some() {
+                    hit.similarity = winner.similarity;
+                }
+                if !winner.has_lexical {
+                    hit.lexical = None;
+                }
+                if let Some(records) = &records
+                    && let Some(evidence) =
+                        plan.evaluate(q, (&records[winner.index]).into(), w, true)
+                {
+                    hit.spans = evidence.spans;
+                }
+                hits[pos] = Some(hit);
             }
         }
         hits.into_iter().map(|h| h.ok_or(Error::Invalid)).collect()
