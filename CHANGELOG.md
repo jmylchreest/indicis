@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Static ranking reuses document lengths and filter results across matching terms and skips unused fusion explanations.
+
 ### Added
 
 - Rust and Go static readers coalesce concurrent object loads and can share a retention budget with other readers and resident indexes.
