@@ -167,3 +167,54 @@ fn compact_single_engine_uses_stable_names_and_shared_columns()
     }
     Ok(())
 }
+
+#[test]
+fn budgeted_reads_are_snapshot_local_and_trim_safe() -> Result<(), Box<dyn std::error::Error>> {
+    let mut files = BTreeMap::new();
+    indicis::CompactOptions {
+        inline_bytes: 1,
+        ..Default::default()
+    }
+    .publish(
+        &[doc()],
+        PublicationOptions::default(),
+        Analyser::Simple,
+        &StaticSettings::default(),
+        &fields(),
+        |path, data| {
+            files.insert(path.to_owned(), data.to_vec());
+            Ok(())
+        },
+    )?;
+    let reads = std::cell::Cell::new(0);
+    let get = |path: &str| {
+        reads.set(reads.get() + 1);
+        Ok(io::Cursor::new(&files[path]))
+    };
+    let snapshot = indicis::StaticSnapshot::open(get, "manifest.json", 1 << 20)?;
+    assert_eq!(reads.get(), 1);
+    let reader = snapshot.reader(get);
+    let cold = reader.query("orbits", 1, "default")?;
+    let count = reads.get();
+    assert!(count > 1);
+    let warm = snapshot.reader(get).query("orbits", 1, "default")?;
+    assert_eq!(serde_json::to_value(&cold)?, serde_json::to_value(warm)?);
+    assert_eq!(reads.get(), count);
+    assert!(snapshot.stats().hits > 0);
+    let other = indicis::StaticSnapshot::open(get, "manifest.json", 1)?;
+    let limited = other.reader(get).query("orbits", 1, "default")?;
+    assert_eq!(serde_json::to_value(cold)?, serde_json::to_value(limited)?);
+    assert!(other.stats().bypasses > 0);
+    assert_eq!(other.stats().used, 0);
+    snapshot.trim();
+    assert_eq!(snapshot.stats().entries, 0);
+    // A host callback may re-enter the reader and trim while a posting is pinned.
+    let reentrant = snapshot.reader(|path: &str| {
+        snapshot.trim();
+        get(path)
+    });
+    assert_eq!(reentrant.query("orbits", 1, "default")?[0].id, "guide");
+    snapshot.trim();
+    assert_eq!(snapshot.stats().used, 0);
+    Ok(())
+}

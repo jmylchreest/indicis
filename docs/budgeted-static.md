@@ -1,0 +1,164 @@
+# Keep a working set of static search objects in memory
+
+Use a budgeted reader for repeated queries when the whole decoded index would
+be expensive to keep resident. Rust and Go share one implementation. The same
+v1, v2 or v3 files work with lazy, eager and budgeted readers. Plan names,
+fuzzy matching and ranking rules come from the publication.
+
+## Choose a reader
+
+| Workload | Go | Rust |
+|---|---|---|
+| Occasional query | `OpenLazy` | `Reader::open` |
+| Repeated queries, enough space for all objects | `OpenWithMode` with `Eager` | `Reader::into_eager` |
+| Repeated queries with limited cache space | `OpenBudgeted` or `OpenBudgetedSource` | `StaticSnapshot::open` then `reader` |
+
+Keep one reader per authorised immutable generation. The manifest stays
+compiled. On a miss, the backing store supplies a complete object. The cache
+retains decoded postings, fuzzy dictionaries, external metadata columns and
+cards. It evicts the least recently used idle objects. An oversized object
+or one that cannot fit beside pinned entries is used for the query and
+bypasses retention. To bound time spent scanning busy objects under the
+cache lock, admission also bypasses retention after encountering 64 pinned
+entries. A failed admission leaves idle objects in place. Explicit trimming
+still checks the whole cache. Concurrent misses can read the same object twice. The
+loader runs outside cache locks. Failed reads can be retried.
+
+**The byte limit covers estimated retained object charges.** It includes a
+payload estimate, path and bookkeeping allowance. The manifest, allocator
+overhead, concurrent decoding, query-local data, results and filesystem page
+cache are separate. A zero limit keeps only the compiled manifest between
+queries. This is a per-snapshot setting, independent of the
+[derived resident memory pool](benchmarks/resident-memory.md).
+
+A publication larger than the cache can work if its manifest and individual
+query working sets still fit. Existing object and query resource limits
+continue to apply on hits and misses. An oversized query can return a limit
+error. The reader does not truncate candidates to fit the cache.
+
+## Try the same site with Go and Rust
+
+From the repository root, use a fresh destination. The demo has a plan named
+`combined`. Use `default` for a single-engine v1 site.
+
+```sh
+bun run smoke --compact --out target/budget-site
+printf '["rust","rust","browser"]' | cargo run --quiet --release -p static-example --example reader_modes -- target/budget-site budget-65536 1
+(cd examples/static/go && printf '["rust","rust","browser"]' | CGO_ENABLED=0 go run ./cmd/reader-modes ../../../target/budget-site budget-65536 1)
+```
+
+The example workers use the default plan and return JSON with timings in
+nanoseconds, result pages and cache counters. Compare with `lazy` and `eager`.
+For a long-running Go service, retain the reader across requests.
+
+```go
+func querySite(root string) error {
+    r, err := search.OpenBudgeted(os.DirFS(root), "manifest.json", 64<<20)
+    if err != nil { return err }
+    defer r.Close()
+    for _, q := range []string{"rust", "rust", "browser"} {
+        hits, err := r.Query(q, 10, "combined")
+        if err != nil { return err }
+        fmt.Println(q, len(hits))
+    }
+    stats, err := r.CacheStats()
+    if err != nil { return err }
+    fmt.Println(stats.Used, stats.Limit, stats.Hits, stats.Misses)
+    _, err = r.TrimCache()
+    return err
+}
+```
+
+Import `fmt`, `os` and `github.com/jmylchreest/indicis/go/search`. Use
+`os.DirFS` only with trusted roots and symlinks. The
+[Rust worker](../examples/static/examples/reader_modes.rs) confines reads
+with a capability directory.
+
+```rust
+use cap_std::fs::Dir;
+use indicis::StaticSnapshot;
+
+fn query_site(site: &Dir) -> Result<(), indicis::Error> {
+    let snapshot = StaticSnapshot::open(|p| site.open(p), "manifest.json", 64 << 20)?;
+    let reader = snapshot.reader(|p| site.open(p));
+    for query in ["rust", "rust", "browser"] {
+        let hits = reader.query(query, 10, "combined")?;
+        println!("{query} {}", hits.len());
+    }
+    let stats = snapshot.stats();
+    println!("{} / {} bytes", stats.used, stats.limit);
+    snapshot.trim();
+    Ok(())
+}
+```
+
+Both Rust callbacks must resolve the same immutable root. Rebinding to a
+different user or generation would mix cached data and new reads. Trimming
+releases idle entries. Active queries can retain data or admit new entries.
+
+## Back the index with Bolt
+
+Run the [complete bbolt example](../examples/bolt/main.go) with Go 1.26 or
+later. Its dependencies are isolated in the example module.
+
+```sh
+(cd examples/bolt && CGO_ENABLED=0 go run .)
+```
+
+The example writes two generations, opens a reader on each, then makes the
+first query on both after switching the active pointer. The old reader still
+finds document a and the new one finds b. Each second query reuses the cache.
+
+A host that already has a Bolt bucket per generation can start with this
+adapter. Here `generation` names a top-level bucket. The runnable example
+uses nested buckets below `search`.
+
+```go
+func openGeneration(db *bolt.DB, generation string) (*search.Reader, error) {
+    get := func(path string) ([]byte, error) {
+        var data []byte
+        err := db.View(func(tx *bolt.Tx) error {
+            bucket := tx.Bucket([]byte(generation))
+            if bucket == nil { return fs.ErrNotExist }
+            v := bucket.Get([]byte(path))
+            if v == nil { return fs.ErrNotExist }
+            data = bytes.Clone(v)
+            return nil
+        })
+        return data, err
+    }
+    return search.OpenBudgetedSource(get, "manifest.json", 8<<20)
+}
+```
+
+The loader must support concurrent calls. Copy borrowed values inside the
+transaction. Never look up the active generation on each miss. Use a new
+bucket for each publication and store complete Indicis objects under their
+original relative paths. For large builds, write batches to a staging bucket
+and publish the active pointer only after the manifest is committed and the
+new reader has been validated. Drain old requests before reclaiming buckets
+or closing Bolt. When permissions change, stop serving the old scope immediately.
+
+An existing application can keep its primary records in separate buckets.
+The object loader reads index objects, not arbitrary application records.
+Rebuilding a generation remains necessary for edits. Published fields and
+metadata are visible to readers. Do not use post-ranking filtering as an
+authorisation boundary.
+
+## Measure the trade-off
+
+`bun run bench:publication` compares eager, lazy, 16 KiB and 256 KiB caches.
+The report includes a 4,096-document broad query alongside selective queries.
+Check bypasses and evictions when latency rises. Frequent bypasses suggest
+that objects exceed the budget or that concurrent readers pin available space.
+Observe process RSS separately before setting a production budget.
+
+To exercise contention, run the following from the repository root.
+
+```sh
+cargo test --release -p indicis --lib pinned_contention -- --ignored --nocapture
+```
+
+Four workers issue 2,000 misses in total while 1,024 entries stay pinned.
+The test reports elapsed time and checks that every miss bypassed retention.
+Compare repeated runs on the same machine.

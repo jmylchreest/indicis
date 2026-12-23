@@ -135,3 +135,50 @@ func Search[Card any](r *Reader, query string, limit int, terms []string, plan s
 	err = call(req, &host{Get: r.get}, &hits)
 	return hits, err
 }
+
+// OpenBudgeted keeps a native snapshot but supplies a fresh callback for each
+// query. Rust never keeps a pointer into Go memory after the call returns.
+func OpenBudgeted(manifest string, budget uint64, get func(string) ([]byte, error)) (*Reader, error) {
+	req := struct {
+		Op       string `json:"op"`
+		Manifest string `json:"manifest"`
+		Budget   uint64 `json:"budget"`
+	}{"open_budgeted", manifest, budget}
+	var info struct {
+		ID    uint64
+		Count int
+	}
+	if err := call(req, &host{Get: get}, &info); err != nil {
+		return nil, err
+	}
+	if info.ID == 0 {
+		return nil, ErrInvalid
+	}
+	return &Reader{Count: info.Count, manifest: manifest, snapshot: newHandle(info.ID), get: get}, nil
+}
+
+type StaticCacheStats struct {
+	Limit     uint64 `json:"limit"`
+	Used      uint64 `json:"used"`
+	Entries   uint64 `json:"entries"`
+	Hits      uint64 `json:"hits"`
+	Misses    uint64 `json:"misses"`
+	Evictions uint64 `json:"evictions"`
+	Bypasses  uint64 `json:"bypasses"`
+}
+
+func (r *Reader) StaticCache(trim bool) (StaticCacheStats, error) {
+	var stats StaticCacheStats
+	id, err := r.snapshot.acquire()
+	if err != nil {
+		return stats, err
+	}
+	defer r.snapshot.release()
+	req := struct {
+		Op   string `json:"op"`
+		ID   uint64 `json:"id"`
+		Trim bool   `json:"trim"`
+	}{"static_cache", id, trim}
+	err = call(req, nil, &stats)
+	return stats, err
+}

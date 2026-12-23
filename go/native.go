@@ -95,7 +95,7 @@ func (r *Resident) Search(ctx context.Context, queries ...Query) ([]Result, erro
 	if queries == nil {
 		queries = []Query{}
 	}
-	input, err := json.Marshal(queries)
+	input, err := json.Marshal(wireQueries(queries))
 	if err != nil {
 		return nil, ErrInvalid
 	}

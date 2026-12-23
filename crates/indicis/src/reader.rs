@@ -1,3 +1,6 @@
+mod residency;
+use residency::{Objects, Payload};
+pub use residency::{StaticCacheStats, StaticSnapshot};
 mod compact;
 use compact::Column;
 use std::sync::Arc;
@@ -74,7 +77,8 @@ pub struct Match {
 /// Lazy v1, v2 and v3 static reader over caller-owned, confined object access.
 pub struct Reader<F> {
     get: F,
-    publication: Publication,
+    publication: Arc<Publication>,
+    retained: Option<Arc<std::sync::Mutex<Objects>>>,
     analyser: Analyser,
     eager: Option<Box<Loaded>>,
 }
@@ -83,8 +87,8 @@ pub struct Reader<F> {
 struct Loaded {
     lengths: Map<String, Arc<Vec<u32>>>,
     fragments: Option<Arc<Vec<String>>>,
-    lex: Map<String, Postings>,
-    tri: Map<String, Map<String, Vec<String>>>,
+    lex: Map<String, Arc<Postings>>,
+    tri: Map<String, Arc<Trigrams>>,
     cards: Map<String, Card>,
 }
 
@@ -125,13 +129,14 @@ fn shard(shards: &[Shard], c: char) -> Option<&str> {
         .filter(|s| s.lo <= c)
         .map(|s| s.file.as_str())
 }
+type Trigrams = Map<String, Vec<String>>;
 type Postings = Map<String, Vec<(String, u32)>>;
 struct Cache<'a, F> {
     reader: &'a Reader<F>,
     lengths: Map<String, Arc<Vec<u32>>>,
     budget: u64,
-    lex: Map<String, Postings>,
-    tri: Map<String, Map<String, Vec<String>>>,
+    lex: Map<String, Arc<Postings>>,
+    tri: Map<String, Arc<Trigrams>>,
 }
 impl<F, R> Cache<'_, F>
 where
@@ -143,13 +148,13 @@ where
             return Ok(None);
         };
         if let Some(index) = &self.reader.eager {
-            return Ok(index.lex.get(path));
+            return Ok(index.lex.get(path).map(AsRef::as_ref));
         }
         if !self.lex.contains_key(path) {
             let data = self.reader.load(path, &mut self.budget)?;
             self.lex.insert(path.into(), data);
         }
-        Ok(self.lex.get(path))
+        Ok(self.lex.get(path).map(AsRef::as_ref))
     }
     fn expand(
         &mut self,
@@ -230,7 +235,8 @@ where
         let (publication, analyser) = Publication::parse(data)?;
         Ok(Self {
             get,
-            publication,
+            publication: Arc::new(publication),
+            retained: None,
             analyser,
             eager: None,
         })
@@ -384,13 +390,25 @@ where
         Ok(Reader {
             get: |_| Err(io::ErrorKind::NotFound.into()),
             publication: self.publication,
+            retained: None,
             analyser: self.analyser,
             eager: Some(Box::new(index)),
         })
     }
-    fn load<T: DeserializeOwned>(&self, path: &str, budget: &mut u64) -> Result<T, Error> {
-        let r = (self.get)(path).map_err(|_| Error::Unavailable)?;
-        parse(GzDecoder::new(r.take(16 << 20)), budget)
+    fn load<T: DeserializeOwned + Payload>(
+        &self,
+        path: &str,
+        budget: &mut u64,
+    ) -> Result<Arc<T>, Error> {
+        let read = |remaining: &mut u64| {
+            let r = (self.get)(path).map_err(|_| Error::Unavailable)?;
+            parse(GzDecoder::new(r.take(16 << 20)), remaining)
+        };
+        if let Some(cache) = &self.retained {
+            Objects::load(cache, path, budget, read)
+        } else {
+            read(budget).map(Arc::new)
+        }
     }
     fn query_tokens(&self, q: &str) -> Result<Vec<crate::Token>, Error> {
         if q.len() > 4096 {
@@ -510,6 +528,12 @@ where
                 };
                 let card = if let Some(index) = &self.eager {
                     index.cards.get(path).ok_or(Error::Invalid)?.clone()
+                } else if let Some(retained) = &self.retained {
+                    Objects::load::<Card>(retained, path, &mut cache.budget, |budget| {
+                        parse((self.get)(path).map_err(|_| Error::Unavailable)?, budget)
+                    })?
+                    .as_ref()
+                    .clone()
                 } else {
                     parse(
                         (self.get)(path).map_err(|_| Error::Unavailable)?,
