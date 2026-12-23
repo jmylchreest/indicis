@@ -176,3 +176,60 @@ func (d *Database) Publish(ctx context.Context, expected, revision uint64, chang
 	_, s, err := d.run(ctx, dbRequest{Action: "publish", Expected: expected, Revision: revision, Changes: &changes})
 	return s, err
 }
+
+// ConfigureHost sets the derived index budget for a view created by OpenHost.
+// Publish reuses unchanged chunks and scans chunks without acceleration.
+// A nil Shared preserves an attached pool. Use empty options to drop acceleration.
+// Primary records and query workspace are outside these limits.
+func (d *Database) ConfigureHost(ctx context.Context, options ResidentOptions) (ResidentMemory, error) {
+	return d.hostMemory(ctx, &options)
+}
+
+// HostMemory reports retained charges for the current OpenHost view.
+func (d *Database) HostMemory(ctx context.Context) (ResidentMemory, error) {
+	return d.hostMemory(ctx, nil)
+}
+
+func (d *Database) hostMemory(ctx context.Context, options *ResidentOptions) (ResidentMemory, error) {
+	var out ResidentMemory
+	if d == nil || d.state == nil {
+		return out, ErrClosed
+	}
+	s := d.state
+	req := struct {
+		Op      string            `json:"op"`
+		Action  string            `json:"action"`
+		ID      native.DatabaseID `json:"id"`
+		Options *ResidentOptions  `json:"options,omitempty"`
+		Pool    any               `json:"pool,omitempty"`
+	}{Op: "database_v1", Action: "host_memory", Options: options}
+	if options != nil {
+		pool, err := options.Shared.Descriptor()
+		if err != nil {
+			return out, err
+		}
+		req.Pool = pool
+		req.Action = "configure_host"
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	} else {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
+	if s.id == 0 {
+		return out, ErrClosed
+	}
+	req.ID = s.id
+	check := s.check(ctx)
+	if err := check(); err != nil {
+		return out, err
+	}
+	_, err := native.DatabaseCallUntil(check, req, &out, nil)
+	if options == nil && check() != nil {
+		return ResidentMemory{}, check()
+	}
+	if err != nil {
+		return ResidentMemory{}, err
+	}
+	return out, nil
+}
