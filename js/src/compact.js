@@ -31,7 +31,7 @@ function column(value, size, valid) {
 
 export function compact(data, layouts, capabilities) {
   capabilities(data);
-  const analyzer = new Map([['simple','simple-1'],['unicode','simple-2'],['unicode-full','simple-2-full']]).get(data.analyzer);
+  const analyzer = new Map([['simple','simple-1'],['identifier','identifier-1'],['unicode','simple-2'],['unicode-full','simple-2-full']]).get(data.analyzer);
   check(analyzer && data.engines && typeof data.engines === 'object' && !Array.isArray(data.engines)
     && data.plans && typeof data.plans === 'object' && !Array.isArray(data.plans));
   const {documents, projections} = data;

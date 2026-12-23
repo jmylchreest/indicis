@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, io};
 
 fn fields() -> StaticCollection {
     StaticCollection {
+        equality: vec![],
         engines: BTreeMap::from([(
             "parts".into(),
             StaticEngine::Fields {
@@ -216,5 +217,51 @@ fn budgeted_reads_are_snapshot_local_and_trim_safe() -> Result<(), Box<dyn std::
     assert_eq!(reentrant.query("orbits", 1, "default")?[0].id, "guide");
     snapshot.trim();
     assert_eq!(snapshot.stats().used, 0);
+    Ok(())
+}
+
+#[test]
+fn identifier_equality_before_limit() -> Result<(), Box<dyn std::error::Error>> {
+    let mut spec = fields();
+    spec.equality = vec!["kind".into()];
+    let docs = ["a", "b"].map(|id| Document {
+        id: id.into(),
+        title: "HTTPServer2File".into(),
+        body: String::new(),
+        meta: BTreeMap::from([("kind".into(), id.into())]),
+        ..doc()
+    });
+    let mut files = BTreeMap::new();
+    indicis::CompactOptions::default().publish(
+        &docs,
+        PublicationOptions::default(),
+        Analyser::Identifier,
+        &StaticSettings::default(),
+        &spec,
+        |path, data| {
+            files.insert(path.to_owned(), data.to_vec());
+            Ok(())
+        },
+    )?;
+    let mut manifest: Value = serde_json::from_slice(&files["manifest.json"])?;
+    assert_eq!(manifest["analyzer"], "identifier");
+    let predicate = BTreeMap::from([("kind".into(), "b".into())]);
+    let get = |path: &str| Ok(io::Cursor::new(&files[path]));
+    let reader = Reader::open(get)?;
+    let hits = reader.query_equal("server", 1, "default", &predicate)?;
+    assert_eq!(hits[0].id, "b");
+    assert!(
+        reader
+            .query_equal("server", 1, "default", &BTreeMap::new())
+            .is_err()
+    );
+    let eager = reader.into_eager()?;
+    assert_eq!(
+        eager.query_equal("server", 1, "default", &predicate)?[0].id,
+        "b"
+    );
+    manifest["equality"]["kind"]["missing"] = "b".into();
+    files.insert("manifest.json".into(), serde_json::to_vec(&manifest)?);
+    assert!(Reader::open(|path| Ok(io::Cursor::new(&files[path]))).is_err());
     Ok(())
 }

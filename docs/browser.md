@@ -226,9 +226,15 @@ files only. The browser validates query and format semantics.
 
 ## Manifest and scoring contract
 
+[Identifier analysis and equality filters](static-v3.md#search-code-and-filter-by-metadata)
+use the shared scorer. Identifier analysis needs no Unicode asset. Custom
+engines must declare `equality: true` and apply the fourth argument of
+`rank(query, signal, analysis, accepts)` before scoring when the predicate
+is present. Readers reject filtered plans containing unsupported engines.
+
 A [v1 publication](static-format.md) selects `bm25-v1` and plan `default`.
 An explicit `engine` or `ranking` must match `bm25-v1`. The analyser is
-`simple-1`, `simple-2` or `simple-2-full`. BM25 requires finite `k1 >= 0` and
+`simple-1`, `identifier-1`, `simple-2` or `simple-2-full`. BM25 requires finite `k1 >= 0` and
 `0 <= b <= 1`. Existing named manifests, explicit URLs and discovery work
 without republishing.
 

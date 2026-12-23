@@ -91,7 +91,7 @@ references is immutable.
 | Field | Type | Meaning |
 |-------|------|---------|
 | `v` | integer | Format version. `1`. |
-| `analyzer` | string | Analyser ID. `simple-1`, `simple-2` or `simple-2-full`. Reject unknown IDs. |
+| `analyzer` | string | Analyser ID. `simple-1`, `identifier-1`, `simple-2` or `simple-2-full`. Reject unknown IDs. |
 | `bm25` | object | `{ "k1": number, "b": number }` sets the BM25 constants (§7). |
 | `docCount` | integer | `N`, the number of documents. Equals `len(docs)`. |
 | `avgdl` | number | Mean document length in tokens (§7). |

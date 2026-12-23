@@ -48,12 +48,14 @@ function simpleLower(text) {
 
 // The default preserves the original Go lowercase and letter/number rules.
 function legacyProfile(id) {
+  if (id === 'identifier') return 'identifier-1';
   return id === 'simple' ? 'simple-1' : id === 'unicode' ? 'simple-2' :
     id === 'unicode-full' ? 'simple-2-full' : id;
 }
 
 export function analyse(text, id = 'simple-1') {
   id = legacyProfile(id);
+  if (id === 'identifier-1') return tokenSpans(text, id).map(s => s.term);
   if (id !== 'simple-1') return scan17(text, id, false);
   return simpleLower(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 }
@@ -82,6 +84,18 @@ function matchesTerm(word, term) {
 // lowercased for matching; start/end index the original text for slicing).
 function tokenSpans(text, id = 'simple-1') {
   id = legacyProfile(id);
+  if (id === 'identifier-1') {
+    // Split before folding so acronym boundaries and original UTF-16 spans survive.
+    const spans = [];
+    for (const word of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+      let start = word.index;
+      for (const part of word[0].split(/(?<=[\p{Lowercase}\p{N}])(?=\p{Uppercase})|(?<=\p{Uppercase})(?=\p{Uppercase}\p{Lowercase})/u)) {
+        spans.push({term:simpleLower(part), start, end:start+part.length});
+        start += part.length;
+      }
+    }
+    return spans;
+  }
   if (id !== 'simple-1') return scan17(text, id, true);
   const spans = [];
   for (const m of text.matchAll(/[\p{L}\p{N}]+/gu)) {
@@ -459,7 +473,7 @@ export function open(manifest, context) {
     return Object.freeze({analyser: plan.analyser, terms: Object.freeze(terms)});
   }
 
-  async function rank(q, signal, analysis = new Map()) {
+  async function rank(q, signal, analysis = new Map(), accepts) {
     const m = await getManifest(signal);
     const terms = termsFor(q, analysis);
     const N = m.docCount;
@@ -525,6 +539,7 @@ export function open(manifest, context) {
       const df = postings.length;
       const idf = Math.log((N + 1) / (df + 0.5));
       for (const [docId, tf] of postings) {
+        if (accepts && !accepts(docId)) continue;
         const dl = lengths ? lengths[layout.ordinals.get(docId)] : m.docs[docId].len;
         const denom = tf + k1 * (1 - b + (b * dl) / avgdl);
         // Match Rust's multiplication order. Multiplying tf by k1 first can overflow.
@@ -631,5 +646,33 @@ export function open(manifest, context) {
     return results;
   }
 
-  return {rank, cards, prefetch};
+  return {rank, cards, prefetch, equality:true};
+}
+
+// Compile once per publication. The predicate belongs to one query, including
+// all its engines and fields. Card hydration must never be needed for filtering.
+export function compileEquality(data, docs) {
+  const check = ok => { if (!ok) throw new Error('Invalid equality filter'); };
+  const record = value => value && typeof value === 'object' && !Array.isArray(value);
+  const columns = new Map();
+  const documents = data.v === 3 ? new Set(data.documents) : null;
+  check(record(data.equality) && Object.keys(data.equality).length <= 32);
+  for (const [key,column] of Object.entries(data.equality)) {
+    check(/^[a-z][a-z0-9-]{0,63}$/.test(key) && record(column));
+    const entries = Object.entries(column);
+    check(entries.every(([id,value]) => typeof value === 'string' &&
+      (documents ? documents.has(id) : Object.hasOwn(docs,id))));
+    columns.set(key,new Map(entries));
+  }
+  return equality => {
+    check(record(equality));
+    const conditions = Object.entries(equality);
+    check(conditions.length && conditions.length <= columns.size);
+    const tests = conditions.map(([key,value]) => {
+      const column = columns.get(key);
+      check(column && typeof value === 'string');
+      return id => column.get(id) === value;
+    });
+    return id => tests.every(test => test(id));
+  };
 }

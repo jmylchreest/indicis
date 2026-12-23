@@ -118,6 +118,7 @@ impl Layout {
 // Translate only schema identifiers. Application-defined plan and engine keys are opaque.
 pub(super) const PROFILES: &[(&str, &str)] = &[
     ("simple", "simple-1"),
+    ("identifier", "identifier-1"),
     ("unicode", "simple-2"),
     ("unicode-full", "simple-2-full"),
 ];

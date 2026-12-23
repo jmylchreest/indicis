@@ -43,6 +43,7 @@ type Writer interface {
 // the shard map. Everything it points at (shards, fragments) is immutable and content-addressed,
 // so only this file changes wholesale on a rebuild. See the static search specification.
 type Manifest struct {
+	Equality json.RawMessage `json:"equality,omitempty"`
 	// Compact v3 shares document identity, fragment routes and physical projections.
 	Documents   json.RawMessage `json:"documents,omitempty"`
 	Fragments   json.RawMessage `json:"fragments,omitempty"`

@@ -17,6 +17,9 @@ pub struct StaticCollection {
     pub engines: Map<String, StaticEngine>,
     /// Must include a plan named `default`.
     pub plans: Map<String, StaticPlan>,
+    /// Public document metadata keys to index for exact comparisons.
+    #[serde(default)]
+    pub equality: Vec<String>,
 }
 
 /// Scoring inputs. Display data always comes from the original documents.
@@ -87,8 +90,34 @@ pub struct StaticPlan {
 }
 
 impl StaticCollection {
+    pub(super) fn columns<'a>(
+        &'a self,
+        source: &Source<'a>,
+    ) -> Map<&'a str, Map<&'a str, &'a str>> {
+        self.equality
+            .iter()
+            .map(|field| {
+                let rows = source
+                    .docs
+                    .iter()
+                    .filter_map(|(&id, d)| d.meta.get(field).map(|v| (id, v.as_str())))
+                    .collect();
+                (field.as_str(), rows)
+            })
+            .collect()
+    }
+
     pub(super) fn validate(&self, source: &Source<'_>) -> Result<(), Error> {
         if !(1..=16).contains(&self.engines.len()) || !source.settings.tokens.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let mut keys = Set::new();
+        if self.equality.len() > 32
+            || self
+                .equality
+                .iter()
+                .any(|k| !identifier(k) || !keys.insert(k))
+        {
             return Err(Error::Invalid);
         }
         let mut slots = Map::new();
@@ -137,6 +166,8 @@ impl StaticCollection {
 #[derive(Serialize)]
 struct Published<'a> {
     v: u8,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    equality: Map<&'a str, Map<&'a str, &'a str>>,
     analyzer: &'a str,
     engines: Map<&'a str, EngineIndex<'a>>,
     plans: &'a Map<String, StaticPlan>,
@@ -223,6 +254,7 @@ pub fn publish_collection(
     }
     let manifest = Published {
         v: 2,
+        equality: collection.columns(&source),
         analyzer: source.profile,
         engines,
         plans: &collection.plans,

@@ -3,6 +3,7 @@ package search
 import (
 	"fmt"
 	"io/fs"
+	"unicode/utf8"
 
 	"github.com/jmylchreest/indicis/go/internal/native"
 )
@@ -105,6 +106,29 @@ func (ix *Index) Query(query string, limit int, plan string) ([]Result, error) {
 
 // Query searches a named publication plan. A non-positive limit returns all hits.
 func (r *Reader) Query(query string, limit int, plan string) ([]Result, error) {
+	return r.query(query, limit, plan, nil)
+}
+
+// QueryEqual requires exact matches on all supplied indexed metadata keys.
+// Empty predicates and unknown fields are invalid. Missing values never match.
+func (r *Reader) QueryEqual(query string, limit int, plan string, equality map[string]string) ([]Result, error) {
+	if len(equality) == 0 || len(equality) > 32 {
+		return nil, ErrInvalid
+	}
+	for k, v := range equality {
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return nil, ErrInvalid
+		}
+	}
+	return r.query(query, limit, plan, equality)
+}
+
+// QueryEqual applies the same pre-ranking predicates as Reader.QueryEqual.
+func (ix *Index) QueryEqual(query string, limit int, plan string, equality map[string]string) ([]Result, error) {
+	return (&Reader{base: ix}).QueryEqual(query, limit, plan, equality)
+}
+
+func (r *Reader) query(query string, limit int, plan string, equality map[string]string) ([]Result, error) {
 	ix := r.base
 	if ix.reader.Closed() {
 		return nil, ErrClosed
@@ -113,7 +137,7 @@ func (r *Reader) Query(query string, limit int, plan string) ([]Result, error) {
 	if ix.custom != nil {
 		terms = append([]string{}, ix.custom(query)...)
 	}
-	hits, err := native.Search[Result](ix.reader, query, limit, terms, plan)
+	hits, err := native.Search[Result](ix.reader, query, limit, terms, plan, equality)
 	if err != nil {
 		return nil, err
 	}

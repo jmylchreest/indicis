@@ -476,7 +476,46 @@ where
         plan: &str,
     ) -> Result<Vec<Match>, Error> {
         let tokens = self.query_tokens(q)?;
-        self.execute(tokens.iter().map(|t| t.term.as_str()), limit, typos, plan)
+        self.execute(
+            tokens.iter().map(|t| t.term.as_str()),
+            limit,
+            typos,
+            plan,
+            &[],
+        )
+    }
+
+    /// Require all exact metadata matches before scoring and fusion. Statistics
+    /// remain collection-wide. Missing values never match, even an empty string.
+    /// # Errors
+    /// Rejects empty predicates, unindexed fields and ordinary query errors.
+    pub fn query_equal(
+        &self,
+        q: &str,
+        limit: usize,
+        plan: &str,
+        equality: &Map<String, String>,
+    ) -> Result<Vec<Match>, Error> {
+        if equality.is_empty() || equality.len() > self.publication.equality.len() {
+            return Err(Error::Invalid);
+        }
+        let predicates = equality
+            .iter()
+            .map(|(key, value)| {
+                Ok((
+                    self.publication.equality.get(key).ok_or(Error::Invalid)?,
+                    value.as_str(),
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let tokens = self.query_tokens(q)?;
+        self.execute(
+            tokens.iter().map(|t| t.term.as_str()),
+            limit,
+            true,
+            plan,
+            &predicates,
+        )
     }
 
     /// Search with terms supplied by an in-memory host analyser.
@@ -488,7 +527,7 @@ where
         limit: usize,
         typos: bool,
     ) -> Result<Vec<Match>, Error> {
-        self.execute(terms, limit, typos, "default")
+        self.execute(terms, limit, typos, "default", &[])
     }
 
     fn execute<'a>(
@@ -497,6 +536,7 @@ where
         limit: usize,
         typos: bool,
         plan: &str,
+        predicates: &[(&Map<String, String>, &str)],
     ) -> Result<Vec<Match>, Error> {
         let terms: Vec<_> = terms.into_iter().collect();
         let mut cache = Cache {
@@ -510,7 +550,7 @@ where
         // Keep every candidate until the outermost fusion has completed.
         let mut rows = self.publication.plan(plan)?.run(|engine| {
             self.publication.engines[engine]
-                .run(|slot| Self::rank(slot, engine, &mut cache, &terms, typos))
+                .run(|slot| Self::rank(slot, engine, &mut cache, &terms, typos, predicates))
         })?;
         let docs = &self.publication.indexes[0].docs;
         if limit > 0 {
@@ -552,6 +592,7 @@ where
         cache: &mut Cache<'_, F>,
         terms: &[&str],
         typos: bool,
+        predicates: &[(&Map<String, String>, &str)],
     ) -> Result<Vec<Candidate>, Error> {
         let reader = cache.reader;
         let m = &reader.publication.indexes[slot];
@@ -584,6 +625,12 @@ where
                 let len = reader.length(m, id, lengths.as_deref())?;
                 if *n == 0 || *n > len || !seen.insert(id) {
                     return Err(Error::Invalid);
+                }
+                if !predicates
+                    .iter()
+                    .all(|(column, value)| column.get(id).map(String::as_str) == Some(*value))
+                {
+                    continue;
                 }
                 let tf = f64::from(*n);
                 let score = scores.entry(id.clone()).or_default();

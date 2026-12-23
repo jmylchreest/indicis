@@ -162,6 +162,8 @@ Use `reader.snippet()` to apply the reader’s strategy when formatting. The sta
 
 Existing publishers default to `simple-1`. It lowercases characters independently, splits at combining marks and distinguishes Greek final sigma. Existing indexes keep those rules.
 
+For code symbols, see [identifier analysis and equality filters](static-v3.md#search-code-and-filter-by-metadata).
+
 Choose [`simple-2`](static-format.md#unicode-17-analysers) for multilingual text. It matches `μέσος` with `ΜΈΣΟΣ` and decomposed accents with precomposed letters. Cyrillic `ё` and `е` remain distinct. Choose `simple-2-full` to also match `Straße` with `STRASSE`.
 
 - CLI publishers accept `--analyser simple-2` or `--analyser simple-2-full`.

@@ -10,8 +10,16 @@ export {matchRanges, matchedTerms, analyse, highlight, snippet, countMatches, tr
 helpers.installUnicode(unicode.scan17);
 export const engines = registry(() => bm25, () => fields);
 const tables = () => unicode;
+function presentation(analyser, strategy) {
+  return {
+    snippet: (text, query, options) => helpers.snippet(text, query, {...options, snippetStrategy: options?.snippetStrategy ?? strategy, analyser:analyser()}),
+    analyse: text => helpers.analyse(text, analyser()),
+    highlight: (text, query) => helpers.highlight(text, query, analyser()),
+    countMatches: (text, query) => helpers.countMatches(text, query, analyser()),
+  };
+}
 export function createReader(opts) {
-  return reader(opts, opts.engines ?? engines, helpers, tables, scorer);
+  return reader(opts, opts.engines ?? engines, presentation, tables, scorer);
 }
 export async function compose(collections,limit) { return helpers.compose(collections,limit); }
 

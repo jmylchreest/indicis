@@ -28,6 +28,11 @@ for (const [name,api] of Object.entries({standalone,modular})) {
     const parts=text.snippet(preview,match,{max:12,radius:6,snippetStrategy:matches=>matches.length-1});
     assert.deepEqual(parts.filter(p=>p.mark).map(p=>p.text),['gone']);
     assert.throws(()=>text.snippet(title,match,{snippetStrategy:()=>99}),RangeError);
+    for (const analyser of ['identifier','identifier-1']) {
+      const code=await api.loadTextTools({analyser});
+      assert.deepEqual(code.analyse('HTTPServer2File_cmd_mcpTools'),['http','server2','file','cmd','mcp','tools']);
+      assert.deepEqual(code.matchRanges('🎈HTTPServer','server'),[{start:6,end:12,term:'server'}]);
+    }
     const full=await api.loadTextTools({analyser:'simple-2-full'});
     assert.deepEqual(full.analyse('Straße'),['strasse']);
     assert.deepEqual(full.matchRanges('Straße','strass'),[{start:0,end:6,term:'strasse'}]);
@@ -276,4 +281,45 @@ for (const [name,api] of Object.entries({standalone,modular})) {
     // With two documents the larger IDF makes the native numerator overflow too.
     await assert.rejects(compactReader([['a',2]],Number.MAX_VALUE).rank('rust',1),/Invalid BM25 score/);
   });
+}
+
+for (const [name,api] of Object.entries({standalone,modular})) {
+  for (const v of [2,3]) {
+    test(name+' v'+v+' applies metadata equality to each branch before RRF', async () => {
+      const ids = ['a','b','c'];
+      const bm25 = {k1:1.2,b:0.75};
+      const shards = [{lo:'s',hi:'s',file:'terms'}];
+      const index = {v:1,analyzer:'identifier-1',docCount:3,avgdl:1,bm25,shards,
+        docs:Object.fromEntries(ids.map(id=>[id,{len:1,frag:id+'.json'}]))};
+      const projection = v===3 ? 0 : index;
+      const suffix = v===3 ? '' : '-v1';
+      const manifest = {v,analyzer:v===3?'identifier':'identifier-1',
+        equality:{kind:{a:'type',b:'func',c:'func'},file:{a:'a.go',c:''}},
+        engines:{
+          all:{bm25,type:'bm25'+suffix,ranking:'bm25'+suffix,index:projection},
+          parts:{bm25,type:'fields'+suffix,ranking:'best-field'+suffix,
+            fields:[{name:'title',index:projection,weight:2}]},
+        },plans:{default:{engines:['all','parts'],fusion:'rrf'+suffix}}};
+      if (v===3) Object.assign(manifest,{documents:ids,fragments:ids.map(id=>id+'.json'),
+        projections:[{lengths:[1,1,1],avgdl:1,shards,trigrams:[]}]});
+      const cards=[];
+      const reader=api.createReader({base:'/',fetch:async path=>{
+        if(path==='/manifest.json') return Response.json(manifest);
+        if(path==='/terms') return new Response(gzipSync(JSON.stringify({server:ids.map(id=>[id,1])})));
+        cards.push(path);
+        return Response.json({title:path,url:path,excerpt:'preview'});
+      }});
+      assert.deepEqual((await reader.describe()).equality,['kind','file']);
+      assert.equal((await reader.rank('HTTPServer',1))[0].id,'a');
+      const options={equality:{kind:'func',file:''}};
+      assert.deepEqual(await reader.rank('HTTPServer',1,options),[{id:'c',score:2/61}]);
+      assert.deepEqual(cards,[]);
+      assert.equal((await reader.query('HTTPServer',1,options))[0].id,'c');
+      assert.deepEqual(cards,['/c.json']);
+      assert.deepEqual(await reader.query('server',1,{equality:{kind:'FUNC'}}),[]);
+      for (const equality of [{},{missing:'x'},{kind:1},null]) {
+        await assert.rejects(reader.query('server',1,{equality}));
+      }
+    });
+  }
 }

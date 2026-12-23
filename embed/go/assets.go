@@ -93,10 +93,10 @@ func FromManifests(available []Module, manifests ...any) (Bundle, error) {
 			return nil, fmt.Errorf("unsupported version %d", m.V)
 		}
 		if m.V == 3 {
-			m.Analyzer = map[string]string{"simple": "simple-1", "unicode": "simple-2", "unicode-full": "simple-2-full"}[m.Analyzer]
+			m.Analyzer = map[string]string{"simple": "simple-1", "identifier": "identifier-1", "unicode": "simple-2", "unicode-full": "simple-2-full"}[m.Analyzer]
 		}
 		switch m.Analyzer {
-		case "simple-1":
+		case "simple-1", "identifier-1":
 		case "simple-2", "simple-2-full":
 			needed["unicode"] = true
 		default:

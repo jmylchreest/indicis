@@ -28,8 +28,8 @@ selects a named plan. The v1 reader has just the default plan.
 ## What the version covers
 
 The root integer `v` selects the schema. In v3 the analyzer is `simple`,
-`unicode` or `unicode-full` (the behaviour of simple-1, simple-2 and
-simple-2-full respectively). Engine type and ranking are `bm25` with `bm25`,
+`identifier`, `unicode` or `unicode-full` (the behaviour of simple-1, identifier-1,
+simple-2 and simple-2-full respectively). Engine type and ranking are `bm25` with `bm25`,
 or `fields` with `best-field`. Plans select engine names and use `rrf`,
 `weighted-rrf`, `sum` or `max` for multiple engines. Fusion weights and
 [scoring rules](composition.md) follow v2. Use the Rust enums or Go constants
@@ -89,3 +89,68 @@ leaving precompressed files intact. Each insert, edit or deletion starts with
 the original documents and rebuilds from scratch. A reusable object has both
 the same path and the same bytes. This measures cache reuse, not build CPU
 time. The insert sorts before all existing IDs to expose ordinal churn.
+
+## Search code and filter by metadata
+
+Use `identifier-1` in v1 and v2 or `identifier` in v3. The analyser splits
+letters and numbers at punctuation and underscores, at a lowercase or numeric
+to uppercase transition, and before the last capital of an acronym followed
+by lowercase text. It then applies simple lowercase. For example,
+`HTTPServer2File_cmd` yields `http`, `server2`, `file` and `cmd`.
+A prefix search for `server` finds that symbol. Whole identifiers are not
+retained as extra tokens. Choose the profile using representative queries.
+
+For v2 or v3, select the public metadata fields that queries can constrain.
+This Go example uses an existing collection with a plan named `default`.
+Supply the metadata on each document before publishing.
+
+```go
+docs := []search.Doc{
+    {ID: "a", Title: "HTTPServer2File", Meta: map[string]string{"kind": "func", "file": "api.go"}},
+    {ID: "b", Title: "HTTPServer2File", Meta: map[string]string{"kind": "type", "file": "api.go"}},
+}
+collection.Equality = []string{"kind", "file"}
+opts := search.BuildOptions{AnalyserID: search.IdentifierID}
+_, err := search.BuildCompact(docs, search.DirWriter(dir), opts, collection, search.CompactOptions{})
+if err != nil { return err }
+r, err := search.OpenBudgeted(os.DirFS(dir), "manifest.json", 8<<20)
+if err != nil { return err }
+defer r.Close()
+hits, err := r.QueryEqual("server", 10, "default", map[string]string{"kind": "func", "file": "api.go"})
+if err != nil { return err }
+fmt.Println(hits[0].ID) // a
+```
+
+Rust publishers use `Analyser::Identifier` and set
+`collection.equality = vec!["kind".into(), "file".into()]`. Use an empty
+vector for no indexed keys. JSON collection specifications can omit the field.
+
+```rust
+let predicate = std::collections::BTreeMap::from([
+    ("kind".into(), "func".into()), ("file".into(), "api.go".into()),
+]);
+let hits = reader.query_equal("server", 10, "default", &predicate)?;
+```
+
+JavaScript readers support the same predicate on both `rank` and `query`.
+Use `describe().then(info => info.equality)` to discover indexed keys.
+
+```js
+const hits = await reader.query('server', 10, {
+  plan: 'default', equality: {kind: 'func', file: 'api.go'},
+});
+```
+
+All comparisons are exact and case-sensitive. All conditions must match.
+Missing metadata differs from an empty string. Empty predicates and unindexed
+fields fail. Omit the option or call the ordinary query method for unfiltered
+searches. Every projection filters before scoring, fusion and top-k selection.
+IDF and average length still describe the full collection. JavaScript's
+existing `filter` hook runs after fusion.
+
+The optional manifest property `equality` maps each selected key to a sparse
+object of document IDs and string values. Keys follow the engine name syntax
+and must be unique, with at most 32 keys. The columns live once in the shared
+manifest, outside the retained object budget. Index only the keys you need.
+Older clients may ignore new options. Publish matching SDKs and browser assets
+together. Never use these public columns to enforce access control.

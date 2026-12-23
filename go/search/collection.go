@@ -20,8 +20,10 @@ const (
 // Collection defines the named engines and plans of one publication.
 // Every engine must be used and a plan named "default" is required.
 type Collection struct {
-	Engines map[string]Engine `json:"engines"`
-	Plans   map[string]Plan   `json:"plans"`
+	// Equality lists public metadata keys for exact matching before ranking.
+	Equality []string          `json:"equality,omitempty"`
+	Engines  map[string]Engine `json:"engines"`
+	Plans    map[string]Plan   `json:"plans"`
 }
 
 // Engine scores full documents ("bm25") or weighted fields ("fields").
@@ -80,8 +82,18 @@ func buildCollection(docs []Doc, dst Writer, opts BuildOptions, collection Colle
 	if opts.Analyser != nil {
 		return nil, fmt.Errorf("%w: custom analysers cannot be published", ErrInvalid)
 	}
+	// JSON would silently replace invalid bytes, changing equality semantics.
+	if len(collection.Equality) > 0 {
+		for _, d := range docs {
+			for k, v := range d.Meta {
+				if !utf8.ValidString(k) || !utf8.ValidString(v) {
+					return nil, fmt.Errorf("%w: metadata must be UTF-8", ErrInvalid)
+				}
+			}
+		}
+	}
 	// The native request still uses the original collection vocabulary.
-	wire := Collection{Engines: make(map[string]Engine), Plans: make(map[string]Plan)}
+	wire := Collection{Equality: collection.Equality, Engines: make(map[string]Engine), Plans: make(map[string]Plan)}
 	for name, plan := range collection.Plans {
 		switch plan.Fusion {
 		case RRF, WeightedRRF, Sum, Max:

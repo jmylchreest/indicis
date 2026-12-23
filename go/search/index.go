@@ -16,7 +16,7 @@ type Doc struct {
 	URL   string
 	Title string
 	Body  string            // already-extracted plain text
-	Meta  map[string]string // shown on the result card; not indexed
+	Meta  map[string]string // shown on the result card, indexed only for selected equality fields
 }
 
 // Params are the BM25 tuning constants. The JSON tags are the wire form the browser reader keys
@@ -59,6 +59,8 @@ func (o BuildOptions) withDefaults() BuildOptions {
 	switch o.AnalyserID {
 	case "", "simple":
 		o.AnalyserID = SimpleAnalyserID
+	case "identifier":
+		o.AnalyserID = IdentifierID
 	case "unicode":
 		o.AnalyserID = Simple2ID
 	case "unicode-full":
