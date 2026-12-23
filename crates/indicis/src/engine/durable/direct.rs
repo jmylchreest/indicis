@@ -55,6 +55,13 @@ fn retain<T: Ord>(top: &mut BinaryHeap<T>, row: T, k: usize) {
     }
 }
 impl<S: Storage> Database<S> {
+    fn all_binary(&self) -> bool {
+        if self.head.version == 2 {
+            self.head.directory.values().all(|d| d.all_binary)
+        } else {
+            self.head.blocks.values().flatten().all(|b| b.binary)
+        }
+    }
     pub(super) fn direct(&self, q: &Request) -> bool {
         if q.explain || q.subsequence {
             return false;
@@ -71,10 +78,10 @@ impl<S: Storage> Database<S> {
                 && q.stats.is_none()
                 && q.group.is_none()
                 && matches!(q.filter, Filter::AnyRecord)
-                && self.head.blocks.values().flatten().all(|b| b.binary);
+                && self.all_binary();
         }
         let w = &self.head.weights;
-        self.head.blocks.values().flatten().all(|b| b.binary)
+        self.all_binary()
             && w.fields.len() == 1
             && w.fields.get("text").is_some_and(|v| *v > 0.)
             && w.policy
