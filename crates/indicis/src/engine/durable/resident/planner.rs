@@ -46,7 +46,11 @@ pub struct Capability {
 pub fn capabilities() -> [Capability; 4] {
     [
         (Engine::Scan, "all", "all"),
-        (Engine::Trigram, "weighted text", "substring, token prefix"),
+        (
+            Engine::Trigram,
+            "weighted text",
+            "substring, token prefix, long fuzzy prefix",
+        ),
         (
             Engine::Equality,
             "labels, integers, attributes",
@@ -683,6 +687,41 @@ impl Resident {
     }
 }
 
+// The verifier allows at most two scalar edits to a token prefix. At
+// least one of three disjoint triples therefore survives. A short spelling
+// makes its entire alternative optional. Never drop just that spelling.
+fn restrictions<'a>(plan: &'a Plan, q: &Request) -> Vec<Vec<Vec<&'a str>>> {
+    let mut groups = plan.restrictions();
+    if q.fuzzy {
+        for group in &mut groups {
+            for choices in group.iter_mut() {
+                let mut grams = Vec::new();
+                for word in choices.iter() {
+                    let mut chars = word.char_indices();
+                    let mut start = 0;
+                    for _ in 0..3 {
+                        let Some((offset, ch)) = chars.nth(2) else {
+                            grams.clear();
+                            break;
+                        };
+                        let end = offset + ch.len_utf8();
+                        grams.push(&word[start..end]);
+                        start = end;
+                    }
+                    if grams.is_empty() {
+                        break;
+                    }
+                }
+                grams.sort_unstable();
+                grams.dedup();
+                *choices = grams;
+            }
+            group.retain(|choices| !choices.is_empty());
+        }
+    }
+    groups
+}
+
 fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -704,8 +743,8 @@ impl Resident {
             chunks_reused: self.acceleration.reused,
             ..Diagnostics::default()
         };
-        let groups = plan.restrictions();
-        let engines = self.resolve(q, selection, &groups, Some(&mut diagnostics))?;
+        let groups = restrictions(&plan, q);
+        let engines = self.resolve(q, selection, &plan, &groups, Some(&mut diagnostics))?;
         for (index, part) in self.parts.iter().enumerate() {
             ChunkPlan::new(
                 self.acceleration
@@ -778,9 +817,11 @@ impl Resident {
         &self,
         q: &Request,
         selection: &Selection,
+        plan: &Plan,
         groups: &[Vec<Vec<&str>>],
         mut stats: Option<&mut Diagnostics>,
     ) -> Result<Vec<Engine>, Error> {
+        let raw_match = plan.requires_raw_match();
         validate(&selection.engines)?;
         if selection.generation.is_some_and(|g| g != self.generation) {
             return Err(Error::Cancelled);
@@ -801,9 +842,9 @@ impl Resident {
                 Some("hybrid")
             } else if matches!(engine, Engine::Trigram | Engine::Terms)
                 && (q.subsequence
-                    || q.fuzzy
+                    || (q.fuzzy && engine == Engine::Terms)
                     || q.analyser.is_some()
-                    || q.syntax && self.weights.policy.is_some())
+                    || (q.syntax && self.weights.policy.is_some() && raw_match))
             {
                 Some("analysis")
             } else if engine == Engine::Trigram
@@ -813,7 +854,7 @@ impl Resident {
             {
                 Some("short_or_optional")
             } else if engine == Engine::Terms
-                && (q.syntax || groups.is_empty() || groups.iter().any(Vec::is_empty))
+                && (raw_match || groups.is_empty() || groups.iter().any(Vec::is_empty))
             {
                 Some("analysis")
             } else if engine == Engine::Equality && matches!(q.filter, Filter::AnyRecord) {
@@ -865,11 +906,11 @@ impl Resident {
         cancel: &impl Fn() -> bool,
     ) -> Result<Results, Error> {
         let groups = if self.acceleration.lexical() {
-            plan.restrictions()
+            restrictions(plan, q)
         } else {
             Vec::new()
         };
-        let engines = self.resolve(q, selection, &groups, stats.as_deref_mut())?;
+        let engines = self.resolve(q, selection, plan, &groups, stats.as_deref_mut())?;
         let mut candidates = Vec::new();
         let mut reads = 0;
         for (index, part) in self.parts.iter().enumerate() {

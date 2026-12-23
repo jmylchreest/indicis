@@ -1,4 +1,5 @@
 mod residency;
+mod streaming;
 use residency::{Objects, Payload};
 pub use residency::{StaticCacheOptions, StaticCacheStats, StaticResidency, StaticSnapshot};
 mod compact;
@@ -548,9 +549,13 @@ where
         };
         // All branches share one byte budget and immutable object cache.
         // Keep every candidate until the outermost fusion has completed.
-        let mut rows = self.publication.plan(plan)?.run(|engine| {
+        let stage = self.publication.plan(plan)?;
+        let mut rows = stage.run(|engine| {
+            let single = matches!(stage, plans::Stage::Single(_))
+                && matches!(self.publication.engines[engine], plans::Stage::Single(_));
+            let top = if single { limit } else { 0 };
             self.publication.engines[engine]
-                .run(|slot| Self::rank(slot, engine, &mut cache, &terms, typos, predicates))
+                .run(|slot| Self::rank(slot, engine, &mut cache, &terms, typos, predicates, top))
         })?;
         let docs = &self.publication.indexes[0].docs;
         if limit > 0 {
@@ -581,7 +586,6 @@ where
             .collect()
     }
 
-    #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
     fn rank(
         slot: usize,
         engine: usize,
@@ -589,6 +593,7 @@ where
         terms: &[&str],
         typos: bool,
         predicates: &[(&Map<String, String>, &str)],
+        top: usize,
     ) -> Result<Vec<Candidate>, Error> {
         struct Score {
             value: f64,
@@ -607,31 +612,57 @@ where
             return Ok(Vec::new());
         }
         let lengths = reader.lengths(slot, &mut cache.lengths, &mut cache.budget)?;
-        let &Params { k1, b } = reader
+        let params = reader
             .publication
             .layout
             .as_ref()
             .map_or(&m.bm25, |layout| &layout.scoring[engine]);
+        let document = |id: &str| -> Result<_, Error> {
+            let len = reader.length(m, id, lengths.as_deref())?;
+            Ok((
+                len,
+                predicates
+                    .iter()
+                    .all(|(column, value)| column.get(id).map(String::as_str) == Some(*value)),
+            ))
+        };
+        if top > 0 && top < m.count as usize && matched.len() <= 256 {
+            // Prefix and typo expansion may discover terms from other shards.
+            for term in &matched {
+                cache.terms(m, term)?;
+            }
+            let lex = reader.eager.as_ref().map_or(&cache.lex, |index| &index.lex);
+            let lists = matched
+                .iter()
+                .map(|term| {
+                    let path = shard(&m.shards, term.chars().next().ok_or(Error::Invalid)?)
+                        .ok_or(Error::Invalid)?;
+                    lex.get(path)
+                        .and_then(|shard| shard.get(term))
+                        .map(Vec::as_slice)
+                        .ok_or(Error::Invalid)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if lists
+                .iter()
+                .all(|list| list.windows(2).all(|pair| pair[0].0 < pair[1].0))
+            {
+                return streaming::rank(&lists, m, params, top, document);
+            }
+        }
         for (index, term) in matched.into_iter().enumerate() {
             let postings = cache
                 .terms(m, &term)?
                 .and_then(|m| m.get(&term))
                 .ok_or(Error::Invalid)?;
-            let df = f64::from(u32::try_from(postings.len()).map_err(|_| Error::Limit)?);
-            if df > f64::from(m.count) || m.avgdl <= 0.0 {
-                return Err(Error::Invalid);
-            }
-            let idf = ((f64::from(m.count) + 1.0) / (df + 0.5)).ln();
+            let idf = m.idf(postings.len())?;
             for (id, n) in postings {
                 // A term visits its postings consecutively. Keep the last term even
                 // for filtered documents so duplicate IDs still fail validation.
                 let row = if let Some(row) = scores.get_mut(id) {
                     row
                 } else {
-                    let length = reader.length(m, id, lengths.as_deref())?;
-                    let eligible = predicates
-                        .iter()
-                        .all(|(column, value)| column.get(id).map(String::as_str) == Some(*value));
+                    let (length, eligible) = document(id)?;
                     scores.entry(id.clone()).or_insert(Score {
                         value: 0.0,
                         length,
@@ -646,14 +677,7 @@ where
                 if !row.eligible {
                     continue;
                 }
-                let len = row.length;
-                let tf = f64::from(*n);
-                let score = &mut row.value;
-                *score +=
-                    idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * f64::from(len) / m.avgdl));
-                if !score.is_finite() {
-                    return Err(Error::Invalid);
-                }
+                params.add(&mut row.value, idf, *n, row.length, m.avgdl)?;
             }
         }
         let mut rows: Vec<_> = scores
@@ -664,7 +688,29 @@ where
                 score: row.value,
             })
             .collect();
-        rows.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        rows.sort_unstable_by(streaming::compare);
         Ok(rows)
+    }
+}
+
+impl Manifest {
+    fn idf(&self, count: usize) -> Result<f64, Error> {
+        let df = f64::from(u32::try_from(count).map_err(|_| Error::Limit)?);
+        if df > f64::from(self.count) || self.avgdl <= 0.0 {
+            return Err(Error::Invalid);
+        }
+        Ok(((f64::from(self.count) + 1.0) / (df + 0.5)).ln())
+    }
+}
+impl Params {
+    #[allow(clippy::suboptimal_flops)] // Preserve reference floating point operation order.
+    fn add(&self, score: &mut f64, idf: f64, n: u32, len: u32, avgdl: f64) -> Result<(), Error> {
+        let &Self { k1, b } = self;
+        let tf = f64::from(n);
+        *score += idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * f64::from(len) / avgdl));
+        if !score.is_finite() {
+            return Err(Error::Invalid);
+        }
+        Ok(())
     }
 }

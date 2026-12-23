@@ -817,6 +817,17 @@ impl Drop for Filter {
 // evaluator can accept, including each required part of a split identifier.
 // An empty group admits every row. Negative clauses stay with the verifier.
 impl Plan {
+    pub(super) fn requires_raw_match(&self) -> bool {
+        self.0.iter().flatten().any(|t| {
+            t.start
+                || t.end
+                || t.value.contains(char::is_whitespace)
+                || t.variants
+                    .iter()
+                    .any(|v| v.needle.contains(char::is_whitespace))
+        })
+    }
+
     pub(super) fn restrictions(&self) -> Vec<Vec<Vec<&str>>> {
         self.0
             .iter()

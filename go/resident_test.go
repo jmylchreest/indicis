@@ -232,3 +232,28 @@ func TestTypedNilFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResidentIndexedFuzzyAndOR(t *testing.T) {
+	ctx := context.Background()
+	rows := symbolRows(512)
+	rows[0].Text = "antigravity plugin_data"
+	rows[1].Text = "observability"
+	r, err := symbolClient(true).Open(ctx, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := r.Configure(ctx, ResidentOptions{Budget: 32 << 20, Engines: []Engine{Terms, Trigram}, Prepare: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []Query{{Text: "antigravtiy plugin_data", Fuzzy: true}, {Text: `"antigravity" | "observability"`, Syntax: true}} {
+		want, _, err := r.SearchWith(ctx, q, Selection{Engines: []Engine{Scan}}, false)
+		if err != nil || len(want.Hits) == 0 {
+			t.Fatal(err, want)
+		}
+		got, d, err := r.SearchWith(ctx, q, Selection{}, true)
+		if err != nil || !reflect.DeepEqual(got, want) || d.RowsVisited >= len(rows) {
+			t.Fatal(q, err, d, got)
+		}
+	}
+}
