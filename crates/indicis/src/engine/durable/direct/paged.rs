@@ -14,7 +14,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 /// Primary page retention and ranking scratch limits, in bytes.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PageOptions {
     /// Local ceiling for retained decoded primary bytes. Zero streams without caching.
     pub cache: usize,
@@ -25,7 +25,7 @@ pub struct PageOptions {
 }
 
 /// Per-reader primary page accounting. Counters persist across trims.
-#[derive(Default, Clone, Copy, Serialize)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct PageStats {
     /// Current decoded bytes retained.
     pub used: usize,
@@ -73,31 +73,39 @@ impl Pages {
         }
         self.stats.misses += 1;
         let bytes = Arc::new(read_block(store, block)?);
+        // Reject malformed pages before evicting valid entries or charging the pool.
+        let _ = Page::open(&bytes, block.count)?;
         let size = bytes.len();
         self.stats.decoded = self.stats.decoded.saturating_add(size as u64);
-        let capacity = self
-            .options
-            .shared
-            .as_ref()
-            .map_or(self.options.cache, |pool| {
-                self.options
-                    .cache
-                    .min(self.stats.used.saturating_add(pool.primary_available()))
-            });
-        if size > capacity {
+        if size > self.options.cache {
             self.stats.bypasses += 1;
             return Ok(bytes);
         }
-        while self.stats.used > capacity - size {
-            self.evict()?;
-        }
-        let charge = if let Some(pool) = &self.options.shared {
-            let Some(charge) = pool.claim_primary(size) else {
+        let charge = if let Some(pool) = self.options.shared.clone() {
+            let mut acquired = None;
+            loop {
+                if let Some(charge) = pool.claim_primary(size) {
+                    acquired = Some(charge);
+                    break;
+                }
+                let available = pool.primary_available();
+                if self.stats.used.saturating_add(available) < size || self.order.is_empty() {
+                    break;
+                }
+                self.evict()?;
+            }
+            let Some(charge) = acquired else {
                 self.stats.bypasses += 1;
                 return Ok(bytes);
             };
+            while self.stats.used > self.options.cache - size {
+                self.evict()?;
+            }
             Some(charge)
         } else {
+            while self.stats.used > self.options.cache - size {
+                self.evict()?;
+            }
             None
         };
         self.stats.used += size;
@@ -167,6 +175,12 @@ impl<S: Storage> PagedReader<S> {
         if !self.db.direct(q) || !q.minimum_revisions.is_empty() {
             return Err(Error::Unavailable);
         }
+        if q.namespaces
+            .as_ref()
+            .is_some_and(std::collections::BTreeSet::is_empty)
+        {
+            return Ok(empty_results(q, self.db.generation()));
+        }
         let terms: Vec<_> = q.text.split_whitespace().collect();
         let mut acc = Accumulator::new(q);
         let mut matches = Matches::new(q, self.pages.options.workspace);
@@ -187,29 +201,7 @@ impl<S: Storage> PagedReader<S> {
                 q.namespaces.as_ref().is_none_or(|ns| ns.contains(row.ns)) && allow(row.ns, row.id)
             };
             if let Some(v) = &q.vector {
-                page.column(&v.field, |i, values| {
-                    if i % 64 == 0 && cancel() {
-                        return Err(Error::Cancelled);
-                    }
-                    let row = page.rows[i];
-                    if !eligible(row) {
-                        return Ok(());
-                    }
-                    if values.iter().any(|x| !x.is_finite()) {
-                        return Err(Error::Invalid);
-                    }
-                    let lexical = v.score_slice(values)?;
-                    matches.push(
-                        Ranked {
-                            row,
-                            lexical,
-                            score: lexical.mul_add(w.vector, 0.),
-                            recent: false,
-                            position: (0, i),
-                        },
-                        block,
-                    )
-                })?;
+                scan_vector(&page, block, v, w.vector, &eligible, &cancel, &mut matches)?;
                 continue;
             }
             let mask = page.mask(&terms);
@@ -258,6 +250,54 @@ impl<S: Storage> PagedReader<S> {
             summary: None,
             groups: Map::new(),
         })
+    }
+}
+
+fn scan_vector<'a>(
+    page: &Page<'_>,
+    block: &'a Block,
+    v: &crate::Vector,
+    weight: f64,
+    eligible: &impl Fn(Row<'_>) -> bool,
+    cancel: &impl Fn() -> bool,
+    matches: &mut Matches<'a>,
+) -> Result<(), Error> {
+    page.column(&v.field, |i, values| {
+        if i % 64 == 0 && cancel() {
+            return Err(Error::Cancelled);
+        }
+        let row = page.rows[i];
+        if !eligible(row) {
+            return Ok(());
+        }
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(Error::Invalid);
+        }
+        let lexical = v.score_slice(values)?;
+        matches.push(
+            Ranked {
+                row,
+                lexical,
+                score: lexical.mul_add(weight, 0.),
+                recent: false,
+                position: (0, i),
+            },
+            block,
+        )
+    })
+}
+
+fn empty_results(q: &Request, generation: u64) -> Results {
+    Results {
+        facets: q.facets.iter().map(|k| (k.clone(), Map::new())).collect(),
+        aggregate: q.aggregate.as_ref().map(|_| crate::Bucket::default()),
+        generations: Vec::new(),
+        generation,
+        total: 0,
+        unique: 0,
+        hits: Vec::new(),
+        summary: None,
+        groups: Map::new(),
     }
 }
 
@@ -422,30 +462,55 @@ impl<'a> Matches<'a> {
             }
         }
         let mut budget = 16 << 20;
-        self.top
+        let winners: Vec<_> = self
+            .top
             .into_sorted_vec()
             .into_iter()
             .skip(q.offset)
-            .map(|winner| {
-                if cancel() {
-                    return Err(Error::Cancelled);
-                }
-                let frequency = self.counts[winner.group];
-                let mut rank = winner.rank();
-                if q.select.is_empty() {
-                    let mut hit = rank.hit(q, &[], frequency, &mut budget)?;
+            .collect();
+        if q.select.is_empty() {
+            return winners
+                .into_iter()
+                .map(|winner| {
+                    if cancel() {
+                        return Err(Error::Cancelled);
+                    }
+                    let frequency = self.counts[winner.group];
+                    let mut hit = winner.rank().hit(q, &[], frequency, &mut budget)?;
                     if q.vector.is_some() {
                         hit.similarity = hit.lexical.take();
                     }
-                    return Ok(hit);
+                    Ok(hit)
+                })
+                .collect();
+        }
+        // Group projected winners by block so each evicted page is loaded and opened once.
+        let mut by_block: Map<&str, (&Block, Vec<usize>)> = Map::new();
+        for (pos, winner) in winners.iter().enumerate() {
+            by_block
+                .entry(winner.block.name.as_str())
+                .or_insert_with(|| (winner.block, Vec::new()))
+                .1
+                .push(pos);
+        }
+        let mut hits: Vec<Option<crate::Hit>> = (0..winners.len()).map(|_| None).collect();
+        for (block, positions) in by_block.into_values() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let raw = pages.load(store, block)?;
+            let page = Page::open(&raw, block.count)?;
+            for pos in positions {
+                if cancel() {
+                    return Err(Error::Cancelled);
                 }
-                // Project attributes only for winners, reloading evicted primary data.
-                let raw = pages.load(store, winner.block)?;
-                let buffer = [(raw, winner.block.count)];
-                let page = Page::open(&buffer[0].0, winner.block.count)?;
+                let winner = &winners[pos];
+                let frequency = self.counts[winner.group];
+                let mut rank = winner.rank();
                 rank.row = page.rows[winner.index];
-                rank.hit(q, &buffer, frequency, &mut budget)
-            })
-            .collect()
+                hits[pos] = Some(rank.hit_from_page(&page, q, frequency, &mut budget)?);
+            }
+        }
+        hits.into_iter().map(|h| h.ok_or(Error::Invalid)).collect()
     }
 }

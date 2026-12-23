@@ -258,7 +258,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
                     shared,
                 },
             )?;
-            return store(host, Object::Paged(Box::new(Mutex::new(reader))));
+            return store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))));
         }
 
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
@@ -354,24 +354,51 @@ fn reply(host: &Host, result: indicis::Results, snapshot: Stats) -> Result<(), E
     }
     Ok(())
 }
+struct Restore<'a> {
+    slot: &'a Mutex<Option<indicis::PagedReader<FileStore>>>,
+    reader: Option<indicis::PagedReader<FileStore>>,
+}
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take()
+            && let Ok(mut slot) = self.slot.lock()
+        {
+            *slot = Some(reader);
+        }
+    }
+}
+
 fn paged(
     host: &Host,
-    reader: &Mutex<indicis::PagedReader<FileStore>>,
+    slot: &Mutex<Option<indicis::PagedReader<FileStore>>>,
     action: Action,
 ) -> Result<(), Error> {
-    let mut reader = reader.lock().map_err(|_| Error::Unavailable)?;
+    let reader = slot
+        .lock()
+        .map_err(|_| Error::Unavailable)?
+        .take()
+        .ok_or(Error::Unavailable)?;
+    // Never hold the slot mutex across synchronous host callbacks.
+    let mut guard = Restore {
+        slot,
+        reader: Some(reader),
+    };
+    let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
     match action {
         Action::PageCache { trim, .. } => {
+            if cancelled(host) {
+                return Err(Error::Cancelled);
+            }
             if trim {
                 reader.trim();
             }
             let stats = reader.stats();
-            drop(reader);
+            drop(guard);
             host.reply(&stats)
         }
         Action::Read { query, .. } => {
             let result = reader.search_until(&query, |_, _| true, || cancelled(host))?;
-            drop(reader);
+            drop(guard);
             let generation = result.generation;
             reply(
                 host,

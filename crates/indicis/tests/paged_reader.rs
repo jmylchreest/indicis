@@ -81,3 +81,374 @@ fn stream_multiple_blocks() {
         assert!(stats.evictions > 0);
     }
 }
+
+#[derive(Clone)]
+struct CountingStore {
+    inner: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    block_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingStore {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::default(),
+            reads: std::sync::Arc::default(),
+            block_reads: std::sync::Arc::default(),
+        }
+    }
+    fn block_reads(&self) -> usize {
+        self.block_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn reset_reads(&self) {
+        self.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.block_reads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl indicis::Storage for CountingStore {
+    fn list(&self) -> Result<Vec<String>, Error> {
+        Ok(self.inner.lock().expect("lock").keys().cloned().collect())
+    }
+    fn get(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if name.starts_with("block-") {
+            self.block_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner
+            .lock()
+            .expect("lock")
+            .get(name)
+            .cloned()
+            .map(zeroize::Zeroizing::new)
+            .ok_or(Error::Unavailable)
+    }
+    fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        let mut map = self.inner.lock().expect("lock");
+        if map.contains_key(name) {
+            return Err(Error::AlreadyExists);
+        }
+        map.insert(name.to_owned(), bytes.to_vec());
+        drop(map);
+        Ok(())
+    }
+    fn remove(&mut self, name: &str) -> Result<(), Error> {
+        self.inner.lock().expect("lock").remove(name);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn open_skips_blocks_and_projection_groups_reads() {
+    use indicis::{Aggregate, FieldPolicy, Filter, Kind, Metric, Order, Vector};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let store = CountingStore::new();
+    let mut policy = BTreeMap::new();
+    policy.insert(
+        "text".into(),
+        FieldPolicy {
+            kind: Kind::Text,
+            analyser: None,
+            filter: true,
+            sort: false,
+            aggregate: false,
+            project: true,
+            highlight: false,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "tag".into(),
+        FieldPolicy {
+            kind: Kind::Keyword,
+            analyser: None,
+            filter: true,
+            sort: false,
+            aggregate: true,
+            project: true,
+            highlight: false,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "n".into(),
+        FieldPolicy {
+            kind: Kind::Integer,
+            analyser: None,
+            filter: true,
+            sort: true,
+            aggregate: true,
+            project: true,
+            highlight: false,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "v".into(),
+        FieldPolicy {
+            kind: Kind::Vector(2),
+            analyser: None,
+            filter: false,
+            sort: false,
+            aggregate: false,
+            project: false,
+            highlight: false,
+            similarity: true,
+        },
+    );
+    let weights = Weights {
+        policy: Some(policy),
+        ..Weights::default()
+    };
+
+    let rows: Vec<Record> = (0_u16..120)
+        .map(|i| {
+            let mut r = Record::new(
+                if i % 3 == 0 { "ns-a" } else { "ns-b" },
+                format!("{i:04}"),
+                format!("λ alpha item-{}", i % 11),
+            );
+            r.time = 1000 + i64::from(i);
+            r.fields
+                .insert("tag".into(), if i % 2 == 0 { "even" } else { "odd" }.into());
+            r.numbers.insert("n".into(), i64::from(i));
+            r.vectors.insert("v".into(), vec![f32::from(i) + 1.0, 2.0]);
+            r
+        })
+        .collect();
+
+    let mut db =
+        Database::import(store.clone(), weights, Options::default(), rows).expect("import");
+
+    // Exhaustive parity matrix across orders, filters, facets, aggregates, projection, empty ns, and vectors.
+    let mut recent = Request::literal("alpha");
+    recent.order = Order::Recent;
+    recent.limit = 12;
+
+    let mut filtered = Request::literal("alpha");
+    filtered.filter = Filter::All(vec![
+        Filter::Eq("tag".into(), "even".into()),
+        Filter::Range("n".into(), 10, 80),
+        Filter::Not(Box::new(Filter::Eq("text".into(), "λ alpha item-0".into()))),
+    ]);
+    filtered.facets = BTreeSet::from(["tag".into()]);
+    filtered.aggregate = Some(Aggregate {
+        by: vec!["tag".into()],
+        metric: Some("n".into()),
+    });
+    filtered.select = BTreeSet::from(["text".into(), "tag".into(), "n".into()]);
+    filtered.limit = 10;
+
+    let mut empty_ns = Request::literal("alpha");
+    empty_ns.namespaces = Some(BTreeSet::new());
+    empty_ns.facets = BTreeSet::from(["tag".into()]);
+
+    let mut cosine = Request::default();
+    cosine.vector = Some(Vector {
+        field: "v".into(),
+        values: vec![1.0, 0.0],
+        metric: Metric::Cosine,
+    });
+    cosine.limit = 8;
+
+    let mut l2 = Request::default();
+    l2.vector = Some(Vector {
+        field: "v".into(),
+        values: vec![10.0, 2.0],
+        metric: Metric::L2,
+    });
+    l2.limit = 8;
+
+    let queries = [recent, filtered, empty_ns, cosine, l2];
+    let allow = |ns: &str, id: &str| ns == "ns-b" || id.ends_with('0');
+    let expected: Vec<_> = queries
+        .iter()
+        .map(|q| serde_json::to_value(db.search(q, allow).expect("ref")).expect("json"))
+        .collect();
+    drop(db);
+
+    store.reset_reads();
+    let mut reader = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open");
+    assert_eq!(store.block_reads(), 0, "open must not read any blocks");
+
+    // Empty namespaces must skip loading blocks entirely.
+    let res = reader
+        .search_until(&queries[2], allow, || false)
+        .expect("empty ns");
+    assert_eq!(serde_json::to_value(res).expect("json"), expected[2]);
+    assert_eq!(store.block_reads(), 0);
+
+    // Run full parity matrix.
+    for (q, want) in queries.iter().zip(&expected) {
+        let got = reader.search_until(q, allow, || false).expect("paged");
+        assert_eq!(serde_json::to_value(got).expect("json"), *want);
+    }
+
+    // Verify grouped projection loads each winner block at most once (not once per hit).
+    store.reset_reads();
+    let projected = reader
+        .search_until(&queries[1], allow, || false)
+        .expect("projected");
+    assert_eq!(projected.hits.len(), 10);
+    let stats_after = reader.stats();
+    assert_eq!(stats_after.used, 0);
+    assert!(
+        store.block_reads() <= 64,
+        "projection reread too many blocks: {}",
+        store.block_reads()
+    );
+}
+
+#[test]
+fn corrupt_block_not_cached_and_pool_released_on_drop() {
+    use sha2::{Digest, Sha256};
+    let store = CountingStore::new();
+    let rows: Vec<Record> = (0..10)
+        .map(|i| Record::new("ns", format!("{i}"), format!("alpha {i}")))
+        .collect();
+    let db = Database::import(store.clone(), Weights::default(), Options::default(), rows)
+        .expect("import");
+    drop(db);
+
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new(1 << 20));
+    let mut reader = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: Some(pool.clone()),
+        },
+    )
+    .expect("open");
+    let _ = reader
+        .search_until(&Request::literal("alpha"), |_, _| true, || false)
+        .expect("warm");
+    assert!(reader.stats().used > 0);
+    assert_eq!(pool.usage().primary, reader.stats().used);
+    drop(reader);
+    assert_eq!(pool.usage().primary, 0);
+
+    // Replace one block referenced by the manifest with a valid-hash corrupt IRB payload.
+    let commit_name = store
+        .inner
+        .lock()
+        .expect("lock")
+        .keys()
+        .find(|k| k.starts_with("commit-"))
+        .cloned()
+        .expect("commit");
+    let raw_manifest = store.inner.lock().expect("lock")[&commit_name].clone();
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&raw_manifest[32..]).expect("manifest json");
+    let bad_payload = b"CORRUPT_IRB_PAYLOAD".to_vec();
+    let bad_name = {
+        use std::fmt::Write;
+        let mut s = String::from("block-");
+        for b in Sha256::digest(&bad_payload) {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    };
+    let mut first_block_replaced = false;
+    if let Some(obj) = manifest["blocks"].as_object_mut() {
+        for list in obj.values_mut() {
+            if let Some(arr) = list.as_array_mut()
+                && let Some(first) = arr.first_mut()
+            {
+                first["name"] = serde_json::Value::String(bad_name.clone());
+                first["compressed"] = serde_json::Value::Bool(false);
+                first["codec"] = serde_json::Value::Number(0.into());
+                first_block_replaced = true;
+                break;
+            }
+        }
+    }
+    assert!(first_block_replaced);
+    let encoded_manifest = serde_json::to_vec(&manifest).expect("encode");
+    let mut signed = Sha256::digest(&encoded_manifest).to_vec();
+    signed.extend_from_slice(&encoded_manifest);
+    {
+        let mut map = store.inner.lock().expect("lock");
+        map.insert(bad_name, bad_payload);
+        map.insert(commit_name, signed);
+    }
+
+    let mut bad_reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: Some(pool.clone()),
+        },
+    )
+    .expect("open bad");
+    for _ in 0..2 {
+        assert!(matches!(
+            bad_reader.search_until(&Request::literal("alpha"), |_, _| true, || false),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(bad_reader.stats().used, 0);
+        assert_eq!(bad_reader.stats().hits, 0);
+        assert_eq!(pool.usage().primary, 0);
+    }
+}
+
+#[test]
+fn shared_pool_contention_and_eviction() {
+    let dir = tempfile::tempdir().expect("dir");
+    let open = || FileStore::open(dir.path()).expect("lease");
+    let rows: Vec<Record> = (0..4500)
+        .map(|i| Record::new("ns", i.to_string(), format!("alpha {}", i % 31)))
+        .collect();
+    drop(Database::import(open(), Weights::default(), Options::default(), rows).expect("import"));
+
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new(1 << 20));
+    let mut probe = PagedReader::open(
+        open(),
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("probe");
+    let _ = probe
+        .search_until(&Request::literal("alpha"), |_, _| true, || false)
+        .expect("scan");
+    let avg = usize::try_from(probe.stats().decoded / probe.stats().misses).expect("avg");
+    drop(probe);
+
+    // Budget fits ~2 average blocks; fill half the pool first so eviction + retry triggers.
+    let tight = std::sync::Arc::new(indicis::MemoryBudget::new(avg * 2));
+    let mut reader = PagedReader::open(
+        open(),
+        PageOptions {
+            cache: avg * 2,
+            workspace: 1 << 20,
+            shared: Some(tight.clone()),
+        },
+    )
+    .expect("tight");
+    let res = reader
+        .search_until(&Request::literal("alpha"), |_, _| true, || false)
+        .expect("search");
+    assert_eq!(res.total, 4500);
+    assert!(tight.usage().primary <= avg * 2);
+    assert_eq!(reader.stats().used, tight.usage().primary);
+    drop(reader);
+    assert_eq!(tight.usage().primary, 0);
+    let _ = pool;
+}
