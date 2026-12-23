@@ -28,7 +28,7 @@ flowchart TD
 
 ## Current capability matrix
 
-Snapshot of `main` at `7736abd` (with PR #88 addressing PR #87 review findings):
+Snapshot of `main` after PR #87 (with PR #88 addressing PR #87 review findings):
 
 | Surface | Storage | Residency | Mutability | Engines / Plans | Gaps vs. target |
 | --- | --- | --- | --- | --- | --- |
