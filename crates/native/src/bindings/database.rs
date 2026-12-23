@@ -33,6 +33,14 @@ pub(super) enum Action {
         id: u64,
         query: Box<Request>,
     },
+    ConfigureHost {
+        id: u64,
+        options: indicis::ResidentOptions,
+        pool: Option<super::ranked::Pool>,
+    },
+    HostMemory {
+        id: u64,
+    },
     Stats {
         id: u64,
     },
@@ -160,6 +168,27 @@ impl State {
         host.reply(&self.stats)
     }
 
+    fn host_memory(
+        &mut self,
+        host: &Host,
+        configure: Option<(indicis::ResidentOptions, Option<super::ranked::Pool>)>,
+    ) -> Result<(), Error> {
+        if self.db.is_some() || self.pin.is_some() {
+            return Err(Error::Invalid);
+        }
+        if let Some((options, pool)) = configure {
+            let attached = pool
+                .map(|p| p.resolve().map(|pool| self.view.with_budget(pool)))
+                .transpose()?;
+            let next = attached
+                .as_ref()
+                .unwrap_or(&self.view)
+                .configured_until(options, || cancelled(host))?;
+            self.view = next;
+        }
+        host.reply(&self.view.memory())
+    }
+
     fn publish(
         &mut self,
         host: &Host,
@@ -217,6 +246,8 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             return register(host, None, view, 1, revision);
         }
         Action::Read { id, .. }
+        | Action::ConfigureHost { id, .. }
+        | Action::HostMemory { id }
         | Action::Stats { id }
         | Action::Refresh { id }
         | Action::Commit { id, .. }
@@ -256,6 +287,10 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             }
             Ok(())
         }
+        Action::ConfigureHost { options, pool, .. } => {
+            state.host_memory(host, Some((options, pool)))
+        }
+        Action::HostMemory { .. } => state.host_memory(host, None),
         Action::Stats { .. } => host.reply(&state.stats),
         Action::Refresh { .. } => {
             let State {

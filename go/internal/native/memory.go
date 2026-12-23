@@ -20,6 +20,17 @@ var nextBudget atomic.Uint64
 type Budget struct{ p pool }
 
 func NewBudget(limit uint64) *Budget { return &Budget{pool{nextBudget.Add(1), limit}} }
+
+// Descriptor supplies the same pool identity to the host database ABI.
+func (b *Budget) Descriptor() (any, error) {
+	if b == nil {
+		return nil, nil
+	}
+	if b.p.ID == 0 {
+		return nil, ErrInvalid
+	}
+	return b.p, nil
+}
 func (b *Budget) Used() (uint64, error) {
 	if b == nil || b.p.ID == 0 {
 		return 0, ErrInvalid

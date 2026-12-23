@@ -262,3 +262,57 @@ func TestDatabaseCancellationDuringSearch(t *testing.T) {
 	}
 	<-closed
 }
+
+func TestHostBudgetAcrossPublish(t *testing.T) {
+	ctx := context.Background()
+	client := symbolClient(true)
+	rows := symbolRows(1025)
+	for _, limit := range []uint64{1, 64 << 20} {
+		pool := NewMemoryBudget(limit)
+		d, err := client.OpenHost(ctx, 10, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if _, err := d.ConfigureHost(ctx, ResidentOptions{Shared: &MemoryBudget{}}); err != ErrInvalid {
+			t.Fatal(err)
+		}
+		opts := ResidentOptions{Shared: pool, Budget: 64 << 20, Prepare: true, Engines: []Engine{Trigram}}
+		m, err := d.ConfigureHost(ctx, opts)
+		if err != nil || (m.Postings > 0) != (limit > 1) {
+			t.Fatal(m, err)
+		}
+		replacement := rows[0]
+		replacement.Text = "UniqueReplacement"
+		delta := Changes{Records: []Record{replacement}, Delete: []Key{{Namespace: "symbols", ID: "1"}}}
+		stats, err := d.Publish(ctx, 10, 11, delta)
+		if err != nil || stats.Revision != 11 {
+			t.Fatal(stats, err)
+		}
+		updated := append([]Record{replacement}, rows[2:]...)
+		for _, text := range []string{"UniqueReplacement", "GetHTTPClient00001", "GetHTTPClient01000"} {
+			q := Query{Text: text}
+			want, e := client.Search(ctx, updated, q)
+			got, meta, err := d.Search(ctx, q)
+			if e != nil || err != nil || meta.Revision != 11 || !reflect.DeepEqual(got, want[0]) {
+				t.Fatal(text, e, err, meta)
+			}
+		}
+		m, err = d.HostMemory(ctx)
+		if err != nil || m.PoolUsed != m.Prepared+m.Postings || m.PoolUsed > limit || (m.Postings > 0) != (limit > 1) {
+			t.Fatal(m, err)
+		}
+		stopped, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := d.ConfigureHost(stopped, ResidentOptions{}); err != context.Canceled {
+			t.Fatal(err)
+		}
+		if after, e := d.HostMemory(ctx); e != nil || after != m {
+			t.Fatal(after, e)
+		}
+		d.Close()
+		if used, e := pool.Used(); e != nil || used != 0 {
+			t.Fatal(used, e)
+		}
+	}
+}

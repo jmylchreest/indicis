@@ -75,7 +75,7 @@ impl Resident {
             self.generation.checked_add(1).ok_or(Error::Limit)?,
             false,
         )?;
-        next.rebuild(self)?;
+        next.rebuild(self, &cancel)?;
         if cancel() {
             return Err(Error::Cancelled);
         }

@@ -8,6 +8,7 @@
 
 ### Added
 
+- Go host views support budgeted acceleration across incremental publications with `ConfigureHost` and `HostMemory`.
 - Rust and Go static readers coalesce concurrent object loads and can share a retention budget with other readers and resident indexes.
 - [Automatic static residency](docs/budgeted-static.md#let-the-reader-choose-retention) selects lazy, budgeted or full retention within a caller-supplied cache limit. Rust and Go expose effective mode, pinned charges and cumulative decoded bytes.
 - [Static identifier analysis and pre-ranking metadata equality](docs/static-v3.md#search-code-and-filter-by-metadata) work across Rust, Go and JavaScript. Rust callers constructing experimental `StaticCollection` literals must add `equality: vec![]` to keep the previous behaviour.

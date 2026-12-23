@@ -614,8 +614,12 @@ impl Resident {
         next.build_acceleration(self, options, &cancel)?;
         Ok(next)
     }
-    pub(super) fn rebuild(&mut self, prior: &Self) -> Result<(), Error> {
-        self.build_acceleration(prior, prior.acceleration.options.clone(), &|| false)
+    pub(super) fn rebuild(
+        &mut self,
+        prior: &Self,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        self.build_acceleration(prior, prior.acceleration.options.clone(), cancel)
     }
     fn build_acceleration(
         &mut self,

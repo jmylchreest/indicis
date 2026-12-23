@@ -17,3 +17,34 @@ Linux amd64, Ryzen AI 5 340, Go 1.27.5, CGO disabled. Each process loaded 256 sy
 | 20 | 29,120 | 1.59 |
 
 Run `TestBudget` in the Go module and select each subtest in a separate process to measure RSS. The Rust `resident_memory` integration test pins a reader while another collection requests the same allowance. Reclamation and re-enabling occur only after release. This measures synthetic snapshots. Validate checkout switching separately in the host application.
+
+## Mutable host views
+
+Keep the source revision and records in your store. For example, copy Bolt
+values inside a read transaction, then open the view after the transaction
+ends. Publish complete changes in revision order after durable commits.
+
+```go
+view, err := client.OpenHost(ctx, revision, records)
+if err != nil { return err }
+defer view.Close()
+pool := indicis.NewMemoryBudget(64 << 20)
+_, err = view.ConfigureHost(ctx, indicis.ResidentOptions{
+    Engines: []indicis.Engine{indicis.Trigram}, Prepare: true,
+    Budget: 32 << 20, Shared: pool,
+})
+if err != nil { return err }
+_, err = view.Publish(ctx, revision, nextRevision, changes)
+if err != nil { return err }
+memory, err := view.HostMemory(ctx)
+if err != nil { return err }
+log.Printf("base %d, shared pool used %d", memory.Base, memory.PoolUsed)
+```
+
+The old view keeps its charges until publication succeeds. Unchanged full
+chunks can reuse acceleration. Changed chunks without space scan exactly.
+Reapply the options to retry those chunks once space becomes available.
+An empty options value drops acceleration. A nil shared pool preserves the
+current attachment. Use a new view to detach. These methods apply to
+`OpenHost` only. Base records remain in memory. For larger immutable data use
+the [static object loader](../budgeted-static.md).
