@@ -16,6 +16,7 @@ mod ranked_codec;
 pub use ranked_codec::RankedCodec;
 mod direct;
 pub use direct::*;
+mod directory;
 mod fragments;
 mod maintenance;
 mod resident;
@@ -156,7 +157,10 @@ struct Manifest {
     version: u8,
     generation: u64,
     weights: Weights,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
     blocks: Map<u8, Vec<Block>>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    directory: Map<u8, directory::DirEntry>,
 }
 
 fn bucket(ns: &str, id: &str) -> u8 {
@@ -199,13 +203,35 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     if Sha256::digest(data)[..] != *hash {
         return Err(Error::Invalid);
     }
-    let m: Manifest = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
-    if m.version != 1
-        || m.generation != n
-        || m.blocks
-            .values()
-            .flatten()
-            .any(|b| !valid_block(&b.name) || b.grams.len() != 256 || b.count == 0)
+    let mut m: Manifest = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
+    if m.generation != n {
+        return Err(Error::Invalid);
+    }
+    match m.version {
+        1 => {
+            if !m.directory.is_empty() {
+                return Err(Error::Invalid);
+            }
+        }
+        2 => {
+            if !m.blocks.is_empty() {
+                return Err(Error::Invalid);
+            }
+            for (&slot, entry) in &m.directory {
+                if slot >= 32 {
+                    return Err(Error::Invalid);
+                }
+                entry.validate()?;
+                let blocks = directory::read(store, entry)?;
+                m.blocks.insert(slot, blocks);
+            }
+        }
+        _ => return Err(Error::Invalid),
+    }
+    if m.blocks
+        .values()
+        .flatten()
+        .any(|b| !valid_block(&b.name) || b.grams.len() != 256 || b.count == 0)
     {
         return Err(Error::Invalid);
     }
@@ -225,6 +251,30 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     }
     Index::new(m.weights.clone())?;
     Ok(m)
+}
+#[cfg(test)]
+fn publish_paged(store: &mut impl Storage, m: &Manifest, compression: u32) -> Result<(), Error> {
+    let mut root = Manifest {
+        compression: m.compression,
+        catalogue: m.catalogue.clone(),
+        version: 2,
+        generation: m.generation,
+        weights: m.weights.clone(),
+        blocks: Map::new(),
+        directory: Map::new(),
+    };
+    for (&slot, blocks) in &m.blocks {
+        if blocks.is_empty() {
+            continue;
+        }
+        let (entry, payload) = directory::encode(blocks, compression)?;
+        match store.create(&entry.name, &payload) {
+            Ok(()) | Err(Error::AlreadyExists) => {}
+            Err(e) => return Err(e),
+        }
+        root.directory.insert(slot, entry);
+    }
+    publish(store, &root)
 }
 fn publish(store: &mut impl Storage, m: &Manifest) -> Result<(), Error> {
     let mut bytes = Zeroizing::new(vec![0; 32]);
@@ -309,6 +359,7 @@ impl<S: Storage> Database<S> {
             generation: 0,
             weights,
             blocks: Map::new(),
+            directory: Map::new(),
         };
         let mut db = Self {
             store,
@@ -783,13 +834,16 @@ impl<S: Storage> Database<S> {
             if let Some(name) = m.catalogue.and_then(|c| c.ids) {
                 live.insert(name);
             }
+            live.extend(m.directory.into_values().map(|d| d.name));
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));
         }
         let unused: Vec<_> = self
             .store
             .list()?
             .into_iter()
-            .filter(|name| valid_block(name) && !live.contains(name))
+            .filter(|name| {
+                (valid_block(name) || directory::valid_dir(name)) && !live.contains(name)
+            })
             .collect();
         if apply {
             for &n in old {
@@ -901,5 +955,68 @@ mod legacy {
         db.compact(1).expect("upgrade");
         assert!(db.explain(&q).expect("plan").direct);
         assert_eq!(db.search_at(1, &q, |_, _| true).expect("old").total, 1);
+    }
+
+    #[test]
+    fn paged_directory_v2_reopen_collect_corrupt_and_recover() {
+        let dir = tempfile::tempdir().expect("dir");
+        let open = || FileStore::open(dir.path()).expect("lease");
+        let rows = vec![
+            Record::new("ns", "1", "alpha beta"),
+            Record::new("ns", "2", "gamma delta"),
+        ];
+        let mut db =
+            Database::import(open(), Weights::default(), Options::default(), rows).expect("import");
+        assert_eq!(db.generation(), 1);
+        assert_eq!(
+            db.search(&Request::literal("alpha"), |_, _| true)
+                .expect("ref")
+                .total,
+            1
+        );
+
+        let mut v2 = db.head.clone();
+        v2.generation = 2;
+        publish_paged(&mut db.store, &v2, codec::DEFAULT).expect("publish v2");
+        let root_bytes = db.store.get(&generation(2)).expect("root");
+        let root: Manifest = serde_json::from_slice(&root_bytes[32..]).expect("json");
+        assert_eq!(root.version, 2);
+        assert!(root.blocks.is_empty());
+        assert!(!root.directory.is_empty());
+        drop(db);
+
+        let mut reopened = Database::open(open(), Options::default()).expect("reopen v2");
+        assert_eq!(reopened.generation(), 2);
+        assert_eq!(
+            reopened
+                .search(&Request::literal("alpha"), |_, _| true)
+                .expect("search v2")
+                .total,
+            1
+        );
+
+        let orphan = crate::digest_path("dir-", &[0xff; 32], "");
+        reopened
+            .store
+            .create(&orphan, b"orphan")
+            .expect("write orphan");
+        reopened.collect(2, 1, true).expect("collect");
+        let names = reopened.store.list().expect("list");
+        assert!(!names.contains(&orphan));
+        for entry in root.directory.values() {
+            assert!(names.contains(&entry.name));
+        }
+
+        let target = root.directory.values().next().expect("dir entry");
+        reopened.store.remove(&target.name).expect("rm dir");
+        reopened
+            .store
+            .create(&target.name, b"corrupt")
+            .expect("corrupt dir");
+        drop(reopened);
+        assert!(matches!(
+            Database::open(open(), Options::default()),
+            Err(Error::Invalid)
+        ));
     }
 }
