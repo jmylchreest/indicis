@@ -7,10 +7,29 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Current retention policy. Full snapshots still support explicit trimming.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StaticResidency {
+    /// No decoded objects retained.
+    #[default]
+    Lazy,
+    /// Objects admitted on demand, up to the cache limit.
+    Budgeted,
+    /// All query objects preloaded within the limit.
+    Full,
+}
+
 /// Cumulative object cache counters. Charges estimate retained payloads, excluding
 /// the manifest, allocator overhead and transient query/decoder allocations.
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct StaticCacheStats {
+    /// Effective retention mode, including any downgrade on trim.
+    pub mode: StaticResidency,
+    /// Charges currently held by live references outside the cache.
+    pub pinned: u64,
+    /// Decoded bytes of successfully loaded objects, excluding cache hits.
+    pub decoded: u64,
     /// Configured retention limit in charged bytes.
     pub limit: u64,
     /// Bytes currently retained.
@@ -54,6 +73,38 @@ impl StaticSnapshot {
         })
     }
 
+    /// Prefill the cache when the collection may fit. Zero keeps only the manifest.
+    /// If preloading exceeds the budget, keep the admitted prefix for on-demand use.
+    /// # Errors
+    /// Returns manifest errors and errors encountered reading prefetched objects.
+    pub fn open_auto<F, R>(get: F, name: &str, limit: u64) -> Result<Self, Error>
+    where
+        F: Fn(&str) -> io::Result<R>,
+        R: Read,
+    {
+        let snapshot = Self::open(&get, name, limit)?;
+        let reader = snapshot.reader(get);
+        // Skip speculative I/O when even one card charge per document is unlikely to fit.
+        if limit == 0 || u64::from(reader.document_count()) * OVERHEAD > limit {
+            return Ok(snapshot);
+        }
+        snapshot
+            .cache
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .warming = true;
+        let result = reader.prefill();
+        let mut cache = snapshot.cache.lock().map_err(|_| Error::Unavailable)?;
+        cache.warming = false;
+        match result {
+            Ok(()) => cache.stats.mode = StaticResidency::Full,
+            Err(Error::Limit) => (),
+            Err(err) => return Err(err),
+        }
+        drop(cache);
+        Ok(snapshot)
+    }
+
     /// Bind the same immutable source for one or more queries. The snapshot
     /// retains no host callback, so bindings can supply a call-scoped loader.
     pub fn reader<F, R>(&self, get: F) -> Reader<F>
@@ -73,10 +124,18 @@ impl StaticSnapshot {
     /// Inspect charges without touching the backing store.
     #[must_use]
     pub fn stats(&self) -> StaticCacheStats {
-        self.cache
+        let cache = self
+            .cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stats
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stats = cache.stats;
+        stats.pinned = cache
+            .entries
+            .values()
+            .filter(|entry| Arc::strong_count(&entry.data) > 1)
+            .map(|entry| entry.charge)
+            .sum();
+        stats
     }
 
     /// Evict idle objects. Active queries retain their referenced objects.
@@ -85,7 +144,50 @@ impl StaticSnapshot {
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = cache.stats.entries;
         cache.make_room(0, true);
+        if cache.stats.entries < before {
+            cache.stats.mode = StaticResidency::Budgeted;
+        }
+    }
+}
+
+impl<F, R> Reader<F>
+where
+    F: Fn(&str) -> io::Result<R>,
+    R: Read,
+{
+    fn prefill(&self) -> Result<(), Error> {
+        let mut budget = 256 << 20;
+        let mut lengths = Map::new();
+        for (slot, index) in self.publication.indexes.iter().enumerate() {
+            self.lengths(slot, &mut lengths, &mut budget)?;
+            for shard in &index.shards {
+                self.load::<Postings>(&shard.file, &mut budget)?;
+            }
+            for shard in &index.trigrams {
+                self.load::<super::Trigrams>(&shard.file, &mut budget)?;
+            }
+        }
+        let paths = self.fragments(&mut budget)?;
+        let cards = self.publication.indexes[0]
+            .docs
+            .values()
+            .map(|doc| &doc.frag)
+            .chain(paths.iter().flat_map(|v| v.iter()));
+        for path in cards {
+            self.cached_card(path, &mut budget)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cached_card(&self, path: &str, budget: &mut u64) -> Result<Arc<Card>, Error> {
+        Objects::load(
+            self.retained.as_ref().ok_or(Error::Invalid)?,
+            path,
+            budget,
+            |remaining| super::parse((self.get)(path).map_err(|_| Error::Unavailable)?, remaining),
+        )
     }
 }
 
@@ -148,7 +250,10 @@ struct Entry {
     decoded: u64,
 }
 
+const OVERHEAD: u64 = 192;
+
 pub(super) struct Objects {
+    warming: bool,
     stats: StaticCacheStats,
     entries: Map<Key, Entry>,
     order: Map<u64, Key>,
@@ -158,7 +263,13 @@ pub(super) struct Objects {
 impl Objects {
     fn new(limit: u64) -> Self {
         Self {
+            warming: false,
             stats: StaticCacheStats {
+                mode: if limit == 0 {
+                    StaticResidency::Lazy
+                } else {
+                    StaticResidency::Budgeted
+                },
                 limit,
                 ..Default::default()
             },
@@ -233,8 +344,16 @@ impl Objects {
         let before = *budget;
         let data = Arc::new(read(budget)?);
         let decoded = before - *budget;
-        let charge = decoded.max((data.bytes() + size_of::<T>()) as u64) + path.len() as u64 + 192;
+        let charge =
+            decoded.max((data.bytes() + size_of::<T>()) as u64) + path.len() as u64 + OVERHEAD;
         let mut state = cache.lock().map_err(|_| Error::Unavailable)?;
+        state.stats.decoded = state.stats.decoded.saturating_add(decoded);
+        // During automatic open, stop at the first object that cannot fit.
+        // Evicting earlier entries would turn a failed preload into a full scan.
+        if state.warming && charge > state.stats.limit - state.stats.used {
+            state.stats.bypasses += 1;
+            return Err(Error::Limit);
+        }
         if let Some(entry) = state.entries.get(&key) {
             return entry.data.clone().downcast().map_err(|_| Error::Invalid);
         }

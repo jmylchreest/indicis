@@ -141,14 +141,18 @@ func Search[Card any](r *Reader, query string, limit int, terms []string, plan s
 	return hits, err
 }
 
-// OpenBudgeted keeps a native snapshot but supplies a fresh callback for each
+// OpenCached keeps a native snapshot but supplies a fresh callback for each
 // query. Rust never keeps a pointer into Go memory after the call returns.
-func OpenBudgeted(manifest string, budget uint64, get func(string) ([]byte, error)) (*Reader, error) {
+func OpenCached(manifest string, budget uint64, get func(string) ([]byte, error), auto bool) (*Reader, error) {
+	op := "open_budgeted"
+	if auto {
+		op = "open_auto"
+	}
 	req := struct {
 		Op       string `json:"op"`
 		Manifest string `json:"manifest"`
 		Budget   uint64 `json:"budget"`
-	}{"open_budgeted", manifest, budget}
+	}{op, manifest, budget}
 	var info struct {
 		ID    uint64
 		Count int
@@ -163,6 +167,9 @@ func OpenBudgeted(manifest string, budget uint64, get func(string) ([]byte, erro
 }
 
 type StaticCacheStats struct {
+	Mode      string `json:"mode"`
+	Pinned    uint64 `json:"pinned"`
+	Decoded   uint64 `json:"decoded"`
 	Limit     uint64 `json:"limit"`
 	Used      uint64 `json:"used"`
 	Entries   uint64 `json:"entries"`
