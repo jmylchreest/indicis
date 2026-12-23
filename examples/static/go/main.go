@@ -23,10 +23,13 @@ type object = map[string]any
 
 func main() {
 	var input struct {
-		Documents []search.Doc
-		Queries   []string
-		Analyzer  string
-		Repeat    int
+		Documents  []search.Doc
+		Queries    []string
+		Analyzer   string
+		Repeat     int
+		Compact    *search.CompactOptions
+		Collection *search.Collection
+		Passages   bool
 	}
 	check(json.NewDecoder(os.Stdin).Decode(&input))
 	root := os.Args[1]
@@ -36,24 +39,38 @@ func main() {
 	plans := map[string]search.Plan{
 		"default":  {Engines: []string{"general"}},
 		"fields":   {Engines: []string{"structured"}},
-		"combined": {Engines: pair, Fusion: "rrf-v1"},
+		"combined": {Engines: pair, Fusion: search.RRF},
 	}
-	for _, fusion := range []string{"weighted-rrf-v1", "sum-v1", "max-v1"} {
+	for _, fusion := range []string{search.WeightedRRF, search.Sum, search.Max} {
 		plans[fusion] = search.Plan{Engines: pair, Fusion: fusion, Weights: []float64{1, 2}}
 	}
 	collection := search.Collection{Plans: plans, Engines: map[string]search.Engine{
-		"general": {Type: "bm25-v1"},
-		"structured": {Type: "fields-v1", Fields: []search.Field{
+		"general": {Type: search.BM25},
+		"structured": {Type: search.Fields, Fields: []search.Field{
 			{Name: "title", Weight: 4, Source: "title"},
 			{Name: "body", Weight: 1, Source: "body"},
 		}},
 	}}
-	manifest, err := search.BuildCollection(input.Documents, dst, search.BuildOptions{Fuzzy: true, AnalyserID: input.Analyzer}, collection)
+	if input.Collection != nil {
+		collection = *input.Collection
+		plans = collection.Plans
+	}
+	opts := search.BuildOptions{Passages: input.Passages, Fuzzy: true, AnalyserID: input.Analyzer}
+	var manifest *search.Manifest
+	var err error
+	if input.Compact != nil {
+		manifest, err = search.BuildCompact(input.Documents, dst, opts, collection, *input.Compact)
+	} else {
+		manifest, err = search.BuildCollection(input.Documents, dst, opts, collection)
+	}
 	check(err)
 	files, err := assets.FromManifests(engines.All, manifest)
 	check(err)
 	for path, data := range files {
 		check(dst.Put(path, []byte(data)))
+	}
+	if len(input.Queries) == 0 {
+		return
 	}
 	reader, err := search.OpenLazy(os.DirFS(root))
 	check(err)

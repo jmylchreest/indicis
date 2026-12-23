@@ -1,5 +1,7 @@
 # Portable browser search
 
+For new static sites, see [compact collections and reader compatibility](static-v3.md).
+
 A static index describes its data. The application supplies all executable
 modules. The [example](../examples/static/README.md) builds a site in Go,
 checks it against Rust and runs JavaScript in Bun and Chrome.

@@ -22,7 +22,7 @@ directory with `bun run demo --out target/demo` to keep an export. Without `--ou
   query with a score tolerance of 1e-9. [The page](index.html) uses only the
   modular reader. No application-side ranking is necessary.
 
-The readers use the same experimental [v2 manifest](../../docs/composition.md#query-a-published-plan).
+Run `bun run demo --compact` for [v3 shared projections](../../docs/static-v3.md). The smoke test compares both layouts. By default the readers use the same experimental [v2 manifest](../../docs/composition.md#query-a-published-plan).
 Alongside BM25, best field and RRF, try weighted RRF, weighted sum and
 weighted maximum. These three assign twice the weight to the field ranking.
 Go delegates validation and execution to Rust through purego.
@@ -81,3 +81,9 @@ The modular reader saved 18,995 bytes with two additional requests. Cold
 medians for v0.0.9 ranged from 23.0 to 27.2 ms. Timings this close are noisy
 and depend on network latency. These figures describe v1 compatibility.
 V2 inline projections increase manifest size and require separate measurements.
+
+## Compare native reader modes
+
+Run `bun run bench:publication` from the repository root. The [Rust worker](examples/reader_modes.rs)
+and [Go worker](go/cmd/reader-modes/main.go) query the same published files.
+See [measurement definitions and output paths](../../docs/static-v3.md#measuring-reader-modes-and-storage).

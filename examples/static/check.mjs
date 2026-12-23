@@ -9,6 +9,10 @@ const modular = await import(resolve(root,'reader.js'));
 const opts = {base:root,fetch:async url => new Response(readFileSync(url))};
 for (const api of [standalone, modular]) {
   const reader = api.createReader(opts);
+  // Exercise the actual selected bundle, where simple sites omit unicode.js.
+  const {analyser} = await reader.describe();
+  const tools = await api.loadTextTools({analyser});
+  assert.deepEqual(tools.analyse('Search'), ['search']);
   for (const plan of Object.keys(Object.values(expected)[0])) {
     const queries = Object.keys(expected);
     for (const query of queries) {

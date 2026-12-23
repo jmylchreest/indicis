@@ -47,7 +47,7 @@ pub struct StaticField {
 }
 
 /// Per-document input for a field projection.
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(tag = "source", rename_all = "lowercase", deny_unknown_fields)]
 pub enum FieldSource {
     /// Original title.
@@ -87,7 +87,7 @@ pub struct StaticPlan {
 }
 
 impl StaticCollection {
-    fn validate(&self, source: &Source<'_>) -> Result<(), Error> {
+    pub(super) fn validate(&self, source: &Source<'_>) -> Result<(), Error> {
         if !(1..=16).contains(&self.engines.len()) || !source.settings.tokens.is_empty() {
             return Err(Error::Invalid);
         }

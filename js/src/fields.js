@@ -5,11 +5,11 @@ export function create({fields}, context) {
   const rule = {fusion:'max-v1',engines:fields.map(f=>f.name),weights:fields.map(f=>f.weight)};
   return {
     cards: readers[0].cards,
-    async rank(q, signal) {
-      return combine(await Promise.all(readers.map(r => r.rank(q, signal))), rule);
+    async rank(q, signal, analysis) {
+      return combine(await Promise.all(readers.map(r => r.rank(q, signal, analysis))), rule);
     },
-    async prefetch(q, signal) {
-      await Promise.all(readers.map(r => r.prefetch(q, signal)));
+    async prefetch(q, signal, analysis) {
+      await Promise.all(readers.map(r => r.prefetch(q, signal, analysis)));
     },
   };
 }

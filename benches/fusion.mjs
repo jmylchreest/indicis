@@ -191,13 +191,13 @@ async function quality(scratch) {
   const references=await readSite(join(scratch,'references'),documents.filter(d=>referenceIDs.has(d.id)));
   const reader=createReader(all.options);
   const multi=createMultiReader([
-    {name:'manuals',reader:createReader({...manuals.options,plan:'weighted-rrf-v1'})},
+    {name:'manuals',reader:createReader({...manuals.options,plan:'weighted-rrf'})},
     {name:'references',reader:createReader({...references.options,plan:'combined'})},
   ]);
   const rankings={};
   for(const strategy of strategies) {
     rankings[strategy]={};
-    const plan=({'BM25':'default','Best field':'fields','rrf-v1':'combined'})[strategy] ?? strategy;
+    const plan=({'BM25':'default','Best field':'fields','rrf-v1':'combined'})[strategy] ?? strategy.replace(/-v1$/, '');
     for(const language of Object.keys(workers)) {
       const ids={};
       for(const q of queries) {
@@ -205,7 +205,7 @@ async function quality(scratch) {
         let hits;
         if(strategy==='federated') {
           hits=await judgedHits(language,q,[
-            published('manuals',manuals.plans[language][q]['weighted-rrf-v1']),
+            published('manuals',manuals.plans[language][q]['weighted-rrf']),
             published('references',references.plans[language][q].combined),
           ]);
         } else {

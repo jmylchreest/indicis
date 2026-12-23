@@ -1,6 +1,8 @@
 # Deliberately misspelt queries exercise fuzzy matching.
 [default.extend-words]
 searhc = "searhc"
+serch = "serch"
+documnts = "documnts"
 clent = "clent"
 objet = "objet"
 mutble = "mutble"

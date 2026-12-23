@@ -45,6 +45,14 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.5"
+      - name: Compare static publication size and object reuse
+        run: |
+          if [[ "$FULL" == true ]]; then
+            bun run bench:publication --full
+          else
+            bun run bench:publication
+          fi
+          cat target/matrix/publication.md >> "$GITHUB_STEP_SUMMARY"
       - name: Benchmark fusion and federation across Rust, Go and JavaScript
         run: |
           if [[ "$FULL" == true ]]; then

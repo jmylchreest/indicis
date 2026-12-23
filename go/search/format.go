@@ -43,6 +43,10 @@ type Writer interface {
 // the shard map. Everything it points at (shards, fragments) is immutable and content-addressed,
 // so only this file changes wholesale on a rebuild. See the static search specification.
 type Manifest struct {
+	// Compact v3 shares document identity, fragment routes and physical projections.
+	Documents   json.RawMessage `json:"documents,omitempty"`
+	Fragments   json.RawMessage `json:"fragments,omitempty"`
+	Projections json.RawMessage `json:"projections,omitempty"`
 	// Version 2 carries inline projections and plans validated by the Rust reader.
 	Engines  json.RawMessage     `json:"engines,omitempty"`
 	Plans    json.RawMessage     `json:"plans,omitempty"`
@@ -78,7 +82,7 @@ func Open(fsys fs.FS) (*Index, error) {
 	return OpenManifest(fsys, "manifest.json")
 }
 
-// OpenManifest opens a named v1 or v2 deployment from a trusted filesystem rooted at the index.
+// OpenManifest opens a named v1, v2 or v3 deployment from a trusted filesystem rooted at the index.
 func OpenManifest(fsys fs.FS, name string) (*Index, error) {
 	r, err := OpenWithMode(fsys, name, Eager)
 	if err != nil {

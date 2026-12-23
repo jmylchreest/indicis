@@ -32,6 +32,7 @@ function checkName(name, seen) {
 // Use the same scoring path for supplied candidates and lazy publication plans.
 // Only the public candidate API allocates per-engine explanations.
 function fuse(inputs, fusion, explain) {
+  if (['rrf','weighted-rrf','sum','max'].includes(fusion)) fusion += '-v1';
   requireValid(Array.isArray(inputs) && inputs.length && inputs.length <= 16 &&
     typeof fusion === 'string' && Object.hasOwn(strategies,fusion));
   const names = new Set(), hits = new Map();

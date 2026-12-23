@@ -218,3 +218,62 @@ for (const [name,api] of Object.entries({standalone,modular})) {
     }
   });
 }
+
+for (const [name,api] of Object.entries({standalone,modular})) {
+  test(name+' v3 uses stable identifiers and hydrates only selected cards', async () => {
+    const base = JSON.parse(readFileSync(new URL('manifest.json',fixture),'utf8'));
+    const documents = Object.keys(base.docs).sort();
+    const {avgdl,shards,bm25} = base;
+    const manifest = {v:3,analyzer:'simple',documents,fragments:'metadata/cards.json.gz',
+      projections:[{avgdl,shards,trigrams:base.trigrams ?? [],lengths:documents.map(id=>base.docs[id].len)}],
+      engines:{plain:{type:'bm25',ranking:'bm25',bm25,index:0}},
+      plans:{default:{engines:['plain']}}};
+    const reads = [];
+    const reader = m => api.createReader({base:'/',fetch:async path=>{
+      reads.push(path);
+      if (path==='/manifest.json') return Response.json(m);
+      if (path==='/metadata/cards.json.gz') return new Response(gzipSync(JSON.stringify(documents.map(id=>base.docs[id].frag))));
+      return new Response(readFileSync(new URL(path.slice(1),fixture)));
+    }});
+    const r = reader(manifest);
+    assert.deepEqual(await r.loadManifest(),manifest);
+    assert.equal((await r.describe()).engines.plain.type,'bm25');
+    const rows = await r.rank('rust',1);
+    assert.equal(rows.length,1);
+    assert.ok(!reads.some(p=>/metadata|fragment/.test(p)));
+    assert.equal((await r.hydrate(rows))[0].id,rows[0].id);
+    assert.equal(reads.filter(p=>p.includes('fragment')).length,1);
+    for (const patch of [{v:4},{analyzer:'simple-1'},{documents:[...documents].reverse()},
+      {fragments:'../private.json.gz'},{engines:{plain:{...manifest.engines.plain,index:1}}},
+      {engines:{plain:{...manifest.engines.plain,type:'bm25-v1'}}}]) {
+      await assert.rejects(reader({...manifest,...patch}).loadManifest());
+    }
+  });
+}
+
+for (const [name,api] of Object.entries({standalone,modular})) {
+  function compactReader(postings, k1=1.2, documents=['a','b']) {
+    const manifest = {v:3,analyzer:'simple',documents,fragments:documents.map(id=>'fragment/'+id+'.json'),
+      projections:[{avgdl:2,lengths:documents.map(()=>2),trigrams:[],shards:[{lo:'r',hi:'r',file:'index/r.json.gz'}]}],
+      engines:{plain:{type:'bm25',ranking:'bm25',bm25:{k1,b:0.75},index:0}},
+      plans:{default:{engines:['plain']}}};
+    return api.createReader({base:'/',fetch:async path=>path==='/manifest.json'
+      ? Response.json(manifest)
+      : new Response(gzipSync(JSON.stringify({rust:postings})))});
+  }
+
+  test(name+' v3 rejects malformed tuples, duplicate IDs and oversized posting lists', async () => {
+    for (const postings of [[['a',1,3]],[['a']],[null],[['a',1],['a',1]],[['a',1],['b',1],['a',1]]]) {
+      const reader = compactReader(postings);
+      for (let i=0;i<2;i++) await assert.rejects(reader.rank('rust',1),/Invalid compact posting/);
+    }
+  });
+
+  test(name+' v3 follows Rust BM25 evaluation order for extreme finite k1', async () => {
+    const reader = compactReader([['a',2]],1e308,['a']);
+    const [hit] = await reader.rank('rust',1);
+    assert.ok(Math.abs(hit.score - 0.5753641449035617) < 1e-15);
+    // With two documents the larger IDF makes the native numerator overflow too.
+    await assert.rejects(compactReader([['a',2]],Number.MAX_VALUE).rank('rust',1),/Invalid BM25 score/);
+  });
+}

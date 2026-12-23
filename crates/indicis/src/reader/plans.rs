@@ -8,6 +8,7 @@ use serde_json::Value;
 
 pub(super) struct Publication {
     pub indexes: Vec<Manifest>,
+    pub layout: Option<super::compact::Layout>,
     pub engines: Vec<Stage>,
     plans: Map<String, Stage>,
 }
@@ -76,7 +77,7 @@ pub(super) fn identifier(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn capabilities(value: &Value) -> Result<(), Error> {
+pub(super) fn capabilities(value: &Value) -> Result<(), Error> {
     if !value.is_object()
         || ["module", "script", "params"]
             .iter()
@@ -130,13 +131,7 @@ fn projection(
     {
         return Err(Error::Invalid);
     }
-    for list in [&m.shards, &m.trigrams] {
-        if list.iter().any(|s| s.lo > s.hi || !safe(&s.file))
-            || list.windows(2).any(|w| w[0].hi >= w[1].lo)
-        {
-            return Err(Error::Invalid);
-        }
-    }
+    validate_routes(&m)?;
     // Only the first projection supplies cards, so all others must agree.
     if let Some(first) = indexes.first()
         && (first.count != m.count
@@ -151,10 +146,13 @@ fn projection(
     Ok(slot)
 }
 
-fn engine(spec: &mut Value, profile: &str, indexes: &mut Vec<Manifest>) -> Result<Stage, Error> {
+fn engine(
+    spec: &mut Value,
+    mut resolve: impl FnMut(Value) -> Result<usize, Error>,
+) -> Result<Stage, Error> {
     capabilities(spec)?;
     if spec["type"] == "bm25-v1" && spec["ranking"] == "bm25-v1" {
-        return projection(spec["index"].take(), profile, indexes).map(Stage::Single);
+        return resolve(spec["index"].take()).map(Stage::Single);
     }
     if spec["type"] != "fields-v1" || spec["ranking"] != "best-field-v1" {
         return Err(Error::Invalid);
@@ -175,11 +173,7 @@ fn engine(spec: &mut Value, profile: &str, indexes: &mut Vec<Manifest>) -> Resul
             return Err(Error::Invalid);
         }
         let weight = weight(&field["weight"])?;
-        let slot = projection(
-            field.get_mut("index").ok_or(Error::Invalid)?.take(),
-            profile,
-            indexes,
-        )?;
+        let slot = resolve(field.get_mut("index").ok_or(Error::Invalid)?.take())?;
         parts.push(Input { slot, name, weight });
     }
     Ok(Stage::Merge(Fusion::Max, parts))
@@ -239,18 +233,31 @@ fn plan(value: &Value, slots: &Map<String, usize>) -> Result<Stage, Error> {
 
 impl Publication {
     pub fn parse(mut data: Value) -> Result<(Self, Analyser), Error> {
+        let shared = data["v"] == 3;
+        if shared {
+            super::compact::normalize(&mut data)?;
+        }
         capabilities(&data)?;
         let profile = data["analyzer"].as_str().ok_or(Error::Invalid)?.to_owned();
         let analyser = Analyser::from_static_id(&profile).ok_or(Error::Invalid)?;
         let mut indexes = Vec::new();
         let mut engines = Vec::new();
+        let mut layout = None;
         let mut plans = Map::new();
         match data["v"].as_u64() {
             Some(1) => {
                 engines.push(Stage::Single(projection(data, &profile, &mut indexes)?));
                 plans.insert("default".into(), Stage::Single(0));
             }
-            Some(2) => {
+            Some(2 | 3) => {
+                if shared {
+                    layout = Some(super::compact::Layout::parse(
+                        &mut data,
+                        &profile,
+                        &mut indexes,
+                    )?);
+                }
+                let mut used = Set::new();
                 let mut slots = Map::new();
                 let specs = data["engines"]
                     .as_object_mut()
@@ -261,7 +268,25 @@ impl Publication {
                         return Err(Error::Invalid);
                     }
                     slots.insert(id.clone(), engines.len());
-                    engines.push(engine(spec, &profile, &mut indexes)?);
+                    if let Some(table) = &mut layout {
+                        table.add_engine(spec)?;
+                        engines.push(engine(spec, |reference| {
+                            let slot = reference
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .filter(|&n| n < indexes.len())
+                                .ok_or(Error::Invalid)?;
+                            used.insert(slot);
+                            Ok(slot)
+                        })?);
+                    } else {
+                        engines.push(engine(spec, |value| {
+                            projection(value, &profile, &mut indexes)
+                        })?);
+                    }
+                }
+                if layout.is_some() && used.len() != indexes.len() {
+                    return Err(Error::Invalid);
                 }
                 plans = compile_plans(&data["plans"], &slots)?;
             }
@@ -270,6 +295,7 @@ impl Publication {
         Ok((
             Self {
                 indexes,
+                layout,
                 engines,
                 plans,
             },
@@ -306,4 +332,15 @@ pub(super) fn compile_plans(
         plans.insert(name.clone(), plan(choice, slots)?);
     }
     Ok(plans)
+}
+
+pub(super) fn validate_routes(m: &Manifest) -> Result<(), Error> {
+    for list in [&m.shards, &m.trigrams] {
+        if list.iter().any(|s| s.lo > s.hi || !safe(&s.file))
+            || list.windows(2).any(|w| w[0].hi >= w[1].lo)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
 }

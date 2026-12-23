@@ -160,7 +160,7 @@ def summary(rows):
     yield ""
     yield "## Engine matrix"
     yield ""
-    yield "Each cell shows Rust / Go. Size counts derived bytes or durable directory bytes."
+    yield "Each cell shows Rust / Go. All plans except durable use resident snapshots. Size counts derived bytes or durable directory bytes."
     yield ""
     yield "| Corpus | Rows | Plan | Query | p50 µs | p95 µs | Queries/s | Build ms | RSS MiB | Size B |"
     yield "|---|---:|---|---|---:|---:|---:|---:|---:|---:|"

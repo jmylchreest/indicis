@@ -38,22 +38,24 @@ pub fn from_manifests(manifests: &[Value]) -> Result<Bundle, &'static str> {
         add(name)?;
     }
     for m in manifests {
-        match m["analyzer"].as_str() {
-            Some("simple-1") => (),
-            Some("simple-2" | "simple-2-full") => add("unicode.js")?,
+        let compact = m["v"] == 3;
+        match (compact, m["analyzer"].as_str()) {
+            (false, Some("simple-1")) | (true, Some("simple")) => (),
+            (false, Some("simple-2" | "simple-2-full"))
+            | (true, Some("unicode" | "unicode-full")) => add("unicode.js")?,
             _ => return Err("unsupported analyzer"),
         }
         match m["v"].as_u64() {
             Some(1) if m.get("engine").is_none() || m["engine"] == "bm25-v1" => add("bm25.js")?,
-            Some(2) => {
+            Some(2 | 3) => {
                 let engines = m["engines"]
                     .as_object()
                     .filter(|e| !e.is_empty())
                     .ok_or("missing engines")?;
                 for spec in engines.values() {
-                    match spec["type"].as_str() {
-                        Some("bm25-v1") => add("bm25.js")?,
-                        Some("fields-v1") => add("fields.js")?,
+                    match (compact, spec["type"].as_str()) {
+                        (false, Some("bm25-v1")) | (true, Some("bm25")) => add("bm25.js")?,
+                        (false, Some("fields-v1")) | (true, Some("fields")) => add("fields.js")?,
                         _ => return Err("unsupported engine"),
                     }
                 }

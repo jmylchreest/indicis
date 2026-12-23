@@ -1,3 +1,4 @@
+export {compact} from './compact.js';
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
 import {profile, snippetStrategy, httpURL, withDeadline, readRemoteJSON} from './common.js';
 import {compareCodePoints} from './composition.js';
@@ -46,7 +47,13 @@ function simpleLower(text) {
 }
 
 // The default preserves the original Go lowercase and letter/number rules.
+function legacyProfile(id) {
+  return id === 'simple' ? 'simple-1' : id === 'unicode' ? 'simple-2' :
+    id === 'unicode-full' ? 'simple-2-full' : id;
+}
+
 export function analyse(text, id = 'simple-1') {
+  id = legacyProfile(id);
   if (id !== 'simple-1') return scan17(text, id, false);
   return simpleLower(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 }
@@ -74,6 +81,7 @@ function matchesTerm(word, term) {
 // tokenSpans returns the analyser's tokens with their offsets: [{ term, start, end }] (term
 // lowercased for matching; start/end index the original text for slicing).
 function tokenSpans(text, id = 'simple-1') {
+  id = legacyProfile(id);
   if (id !== 'simple-1') return scan17(text, id, true);
   const spans = [];
   for (const m of text.matchAll(/[\p{L}\p{N}]+/gu)) {
@@ -113,6 +121,7 @@ export function matchedTerms(text, query, id) {
 }
 
 export function textTools({analyser = 'simple-1'} = {}) {
+  analyser = legacyProfile(analyser);
   profile(analyser);
   const bind = fn => (text, query, id = analyser) => fn(text, query, id);
   return {
@@ -300,6 +309,33 @@ export function maxEditDist(term) {
 export function open(manifest, context) {
   const {opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies} = context;
   const getManifest = () => manifest;
+  const layout = context.layouts.get(manifest);
+  // A shard may serve several projections with different document lengths.
+  // Only reuse validation within this projection and reader generation.
+  const checked = new WeakSet();
+  function validatePostings(postings, lengths) {
+    if (checked.has(postings)) return;
+    if (!Array.isArray(postings) || postings.length > manifest.docCount || manifest.avgdl <= 0) {
+      throw new Error('Invalid compact posting list');
+    }
+    const seen = new Set();
+    for (const row of postings) {
+      if (!Array.isArray(row) || row.length !== 2) throw new Error('Invalid compact posting');
+      const [id, tf] = row;
+      const length = lengths[layout.ordinals.get(id)];
+      if (!Number.isInteger(tf) || tf <= 0 || !(tf <= length) || seen.has(id)) {
+        throw new Error('Invalid compact posting');
+      }
+      seen.add(id);
+    }
+    checked.add(postings);
+  }
+
+  function termsFor(q, analysis) {
+    const id = manifest.analyzer;
+    if (!analysis.has(id)) analysis.set(id,queryTerms(q,id));
+    return analysis.get(id);
+  }
   function shardFor(shards, term) {
     const first = term.codePointAt(0);
     let lo = 0, hi = shards.length;
@@ -384,9 +420,9 @@ export function open(manifest, context) {
     return data;
   }
 
-  async function prefetch(q, signal) {
+  async function prefetch(q, signal, analysis = new Map()) {
     const m = await getManifest(signal);
-    await loadPostings(m, queryTerms(q, m.analyzer), signal);
+    await loadPostings(m, termsFor(q, analysis), signal);
   }
 
   // V1 writers sort IDs by scalar value. Verify once per fuzzy posting list
@@ -423,9 +459,9 @@ export function open(manifest, context) {
     return Object.freeze({analyser: plan.analyser, terms: Object.freeze(terms)});
   }
 
-  async function rank(q, signal) {
+  async function rank(q, signal, analysis = new Map()) {
     const m = await getManifest(signal);
-    const terms = queryTerms(q, m.analyzer);
+    const terms = termsFor(q, analysis);
     const N = m.docCount;
     const { k1, b } = m.bm25;
     const avgdl = m.avgdl;
@@ -481,15 +517,20 @@ export function open(manifest, context) {
       }
     }
 
+    const lengths = layout && matched.size ? await layout.lengths(file => loadShard(file,signal)) : null;
     const scores = new Map();
     for (const term of [...matched.keys()].sort(compareCodePoints)) {
       const postings = matched.get(term);
+      if (layout) validatePostings(postings, lengths);
       const df = postings.length;
-      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+      const idf = Math.log((N + 1) / (df + 0.5));
       for (const [docId, tf] of postings) {
-        const dl = m.docs[docId].len;
+        const dl = lengths ? lengths[layout.ordinals.get(docId)] : m.docs[docId].len;
         const denom = tf + k1 * (1 - b + (b * dl) / avgdl);
-        scores.set(docId, (scores.get(docId) || 0) + (idf * (tf * (k1 + 1))) / denom);
+        // Match Rust's multiplication order. Multiplying tf by k1 first can overflow.
+        const score = (scores.get(docId) ?? 0) + idf * tf * (k1 + 1) / denom;
+        if (!Number.isFinite(score)) throw new Error('Invalid BM25 score');
+        scores.set(docId, score);
       }
     }
 
@@ -560,6 +601,7 @@ export function open(manifest, context) {
   async function cards(m, ranked, limit, signal, plan) {
     if (m !== manifest) throw new Error('Stale search manifest');
     const results = [];
+    const fragments = layout && ranked.length ? await layout.fragments(file => loadShard(file,signal)) : null;
     // Preserve rank order and refill the window if a remote URL is rejected.
     for (let i = 0; i < ranked.length;) {
       const remaining = limit > 0 ? Math.ceil(limit) - results.length : ranked.length - i;
@@ -567,7 +609,7 @@ export function open(manifest, context) {
       const group = ranked.slice(i, i + remaining);
       i += group.length;
       const selected = await Promise.all(group.map(async ([docId, score]) => {
-        const frag = await loadFragment(m.docs[docId].frag, signal);
+        const frag = await loadFragment(fragments ? fragments[layout.ordinals.get(docId)] : m.docs[docId].frag, signal);
         const url = remote ? resultURL(frag.url, site) : frag.url;
         if (remote && !url) return null;
         const match = resolveMatches(plan.byID?.get(docId) ?? plan, docId);

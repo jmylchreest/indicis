@@ -5,10 +5,10 @@ import "unicode/utf8"
 type Fusion string
 
 const (
-	RRF         Fusion = "rrf-v1"
-	WeightedRRF Fusion = "weighted-rrf-v1"
-	Sum         Fusion = "sum-v1"
-	Max         Fusion = "max-v1"
+	RRF         Fusion = "rrf"
+	WeightedRRF Fusion = "weighted-rrf"
+	Sum         Fusion = "sum"
+	Max         Fusion = "max"
 )
 
 type Candidate struct {
@@ -49,6 +49,10 @@ func Compose(collections []Collection, limit int) ([]ComposedHit, error) {
 			return nil, ErrInvalid
 		}
 		wire[i] = c
+		switch c.Fusion {
+		case RRF, WeightedRRF, Sum, Max:
+			wire[i].Fusion += "-v1"
+		}
 		wire[i].Inputs = append([]Ranking{}, c.Inputs...)
 		for j, r := range c.Inputs {
 			if !utf8.ValidString(r.Engine) {
