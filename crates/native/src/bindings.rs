@@ -75,6 +75,7 @@ impl Host {
 }
 
 enum Object {
+    Paged(Box<Mutex<indicis::PagedReader<indicis::FileStore>>>),
     Database(Box<Mutex<database::State>>),
     Index(LoadedReader),
     Budgeted(indicis::StaticSnapshot),

@@ -10,6 +10,16 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    OpenPaged {
+        path: String,
+        cache: usize,
+        workspace: usize,
+        pool: Option<super::ranked::Pool>,
+    },
+    PageCache {
+        id: u64,
+        trim: bool,
+    },
     Maintenance {
         id: u64,
         work: maintenance::Work,
@@ -229,6 +239,28 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     let id = match action {
+        Action::OpenPaged {
+            path,
+            cache,
+            workspace,
+            pool,
+        } => {
+            let files = match FileStore::open(path) {
+                Err(Error::Cancelled) => return failure(host, "busy"),
+                other => other?,
+            };
+            let shared = pool.map(super::ranked::Pool::resolve).transpose()?;
+            let reader = indicis::PagedReader::open(
+                files,
+                indicis::PageOptions {
+                    cache,
+                    workspace,
+                    shared,
+                },
+            )?;
+            return store(host, Object::Paged(Box::new(Mutex::new(reader))));
+        }
+
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
         Action::Open { path } => return open(host, path, None),
         Action::Create { path, weights } => return open(host, path, Some(*weights)),
@@ -245,7 +277,8 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             })?;
             return register(host, None, view, 1, revision);
         }
-        Action::Read { id, .. }
+        Action::PageCache { id, .. }
+        | Action::Read { id, .. }
         | Action::ConfigureHost { id, .. }
         | Action::HostMemory { id }
         | Action::Stats { id }
@@ -254,6 +287,9 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         | Action::Publish { id, .. } => id,
     };
     let obj = object(id)?;
+    if let Object::Paged(reader) = &*obj {
+        return paged(host, reader, action);
+    }
     let Object::Database(state) = &*obj else {
         return Err(Error::Invalid);
     };
@@ -272,20 +308,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
                 polls.set(n.wrapping_add(1));
                 n.is_multiple_of(64) && cancelled(host)
             })?;
-            let bytes = Zeroizing::new(
-                serde_json::to_vec(&Reply {
-                    result,
-                    stats: snapshot,
-                })
-                .map_err(|_| Error::Invalid)?,
-            );
-            if bytes.len() > 64 << 20 {
-                return Err(Error::Limit);
-            }
-            if host.send(0, "", &bytes) != 0 {
-                return Err(Error::Unavailable);
-            }
-            Ok(())
+            reply(host, result, snapshot)
         }
         Action::ConfigureHost { options, pool, .. } => {
             state.host_memory(host, Some((options, pool)))
@@ -311,6 +334,55 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             changes,
             ..
         } => state.publish(host, expected, revision, changes),
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn reply(host: &Host, result: indicis::Results, snapshot: Stats) -> Result<(), Error> {
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&Reply {
+            result,
+            stats: snapshot,
+        })
+        .map_err(|_| Error::Invalid)?,
+    );
+    if bytes.len() > 64 << 20 {
+        return Err(Error::Limit);
+    }
+    if host.send(0, "", &bytes) != 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+fn paged(
+    host: &Host,
+    reader: &Mutex<indicis::PagedReader<FileStore>>,
+    action: Action,
+) -> Result<(), Error> {
+    let mut reader = reader.lock().map_err(|_| Error::Unavailable)?;
+    match action {
+        Action::PageCache { trim, .. } => {
+            if trim {
+                reader.trim();
+            }
+            let stats = reader.stats();
+            drop(reader);
+            host.reply(&stats)
+        }
+        Action::Read { query, .. } => {
+            let result = reader.search_until(&query, |_, _| true, || cancelled(host))?;
+            drop(reader);
+            let generation = result.generation;
+            reply(
+                host,
+                result,
+                Stats {
+                    generation,
+                    revision: 0,
+                    chunks_reused: 0,
+                },
+            )
+        }
         _ => Err(Error::Invalid),
     }
 }

@@ -40,16 +40,19 @@ type databaseState struct {
 }
 
 type dbRequest struct {
-	Op       string            `json:"op"`
-	Action   string            `json:"action"`
-	ID       native.DatabaseID `json:"id,omitempty"`
-	Path     string            `json:"path,omitempty"`
-	Weights  map[string]any    `json:"weights,omitempty"`
-	Records  []Record          `json:"records,omitempty"`
-	Revision uint64            `json:"revision"`
-	Expected uint64            `json:"expected"`
-	Changes  *Changes          `json:"changes,omitempty"`
-	Query    *Query            `json:"query,omitempty"`
+	Cache     *uint64           `json:"cache,omitempty"`
+	Workspace *uint64           `json:"workspace,omitempty"`
+	Pool      any               `json:"pool,omitempty"`
+	Op        string            `json:"op"`
+	Action    string            `json:"action"`
+	ID        native.DatabaseID `json:"id,omitempty"`
+	Path      string            `json:"path,omitempty"`
+	Weights   map[string]any    `json:"weights,omitempty"`
+	Records   []Record          `json:"records,omitempty"`
+	Revision  uint64            `json:"revision"`
+	Expected  uint64            `json:"expected"`
+	Changes   *Changes          `json:"changes,omitempty"`
+	Query     *Query            `json:"query,omitempty"`
 }
 
 func openIndex(ctx context.Context, req dbRequest) (*Database, error) {

@@ -14,6 +14,8 @@
 
 ### Added
 
+- Rust and Go can stream exact literal and vector searches from a committed database with configurable primary page retention and query workspace.
+
 - Rust and Go [resource pools](docs/budgeted-static.md#separate-retention-and-static-query-budgets) can separately cap static cache and resident acceleration, reserve static query input and result bytes, and report live charges.
 
 - Go host views support budgeted acceleration across incremental publications with `ConfigureHost` and `HostMemory`.

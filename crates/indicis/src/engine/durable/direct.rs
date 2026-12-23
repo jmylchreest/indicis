@@ -1,9 +1,11 @@
 //! Exact primary-column execution without reconstructing the application index.
+mod paged;
 use super::{
     Database, Error, Map, Request, Results, Storage,
     binary::{Page, Row},
 };
 use crate::{Filter, Hit, Order};
+pub use paged::*;
 use std::cmp::Reverse;
 type Winner = (Reverse<i64>, String, String, usize, u64);
 use std::{
@@ -43,7 +45,7 @@ impl PartialEq for Ranked<'_> {
 }
 impl Eq for Ranked<'_> {}
 
-fn retain<'a>(top: &mut BinaryHeap<Ranked<'a>>, row: Ranked<'a>, k: usize) {
+fn retain<T: Ord>(top: &mut BinaryHeap<T>, row: T, k: usize) {
     if top.len() < k {
         top.push(row);
     } else if let Some(mut worst) = top.peek_mut()
