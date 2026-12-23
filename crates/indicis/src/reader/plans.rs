@@ -2,7 +2,7 @@
 use super::{Manifest, Map, Set, safe};
 use crate::{
     Analyser, Error,
-    composition::{Candidate, Collection, Fusion, Ranking, compose},
+    composition::{Candidate, Collection, Fusion, Ranking, candidates},
 };
 use serde_json::Value;
 
@@ -43,21 +43,11 @@ impl Stage {
                         })
                     })
                     .collect::<Result<_, Error>>()?;
-                let hits = compose(
-                    &[Collection {
-                        source: "static".into(),
-                        fusion: *fusion,
-                        inputs,
-                    }],
-                    0,
-                )?;
-                Ok(hits
-                    .into_iter()
-                    .map(|hit| Candidate {
-                        id: hit.id,
-                        score: hit.score,
-                    })
-                    .collect())
+                candidates(&Collection {
+                    source: "static".into(),
+                    fusion: *fusion,
+                    inputs,
+                })
             }
         }
     }

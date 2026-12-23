@@ -1,7 +1,7 @@
 //! Compose already authorised engine rankings without comparing scores across collections.
 use crate::Error;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
 /// Versioned scoring rules for a single collection.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -86,12 +86,33 @@ impl Fusion {
 }
 
 fn fuse(collection: &Collection) -> Result<Vec<ComposedHit>, Error> {
+    accumulate(
+        collection,
+        |id, score, contributions| ComposedHit {
+            source: collection.source.clone(),
+            id,
+            score,
+            contributions,
+        },
+        true,
+    )
+}
+
+pub(crate) fn candidates(collection: &Collection) -> Result<Vec<Candidate>, Error> {
+    accumulate(collection, |id, score, _| Candidate { id, score }, false)
+}
+
+fn accumulate<T>(
+    collection: &Collection,
+    finish: impl Fn(String, f64, Vec<Contribution>) -> T,
+    explain: bool,
+) -> Result<Vec<T>, Error> {
     let mut engines = BTreeSet::new();
-    let mut hits = BTreeMap::new();
+    let mut hits = HashMap::new();
     if !(1..=16).contains(&collection.inputs.len()) {
         return Err(Error::Invalid);
     }
-    for input in &collection.inputs {
+    for (index, input) in collection.inputs.iter().enumerate() {
         let weight = input.weight;
         if input.engine.len() > 128
             || input.engine.trim().is_empty()
@@ -101,46 +122,47 @@ fn fuse(collection: &Collection) -> Result<Vec<ComposedHit>, Error> {
         {
             return Err(Error::Invalid);
         }
-        let mut seen = BTreeSet::new();
+
         for (i, candidate) in input.ranked.iter().enumerate() {
-            if candidate.id.is_empty()
-                || !seen.insert(&candidate.id)
-                || !candidate.score.is_finite()
-            {
+            if candidate.id.is_empty() || !candidate.score.is_finite() {
                 return Err(Error::Invalid);
             }
             let rank = u32::try_from(i + 1).map_err(|_| Error::Invalid)?;
             let value = collection.fusion.value(rank, candidate.score, weight);
-            let hit = hits.entry(&candidate.id).or_insert_with(|| ComposedHit {
-                source: collection.source.clone(),
-                id: candidate.id.clone(),
-                score: value,
-                contributions: vec![],
-            });
-            if !hit.contributions.is_empty() {
-                hit.score = match collection.fusion {
-                    Fusion::Max => hit.score.max(value),
-                    _ => hit.score + value,
-                };
-            }
-            if !value.is_finite() || !hit.score.is_finite() {
+            let (score, previous, contributions) =
+                hits.entry(candidate.id.as_str())
+                    .or_insert((value, None, Vec::new()));
+            if *previous == Some(index) {
                 return Err(Error::Invalid);
             }
-            hit.contributions.push(Contribution {
-                engine: input.engine.clone(),
-                rank,
-                value,
-            });
+            if previous.replace(index).is_some() {
+                *score = match collection.fusion {
+                    Fusion::Max => score.max(value),
+                    _ => *score + value,
+                };
+            }
+            if !value.is_finite() || !score.is_finite() {
+                return Err(Error::Invalid);
+            }
+            if explain {
+                contributions.push(Contribution {
+                    engine: input.engine.clone(),
+                    rank,
+                    value,
+                });
+            }
         }
     }
-    let mut ranked: Vec<_> = hits.into_values().collect();
-    // The stable sort preserves the map's ascending ID order on equal scores.
-    ranked.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+    let mut ranked: Vec<_> = hits.into_iter().collect();
+    ranked.sort_unstable_by(|(id_a, (a, _, _)), (id_b, (b, _, _))| {
+        b.partial_cmp(a)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| id_a.cmp(id_b))
     });
-    Ok(ranked)
+    Ok(ranked
+        .into_iter()
+        .map(|(id, (score, _, parts))| finish(id.to_owned(), score, parts))
+        .collect())
 }
 
 /// Fuse each collection separately, then interleave by ordinal position and source order.
@@ -170,4 +192,46 @@ pub fn compose(collections: &[Collection], limit: usize) -> Result<Vec<ComposedH
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_fusion_preserves_scores_and_ties() -> Result<(), Error> {
+        for fusion in [Fusion::Rrf, Fusion::WeightedRrf, Fusion::Sum, Fusion::Max] {
+            let mut collection = Collection {
+                source: "docs".into(),
+                fusion,
+                inputs: [("a", ["z", "a"]), ("b", ["a", "z"])]
+                    .into_iter()
+                    .map(|(name, ids)| Ranking {
+                        engine: name.into(),
+                        weight: 1.,
+                        ranked: ids
+                            .map(|id| Candidate {
+                                id: id.into(),
+                                score: 1.,
+                            })
+                            .into(),
+                    })
+                    .collect(),
+            };
+            let rows = candidates(&collection)?;
+            assert_eq!(rows[0].id, "a");
+            assert_eq!(rows[1].id, "z");
+            for (row, hit) in rows.iter().zip(fuse(&collection)?) {
+                assert_eq!(row.id, hit.id);
+                assert_eq!(row.score.to_bits(), hit.score.to_bits());
+                assert_eq!(hit.contributions.len(), 2);
+            }
+            collection.inputs[1].ranked.push(Candidate {
+                id: "a".into(),
+                score: 1.,
+            });
+            assert!(matches!(candidates(&collection), Err(Error::Invalid)));
+        }
+        Ok(())
+    }
 }

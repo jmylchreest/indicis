@@ -590,13 +590,19 @@ where
         typos: bool,
         predicates: &[(&Map<String, String>, &str)],
     ) -> Result<Vec<Candidate>, Error> {
+        struct Score {
+            value: f64,
+            length: u32,
+            last_term: usize,
+            eligible: bool,
+        }
         let reader = cache.reader;
         let m = &reader.publication.indexes[slot];
         let mut matched = Set::new();
         for term in terms {
             cache.expand(m, term, typos, &mut matched)?;
         }
-        let mut scores = Map::<String, f64>::new();
+        let mut scores = std::collections::HashMap::<String, Score>::new();
         if matched.is_empty() {
             return Ok(Vec::new());
         }
@@ -606,7 +612,7 @@ where
             .layout
             .as_ref()
             .map_or(&m.bm25, |layout| &layout.scoring[engine]);
-        for term in matched {
+        for (index, term) in matched.into_iter().enumerate() {
             let postings = cache
                 .terms(m, &term)?
                 .and_then(|m| m.get(&term))
@@ -616,20 +622,33 @@ where
                 return Err(Error::Invalid);
             }
             let idf = ((f64::from(m.count) + 1.0) / (df + 0.5)).ln();
-            let mut seen = Set::new();
             for (id, n) in postings {
-                let len = reader.length(m, id, lengths.as_deref())?;
-                if *n == 0 || *n > len || !seen.insert(id) {
+                // A term visits its postings consecutively. Keep the last term even
+                // for filtered documents so duplicate IDs still fail validation.
+                let row = if let Some(row) = scores.get_mut(id) {
+                    row
+                } else {
+                    let length = reader.length(m, id, lengths.as_deref())?;
+                    let eligible = predicates
+                        .iter()
+                        .all(|(column, value)| column.get(id).map(String::as_str) == Some(*value));
+                    scores.entry(id.clone()).or_insert(Score {
+                        value: 0.0,
+                        length,
+                        last_term: usize::MAX,
+                        eligible,
+                    })
+                };
+                if *n == 0 || *n > row.length || row.last_term == index {
                     return Err(Error::Invalid);
                 }
-                if !predicates
-                    .iter()
-                    .all(|(column, value)| column.get(id).map(String::as_str) == Some(*value))
-                {
+                row.last_term = index;
+                if !row.eligible {
                     continue;
                 }
+                let len = row.length;
                 let tf = f64::from(*n);
-                let score = scores.entry(id.clone()).or_default();
+                let score = &mut row.value;
                 *score +=
                     idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * f64::from(len) / m.avgdl));
                 if !score.is_finite() {
@@ -639,9 +658,13 @@ where
         }
         let mut rows: Vec<_> = scores
             .into_iter()
-            .map(|(id, score)| Candidate { id, score })
+            .filter(|(_, row)| row.eligible)
+            .map(|(id, row)| Candidate {
+                id,
+                score: row.value,
+            })
             .collect();
-        rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        rows.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         Ok(rows)
     }
 }
