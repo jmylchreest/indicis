@@ -16,7 +16,10 @@ type PageOptions struct {
 type PageStats struct{ Used, Hits, Misses, Decoded, Evictions, Bypasses uint64 }
 
 // PagedReader holds an exclusive lease on a committed generation. Close when done.
-type PagedReader struct{ db *Database }
+type PagedReader struct {
+	db   *Database
+	gate chan struct{}
+}
 
 // OpenPagedDatabase opens a pre-authorised database without building a resident view.
 func OpenPagedDatabase(ctx context.Context, path string, options PageOptions) (*PagedReader, error) {
@@ -28,7 +31,7 @@ func OpenPagedDatabase(ctx context.Context, path string, options PageOptions) (*
 	if err != nil {
 		return nil, err
 	}
-	return &PagedReader{db: d}, nil
+	return &PagedReader{db: d, gate: make(chan struct{}, 1)}, nil
 }
 
 func (p *PagedReader) database() *Database {
@@ -36,6 +39,34 @@ func (p *PagedReader) database() *Database {
 		return nil
 	}
 	return p.db
+}
+
+// acquire serialises calls on the Go side so cancelled or revoked waiters never
+// block inside the native runtime or delay Close. Lock order: gate -> s.mu.
+func (p *PagedReader) acquire(ctx context.Context) (*databaseState, error) {
+	d := p.database()
+	if d == nil || d.state == nil || p.gate == nil {
+		return nil, ErrClosed
+	}
+	s := d.state
+	if err := s.check(ctx)(); err != nil {
+		return nil, err
+	}
+	select {
+	case p.gate <- struct{}{}:
+	case <-s.revokedCh:
+		return nil, ErrRevoked
+	case <-ctx.Done():
+		if s.revoked.Load() {
+			return nil, ErrRevoked
+		}
+		return nil, ctx.Err()
+	}
+	if err := s.check(ctx)(); err != nil {
+		<-p.gate
+		return nil, err
+	}
+	return s, nil
 }
 
 // Close releases retained pages and the storage lease.
@@ -46,7 +77,11 @@ func (p *PagedReader) Revoke() { p.database().Revoke() }
 
 // Search executes an exact direct plan. Unsupported plans never fall back to resident loading.
 func (p *PagedReader) Search(ctx context.Context, q Query) (Result, DatabaseStats, error) {
-	return p.database().Search(ctx, q)
+	if _, err := p.acquire(ctx); err != nil {
+		return Result{}, DatabaseStats{}, err
+	}
+	defer func() { <-p.gate }()
+	return p.db.Search(ctx, q)
 }
 
 // CacheStats reports retained primary pages and cumulative activity.
@@ -56,11 +91,11 @@ func (p *PagedReader) CacheStats(ctx context.Context) (PageStats, error) { retur
 func (p *PagedReader) TrimCache(ctx context.Context) (PageStats, error) { return p.cache(ctx, true) }
 
 func (p *PagedReader) cache(ctx context.Context, trim bool) (PageStats, error) {
-	d := p.database()
-	if d == nil || d.state == nil {
-		return PageStats{}, ErrClosed
+	s, err := p.acquire(ctx)
+	if err != nil {
+		return PageStats{}, err
 	}
-	s := d.state
+	defer func() { <-p.gate }()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.id == 0 {
@@ -77,9 +112,11 @@ func (p *PagedReader) cache(ctx context.Context, trim bool) (PageStats, error) {
 		Trim   bool              `json:"trim"`
 	}{"database_v1", "page_cache", s.id, trim}
 	var out PageStats
-	_, err := native.DatabaseCallUntil(check, req, &out, nil)
-	if stopped := check(); stopped != nil {
-		return PageStats{}, stopped
+	_, err = native.DatabaseCallUntil(check, req, &out, nil)
+	if !trim {
+		if stopped := check(); stopped != nil {
+			return PageStats{}, stopped
+		}
 	}
 	return out, err
 }

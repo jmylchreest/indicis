@@ -314,30 +314,23 @@ fn literal_score(text: &str, terms: &[&str], w: &super::Weights) -> f64 {
         .sum()
 }
 impl Ranked<'_> {
-    fn hit(
+    fn hit_from_page(
         self,
+        page: &Page<'_>,
         q: &Request,
-        buffers: &[Buffer],
         frequency: usize,
         budget: &mut usize,
     ) -> Result<Hit, Error> {
-        let fields = if q.select.is_empty() {
-            Map::new()
-        } else {
-            let (b, i) = self.position;
-            let (raw, count) = &buffers[b];
-            let mut record = Page::open(raw, *count)?
-                .attributes(Some(i))?
-                .pop()
-                .ok_or(Error::Invalid)?;
-            if q.select.contains("text") {
-                record.text.push_str(self.row.text);
-            }
-            record.project(q, budget)?
-        };
+        let mut record = page
+            .attributes(Some(self.position.1))?
+            .pop()
+            .ok_or(Error::Invalid)?;
+        if q.select.contains("text") {
+            record.text.push_str(self.row.text);
+        }
         Ok(Hit {
             explanation: None,
-            fields,
+            fields: record.project(q, budget)?,
             spans: Vec::new(),
             context: None,
             namespace: self.row.ns.into(),
@@ -347,6 +340,32 @@ impl Ranked<'_> {
             similarity: None,
             frequency,
         })
+    }
+    fn hit(
+        self,
+        q: &Request,
+        buffers: &[Buffer],
+        frequency: usize,
+        budget: &mut usize,
+    ) -> Result<Hit, Error> {
+        if q.select.is_empty() {
+            return Ok(Hit {
+                explanation: None,
+                fields: Map::new(),
+                spans: Vec::new(),
+                context: None,
+                namespace: self.row.ns.into(),
+                id: self.row.id.into(),
+                score: self.score,
+                lexical: Some(self.lexical),
+                similarity: None,
+                frequency,
+            });
+        }
+        let (b, _) = self.position;
+        let (raw, count) = &buffers[b];
+        let page = Page::open(raw, *count)?;
+        self.hit_from_page(&page, q, frequency, budget)
     }
 }
 

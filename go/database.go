@@ -2,6 +2,7 @@ package indicis
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
@@ -31,12 +32,14 @@ type DatabaseStats struct {
 // Database owns a durable store or a rebuildable host view. Copies share a lifetime.
 type Database struct{ state *databaseState }
 type databaseState struct {
-	mu        sync.RWMutex
-	revoked   *atomic.Bool
-	preparing sync.WaitGroup
-	writer    sync.Mutex
-	id        native.DatabaseID
-	bytes     int
+	mu         sync.RWMutex
+	revoked    *atomic.Bool
+	revokeOnce *sync.Once
+	revokedCh  chan struct{}
+	preparing  sync.WaitGroup
+	writer     sync.Mutex
+	id         native.DatabaseID
+	bytes      int
 }
 
 type dbRequest struct {
@@ -55,16 +58,44 @@ type dbRequest struct {
 	Query     *Query            `json:"query,omitempty"`
 }
 
+func newDatabaseState(id native.DatabaseID, revoked *atomic.Bool, revokeOnce *sync.Once, revokedCh chan struct{}) *databaseState {
+	state := &databaseState{
+		id:         id,
+		revoked:    revoked,
+		revokeOnce: revokeOnce,
+		revokedCh:  revokedCh,
+	}
+	if id != 0 {
+		runtime.SetFinalizer(state, (*databaseState).close)
+	}
+	return state
+}
+
+func (s *databaseState) close() {
+	s.mu.Lock()
+	id := s.id
+	s.id = 0
+	s.mu.Unlock()
+	if id != 0 {
+		runtime.SetFinalizer(s, nil)
+	}
+	s.preparing.Wait()
+	if id != 0 {
+		native.DropDatabase(id)
+	}
+}
+
 func openIndex(ctx context.Context, req dbRequest) (*Database, error) {
 	req.Op = "database_v1"
 	if req.Action != "host" && (req.Path == "" || !utf8.ValidString(req.Path)) {
 		return nil, ErrInvalid
 	}
-	state := &databaseState{revoked: new(atomic.Bool)}
-	n, err := native.DatabaseCall(ctx, req, &state.id)
+	var id native.DatabaseID
+	n, err := native.DatabaseCall(ctx, req, &id)
 	if err != nil {
 		return nil, err
 	}
+	state := newDatabaseState(id, new(atomic.Bool), new(sync.Once), make(chan struct{}))
 	state.bytes = n
 	return &Database{state}, nil
 }
@@ -89,15 +120,7 @@ func (d *Database) Close() {
 	if d == nil || d.state == nil {
 		return
 	}
-	s := d.state
-	s.mu.Lock()
-	id := s.id
-	s.id = 0
-	s.mu.Unlock()
-	s.preparing.Wait()
-	if id != 0 {
-		native.DropDatabase(id)
-	}
+	d.state.close()
 }
 
 func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStats, error) {

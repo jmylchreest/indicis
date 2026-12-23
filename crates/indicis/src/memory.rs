@@ -46,6 +46,7 @@ pub struct ResourceUsage {
 }
 
 /// Host-owned limit for optional data. No implicit eviction or worker thread.
+#[derive(Debug)]
 pub struct MemoryBudget {
     limits: ResourceLimits,
     usage: Mutex<ResourceUsage>,

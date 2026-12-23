@@ -38,6 +38,9 @@ func (s *databaseState) check(ctx context.Context) func() error {
 func (d *Database) Revoke() {
 	if d != nil && d.state != nil {
 		d.state.revoked.Store(true)
+		if d.state.revokeOnce != nil {
+			d.state.revokeOnce.Do(func() { close(d.state.revokedCh) })
+		}
 	}
 }
 
@@ -140,7 +143,7 @@ func (d *Database) Pin(ctx context.Context) (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Database{&databaseState{id: id, revoked: d.state.revoked}}, nil
+	return &Database{newDatabaseState(id, d.state.revoked, d.state.revokeOnce, d.state.revokedCh)}, nil
 }
 
 // Compact reserves one writer turn for a bounded retry after stale preparations.

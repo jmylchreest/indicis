@@ -4,7 +4,7 @@ Create one `pool := indicis.NewMemoryBudget(bytes)` and use `ResidentOptions{Sha
 
 Demote an inactive collection with `Configure(ctx, indicis.ResidentOptions{})`. This releases optional data once the last reader leaves. Automatic queries still search the authorised base. Explicitly forcing a missing engine returns `ErrUnavailable`. Restore by reapplying the desired options. A concurrent build reserves available headroom per chunk and releases unused bytes. If a build loses the race for space, it may need another configure after reclamation. Unchanged shared chunks are charged only once.
 
-`Memory` estimates row and bitmap payloads, pooled and sparse values, vector tiles, prepared tokens and posting charges. Shared figures are subsets, including chunks reused in other snapshots. `pool.Used()` reports aggregate derived reservations, including unpublished builds and old views until the last reader releases them. Use it instead of summing snapshot estimates. Charges exclude base data, allocator and map overhead, transient buffers, Go objects and executable mappings. They do not cap process RSS.
+`Memory` estimates row and bitmap payloads, pooled and sparse values, vector tiles, prepared tokens and posting charges. Shared figures are subsets, including chunks reused in other snapshots. `pool.Used()` reports aggregate retained charges (`primary`, `static_cache`, and `derived`), including unpublished builds and old views until the last reader releases them. Use it instead of summing snapshot estimates. Charges exclude base data, allocator and map overhead, transient buffers, Go objects and executable mappings. They do not cap process RSS.
 
 ## Measurements
 

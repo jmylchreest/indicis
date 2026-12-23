@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Paged durable readers now cancel queued Go calls without blocking on native locks, skip trimming on cancelled requests, validate pages before caching or evicting, retry shared-pool claims under contention, group winner projections per block, and attach a fallback Go finaliser.
 - Go now sends the explicit automatic mode flag when opening pooled readers with on-demand retention.
 
 ### Changed

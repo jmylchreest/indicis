@@ -2,8 +2,12 @@ package indicis
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestPagedReader(t *testing.T) {
@@ -108,5 +112,110 @@ func TestPagedProjectionWithoutRetention(t *testing.T) {
 	}
 	if s, err := p.CacheStats(ctx); err != nil || s.Used != 0 || s.Bypasses < 2 {
 		t.Fatal(s, err)
+	}
+}
+
+func TestPagedConcurrentCancellationAndTrim(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := (NativeClient{}).CreateDatabase(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := make([]Record, 8000)
+	for i := range rows {
+		rows[i] = Record{Namespace: "docs", ID: fmt.Sprint(i), Text: fmt.Sprintf("alpha %d", i%17)}
+	}
+	if _, err = d.Commit(ctx, 1, Changes{Records: rows}); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	d.Close()
+
+	pool := NewMemoryBudget(8 << 20)
+	p, err := OpenPagedDatabase(ctx, dir, PageOptions{Cache: 8 << 20, Workspace: 4 << 20, Shared: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Warm the cache so we can assert a cancelled TrimCache leaves retained bytes intact.
+	if res, _, err := p.Search(ctx, Query{Text: "alpha", Limit: 5}); err != nil || res.Total != len(rows) {
+		t.Fatalf("warm search failed: total=%d err=%v", res.Total, err)
+	}
+	before, err := p.CacheStats(ctx)
+	if err != nil || before.Used == 0 {
+		t.Fatalf("expected warm cache, got %+v err=%v", before, err)
+	}
+
+	// Hold the Go gate directly to verify waiters return promptly on cancel/revoke
+	// without entering Rust or triggering a trim.
+	p.gate <- struct{}{}
+	cancelCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := p.TrimCache(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		<-p.gate
+		t.Fatalf("expected deadline exceeded on blocked TrimCache, got %v", err)
+	}
+	if _, _, err := p.Search(cancelCtx, Query{Text: "alpha", Limit: 1}); !errors.Is(err, context.DeadlineExceeded) {
+		<-p.gate
+		t.Fatalf("expected deadline exceeded on blocked Search, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		<-p.gate
+		t.Fatalf("blocked waiters took too long: %v", elapsed)
+	}
+	<-p.gate
+
+	after, err := p.CacheStats(ctx)
+	if err != nil || after.Used != before.Used || after.Evictions != before.Evictions {
+		t.Fatalf("cancelled TrimCache modified cache: before=%+v after=%+v err=%v", before, after, err)
+	}
+
+	// Exercise concurrent Search, CacheStats, cancelled TrimCache and Close under -race.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				c, stop := context.WithTimeout(ctx, 25*time.Millisecond)
+				_, _, _ = p.Search(c, Query{Text: "alpha", Limit: 5})
+				stop()
+			}
+		}()
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				c, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+				_, _ = p.CacheStats(c)
+				_, _ = p.TrimCache(c)
+				stop()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Verify Revoke wakes a waiter blocked on the gate immediately.
+	p.gate <- struct{}{}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.TrimCache(ctx)
+		errCh <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	p.Revoke()
+	if err := <-errCh; !errors.Is(err, ErrRevoked) {
+		<-p.gate
+		t.Fatalf("expected ErrRevoked on revoked waiter, got %v", err)
+	}
+	<-p.gate
+	p.Close()
+	if _, err := p.CacheStats(ctx); !errors.Is(err, ErrRevoked) && !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrRevoked or ErrClosed after revoke+close, got %v", err)
 	}
 }
