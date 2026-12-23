@@ -353,3 +353,77 @@ fn bounded_merge_matches_exhaustive_scores() -> Result<(), Box<dyn std::error::E
     }
     Ok(())
 }
+
+#[test]
+fn pooled_query_reservations_end_on_error_and_unwind() -> Result<(), Box<dyn std::error::Error>> {
+    use indicis::{
+        MemoryBudget, ResourceLimits, ResourceUsage, StaticCacheOptions, StaticQueryLimits,
+        StaticSnapshot,
+    };
+    use std::sync::Arc;
+    let mut files = BTreeMap::new();
+    indicis::CompactOptions::default().publish(
+        &[doc()],
+        PublicationOptions::default(),
+        Analyser::Simple,
+        &StaticSettings::default(),
+        &fields(),
+        |path, data| {
+            files.insert(path.to_owned(), data.to_vec());
+            Ok(())
+        },
+    )?;
+    let get = |path: &str| Ok(io::Cursor::new(&files[path]));
+    for (decoded, results) in [
+        (1, 65536),
+        (65536, 1),
+        (65536, 65536),
+        (usize::MAX, usize::MAX),
+    ] {
+        let pool = Arc::new(MemoryBudget::with_limits(ResourceLimits {
+            retained: 1024,
+            static_cache: 0,
+            derived: 1024,
+            queries: Some(StaticQueryLimits {
+                workspace: 128 << 10,
+                decoded,
+                results,
+            }),
+        }));
+        let snapshot = StaticSnapshot::open_with(
+            get,
+            "manifest.json",
+            StaticCacheOptions {
+                limit: 1024,
+                automatic: false,
+                shared: Some(pool.clone()),
+            },
+        )?;
+        if decoded == 65536 && results == 65536 {
+            let panics =
+                snapshot.reader(|_: &str| -> io::Result<io::Empty> { panic!("host error") });
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                panics.query("orbits", 1, "default")
+            }));
+            assert!(failure.is_err());
+            assert_eq!(pool.usage(), ResourceUsage::default());
+            let reader = snapshot.reader(|path: &str| {
+                assert_eq!(pool.usage().decoded, decoded);
+                assert_eq!(pool.usage().results, results);
+                assert!(matches!(
+                    snapshot.reader(get).query("orbits", 1, "default"),
+                    Err(Error::Limit)
+                ));
+                get(path)
+            });
+            assert_eq!(reader.query("orbits", 1, "default")?[0].id, "guide");
+        } else {
+            assert!(matches!(
+                snapshot.reader(get).query("orbits", 1, "default"),
+                Err(Error::Limit)
+            ));
+        }
+        assert_eq!(pool.usage(), ResourceUsage::default());
+    }
+    Ok(())
+}

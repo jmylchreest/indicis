@@ -539,17 +539,26 @@ where
         plan: &str,
         predicates: &[(&Map<String, String>, &str)],
     ) -> Result<Vec<Match>, Error> {
+        let stage = self.publication.plan(plan)?;
+        let reservation = self
+            .retained
+            .as_ref()
+            .map(|cache| cache.lock().map_err(|_| Error::Unavailable)?.query())
+            .transpose()?
+            .flatten();
+        let mut results = reservation.as_ref().map(|r| r.limits.results);
         let terms: Vec<_> = terms.into_iter().collect();
         let mut cache = Cache {
             reader: self,
             lengths: Map::new(),
-            budget: 64 << 20,
+            budget: reservation
+                .as_ref()
+                .map_or(64 << 20, |r| r.limits.decoded as u64),
             lex: Map::new(),
             tri: Map::new(),
         };
         // All branches share one byte budget and immutable object cache.
         // Keep every candidate until the outermost fusion has completed.
-        let stage = self.publication.plan(plan)?;
         let mut rows = stage.run(|engine| {
             let single = matches!(stage, plans::Stage::Single(_))
                 && matches!(self.publication.engines[engine], plans::Stage::Single(_));
@@ -574,7 +583,12 @@ where
                 let card = if let Some(index) = &self.eager {
                     index.cards.get(path).ok_or(Error::Invalid)?.clone()
                 } else if self.retained.is_some() {
-                    self.cached_card(path, &mut cache.budget)?.as_ref().clone()
+                    let card = self.cached_card(path, &mut cache.budget)?;
+                    if let Some(left) = &mut results {
+                        let charge = size_of::<Match>() + id.len() + card.bytes();
+                        *left = left.checked_sub(charge).ok_or(Error::Limit)?;
+                    }
+                    card.as_ref().clone()
                 } else {
                     parse(
                         (self.get)(path).map_err(|_| Error::Unavailable)?,

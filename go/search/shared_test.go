@@ -137,3 +137,109 @@ func TestSharedSnapshotBudget(t *testing.T) {
 		t.Fatal(n, e)
 	}
 }
+
+func TestQueryResources(t *testing.T) {
+	files, _, _ := compactSite(t, 1)
+	limits := StaticQueryLimits{Workspace: 2 << 20, Decoded: 1 << 20, Results: 1 << 20}
+	pool := NewResources(ResourceLimits{Retained: 2 << 20, StaticCache: 1 << 20, Queries: &limits})
+	limits.Workspace = 0 // construction copies the query settings
+	blocked, resume := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	opts := CacheOptions{Limit: 2 << 20, Shared: pool}
+	r, err := OpenSourceWithCache(func(path string) ([]byte, error) {
+		if path != "manifest.json" && first.CompareAndSwap(false, true) {
+			close(blocked)
+			<-resume
+			return nil, fs.ErrNotExist
+		}
+		return files[path], nil
+	}, "manifest.json", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	other, err := OpenWithCache(files.fsys(), "manifest.json", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	done := make(chan error, 1)
+	go func() { _, e := r.Query("rust", 2, "mixed"); done <- e }()
+	defer func() {
+		if resume != nil {
+			close(resume)
+		}
+	}()
+	select {
+	case <-blocked:
+	case err := <-done:
+		t.Fatal("early return", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("loader timeout")
+	}
+	usage, err := pool.Usage()
+	if err != nil || usage.Decoded != 1<<20 || usage.Results != 1<<20 {
+		t.Fatal(usage, err)
+	}
+	if n, e := pool.Used(); e != nil || n != 0 {
+		t.Fatal(n, e)
+	}
+	if hits, e := other.Query("rust", 2, "mixed"); !errors.Is(e, ErrLimit) || len(hits) != 0 {
+		t.Fatal(hits, e)
+	}
+	close(resume)
+	failure := <-done
+	resume = nil
+	if failure == nil {
+		t.Fatal("expected loader failure")
+	}
+	usage, err = pool.Usage()
+	if err != nil || usage.Decoded != 0 || usage.Results != 0 {
+		t.Fatal(usage, err)
+	}
+	hits, e := other.Query("rust", 2, "mixed")
+	if e != nil || len(hits) != 2 {
+		t.Fatal(hits, e)
+	}
+	usage, err = pool.Usage()
+	if err != nil || usage.StaticCache == 0 || usage.Decoded != 0 || usage.Results != 0 {
+		t.Fatal(usage, err)
+	}
+}
+
+func TestResourceLimitsOnColdAndWarmQueries(t *testing.T) {
+	files, _, _ := compactSite(t, 1)
+	for _, automatic := range []bool{false, true} {
+		for _, q := range []StaticQueryLimits{
+			{Workspace: 1 << 20, Decoded: 1, Results: 1 << 16},
+			{Workspace: 1 << 20, Decoded: 1 << 16, Results: 1},
+			{Workspace: 1 << 16, Decoded: 1 << 16, Results: 1 << 16},
+		} {
+			pool := NewResources(ResourceLimits{Retained: 1 << 20, StaticCache: 1 << 20, Queries: &q})
+			r, err := OpenWithCache(files.fsys(), "manifest.json", CacheOptions{Limit: 1 << 20, Automatic: automatic, Shared: pool})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hits, e := r.Query("rust", 2, "mixed"); !errors.Is(e, ErrLimit) || len(hits) != 0 {
+				t.Fatal(automatic, q, hits, e)
+			}
+			u, e := pool.Usage()
+			if e != nil || u.Results != 0 || u.Decoded != 0 || automatic && u.StaticCache == 0 {
+				t.Fatal(automatic, q, u, e)
+			}
+			r.Close()
+		}
+	}
+	pool := NewResources(ResourceLimits{Retained: 1 << 20, Derived: 1 << 20})
+	r, err := OpenWithCache(files.fsys(), "manifest.json", CacheOptions{Limit: 1 << 20, Automatic: true, Shared: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if hits, e := r.Query("rust", 2, "mixed"); e != nil || len(hits) != 2 {
+		t.Fatal(hits, e)
+	}
+	if u, e := pool.Usage(); e != nil || u != (ResourceUsage{}) {
+		t.Fatal(u, e)
+	}
+}

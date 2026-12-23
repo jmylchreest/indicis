@@ -67,6 +67,67 @@ query working sets still fit. Existing object and query resource limits
 continue to apply on hits and misses. An oversized query can return a limit
 error. The reader does not truncate candidates to fit the cache.
 
+## Separate retention and static query budgets
+
+Use a shared pool to stop static cache entries from taking the entire
+allowance for resident acceleration, or vice versa. The pool below can
+retain 96 MiB in total. Each category can use up to 64 MiB. Neither
+category can evict the other's objects. A separate 36 MiB workspace admits
+four concurrent static queries at 9 MiB apiece, even if retention is full.
+
+```go
+pool := search.NewResources(search.ResourceLimits{
+    Retained: 96 << 20, StaticCache: 64 << 20, Derived: 64 << 20,
+    Queries: &search.StaticQueryLimits{
+        Workspace: 36 << 20, Decoded: 8 << 20, Results: 1 << 20,
+    },
+})
+reader, err := search.OpenWithCache(fsys, "manifest.json", search.CacheOptions{
+    Limit: 32 << 20, Shared: pool,
+})
+if err != nil { return err }
+defer reader.Close()
+usage, err := pool.Usage()
+if err != nil { return err }
+log.Printf("cache %d, derived %d, reserved %d", usage.StaticCache,
+    usage.Derived, usage.Decoded + usage.Results)
+```
+
+Pass the same pool to `indicis.ResidentOptions.Shared` for a resident
+index or host view. In Rust, pass clones of this pool to
+`StaticCacheOptions.shared` and `Resident::with_budget`.
+
+```rust
+use indicis::{MemoryBudget, ResourceLimits, StaticQueryLimits};
+use std::sync::Arc;
+
+let pool = Arc::new(MemoryBudget::with_limits(ResourceLimits {
+    retained: 96 << 20, static_cache: 64 << 20, derived: 64 << 20,
+    queries: Some(StaticQueryLimits {
+        workspace: 36 << 20, decoded: 8 << 20, results: 1 << 20,
+    }),
+}));
+assert_eq!(pool.usage().static_cache, 0);
+```
+
+- A zero retention ceiling disables that category. Objects can bypass the
+  cache and automatic resident plans can scan without derived indexes.
+- Omit `Queries` (`None` in Rust) to keep the existing query limits. When
+  configured, both per-query amounts must be positive and fit together in
+  the remaining workspace. Admission is immediate. Insufficient space
+  returns `search.ErrLimit` or `Error::Limit` without a partial page.
+- Decoded bytes include cache hits and are capped at the existing 64 MiB
+  input limit. Fusion branches share one reservation. Result charges include
+  the native match structure, ID bytes and estimated card payload.
+- `Used` counts retention and builds. `Usage` also reports active query
+  reservations. Reservations end when native query execution returns,
+  including on failure. Caller-owned results are outside the pool.
+
+These are logical byte limits. They exclude manifest loading, automatic
+preload workspace, resident base records, resident query execution, score
+accumulators, allocator overhead and host or ABI copies. They cannot guarantee
+an RSS ceiling. The JavaScript reader has its own cache lifecycle.
+
 ## Let the reader choose retention
 
 Supply a cache budget in bytes. Automatic mode never guesses how much RAM

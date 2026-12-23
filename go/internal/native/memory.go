@@ -10,16 +10,66 @@ type Memory struct {
 	SharedDerived uint64 `json:"shared_derived"`
 	PoolUsed      uint64 `json:"pool_used"`
 }
+
+// ResourceLimits sets independent byte ceilings. Zero allows no storage
+// in that category. A nil Queries keeps the standard static query limits.
+type ResourceLimits struct {
+	Retained    uint64             `json:"retained"`
+	StaticCache uint64             `json:"static_cache"`
+	Derived     uint64             `json:"derived"`
+	Queries     *StaticQueryLimits `json:"queries,omitempty"`
+}
+
+// StaticQueryLimits reserves Decoded plus Results per active static query.
+// Workspace is the aggregate allowance, separate from retention.
+type StaticQueryLimits struct {
+	Workspace uint64 `json:"workspace"`
+	Decoded   uint64 `json:"decoded"`
+	Results   uint64 `json:"results"`
+}
+
+// ResourceUsage reports current retention charges and query reservations.
+type ResourceUsage struct {
+	StaticCache uint64 `json:"static_cache"`
+	Derived     uint64
+	Decoded     uint64
+	Results     uint64
+}
+
 type pool struct {
-	ID    uint64 `json:"id"`
-	Limit uint64 `json:"limit"`
+	ID     uint64          `json:"id"`
+	Limit  *uint64         `json:"limit,omitempty"`
+	Limits *ResourceLimits `json:"limits,omitempty"`
 }
 
 var nextBudget atomic.Uint64
 
 type Budget struct{ p pool }
 
-func NewBudget(limit uint64) *Budget { return &Budget{pool{nextBudget.Add(1), limit}} }
+func NewBudget(limit uint64) *Budget { return &Budget{pool{ID: nextBudget.Add(1), Limit: &limit}} }
+
+// NewResources copies the configuration so callers cannot change a live pool.
+func NewResources(limits ResourceLimits) *Budget {
+	if limits.Queries != nil {
+		q := *limits.Queries
+		limits.Queries = &q
+	}
+	// A legacy library requires limit. Omit it so unsupported limits fail closed.
+	return &Budget{pool{ID: nextBudget.Add(1), Limits: &limits}}
+}
+
+// Usage returns a consistent breakdown across attached snapshots.
+func (b *Budget) Usage() (ResourceUsage, error) {
+	var out ResourceUsage
+	if b == nil || b.p.ID == 0 {
+		return out, ErrInvalid
+	}
+	err := call(struct {
+		operation
+		Pool pool `json:"pool"`
+	}{operation{"ranked", "resources", 0}, b.p}, nil, &out)
+	return out, err
+}
 
 // Descriptor supplies the same pool identity to the host database ABI.
 func (b *Budget) Descriptor() (any, error) {

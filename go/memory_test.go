@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/jmylchreest/indicis/go/search"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/jmylchreest/indicis/go/search"
 )
 
 func TestStaticAndResidentPool(t *testing.T) {
 	ctx := context.Background()
-	pool := NewMemoryBudget(64 << 20)
+	pool := NewResources(ResourceLimits{Retained: 64 << 20, StaticCache: 1 << 20, Derived: 32 << 20})
 	dir := t.TempDir()
 	if _, err := search.Build([]search.Doc{{ID: "a", Body: "rust"}}, search.DirWriter(dir), search.BuildOptions{}); err != nil {
 		t.Fatal(err)
@@ -45,6 +46,10 @@ func TestStaticAndResidentPool(t *testing.T) {
 		}
 	}
 	check(stats.Used + mem.Prepared + mem.Postings)
+	usage, err := pool.Usage()
+	if err != nil || usage.StaticCache != stats.Used || usage.Derived != mem.Prepared+mem.Postings {
+		t.Fatal(usage, err)
+	}
 	s.Close()
 	check(mem.Prepared + mem.Postings)
 	r.Close()

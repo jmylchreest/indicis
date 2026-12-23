@@ -6,6 +6,21 @@ import "github.com/jmylchreest/indicis/go/internal/native"
 // and charges retained by older readers. Copies share a single budget.
 type MemoryBudget = native.Budget
 
+// ResourceLimits caps combined retention, static cache and derived data in bytes.
+// A nil Queries leaves the existing per-query limits in effect.
+type ResourceLimits = native.ResourceLimits
+
+// StaticQueryLimits sets the shared workspace and per-query decoded input
+// and result allowances for static snapshots. All values are bytes.
+type StaticQueryLimits = native.StaticQueryLimits
+
+// ResourceUsage reports retained and reserved bytes across attached collections.
+type ResourceUsage = native.ResourceUsage
+
+// NewResources creates a shared pool. Zero disables the corresponding resource.
+// Inspect Usage for the breakdown. Used counts only retained data and builds.
+func NewResources(limits ResourceLimits) *MemoryBudget { return native.NewResources(limits) }
+
 // NewMemoryBudget creates a host-managed pool. Zero disables derived storage.
 func NewMemoryBudget(limit uint64) *MemoryBudget { return native.NewBudget(limit) }
 

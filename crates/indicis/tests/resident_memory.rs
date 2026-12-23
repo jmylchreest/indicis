@@ -59,3 +59,27 @@ fn last_reader_releases_charge() {
     drop(hot);
     assert_eq!(shared.used(), 0);
 }
+
+#[test]
+fn category_limits_preserve_exact_fallback() {
+    let raw = base();
+    let cost = raw.configured(options()).expect("cost").memory().postings;
+    for (retained, derived, expected) in [(cost, 0, 0), (0, cost, 0), (cost, cost, cost)] {
+        let pool = Arc::new(MemoryBudget::with_limits(indicis::ResourceLimits {
+            retained,
+            static_cache: 0,
+            derived,
+            queries: None,
+        }));
+        let hot = raw
+            .with_budget(pool.clone())
+            .configured(options())
+            .expect("view");
+        assert_eq!(pool.usage().derived, expected);
+        assert_eq!(pool.used(), expected);
+        let q = Request::literal("needle");
+        assert_eq!(hot.search(&q).expect("exact").hits.len(), 1);
+        drop(hot);
+        assert_eq!(pool.usage(), indicis::ResourceUsage::default());
+    }
+}

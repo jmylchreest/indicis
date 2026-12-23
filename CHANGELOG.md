@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Go now sends the explicit automatic mode flag when opening pooled readers with on-demand retention.
+
 ### Changed
 
 - The static publication matrix checks Rust, purego and JavaScript results together. Rust and Go also compare cache accounting at six memory budget ratios.
@@ -9,6 +13,8 @@
 - Static ranking reuses document lengths and filter results across matching terms and skips unused fusion explanations.
 
 ### Added
+
+- Rust and Go [resource pools](docs/budgeted-static.md#separate-retention-and-static-query-budgets) can separately cap static cache and resident acceleration, reserve static query input and result bytes, and report live charges.
 
 - Go host views support budgeted acceleration across incremental publications with `ConfigureHost` and `HostMemory`.
 - Rust and Go static readers coalesce concurrent object loads and can share a retention budget with other readers and resident indexes.
