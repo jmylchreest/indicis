@@ -2,7 +2,9 @@ package indicis
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 )
 
 func TestUnifiedOpenResidencyModes(t *testing.T) {
@@ -64,4 +66,24 @@ func TestUnifiedOpenResidencyModes(t *testing.T) {
 	if err != nil || used != 0 {
 		t.Fatalf("expected pool released to 0, got used=%d err=%v", used, err)
 	}
+
+	// Verify Revoke wakes a waiter blocked on the gate immediately.
+	r, err := Open(ctx, dir, OpenOptions{Residency: ResidencyBudgeted, Budget: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.gate <- struct{}{}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.Trim(ctx)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	r.Revoke()
+	if err := <-errCh; !errors.Is(err, ErrRevoked) {
+		<-r.gate
+		r.Close()
+		t.Fatalf("expected ErrRevoked on revoked waiter, got %v", err)
+	}
+	<-r.gate
+	r.Close()
 }

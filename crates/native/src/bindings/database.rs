@@ -521,8 +521,9 @@ fn unified(
             if trim {
                 reader.trim();
             }
+            let stats = reader.page_stats().unwrap_or_default();
             drop(guard);
-            host.reply(&indicis::PageStats::default())
+            host.reply(&stats)
         }
         Action::Read { query, .. } => {
             let result = reader.search_until(&query, || cancelled(host))?;
