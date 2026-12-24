@@ -55,7 +55,7 @@ fn retain<T: Ord>(top: &mut BinaryHeap<T>, row: T, k: usize) {
     }
 }
 impl<S: Storage> Database<S> {
-    fn all_binary(&self) -> bool {
+    pub(super) fn all_binary(&self) -> bool {
         if self.head.version == 2 {
             self.head.directory.values().all(|d| d.all_binary)
         } else {
