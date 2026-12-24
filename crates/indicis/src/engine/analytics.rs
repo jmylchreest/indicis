@@ -269,7 +269,8 @@ impl Accumulator {
         let Some(pool) = self.spill.clone() else {
             return Err(res.err().unwrap_or(Error::Limit));
         };
-        if self.facets.values().all(Map::is_empty) && self.root.as_ref().is_none_or(|b| b.count == 0)
+        if self.facets.values().all(Map::is_empty)
+            && self.root.as_ref().is_none_or(|b| b.count == 0)
         {
             return Err(res.err().unwrap_or(Error::Limit));
         }
@@ -297,8 +298,7 @@ impl Accumulator {
             facets: std::mem::take(&mut self.facets),
             root: self.root.take(),
         };
-        let bytes =
-            zeroize::Zeroizing::new(serde_json::to_vec(&snap).map_err(|_| Error::Invalid)?);
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&snap).map_err(|_| Error::Invalid)?);
         let handle = pool.write_until(&bytes, cancel)?;
         self.spilled.push(handle);
         self.facets = self

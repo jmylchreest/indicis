@@ -1032,8 +1032,8 @@ fn workspace_spill_completes_exact_analytics_and_enforces_quota() {
             r
         })
         .collect();
-    let _writer = Database::import(store.clone(), weights, Options::default(), rows)
-        .expect("import");
+    let _writer =
+        Database::import(store.clone(), weights, Options::default(), rows).expect("import");
 
     let mut q = Request::literal("alpha");
     q.limit = 5;
@@ -1099,8 +1099,12 @@ fn workspace_spill_completes_exact_analytics_and_enforces_quota() {
     assert_eq!(got.total, want.total);
     assert_eq!(got.facets, want.facets);
     assert_eq!(
-        got.aggregate.as_ref().map(|b| (b.count, b.sum, b.min, b.max)),
-        want.aggregate.as_ref().map(|b| (b.count, b.sum, b.min, b.max))
+        got.aggregate
+            .as_ref()
+            .map(|b| (b.count, b.sum, b.min, b.max)),
+        want.aggregate
+            .as_ref()
+            .map(|b| (b.count, b.sum, b.min, b.max))
     );
     assert_eq!(pool.used(), 0);
     assert_eq!(std::fs::read_dir(spill_dir.path()).expect("ls").count(), 0);
