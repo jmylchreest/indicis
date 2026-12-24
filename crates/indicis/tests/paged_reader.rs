@@ -882,3 +882,94 @@ fn workspace_bounds_analytics_and_projection() {
         Err(Error::Limit)
     ));
 }
+
+#[test]
+fn refresh_reuses_unchanged_dirs_and_blocks_and_preserves_on_corrupt_commit() {
+    use indicis::{Changes, MemoryBudget, Storage};
+    let store = CountingStore::new();
+    let rows: Vec<Record> = (0..120)
+        .map(|i| {
+            Record::new(
+                if i % 2 == 0 { "ns-a" } else { "ns-b" },
+                format!("{i:04}"),
+                format!("alpha {}", i % 11),
+            )
+        })
+        .collect();
+    let mut writer = Database::import(store.clone(), Weights::default(), Options::default(), rows)
+        .expect("import");
+    assert_eq!(writer.publish_directory(1).expect("publish v2"), 2);
+
+    let pool = std::sync::Arc::new(MemoryBudget::new(8 << 20));
+    let mut reader = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 8 << 20,
+            workspace: 1 << 20,
+            shared: Some(pool.clone()),
+        },
+    )
+    .expect("open v2");
+    assert_eq!(reader.generation(), 2);
+    let q = Request::literal("alpha");
+    let first = reader
+        .search_until(&q, |ns, _| ns == "ns-a", || false)
+        .expect("warm gen 2");
+    assert_eq!(first.total, 60);
+    let warm_dir_reads = store.dir_reads();
+    let warm_block_reads = store.block_reads();
+    assert!(warm_dir_reads > 0 && warm_block_reads > 0);
+
+    // Repeated search hits both dir-* and block-* caches with zero storage reads.
+    store.reset_reads();
+    let repeat = reader
+        .search_until(&q, |ns, _| ns == "ns-b", || false)
+        .expect("repeat auth switch");
+    assert_eq!(repeat.total, 60);
+    assert_eq!(store.dir_reads(), 0);
+    assert_eq!(store.block_reads(), 0);
+
+    // Advance writer by one record (updating only 1 bucket slot).
+    let gen3 = writer
+        .commit(
+            2,
+            Changes {
+                records: vec![Record::new("ns-a", "new", "alpha brandnew")],
+                delete: Vec::new(),
+            },
+        )
+        .expect("commit gen 3");
+    assert_eq!(gen3, 3);
+
+    // Refresh reads only the root, zero dir-* and zero block-* objects.
+    store.reset_reads();
+    assert_eq!(reader.refresh().expect("refresh"), 3);
+    assert_eq!(reader.generation(), 3);
+    assert_eq!(store.dir_reads(), 0);
+    assert_eq!(store.block_reads(), 0);
+
+    // Next search reads only the single changed bucket's dir-* and new block-*.
+    let after = reader
+        .search_until(&q, |ns, _| ns == "ns-a", || false)
+        .expect("search gen 3");
+    assert_eq!(after.total, 61);
+    assert_eq!(store.dir_reads(), 1);
+    assert_eq!(store.block_reads(), 1);
+
+    // A corrupt commit-4 must fail refresh without disturbing generation 3.
+    let mut store_mut = store;
+    store_mut
+        .create("commit-4", b"corrupt-manifest")
+        .expect("corrupt commit");
+    assert!(matches!(reader.refresh(), Err(Error::Invalid)));
+    assert_eq!(reader.generation(), 3);
+    assert_eq!(
+        reader
+            .search_until(&q, |ns, _| ns == "ns-a", || false)
+            .expect("still gen 3")
+            .total,
+        61
+    );
+    drop(reader);
+    assert_eq!(pool.usage().primary, 0);
+}
