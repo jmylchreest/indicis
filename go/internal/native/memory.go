@@ -3,12 +3,16 @@ package native
 import "sync/atomic"
 
 type Memory struct {
-	Base          uint64
-	SharedBase    uint64 `json:"shared_base"`
-	Prepared      uint64
-	Postings      uint64
-	SharedDerived uint64 `json:"shared_derived"`
-	PoolUsed      uint64 `json:"pool_used"`
+	Base             uint64
+	SharedBase       uint64 `json:"shared_base"`
+	Prepared         uint64
+	Postings         uint64
+	SharedDerived    uint64 `json:"shared_derived"`
+	PoolUsed         uint64 `json:"pool_used"`
+	OffloadBytes     uint64 `json:"offload_bytes"`
+	Offloads         uint64 `json:"offloads"`
+	Reloads          uint64 `json:"reloads"`
+	OffloadFallbacks uint64 `json:"offload_fallbacks"`
 }
 
 // ResourceLimits sets independent byte ceilings. Zero allows no storage

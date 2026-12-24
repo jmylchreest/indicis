@@ -27,6 +27,8 @@ pub(super) enum Action {
         #[serde(default)]
         cancellable: bool,
         pool: Option<Pool>,
+        #[serde(default)]
+        offload: Option<indicis::OffloadOptions>,
     },
     Explain {
         id: u64,
@@ -104,17 +106,19 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             id,
             options,
             pool,
+            offload,
             cancellable,
         } => {
             let old = snapshot(id)?;
-            let attached = pool
-                .map(|p| p.resolve().map(|pool| old.with_budget(pool)))
-                .transpose()?;
+            let mut base = match pool {
+                Some(p) => old.with_budget(p.resolve()?),
+                None => (*old).clone(),
+            };
+            if let Some(cfg) = offload {
+                base = base.with_offload(indicis::OffloadPool::new(cfg)?);
+            }
             let next = Arc::new(
-                attached
-                    .as_ref()
-                    .unwrap_or(&old)
-                    .configured_until(options, || cancellable && host.send(7, "", &[]) != 0)?,
+                base.configured_until(options, || cancellable && host.send(7, "", &[]) != 0)?,
             );
             let mut indexes = INDEXES.lock().map_err(|_| Error::Unavailable)?;
             let slot = indexes.get_mut(&id).ok_or(Error::Invalid)?;

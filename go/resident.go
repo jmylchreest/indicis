@@ -19,6 +19,9 @@ const (
 // Capability describes one compiled strategy and its index schema.
 type Capability = native.Capability
 
+// OffloadOptions configures opt-in private ephemeral disk offload for derived chunks.
+type OffloadOptions = native.OffloadOptions
+
 // ResidentOptions controls optional postings and policy analysis. Budget is
 // the maximum derived data charge in bytes. Zero disables derived data.
 type ResidentOptions = native.ResidentOptions

@@ -167,3 +167,113 @@ fn database_resident_with_selective_and_all_engines_reuses_derived_on_refresh() 
     drop(all);
     assert_eq!(pool.usage(), indicis::ResourceUsage::default());
 }
+
+#[test]
+fn resident_offload_spills_reloads_reuses_and_cleans_up() {
+    use indicis::{Changes, Database, FileStore, OffloadOptions, OffloadPool, Options};
+    let db_dir = tempfile::tempdir().expect("db dir");
+    let spill_dir = tempfile::tempdir().expect("spill dir");
+    let rows: Vec<Record> = (0..120)
+        .map(|i| {
+            let word = if i % 15 == 0 { "needle" } else { "haystack" };
+            let mut r = Record::new(
+                if i % 2 == 0 { "ns-a" } else { "ns-b" },
+                format!("{i:04}"),
+                format!("{word} token{i} runtime"),
+            );
+            r.tags.insert("kind".into(), vec!["doc".into()]);
+            r
+        })
+        .collect();
+    let mut db = Database::import(
+        FileStore::open(db_dir.path()).expect("store"),
+        Weights::default(),
+        Options::default(),
+        rows,
+    )
+    .expect("import");
+
+    let offload = OffloadPool::new(OffloadOptions {
+        dir: spill_dir.path().to_path_buf(),
+        max_bytes: 16 << 20,
+    })
+    .expect("offload pool");
+
+    // Zero RAM budget forces every derived chunk to offload to private scratch storage.
+    let mut spilled = db
+        .resident(|ns, _| ns == "ns-a")
+        .expect("base")
+        .with_offload(offload.clone())
+        .configured(ResidentOptions::all(0))
+        .expect("configure offload");
+    let mem = spilled.memory();
+    assert_eq!(mem.postings, 0);
+    assert_eq!(mem.prepared, 0);
+    assert!(mem.offloads > 0);
+    assert!(mem.offload_bytes > 0);
+    assert_eq!(mem.offload_fallbacks, 0);
+
+    // Query reloads offloaded chunks and preserves exact parity with scan.
+    let q = Request::literal("needle");
+    let mut diag = indicis::Diagnostics::default();
+    let res = spilled
+        .search_with(&q, &Selection::default(), Some(&mut diag))
+        .expect("search spilled");
+    let scan_res = spilled
+        .search_with(
+            &q,
+            &Selection {
+                engines: vec![Engine::Scan],
+                ..Selection::default()
+            },
+            None,
+        )
+        .expect("search scan");
+    assert_eq!(res.total, scan_res.total);
+    assert_eq!(
+        res.hits.iter().map(|h| &h.id).collect::<Vec<_>>(),
+        scan_res.hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+    assert!(diag.reloads > 0);
+    assert_eq!(diag.offload_fallbacks, 0);
+
+    // Incremental refresh reuses unchanged offloaded handles.
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("ns-a", "new", "needle brandnew")],
+            delete: Vec::new(),
+        },
+    )
+    .expect("commit");
+    let _reused = db
+        .refresh(&mut spilled, |ns, _| ns == "ns-a")
+        .expect("refresh");
+    assert_eq!(
+        spilled.search(&q).expect("after refresh").total,
+        scan_res.total + 1
+    );
+    drop(spilled);
+    assert_eq!(offload.used(), 0);
+    assert_eq!(std::fs::read_dir(spill_dir.path()).expect("ls").count(), 0);
+
+    // Tiny disk quota falls back cleanly to exact scan without error.
+    let tiny = OffloadPool::new(OffloadOptions {
+        dir: spill_dir.path().to_path_buf(),
+        max_bytes: 1,
+    })
+    .expect("tiny pool");
+    let fallback_view = db
+        .resident(|ns, _| ns == "ns-a")
+        .expect("base")
+        .with_offload(tiny.clone())
+        .configured(ResidentOptions::all(0))
+        .expect("configure tiny");
+    let mut fdiag = indicis::Diagnostics::default();
+    let fres = fallback_view
+        .search_with(&q, &Selection::default(), Some(&mut fdiag))
+        .expect("search fallback");
+    assert_eq!(fres.total, scan_res.total + 1);
+    assert!(fdiag.offload_fallbacks > 0);
+    assert_eq!(tiny.used(), 0);
+}

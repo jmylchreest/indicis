@@ -163,14 +163,27 @@ pub struct Diagnostics {
     pub matching_ns: u64,
     /// Ranking and projection time.
     pub ranking_ns: u64,
+    /// Live scratch bytes offloaded to disk in the attached [`crate::OffloadPool`].
+    pub offload_bytes: u64,
+    /// Cumulative derived chunks offloaded to scratch storage.
+    pub offloads: u64,
+    /// Cumulative derived chunk reloads from scratch storage.
+    pub reloads: u64,
+    /// Cumulative fallback-to-scan events caused by offload quota or I/O errors.
+    pub offload_fallbacks: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Acceleration {
     pool: Option<Arc<MemoryBudget>>,
+    offload: Option<Arc<crate::OffloadPool>>,
     options: ResidentOptions,
     reused: usize,
     chunks: Vec<Option<Arc<Derived>>>,
+    spilled: Vec<Option<Arc<crate::SpillHandle>>>,
+    offloads: std::sync::atomic::AtomicU64,
+    reloads: std::sync::atomic::AtomicU64,
+    offload_fallbacks: std::sync::atomic::AtomicU64,
     bytes: usize,
 }
 impl Acceleration {
@@ -657,49 +670,93 @@ impl Resident {
         let old = &prior.acceleration;
         let mut next = Acceleration {
             pool: old.pool.clone(),
+            offload: old.offload.clone(),
             options,
             ..Default::default()
         };
-        if next.enabled() && next.options.budget > 0 {
+        if next.enabled() {
             let mut reuse = HashMap::new();
+            let mut reuse_spill = HashMap::new();
             if old.options == next.options && self.weights == prior.weights {
-                for (part, data) in prior.parts.iter().zip(&old.chunks) {
-                    if let Some(data) = data {
+                for (i, part) in prior.parts.iter().enumerate() {
+                    if let Some(data) = old.chunks.get(i).and_then(Option::as_ref) {
                         reuse.insert(Arc::as_ptr(&part.chunk), data);
+                    }
+                    if let Some(handle) = old.spilled.get(i).and_then(Option::as_ref) {
+                        reuse_spill.insert(Arc::as_ptr(&part.chunk), handle);
                     }
                 }
             }
             for part in self.parts.iter() {
-                let left = next.options.budget - next.bytes;
+                let left = next.options.budget.saturating_sub(next.bytes);
                 let mut aborted = false;
-                let data = reuse
-                    .get(&Arc::as_ptr(&part.chunk))
-                    .filter(|d| d.bytes <= left)
-                    .map(|d| {
-                        next.reused += 1;
-                        Arc::clone(d)
-                    })
-                    .or_else(|| {
-                        memory::build(next.pool.as_ref(), left, |limit| {
-                            Derived::build(
-                                &part.chunk,
-                                &self.weights,
-                                &next.options,
-                                limit,
-                                &mut || {
-                                    aborted = cancel();
-                                    aborted
-                                },
-                            )
+                let data = if left > 0 {
+                    reuse
+                        .get(&Arc::as_ptr(&part.chunk))
+                        .filter(|d| d.bytes <= left)
+                        .map(|d| {
+                            next.reused += 1;
+                            Arc::clone(d)
                         })
-                    });
+                        .or_else(|| {
+                            memory::build(next.pool.as_ref(), left, |limit| {
+                                Derived::build(
+                                    &part.chunk,
+                                    &self.weights,
+                                    &next.options,
+                                    limit,
+                                    &mut || {
+                                        aborted = cancel();
+                                        aborted
+                                    },
+                                )
+                            })
+                        })
+                } else {
+                    None
+                };
                 if aborted {
                     return Err(Error::Cancelled);
                 }
+                let mut spill = None;
                 if let Some(d) = &data {
                     next.bytes += d.bytes;
+                } else if let Some(offload) = next.offload.as_ref().filter(|p| p.limit() > 0) {
+                    if let Some(existing) = reuse_spill.get(&Arc::as_ptr(&part.chunk)) {
+                        next.reused += 1;
+                        spill = Some(Arc::clone(existing));
+                    } else if let Some(temp) = Derived::build(
+                        &part.chunk,
+                        &self.weights,
+                        &next.options,
+                        64 << 20,
+                        &mut || {
+                            aborted = cancel();
+                            aborted
+                        },
+                    ) {
+                        if aborted {
+                            return Err(Error::Cancelled);
+                        }
+                        if let Ok(encoded) = codec::encode(&temp)
+                            && let Ok(handle) = offload.write_until(&encoded, cancel)
+                        {
+                            next.offloads
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            spill = Some(handle);
+                        } else {
+                            if cancel() {
+                                return Err(Error::Cancelled);
+                            }
+                            next.offload_fallbacks
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else if aborted {
+                        return Err(Error::Cancelled);
+                    }
                 }
                 next.chunks.push(data);
+                next.spilled.push(spill);
             }
         }
         if cancel() {
@@ -822,6 +879,19 @@ impl Resident {
                 generation: self.generation,
                 index_bytes: self.acceleration.bytes,
                 chunks_reused: self.acceleration.reused,
+                offload_bytes: self.acceleration.offload.as_ref().map_or(0, |p| p.used()),
+                offloads: self
+                    .acceleration
+                    .offloads
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                reloads: self
+                    .acceleration
+                    .reloads
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                offload_fallbacks: self
+                    .acceleration
+                    .offload_fallbacks
+                    .load(std::sync::atomic::Ordering::Relaxed),
                 ..Diagnostics::default()
             };
         }
@@ -832,6 +902,14 @@ impl Resident {
                 .saturating_sub(d.matching_ns)
                 .saturating_sub(d.ranking_ns);
             d.hits_returned = results.hits.len();
+            d.reloads = self
+                .acceleration
+                .reloads
+                .load(std::sync::atomic::Ordering::Relaxed);
+            d.offload_fallbacks = self
+                .acceleration
+                .offload_fallbacks
+                .load(std::sync::atomic::Ordering::Relaxed);
         }
         Ok(results)
     }
@@ -896,7 +974,9 @@ impl Resident {
                 if !auto && partial {
                     return Err(Error::Unavailable);
                 }
-                if self.acceleration.chunks.iter().any(Option::is_some) {
+                if self.acceleration.chunks.iter().any(Option::is_some)
+                    || self.acceleration.spilled.iter().any(Option::is_some)
+                {
                     used.push(engine);
                 }
             }
@@ -920,6 +1000,74 @@ impl Resident {
         Ok(used)
     }
 
+    fn reload_spilled(
+        &self,
+        selection: &Selection,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Vec<Option<Derived>>, Error> {
+        let mut out = Vec::with_capacity(self.parts.len());
+        if selection.engines.contains(&Engine::Scan) || self.acceleration.spilled.is_empty() {
+            return Ok(out);
+        }
+        for index in 0..self.parts.len() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let hot = self
+                .acceleration
+                .chunks
+                .get(index)
+                .is_some_and(Option::is_some);
+            let loaded = if hot {
+                None
+            } else if let Some(handle) = self
+                .acceleration
+                .spilled
+                .get(index)
+                .and_then(Option::as_ref)
+            {
+                match handle
+                    .read_until(cancel)
+                    .and_then(|raw| codec::decode(&raw))
+                {
+                    Ok(d) => {
+                        self.acceleration
+                            .reloads
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Some(d)
+                    }
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(_) => {
+                        self.acceleration
+                            .offload_fallbacks
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            out.push(loaded);
+        }
+        Ok(out)
+    }
+
+    fn chunk_data<'a>(
+        &'a self,
+        index: usize,
+        reloaded: &'a [Option<Derived>],
+        selection: &Selection,
+    ) -> Option<&'a Derived> {
+        if selection.engines.contains(&Engine::Scan) {
+            return None;
+        }
+        self.acceleration
+            .chunks
+            .get(index)
+            .and_then(Option::as_deref)
+            .or_else(|| reloaded.get(index).and_then(Option::as_ref))
+    }
+
     pub(super) fn execute(
         &self,
         q: &Request,
@@ -936,18 +1084,14 @@ impl Resident {
         let engines = self.resolve(q, selection, plan, &groups, stats.as_deref_mut())?;
         let mut candidates = Vec::new();
         let mut reads = 0;
+        let reloaded_chunks = self.reload_spilled(selection, cancel)?;
         for (index, part) in self.parts.iter().enumerate() {
             if cancel() {
                 return Err(Error::Cancelled);
             }
             let c = &part.chunk;
             let n = c.rows.len();
-            let data = self
-                .acceleration
-                .chunks
-                .get(index)
-                .and_then(Option::as_deref)
-                .filter(|_| !selection.engines.contains(&Engine::Scan));
+            let data = self.chunk_data(index, &reloaded_chunks, selection);
             let chunk = ChunkPlan::new(
                 data,
                 n,
