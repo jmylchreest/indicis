@@ -52,6 +52,7 @@ struct Pages {
     stats: PageStats,
     blocks: Map<String, Cached>,
     order: Map<u64, String>,
+    dir_bytes: usize,
 }
 
 impl Pages {
@@ -77,7 +78,8 @@ impl Pages {
         let _ = Page::open(&bytes, block.count)?;
         let size = bytes.len();
         self.stats.decoded = self.stats.decoded.saturating_add(size as u64);
-        if size > self.options.cache {
+        let budget = self.options.cache.saturating_sub(self.dir_bytes);
+        if size > budget {
             self.stats.bypasses += 1;
             return Ok(bytes);
         }
@@ -98,12 +100,12 @@ impl Pages {
                 self.stats.bypasses += 1;
                 return Ok(bytes);
             };
-            while self.stats.used > self.options.cache - size {
+            while self.stats.used > budget - size {
                 self.evict()?;
             }
             Some(charge)
         } else {
-            while self.stats.used > self.options.cache - size {
+            while self.stats.used > budget - size {
                 self.evict()?;
             }
             None
@@ -135,9 +137,8 @@ fn dir_size(blocks: &[Block]) -> usize {
 
 fn load_dir(
     store: &impl Storage,
-    pages: &Pages,
+    pages: &mut Pages,
     dirs: &mut Map<String, Vec<Block>>,
-    dir_bytes: &mut usize,
     entry: &super::super::directory::DirEntry,
 ) -> Result<Vec<Block>, Error> {
     if let Some(cached) = dirs.get(&entry.name) {
@@ -145,9 +146,9 @@ fn load_dir(
     }
     let loaded = super::super::directory::read(store, entry)?;
     let est = dir_size(&loaded);
-    let used = pages.stats.used.saturating_add(*dir_bytes);
+    let used = pages.stats.used.saturating_add(pages.dir_bytes);
     if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
-        *dir_bytes += est;
+        pages.dir_bytes += est;
         dirs.insert(entry.name.clone(), loaded.clone());
     }
     Ok(loaded)
@@ -159,7 +160,6 @@ pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, Vec<Block>>,
-    dir_bytes: usize,
 }
 
 impl<S: Storage> PagedReader<S> {
@@ -174,9 +174,9 @@ impl<S: Storage> PagedReader<S> {
                 stats: PageStats::default(),
                 blocks: Map::new(),
                 order: Map::new(),
+                dir_bytes: 0,
             },
             dirs: Map::new(),
-            dir_bytes: 0,
         })
     }
     /// Generation currently pinned by this reader.
@@ -206,10 +206,10 @@ impl<S: Storage> PagedReader<S> {
                 .collect();
             self.dirs
                 .retain(|name, _| live_dirs.contains(name.as_str()));
-            self.dir_bytes = self.dirs.values().map(|blocks| dir_size(blocks)).sum();
+            self.pages.dir_bytes = self.dirs.values().map(|blocks| dir_size(blocks)).sum();
         } else {
             self.dirs.clear();
-            self.dir_bytes = 0;
+            self.pages.dir_bytes = 0;
             let live_blocks: std::collections::BTreeSet<&str> = self
                 .db
                 .head
@@ -243,8 +243,8 @@ impl<S: Storage> PagedReader<S> {
     pub fn trim(&mut self) {
         self.db.store.clear_cache();
         self.dirs.clear();
-        self.dir_bytes = 0;
         let pages = &mut self.pages;
+        pages.dir_bytes = 0;
         pages.stats.evictions += pages.blocks.len() as u64;
         pages.blocks.clear();
         pages.order.clear();
@@ -283,13 +283,7 @@ impl<S: Storage> PagedReader<S> {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                let blocks = load_dir(
-                    &self.db.store,
-                    &self.pages,
-                    &mut self.dirs,
-                    &mut self.dir_bytes,
-                    entry,
-                )?;
+                let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, entry)?;
                 for block in blocks.into_iter().filter(|b| b.possible(q, w)) {
                     visit_one(
                         &mut self.pages,

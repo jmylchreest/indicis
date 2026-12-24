@@ -187,7 +187,7 @@ pub(super) fn decode(raw: &[u8], entry: &DirEntry) -> Result<Vec<Block>, Error> 
         return Err(Error::Invalid);
     }
     let count = usize::try_from(cur.u32()?).map_err(|_| Error::Limit)?;
-    if count != entry.count {
+    if count != entry.count || count > cur.0.len() / MIN_ENTRY {
         return Err(Error::Invalid);
     }
     let mut blocks = Vec::with_capacity(count);
@@ -244,7 +244,6 @@ pub(super) fn decode(raw: &[u8], entry: &DirEntry) -> Result<Vec<Block>, Error> 
 }
 
 /// Fetch, verify digest, decompress if needed, and decode a directory page from storage.
-#[allow(dead_code)] // Wired into paged directory readers in the follow-up increment.
 pub(super) fn read(store: &impl Storage, entry: &DirEntry) -> Result<Vec<Block>, Error> {
     entry.validate()?;
     let data = store.get(&entry.name)?;
@@ -332,6 +331,24 @@ mod tests {
         let mut bad_ver = raw.to_vec();
         bad_ver[4] = 2;
         assert!(matches!(decode(&bad_ver, &entry), Err(Error::Invalid)));
+
+        // Reject forged huge count before Vec::with_capacity pre-allocation.
+        let mut forged = Vec::with_capacity(9);
+        forged.extend_from_slice(MAGIC);
+        forged.push(VERSION);
+        forged.extend_from_slice(&u32::MAX.to_le_bytes());
+        let forged_entry = DirEntry {
+            name: dir_id(&forged),
+            count: u32::MAX as usize,
+            rows: 1,
+            compressed: false,
+            codec: Some(0),
+            all_binary: true,
+        };
+        assert!(matches!(
+            decode(&forged, &forged_entry),
+            Err(Error::Invalid)
+        ));
 
         // Reject summary mismatches.
         let mut bad_rows = entry.clone();
