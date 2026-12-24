@@ -137,6 +137,7 @@ fn compare(n: usize, reps: usize, mode: &str) -> Result<()> {
             "scan" => view,
             _ => view.configured(ResidentOptions {
                 engines: vec![Engine::Trigram],
+                trigram_fields: Vec::new(),
                 prepare: mode == "identifier",
                 budget: 64 << 20,
             })?,
