@@ -20,8 +20,10 @@ mod directory;
 mod fragments;
 mod maintenance;
 mod resident;
+mod unified;
 pub use maintenance::*;
 pub use resident::*;
+pub use unified::*;
 #[cfg(feature = "encrypted")]
 mod encrypted;
 pub use backend::{FileStore, Storage};

@@ -128,6 +128,7 @@ pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, Vec<Block>>,
+    dir_bytes: usize,
 }
 
 impl<S: Storage> PagedReader<S> {
@@ -144,6 +145,7 @@ impl<S: Storage> PagedReader<S> {
                 order: Map::new(),
             },
             dirs: Map::new(),
+            dir_bytes: 0,
         })
     }
     /// Generation currently pinned by this reader.
@@ -154,6 +156,9 @@ impl<S: Storage> PagedReader<S> {
     /// Advance to the latest committed generation while reusing unchanged
     /// content-addressed directory and primary pages. Leaves the current
     /// snapshot intact if the newer root is missing or invalid.
+    ///
+    /// On `version: 2` roots this avoids reading `dir-*` pages; stale `block-*`
+    /// entries remain until evicted by LRU pressure or [`Self::trim`].
     /// # Errors
     /// Rejects missing, invalid or inaccessible latest manifests.
     pub fn refresh(&mut self) -> Result<u64, Error> {
@@ -170,8 +175,14 @@ impl<S: Storage> PagedReader<S> {
                 .collect();
             self.dirs
                 .retain(|name, _| live_dirs.contains(name.as_str()));
+            self.dir_bytes = self
+                .dirs
+                .values()
+                .map(|blocks| blocks.len().saturating_mul(size_of::<Block>()))
+                .sum();
         } else {
             self.dirs.clear();
+            self.dir_bytes = 0;
             let live_blocks: std::collections::BTreeSet<&str> = self
                 .db
                 .head
@@ -205,6 +216,7 @@ impl<S: Storage> PagedReader<S> {
     pub fn trim(&mut self) {
         self.db.store.clear_cache();
         self.dirs.clear();
+        self.dir_bytes = 0;
         let pages = &mut self.pages;
         pages.stats.evictions += pages.blocks.len() as u64;
         pages.blocks.clear();
@@ -248,11 +260,11 @@ impl<S: Storage> PagedReader<S> {
                     cached.clone()
                 } else {
                     let loaded = super::super::directory::read(&self.db.store, entry)?;
-                    if self.pages.options.cache > 0 {
-                        // Cap retained directory pages to the 32 bucket slots.
-                        if self.dirs.len() >= 32 {
-                            self.dirs.pop_first();
-                        }
+                    let est = loaded.len().saturating_mul(size_of::<Block>());
+                    if self.pages.options.cache > 0
+                        && self.dir_bytes.saturating_add(est) <= self.pages.options.cache
+                    {
+                        self.dir_bytes += est;
                         self.dirs.insert(entry.name.clone(), loaded.clone());
                     }
                     loaded

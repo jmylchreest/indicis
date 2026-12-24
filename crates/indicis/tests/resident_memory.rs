@@ -157,7 +157,7 @@ fn database_resident_with_selective_and_all_engines_reuses_derived_on_refresh() 
         )
         .expect("commit");
     let reused = db.refresh(&mut all, |ns, _| ns == "ns-a").expect("refresh");
-    assert!(reused > 0 || all.search(&q).expect("after").total == 11);
+    assert!(reused > 0);
     let mut diag_after = indicis::Diagnostics::default();
     let after = all
         .search_with(&q, &Selection::default(), Some(&mut diag_after))
