@@ -212,6 +212,19 @@ impl Accumulator {
     pub fn add(&mut self, r: &Record, q: &Request) -> Result<(), Error> {
         self.add_row(r.into(), q)
     }
+    /// Accumulate analytics while charging newly allocated state against an external workspace budget.
+    pub fn add_charged(
+        &mut self,
+        r: &Record,
+        q: &Request,
+        budget: &mut usize,
+    ) -> Result<(), Error> {
+        let before = self.budget;
+        self.add_row(r.into(), q)?;
+        let spent = before.saturating_sub(self.budget);
+        *budget = budget.checked_sub(spent).ok_or(Error::Limit)?;
+        Ok(())
+    }
     fn add_row(&mut self, r: super::Row<'_>, q: &Request) -> Result<(), Error> {
         for (name, counts) in &mut self.facets {
             for v in r.attrs.labels(name) {

@@ -169,7 +169,7 @@ fn open_skips_blocks_and_projection_groups_reads() {
             sort: false,
             aggregate: false,
             project: true,
-            highlight: false,
+            highlight: true,
             similarity: false,
         },
     );
@@ -741,5 +741,144 @@ fn general_paged_plans_match_reference() {
     assert!(matches!(
         reader.search_until(&hybrid, |_, _| true, || false),
         Err(Error::Unavailable)
+    ));
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn workspace_bounds_analytics_and_projection() {
+    use indicis::{FieldPolicy, Kind};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let store = CountingStore::new();
+    let mut policy = BTreeMap::new();
+    policy.insert(
+        "text".into(),
+        FieldPolicy {
+            kind: Kind::Text,
+            analyser: None,
+            filter: true,
+            sort: false,
+            aggregate: false,
+            project: true,
+            highlight: true,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "label".into(),
+        FieldPolicy {
+            kind: Kind::Keyword,
+            analyser: None,
+            filter: true,
+            sort: false,
+            aggregate: true,
+            project: true,
+            highlight: false,
+            similarity: false,
+        },
+    );
+    let weights = Weights {
+        policy: Some(policy),
+        ..Weights::default()
+    };
+    let rows: Vec<Record> = (0..64)
+        .map(|i| {
+            let mut r = Record::new("ns", format!("{i}"), "alpha common");
+            r.fields.insert("label".into(), format!("bucket-{i}"));
+            r
+        })
+        .collect();
+    drop(Database::import(store.clone(), weights, Options::default(), rows).expect("import"));
+
+    // High-cardinality facets must fail with Error::Limit when workspace cannot hold them,
+    // even though there is only one unique primary text ("alpha common").
+    let mut faceted = Request::literal("alpha");
+    faceted.facets = BTreeSet::from(["label".into()]);
+    faceted.limit = 1;
+    let mut tight = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 0,
+            workspace: 512,
+            shared: None,
+        },
+    )
+    .expect("tight");
+    assert!(matches!(
+        tight.search_until(&faceted, |_, _| true, || false),
+        Err(Error::Limit)
+    ));
+
+    // Generous workspace succeeds with exact facet count.
+    let mut generous = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("generous");
+    let ok = generous
+        .search_until(&faceted, |_, _| true, || false)
+        .expect("ok");
+    assert_eq!(ok.facets["label"].len(), 64);
+
+    // Projected payload exceeding remaining workspace fails with Error::Limit.
+    let mut projected = Request::literal("alpha");
+    projected.select = BTreeSet::from(["text".into(), "label".into()]);
+    projected.limit = 20;
+    let mut proj_tight = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 0,
+            workspace: 2048,
+            shared: None,
+        },
+    )
+    .expect("proj tight");
+    assert!(matches!(
+        proj_tight.search_until(&projected, |_, _| true, || false),
+        Err(Error::Limit)
+    ));
+
+    // High-cardinality aggregate buckets must fail with Error::Limit under tight workspace.
+    let mut aggregated = Request::literal("alpha");
+    aggregated.aggregate = Some(indicis::Aggregate {
+        by: vec!["label".into()],
+        metric: None,
+    });
+    aggregated.limit = 1;
+    let mut agg_tight = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 0,
+            workspace: 512,
+            shared: None,
+        },
+    )
+    .expect("agg tight");
+    assert!(matches!(
+        agg_tight.search_until(&aggregated, |_, _| true, || false),
+        Err(Error::Limit)
+    ));
+
+    // Highlight spans must count against remaining workspace (including field length).
+    let mut highlighted = Request::literal("alpha");
+    highlighted.highlight = true;
+    highlighted.limit = 20;
+    let mut hl_tight = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 0,
+            workspace: 2048,
+            shared: None,
+        },
+    )
+    .expect("hl tight");
+    assert!(matches!(
+        hl_tight.search_until(&highlighted, |_, _| true, || false),
+        Err(Error::Limit)
     ));
 }
