@@ -2,7 +2,6 @@ package indicis
 
 import (
 	"context"
-	"errors"
 	"testing"
 )
 
@@ -22,26 +21,19 @@ func TestUnifiedOpenResidencyModes(t *testing.T) {
 	}
 	d.Close()
 
+	pool := NewMemoryBudget(8 << 20)
 	for _, tc := range []struct {
-		want   Residency
-		opts   OpenOptions
-		wantOK bool
+		want Residency
+		opts OpenOptions
 	}{
-		{ResidencyLazy, OpenOptions{Residency: ResidencyLazy}, true},
-		{ResidencyBudgeted, OpenOptions{Residency: ResidencyBudgeted, Budget: 1 << 20}, true},
-		{ResidencyFull, OpenOptions{Residency: ResidencyFull}, true},
-		{ResidencyLazy, OpenOptions{Residency: ResidencyAutomatic, Budget: 0}, true},
-		{ResidencyBudgeted, OpenOptions{Residency: ResidencyAutomatic, Budget: 1 << 20}, true},
-		{"", OpenOptions{Residency: ResidencyFull, Engines: []Engine{Trigram}}, false},
-		{"", OpenOptions{Residency: ResidencyFull, Budget: 1 << 20}, false},
+		{ResidencyLazy, OpenOptions{Residency: ResidencyLazy, Shared: pool}},
+		{ResidencyBudgeted, OpenOptions{Residency: ResidencyBudgeted, Budget: 1 << 20, Shared: pool}},
+		{ResidencyFull, OpenOptions{Residency: ResidencyFull, Engines: AllResidentEngines(), Prepare: true, Budget: 4 << 20, Shared: pool}},
+		{ResidencyLazy, OpenOptions{Residency: ResidencyAutomatic, Budget: 0, Shared: pool}},
+		{ResidencyBudgeted, OpenOptions{Residency: ResidencyAutomatic, Budget: 1, Shared: pool}},
+		{ResidencyFull, OpenOptions{Residency: ResidencyAutomatic, Budget: 4 << 20, Engines: []Engine{Trigram}, Shared: pool}},
 	} {
 		r, err := Open(ctx, dir, tc.opts)
-		if !tc.wantOK {
-			if !errors.Is(err, ErrUnavailable) {
-				t.Fatalf("expected ErrUnavailable for %+v, got %v", tc.opts, err)
-			}
-			continue
-		}
 		if err != nil {
 			t.Fatalf("Open(%+v): %v", tc.opts, err)
 		}
@@ -49,15 +41,27 @@ func TestUnifiedOpenResidencyModes(t *testing.T) {
 			r.Close()
 			t.Fatalf("Residency() = %q, want %q", r.Residency(), tc.want)
 		}
+		if gen, err := r.Generation(ctx); err != nil || gen != 2 {
+			r.Close()
+			t.Fatalf("Generation(%+v): gen=%d err=%v", tc.opts, gen, err)
+		}
 		res, _, err := r.Search(ctx, Query{Text: "needle"})
 		if err != nil || res.Total != 1 {
 			r.Close()
 			t.Fatalf("Search(%+v): res=%+v err=%v", tc.opts, res, err)
+		}
+		if err := r.Trim(ctx); err != nil {
+			r.Close()
+			t.Fatalf("Trim(%+v): %v", tc.opts, err)
 		}
 		if gen, err := r.Refresh(ctx); err != nil || gen != 2 {
 			r.Close()
 			t.Fatalf("Refresh(%+v): gen=%d err=%v", tc.opts, gen, err)
 		}
 		r.Close()
+	}
+	used, err := pool.Used()
+	if err != nil || used != 0 {
+		t.Fatalf("expected pool released to 0, got used=%d err=%v", used, err)
 	}
 }

@@ -75,6 +75,7 @@ impl Host {
 }
 
 enum Object {
+    Unified(Box<Mutex<Option<indicis::CollectionReader<indicis::FileStore>>>>),
     Paged(Box<Mutex<Option<indicis::PagedReader<indicis::FileStore>>>>),
     Database(Box<Mutex<database::State>>),
     Index(LoadedReader),

@@ -10,6 +10,17 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    OpenUnified {
+        path: String,
+        residency: indicis::Residency,
+        #[serde(default)]
+        engines: Vec<indicis::Engine>,
+        #[serde(default)]
+        prepare: bool,
+        budget: usize,
+        workspace: usize,
+        pool: Option<super::ranked::Pool>,
+    },
     OpenPaged {
         path: String,
         cache: usize,
@@ -238,6 +249,37 @@ impl State {
     }
 }
 
+fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
+    let files = match FileStore::open(req.path) {
+        Err(Error::Cancelled) => return failure(host, "busy"),
+        other => other?,
+    };
+    let shared = req.pool.map(super::ranked::Pool::resolve).transpose()?;
+    let reader = indicis::CollectionReader::open(
+        files,
+        indicis::OpenOptions {
+            residency: req.residency,
+            engines: req.engines,
+            prepare: req.prepare,
+            budget: req.budget,
+            workspace: req.workspace,
+            shared,
+        },
+        |_, _| true,
+    )?;
+    store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
+}
+
+struct OpenUnifiedReq {
+    path: String,
+    residency: indicis::Residency,
+    engines: Vec<indicis::Engine>,
+    prepare: bool,
+    budget: usize,
+    workspace: usize,
+    pool: Option<super::ranked::Pool>,
+}
+
 fn open_paged(
     host: &Host,
     path: String,
@@ -265,14 +307,40 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     if cancelled(host) {
         return Err(Error::Cancelled);
     }
-    let id = match action {
+    match action {
+        Action::OpenUnified {
+            path,
+            residency,
+            engines,
+            prepare,
+            budget,
+            workspace,
+            pool,
+        } => open_unified(
+            host,
+            OpenUnifiedReq {
+                path,
+                residency,
+                engines,
+                prepare,
+                budget,
+                workspace,
+                pool,
+            },
+        ),
         Action::OpenPaged {
             path,
             cache,
             workspace,
             pool,
-        } => return open_paged(host, path, cache, workspace, pool),
+        } => open_paged(host, path, cache, workspace, pool),
+        other => run_existing(host, other),
+    }
+}
 
+fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
+    let id = match action {
+        Action::OpenUnified { .. } | Action::OpenPaged { .. } => return Err(Error::Invalid),
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
         Action::Open { path } => return open(host, path, None),
         Action::Create { path, weights } => return open(host, path, Some(*weights)),
@@ -300,6 +368,9 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         | Action::Publish { id, .. } => id,
     };
     let obj = object(id)?;
+    if let Object::Unified(reader) = &*obj {
+        return unified(host, reader, action);
+    }
     if let Object::Paged(reader) = &*obj {
         return paged(host, reader, action);
     }
@@ -381,6 +452,93 @@ impl Drop for Restore<'_> {
         {
             *slot = Some(reader);
         }
+    }
+}
+
+#[derive(Serialize)]
+struct UnifiedStats {
+    generation: u64,
+    residency: indicis::Residency,
+    revision: u64,
+    #[serde(rename = "chunksReused")]
+    chunks_reused: usize,
+}
+
+struct RestoreUnified<'a> {
+    slot: &'a Mutex<Option<indicis::CollectionReader<FileStore>>>,
+    reader: Option<indicis::CollectionReader<FileStore>>,
+}
+impl Drop for RestoreUnified<'_> {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take()
+            && let Ok(mut slot) = self.slot.lock()
+        {
+            *slot = Some(reader);
+        }
+    }
+}
+
+fn unified(
+    host: &Host,
+    slot: &Mutex<Option<indicis::CollectionReader<FileStore>>>,
+    action: Action,
+) -> Result<(), Error> {
+    let reader = slot
+        .lock()
+        .map_err(|_| Error::Unavailable)?
+        .take()
+        .ok_or(Error::Unavailable)?;
+    let mut guard = RestoreUnified {
+        slot,
+        reader: Some(reader),
+    };
+    let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
+    match action {
+        Action::Stats { .. } => {
+            let generation = reader.generation();
+            let residency = reader.residency();
+            drop(guard);
+            host.reply(&UnifiedStats {
+                generation,
+                residency,
+                revision: 0,
+                chunks_reused: 0,
+            })
+        }
+        Action::Refresh { .. } => {
+            let generation = reader.refresh()?;
+            drop(guard);
+            host.reply(&Stats {
+                generation,
+                revision: 0,
+                chunks_reused: 0,
+            })
+        }
+        Action::PageCache { trim, .. } => {
+            if cancelled(host) {
+                return Err(Error::Cancelled);
+            }
+            if trim {
+                reader.trim();
+            }
+            drop(guard);
+            host.reply(&indicis::PageStats::default())
+        }
+        Action::Read { query, .. } => {
+            let result = reader.search_until(&query, || cancelled(host))?;
+            drop(guard);
+            let generation = result.generation;
+            reply(
+                host,
+                result,
+                Stats {
+                    generation,
+                    revision: 0,
+                    chunks_reused: 0,
+                },
+            )
+        }
+        _ => Err(Error::Invalid),
     }
 }
 
