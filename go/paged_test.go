@@ -219,3 +219,49 @@ func TestPagedConcurrentCancellationAndTrim(t *testing.T) {
 		t.Fatalf("expected ErrRevoked or ErrClosed after revoke+close, got %v", err)
 	}
 }
+
+func TestPagedPublishDirectory(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := (NativeClient{}).CreateDatabase(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []Record{
+		{Namespace: "docs", ID: "1", Text: "alpha parser"},
+		{Namespace: "docs", ID: "2", Text: "beta runtime"},
+	}
+	if _, err = d.Commit(ctx, 1, Changes{Records: rows}); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	stats, err := d.PublishDirectory(ctx, 2)
+	if err != nil || stats.Generation != 3 {
+		d.Close()
+		t.Fatalf("PublishDirectory failed: stats=%+v err=%v", stats, err)
+	}
+	want, _, err := d.Search(ctx, Query{Text: "alpha", Syntax: true})
+	if err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	if _, err = d.Commit(ctx, 3, Changes{Records: []Record{{Namespace: "docs", ID: "3", Text: "alpha fresh"}}}); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	d.Close()
+
+	p, err := OpenPagedDatabase(ctx, dir, PageOptions{Cache: 1 << 20, Workspace: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	got, s, err := p.Search(ctx, Query{Text: "alpha", Syntax: true})
+	if err != nil || s.Generation != 4 || got.Total != want.Total+1 {
+		t.Fatalf("got=%+v wantTotal=%d stats=%+v err=%v", got, want.Total+1, s, err)
+	}
+	fresh, _, err := p.Search(ctx, Query{Text: "fresh"})
+	if err != nil || fresh.Total != 1 {
+		t.Fatalf("fresh=%+v err=%v", fresh, err)
+	}
+}
