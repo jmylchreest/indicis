@@ -6,7 +6,7 @@ use crate::{Batch, Record};
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 use std::time::Instant;
-use std::{collections::BTreeMap, fs, hash::BuildHasher, io::Write, path::Path};
+use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 fn options() -> ResidentOptions {
     ResidentOptions {
