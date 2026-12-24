@@ -160,6 +160,7 @@ pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, Vec<Block>>,
+    spill: Option<Arc<crate::OffloadPool>>,
 }
 
 impl<S: Storage> PagedReader<S> {
@@ -177,7 +178,16 @@ impl<S: Storage> PagedReader<S> {
                 dir_bytes: 0,
             },
             dirs: Map::new(),
+            spill: None,
         })
+    }
+    /// Attach an opt-in private offload pool so broad-query analytics workspace
+    /// can spill intermediate runs to disk when `PageOptions::workspace` would
+    /// otherwise be exceeded, merging exact results back in [`Self::search_until`].
+    #[must_use]
+    pub fn with_spill(mut self, pool: Arc<crate::OffloadPool>) -> Self {
+        self.spill = Some(pool);
+        self
     }
     /// Generation currently pinned by this reader.
     #[must_use]
@@ -275,7 +285,7 @@ impl<S: Storage> PagedReader<S> {
             return Ok(empty_results(q, self.db.generation()));
         }
         let terms: Vec<_> = q.text.split_whitespace().collect();
-        let mut acc = Accumulator::new(q);
+        let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
         if self.db.head.version == 2 {
             // Stream one bucket directory page at a time, reusing unchanged cached pages.
@@ -333,9 +343,10 @@ impl<S: Storage> PagedReader<S> {
         if cancel() {
             return Err(Error::Cancelled);
         }
+        let (facets, aggregate) = acc.finish_until(&cancel)?;
         Ok(Results {
-            facets: acc.facets,
-            aggregate: acc.root,
+            facets,
+            aggregate,
             generations: Vec::new(),
             generation: self.db.generation(),
             total,
