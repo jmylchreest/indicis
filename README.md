@@ -27,7 +27,7 @@ Add Indicis to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-indicis = "0.0.10"
+indicis = "0.1.0"
 ```
 
 ```rust

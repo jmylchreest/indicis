@@ -16,7 +16,7 @@ path = "main.rs"
 workspace = true
 
 [dependencies]
-indicis = { version = "0.0.10", path = "../../crates/indicis" }
-indicis-js = { version = "0.0.10", path = "../../embed/rust" }
+indicis = { version = "0.1.0", path = "../../crates/indicis" }
+indicis-js = { version = "0.1.0", path = "../../embed/rust" }
 serde_json.workspace = true
 cap-std.workspace = true
