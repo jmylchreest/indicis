@@ -30,6 +30,21 @@ type Selection = native.Selection
 // Diagnostics contains only counts, plan metadata and durations in nanoseconds.
 type Diagnostics = native.Diagnostics
 
+// AllResidentEngines returns every optional resident accelerator identifier.
+func AllResidentEngines() []Engine {
+	return []Engine{Trigram, Equality, Terms}
+}
+
+// AllResidentOptions returns a ResidentOptions enabling every optional resident
+// accelerator and prepared token caching within the supplied byte budget.
+func AllResidentOptions(budget uint64) ResidentOptions {
+	return ResidentOptions{
+		Engines: AllResidentEngines(),
+		Prepare: true,
+		Budget:  budget,
+	}
+}
+
 // Capabilities lists the engines available in the embedded Rust module.
 func Capabilities() ([]Capability, error) { return native.Capabilities() }
 
