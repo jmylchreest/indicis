@@ -531,6 +531,15 @@ impl Prepared {
     pub(super) fn tokens(&self) -> &[crate::Token] {
         &self.tokens
     }
+    pub(super) fn folded(&self) -> &str {
+        self.folded.as_str()
+    }
+    pub(super) fn from_parts(folded: String, tokens: Vec<crate::Token>) -> Self {
+        Self {
+            folded: Zeroizing::new(folded),
+            tokens,
+        }
+    }
 }
 
 struct Field<'a> {

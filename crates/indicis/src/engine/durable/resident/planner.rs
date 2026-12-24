@@ -1,4 +1,5 @@
 //! Optional exact candidate restrictions over authorised resident chunks.
+mod codec;
 mod memory;
 mod predicates;
 mod terms;
@@ -8,10 +9,7 @@ use super::{
 use crate::engine::query::{Plan, Prepared};
 pub use memory::{MemoryBudget, ResidentMemory};
 use serde::{Deserialize, Serialize};
-use std::{
-    hash::{BuildHasher, RandomState},
-    time::Instant,
-};
+use std::time::Instant;
 
 /// Stable retrieval identifiers. All plans use the same final scorer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,7 +192,7 @@ impl Acceleration {
 struct Derived {
     dictionary: terms::Dictionary,
     field_count: usize,
-    hash: RandomState,
+    hash: codec::SeededHash,
     lists: HashMap<u64, Vec<u16>>,
     columns: HashMap<String, predicates::Column>,
     prepared: Vec<Vec<Option<Prepared>>>,

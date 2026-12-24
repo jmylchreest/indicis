@@ -11,6 +11,37 @@ pub(super) struct Column {
     numbers: BTreeMap<i64, Vec<u16>>,
 }
 
+pub(super) struct ColumnParts<'a> {
+    pub present: &'a [u64],
+    pub nulls: &'a [u64],
+    pub labels: &'a BTreeMap<String, Vec<u16>>,
+    pub numbers: &'a BTreeMap<i64, Vec<u16>>,
+}
+
+impl Column {
+    pub(super) fn parts(&self) -> ColumnParts<'_> {
+        ColumnParts {
+            present: &self.present,
+            nulls: &self.nulls,
+            labels: &self.labels,
+            numbers: &self.numbers,
+        }
+    }
+    pub(super) const fn from_parts(
+        present: Vec<u64>,
+        nulls: Vec<u64>,
+        labels: BTreeMap<String, Vec<u16>>,
+        numbers: BTreeMap<i64, Vec<u16>>,
+    ) -> Self {
+        Self {
+            present,
+            nulls,
+            labels,
+            numbers,
+        }
+    }
+}
+
 impl Drop for Column {
     fn drop(&mut self) {
         while let Some((mut label, _)) = self.labels.pop_first() {

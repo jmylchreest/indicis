@@ -27,12 +27,14 @@ pub mod composition;
 mod engine;
 mod memory;
 mod reader;
+mod spill;
 mod unicode17;
 pub mod v1;
 pub use analysis::{Analyser, Token};
 pub use engine::*;
 pub use memory::{ResourceLimits, ResourceUsage, StaticQueryLimits};
 pub use reader::*;
+pub use spill::{OffloadOptions, OffloadPool, SpillHandle};
 
 // Keep lower-case content-addressed paths stable across digest crate versions.
 fn digest_path(prefix: &str, digest: &[u8], suffix: &str) -> String {

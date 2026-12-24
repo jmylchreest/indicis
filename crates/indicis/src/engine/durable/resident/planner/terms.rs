@@ -2,10 +2,21 @@
 use super::{Derived, Restriction};
 use std::collections::BTreeMap;
 
+pub(super) type TermFields = BTreeMap<usize, BTreeMap<String, Vec<u16>>>;
+
 #[derive(Default)]
 pub(super) struct Dictionary {
-    fields: BTreeMap<usize, BTreeMap<String, Vec<u16>>>,
+    fields: TermFields,
     uncovered: Vec<u16>,
+}
+
+impl Dictionary {
+    pub(super) fn parts(&self) -> (&TermFields, &[u16]) {
+        (&self.fields, &self.uncovered)
+    }
+    pub(super) const fn from_parts(fields: TermFields, uncovered: Vec<u16>) -> Self {
+        Self { fields, uncovered }
+    }
 }
 
 impl Derived {
