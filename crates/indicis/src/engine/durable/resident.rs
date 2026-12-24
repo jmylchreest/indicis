@@ -189,6 +189,23 @@ impl<S: Storage> Database<S> {
     pub fn resident(&self, allow: impl Fn(&str, &str) -> bool) -> Result<Resident, Error> {
         Ok(self.load_view(None, allow)?.0)
     }
+    /// Load one generation for an authorised scope with selective engine
+    /// configuration and an optional shared memory budget.
+    /// # Errors
+    /// Fails on unreadable blocks, invalid options, data or resource limits.
+    pub fn resident_with(
+        &self,
+        options: ResidentOptions,
+        budget: Option<Arc<MemoryBudget>>,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<Resident, Error> {
+        let base = self.resident(allow)?;
+        let attached = match budget {
+            Some(pool) => base.with_budget(pool),
+            None => base,
+        };
+        attached.configured(options)
+    }
     /// Replace a view, rechecking authorisation and retaining unchanged complete chunks.
     /// Returns the number reused. A failed refresh leaves the view invalid.
     /// # Errors

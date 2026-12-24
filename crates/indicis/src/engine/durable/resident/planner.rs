@@ -81,6 +81,31 @@ pub struct ResidentOptions {
     pub budget: usize,
 }
 
+impl ResidentOptions {
+    /// Enable every optional resident accelerator and prepared token caching
+    /// within the supplied byte budget.
+    #[must_use]
+    pub fn all(budget: usize) -> Self {
+        Self {
+            engines: vec![Engine::Trigram, Engine::Equality, Engine::Terms],
+            trigram_fields: Vec::new(),
+            prepare: true,
+            budget,
+        }
+    }
+    /// Enable a caller-selected subset of resident engines within the supplied
+    /// byte budget.
+    #[must_use]
+    pub fn with_engines(engines: impl Into<Vec<Engine>>, budget: usize) -> Self {
+        Self {
+            engines: engines.into(),
+            trigram_fields: Vec::new(),
+            prepare: false,
+            budget,
+        }
+    }
+}
+
 /// Selection for one request. Empty engines allow automatic fallback.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

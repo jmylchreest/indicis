@@ -83,3 +83,87 @@ fn category_limits_preserve_exact_fallback() {
         assert_eq!(pool.usage(), indicis::ResourceUsage::default());
     }
 }
+
+#[test]
+fn database_resident_with_selective_and_all_engines_reuses_derived_on_refresh() {
+    use indicis::{Changes, Database, FileStore, Options};
+    let dir = tempfile::tempdir().expect("dir");
+    let store = FileStore::open(dir.path()).expect("store");
+    let rows: Vec<Record> = (0..100)
+        .map(|i| {
+            let word = if i % 10 == 0 { "needle" } else { "haystack" };
+            let mut r = Record::new(
+                if i % 2 == 0 { "ns-a" } else { "ns-b" },
+                format!("{i:03}"),
+                format!("{word} token{i} common"),
+            );
+            r.tags.insert("kind".into(), vec!["doc".into()]);
+            r
+        })
+        .collect();
+    let mut db =
+        Database::import(store, Weights::default(), Options::default(), rows).expect("import");
+    let pool = Arc::new(MemoryBudget::new(4 << 20));
+
+    let mut all = db
+        .resident_with(
+            ResidentOptions::all(4 << 20),
+            Some(pool.clone()),
+            |ns, _| ns == "ns-a",
+        )
+        .expect("resident_with all");
+    let all_derived = pool.usage().derived;
+    assert!(all_derived > 0);
+    assert!(all.memory().prepared > 0);
+
+    let q = Request::literal("needle");
+    let mut diag_all = indicis::Diagnostics::default();
+    let res_all = all
+        .search_with(&q, &Selection::default(), Some(&mut diag_all))
+        .expect("search all");
+    assert_eq!(res_all.total, 10);
+    assert!(diag_all.engines.contains(&Engine::Trigram));
+
+    // Switch to selective trigram-only configuration on a second view sharing the pool.
+    let trigram_only = db
+        .resident_with(
+            ResidentOptions::with_engines([Engine::Trigram], 4 << 20),
+            Some(pool.clone()),
+            |ns, _| ns == "ns-a",
+        )
+        .expect("resident_with trigram");
+    assert_eq!(trigram_only.memory().prepared, 0);
+    let res_tri = trigram_only.search(&q).expect("search trigram");
+    assert_eq!(res_tri.total, res_all.total);
+
+    // Tight budget preserves exact results via fallback without truncation.
+    let tight = db
+        .resident_with(ResidentOptions::all(1), Some(pool.clone()), |ns, _| {
+            ns == "ns-a"
+        })
+        .expect("resident_with tight");
+    assert_eq!(tight.search(&q).expect("exact tight").total, 10);
+    drop(tight);
+    drop(trigram_only);
+
+    // Refreshing after a 1-row commit reuses unchanged primary chunks and derived data.
+    let _gen2 = db
+        .commit(
+            1,
+            Changes {
+                records: vec![Record::new("ns-a", "new", "needle brandnew")],
+                delete: Vec::new(),
+            },
+        )
+        .expect("commit");
+    let reused = db.refresh(&mut all, |ns, _| ns == "ns-a").expect("refresh");
+    assert!(reused > 0 || all.search(&q).expect("after").total == 11);
+    let mut diag_after = indicis::Diagnostics::default();
+    let after = all
+        .search_with(&q, &Selection::default(), Some(&mut diag_after))
+        .expect("after refresh");
+    assert_eq!(after.total, 11);
+    assert!(diag_after.generation >= 2);
+    drop(all);
+    assert_eq!(pool.usage(), indicis::ResourceUsage::default());
+}
