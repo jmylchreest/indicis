@@ -414,6 +414,18 @@ impl<S: Storage> Database<S> {
         self.clear_cache();
         Ok(Some(latest))
     }
+    /// Reload the latest manifest, hydrating `IDIR` pages for `version: 2` roots.
+    /// Returns `Ok(None)` when already at the latest generation.
+    pub(super) fn reload(&mut self) -> Result<Option<u64>, Error> {
+        let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
+        if latest == self.generation() {
+            return Ok(None);
+        }
+        let next = manifest(&self.store, latest)?;
+        self.head = next;
+        self.clear_cache();
+        Ok(Some(latest))
+    }
     /// Republish the current generation as a compact `version: 2` root referencing `IDIR` pages.
     /// # Errors
     /// Rejects stale generations, invalid descriptors or storage failures.

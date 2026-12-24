@@ -133,6 +133,26 @@ fn dir_size(blocks: &[Block]) -> usize {
         .sum()
 }
 
+fn load_dir(
+    store: &impl Storage,
+    pages: &Pages,
+    dirs: &mut Map<String, Vec<Block>>,
+    dir_bytes: &mut usize,
+    entry: &super::super::directory::DirEntry,
+) -> Result<Vec<Block>, Error> {
+    if let Some(cached) = dirs.get(&entry.name) {
+        return Ok(cached.clone());
+    }
+    let loaded = super::super::directory::read(store, entry)?;
+    let est = dir_size(&loaded);
+    let used = pages.stats.used.saturating_add(*dir_bytes);
+    if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
+        *dir_bytes += est;
+        dirs.insert(entry.name.clone(), loaded.clone());
+    }
+    Ok(loaded)
+}
+
 /// Read-only, exclusive lease on a durable generation. Authorise each search.
 /// Queries outside the direct primary-column plans return `Error::Unavailable`.
 pub struct PagedReader<S: Storage> {
@@ -263,19 +283,13 @@ impl<S: Storage> PagedReader<S> {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                let blocks = if let Some(cached) = self.dirs.get(&entry.name) {
-                    cached.clone()
-                } else {
-                    let loaded = super::super::directory::read(&self.db.store, entry)?;
-                    let est = dir_size(&loaded);
-                    if self.pages.options.cache > 0
-                        && self.dir_bytes.saturating_add(est) <= self.pages.options.cache
-                    {
-                        self.dir_bytes += est;
-                        self.dirs.insert(entry.name.clone(), loaded.clone());
-                    }
-                    loaded
-                };
+                let blocks = load_dir(
+                    &self.db.store,
+                    &self.pages,
+                    &mut self.dirs,
+                    &mut self.dir_bytes,
+                    entry,
+                )?;
                 for block in blocks.into_iter().filter(|b| b.possible(q, w)) {
                     visit_one(
                         &mut self.pages,

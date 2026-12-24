@@ -2,7 +2,7 @@ package indicis
 
 import "context"
 
-// Residency selects how a unified Collection retains decoded data and indexes.
+// Residency selects how a unified CollectionReader retains decoded data and indexes.
 type Residency string
 
 const (
@@ -68,6 +68,9 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*CollectionReader
 		}
 		return &CollectionReader{residency: effective, paged: p}, nil
 	case ResidencyFull:
+		if len(opts.Engines) > 0 || opts.Prepare || opts.Shared != nil {
+			return nil, ErrUnavailable
+		}
 		d, err := OpenDatabase(ctx, path)
 		if err != nil {
 			return nil, err

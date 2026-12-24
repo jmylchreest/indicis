@@ -197,7 +197,7 @@ impl<S: Storage> CollectionReader<S> {
         match &mut self.inner {
             Inner::Paged(reader) => reader.refresh(),
             Inner::Full { db, view } => {
-                let _ = db.reload_root()?;
+                let _ = db.reload()?;
                 let allow = Arc::clone(&self.allow);
                 let _ = db.refresh(view, |ns, id| allow(ns, id))?;
                 Ok(db.generation())
