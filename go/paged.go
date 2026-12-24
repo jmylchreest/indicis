@@ -84,6 +84,48 @@ func (p *PagedReader) Search(ctx context.Context, q Query) (Result, DatabaseStat
 	return p.db.Search(ctx, q)
 }
 
+// Generation returns the committed generation currently pinned by this reader.
+func (p *PagedReader) Generation(ctx context.Context) (uint64, error) {
+	s, err := p.action(ctx, "stats")
+	return s.Generation, err
+}
+
+// Refresh advances to the latest committed generation while reusing unchanged
+// content-addressed directory and primary pages. Leaves the current snapshot
+// intact if the newer root is missing or invalid.
+func (p *PagedReader) Refresh(ctx context.Context) (uint64, error) {
+	s, err := p.action(ctx, "refresh")
+	return s.Generation, err
+}
+
+func (p *PagedReader) action(ctx context.Context, action string) (DatabaseStats, error) {
+	s, err := p.acquire(ctx)
+	if err != nil {
+		return DatabaseStats{}, err
+	}
+	defer func() { <-p.gate }()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.id == 0 {
+		return DatabaseStats{}, ErrClosed
+	}
+	check := s.check(ctx)
+	if err := check(); err != nil {
+		return DatabaseStats{}, err
+	}
+	req := struct {
+		Op     string            `json:"op"`
+		Action string            `json:"action"`
+		ID     native.DatabaseID `json:"id"`
+	}{"database_v1", action, s.id}
+	var out DatabaseStats
+	_, err = native.DatabaseCallUntil(check, req, &out, nil)
+	if stopped := check(); stopped != nil {
+		return DatabaseStats{}, stopped
+	}
+	return out, err
+}
+
 // CacheStats reports retained primary pages and cumulative activity.
 func (p *PagedReader) CacheStats(ctx context.Context) (PageStats, error) { return p.cache(ctx, false) }
 

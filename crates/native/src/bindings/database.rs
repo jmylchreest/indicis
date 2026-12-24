@@ -401,6 +401,24 @@ fn paged(
     };
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
     match action {
+        Action::Stats { .. } => {
+            let generation = reader.generation();
+            drop(guard);
+            host.reply(&Stats {
+                generation,
+                revision: 0,
+                chunks_reused: 0,
+            })
+        }
+        Action::Refresh { .. } => {
+            let generation = reader.refresh()?;
+            drop(guard);
+            host.reply(&Stats {
+                generation,
+                revision: 0,
+                chunks_reused: 0,
+            })
+        }
         Action::PageCache { trim, .. } => {
             if cancelled(host) {
                 return Err(Error::Cancelled);
