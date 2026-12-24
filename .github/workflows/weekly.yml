@@ -78,3 +78,24 @@ jobs:
             -Cllvm-args=-sanitizer-coverage-pc-table
             -Cllvm-args=-sanitizer-coverage-trace-compares
         run: cargo run --locked --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu --bin inputs -- -runs=20000 -max_len=4096 fuzz/corpus/inputs
+  packaged-go-intel-macos:
+    runs-on: macos-15-intel
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Exercise packaged Rust without a compiler (Intel macOS)
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go mod download
+          go mod verify
+          go test -count=1 ./...
