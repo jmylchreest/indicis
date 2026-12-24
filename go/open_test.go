@@ -33,6 +33,7 @@ func TestUnifiedOpenResidencyModes(t *testing.T) {
 		{ResidencyLazy, OpenOptions{Residency: ResidencyAutomatic, Budget: 0}, true},
 		{ResidencyBudgeted, OpenOptions{Residency: ResidencyAutomatic, Budget: 1 << 20}, true},
 		{"", OpenOptions{Residency: ResidencyFull, Engines: []Engine{Trigram}}, false},
+		{"", OpenOptions{Residency: ResidencyFull, Budget: 1 << 20}, false},
 	} {
 		r, err := Open(ctx, dir, tc.opts)
 		if !tc.wantOK {

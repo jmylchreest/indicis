@@ -68,7 +68,7 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*CollectionReader
 		}
 		return &CollectionReader{residency: effective, paged: p}, nil
 	case ResidencyFull:
-		if len(opts.Engines) > 0 || opts.Prepare || opts.Shared != nil {
+		if len(opts.Engines) > 0 || opts.Prepare || opts.Budget > 0 || opts.Shared != nil {
 			return nil, ErrUnavailable
 		}
 		d, err := OpenDatabase(ctx, path)
