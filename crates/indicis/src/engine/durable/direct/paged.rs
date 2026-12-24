@@ -122,6 +122,17 @@ impl Pages {
     }
 }
 
+fn dir_size(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .map(|b| {
+            size_of::<Block>()
+                .saturating_add(b.name.len())
+                .saturating_add(b.grams.len().saturating_mul(size_of::<u64>()))
+        })
+        .sum()
+}
+
 /// Read-only, exclusive lease on a durable generation. Authorise each search.
 /// Queries outside the direct primary-column plans return `Error::Unavailable`.
 pub struct PagedReader<S: Storage> {
@@ -175,11 +186,7 @@ impl<S: Storage> PagedReader<S> {
                 .collect();
             self.dirs
                 .retain(|name, _| live_dirs.contains(name.as_str()));
-            self.dir_bytes = self
-                .dirs
-                .values()
-                .map(|blocks| blocks.len().saturating_mul(size_of::<Block>()))
-                .sum();
+            self.dir_bytes = self.dirs.values().map(|blocks| dir_size(blocks)).sum();
         } else {
             self.dirs.clear();
             self.dir_bytes = 0;
@@ -260,7 +267,7 @@ impl<S: Storage> PagedReader<S> {
                     cached.clone()
                 } else {
                     let loaded = super::super::directory::read(&self.db.store, entry)?;
-                    let est = loaded.len().saturating_mul(size_of::<Block>());
+                    let est = dir_size(&loaded);
                     if self.pages.options.cache > 0
                         && self.dir_bytes.saturating_add(est) <= self.pages.options.cache
                     {
