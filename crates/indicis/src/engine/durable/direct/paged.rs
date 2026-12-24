@@ -715,7 +715,11 @@ impl Matches {
                     && let Some(evidence) =
                         plan.evaluate(q, (&records[winner.index]).into(), w, true)
                 {
-                    let span_bytes = evidence.spans.len() * size_of::<crate::Span>();
+                    let span_bytes: usize = evidence
+                        .spans
+                        .iter()
+                        .map(|s| size_of::<crate::Span>() + s.field.len())
+                        .sum();
                     budget = budget.checked_sub(span_bytes).ok_or(Error::Limit)?;
                     hit.spans = evidence.spans;
                 }
