@@ -259,7 +259,11 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     }
     Ok(m)
 }
-fn publish_paged(store: &mut impl Storage, m: &Manifest, compression: u32) -> Result<(), Error> {
+fn publish_paged(
+    store: &mut impl Storage,
+    m: &Manifest,
+    compression: u32,
+) -> Result<Map<u8, directory::DirEntry>, Error> {
     let mut root = Manifest {
         compression: m.compression,
         catalogue: m.catalogue.clone(),
@@ -280,7 +284,8 @@ fn publish_paged(store: &mut impl Storage, m: &Manifest, compression: u32) -> Re
         }
         root.directory.insert(slot, entry);
     }
-    publish(store, &root)
+    publish(store, &root)?;
+    Ok(root.directory)
 }
 fn publish(store: &mut impl Storage, m: &Manifest) -> Result<(), Error> {
     let mut bytes = Zeroizing::new(vec![0; 32]);
@@ -401,20 +406,8 @@ impl<S: Storage> Database<S> {
     pub fn publish_directory(&mut self, expected: u64) -> Result<u64, Error> {
         self.check(expected)?;
         let mut next = self.head.clone();
-        next.generation = expected.checked_add(1).ok_or(Error::Limit)?;
-        let compression = self.compression();
-        publish_paged(&mut self.store, &next, compression)?;
         next.version = 2;
-        next.directory.clear();
-        for (&slot, blocks) in &next.blocks {
-            if blocks.is_empty() {
-                continue;
-            }
-            let (entry, _) = directory::encode(blocks, compression)?;
-            next.directory.insert(slot, entry);
-        }
-        self.head = next;
-        Ok(self.head.generation)
+        self.advance(next)
     }
     /// Open the latest committed generation. Unpublished objects are ignored.
     /// # Errors
@@ -765,7 +758,13 @@ impl<S: Storage> Database<S> {
         next.generation = self.generation().checked_add(1).ok_or(Error::Limit)?;
         // An ambiguous publication must also invalidate previously issued views.
         self.lease = Arc::new(());
-        publish(&mut self.store, &next)?;
+        if next.version == 2 {
+            let compression = self.compression();
+            next.directory = publish_paged(&mut self.store, &next, compression)?;
+        } else {
+            next.directory.clear();
+            publish(&mut self.store, &next)?;
+        }
         self.head = next;
         self.clear_cache();
         Ok(self.generation())

@@ -528,4 +528,41 @@ fn paged_directory_v2_open_reads_only_root_and_matches_reference() {
     }
     assert!(store.dir_reads() > 0);
     assert!(store.block_reads() > 0);
+    drop(reader);
+
+    // Committing on top of a v2 store must preserve a valid v2 root with fresh dir-* pages.
+    let mut writer = Database::open(store.clone(), Options::default()).expect("reopen v2 writer");
+    let gen3 = writer
+        .commit(
+            2,
+            indicis::Changes {
+                records: vec![Record::new("ns-a", "new", "alpha fresh")],
+                delete: Vec::new(),
+            },
+        )
+        .expect("commit on v2");
+    assert_eq!(gen3, 3);
+    let want_new = writer
+        .search(&Request::literal("fresh"), allow)
+        .expect("ref gen3")
+        .total;
+    assert_eq!(want_new, 1);
+    drop(writer);
+
+    let mut reader3 = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("reopen gen3");
+    assert_eq!(
+        reader3
+            .search_until(&Request::literal("fresh"), allow, || false)
+            .expect("search gen3")
+            .total,
+        1
+    );
 }
