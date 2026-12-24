@@ -203,9 +203,9 @@ These historical measurements predate the migration to Rust. See the [reproducti
 
 ## Used by
 
-- **Colophon** (static site generator and portable website search)
-- **Recursh** (local command and history search)
-- **Aide** (planned: code, memory and findings search)
+- **[Colophon](https://colophon.blog)** (static site generator and portable website search)
+- **[Recursh](https://github.com/jmylchreest/recursh)** (local command and history search)
+- **[Aide](https://jmylchreest.github.io/aide/)** (planned: code, memory and findings search)
 
 ## Choose a guide
 
