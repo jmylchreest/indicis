@@ -129,31 +129,39 @@ func (c *CollectionReader) acquire(ctx context.Context) (*databaseState, error) 
 	return s, nil
 }
 
-func (c *CollectionReader) stats(ctx context.Context) (unifiedStats, error) {
+func (c *CollectionReader) call(ctx context.Context, action string, trim bool, out any) error {
 	s, err := c.acquire(ctx)
 	if err != nil {
-		return unifiedStats{}, err
+		return err
 	}
 	defer func() { <-c.gate }()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.id == 0 {
-		return unifiedStats{}, ErrClosed
+		return ErrClosed
 	}
 	check := s.check(ctx)
 	if err := check(); err != nil {
-		return unifiedStats{}, err
+		return err
 	}
 	req := struct {
 		Op     string            `json:"op"`
 		Action string            `json:"action"`
 		ID     native.DatabaseID `json:"id"`
-	}{"database_v1", "stats", s.id}
-	var out unifiedStats
-	_, err = native.DatabaseCallUntil(check, req, &out, nil)
-	if stopped := check(); stopped != nil {
-		return unifiedStats{}, stopped
+		Trim   bool              `json:"trim,omitempty"`
+	}{"database_v1", action, s.id, trim}
+	_, err = native.DatabaseCallUntil(check, req, out, nil)
+	if !trim {
+		if stopped := check(); stopped != nil {
+			return stopped
+		}
 	}
+	return err
+}
+
+func (c *CollectionReader) stats(ctx context.Context) (unifiedStats, error) {
+	var out unifiedStats
+	err := c.call(ctx, "stats", false, &out)
 	return out, err
 }
 
@@ -197,56 +205,13 @@ func (c *CollectionReader) Search(ctx context.Context, q Query) (Result, Databas
 // Refresh advances the collection to the latest committed generation, reusing
 // unchanged pages or chunks where possible.
 func (c *CollectionReader) Refresh(ctx context.Context) (uint64, error) {
-	s, err := c.acquire(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { <-c.gate }()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.id == 0 {
-		return 0, ErrClosed
-	}
-	check := s.check(ctx)
-	if err := check(); err != nil {
-		return 0, err
-	}
-	req := struct {
-		Op     string            `json:"op"`
-		Action string            `json:"action"`
-		ID     native.DatabaseID `json:"id"`
-	}{"database_v1", "refresh", s.id}
 	var out DatabaseStats
-	_, err = native.DatabaseCallUntil(check, req, &out, nil)
-	if stopped := check(); stopped != nil {
-		return 0, stopped
-	}
+	err := c.call(ctx, "refresh", false, &out)
 	return out.Generation, err
 }
 
 // Trim releases cached pages where supported by the active strategy.
 func (c *CollectionReader) Trim(ctx context.Context) error {
-	s, err := c.acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { <-c.gate }()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.id == 0 {
-		return ErrClosed
-	}
-	check := s.check(ctx)
-	if err := check(); err != nil {
-		return err
-	}
-	req := struct {
-		Op     string            `json:"op"`
-		Action string            `json:"action"`
-		ID     native.DatabaseID `json:"id"`
-		Trim   bool              `json:"trim"`
-	}{"database_v1", "page_cache", s.id, true}
 	var out PageStats
-	_, err = native.DatabaseCallUntil(check, req, &out, nil)
-	return err
+	return c.call(ctx, "page_cache", true, &out)
 }

@@ -1,7 +1,7 @@
 //! Policy-configured reader unifying paged and resident execution behind one surface.
 use super::{
-    Arc, Database, Engine, Error, MemoryBudget, Options, PageOptions, PagedReader, Request,
-    Resident, ResidentOptions, Results, Storage, manifest_root, versions,
+    Arc, Database, Engine, Error, MemoryBudget, Options, PageOptions, PageStats, PagedReader,
+    Request, Resident, ResidentOptions, Results, Storage, manifest_root, versions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -205,6 +205,15 @@ impl<S: Storage> CollectionReader<S> {
                     Ok(db.generation())
                 }
             }
+        }
+    }
+
+    /// Current page cache counters when running in paged mode.
+    #[must_use]
+    pub const fn page_stats(&self) -> Option<PageStats> {
+        match &self.inner {
+            Inner::Paged(reader) => Some(reader.stats()),
+            Inner::Full { .. } => None,
         }
     }
 
