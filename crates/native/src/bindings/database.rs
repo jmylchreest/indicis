@@ -62,6 +62,10 @@ pub(super) enum Action {
         expected: u64,
         changes: Changes,
     },
+    PublishDirectory {
+        id: u64,
+        expected: u64,
+    },
     Publish {
         id: u64,
         expected: u64,
@@ -234,6 +238,29 @@ impl State {
     }
 }
 
+fn open_paged(
+    host: &Host,
+    path: String,
+    cache: usize,
+    workspace: usize,
+    pool: Option<super::ranked::Pool>,
+) -> Result<(), Error> {
+    let files = match FileStore::open(path) {
+        Err(Error::Cancelled) => return failure(host, "busy"),
+        other => other?,
+    };
+    let shared = pool.map(super::ranked::Pool::resolve).transpose()?;
+    let reader = indicis::PagedReader::open(
+        files,
+        indicis::PageOptions {
+            cache,
+            workspace,
+            shared,
+        },
+    )?;
+    store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))))
+}
+
 pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     if cancelled(host) {
         return Err(Error::Cancelled);
@@ -244,22 +271,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             cache,
             workspace,
             pool,
-        } => {
-            let files = match FileStore::open(path) {
-                Err(Error::Cancelled) => return failure(host, "busy"),
-                other => other?,
-            };
-            let shared = pool.map(super::ranked::Pool::resolve).transpose()?;
-            let reader = indicis::PagedReader::open(
-                files,
-                indicis::PageOptions {
-                    cache,
-                    workspace,
-                    shared,
-                },
-            )?;
-            return store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))));
-        }
+        } => return open_paged(host, path, cache, workspace, pool),
 
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
         Action::Open { path } => return open(host, path, None),
@@ -284,6 +296,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         | Action::Stats { id }
         | Action::Refresh { id }
         | Action::Commit { id, .. }
+        | Action::PublishDirectory { id, .. }
         | Action::Publish { id, .. } => id,
     };
     let obj = object(id)?;
@@ -328,6 +341,9 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         Action::Commit {
             expected, changes, ..
         } => state.commit(host, expected, changes),
+        Action::PublishDirectory { expected, .. } => {
+            state.advance(host, |db| db.publish_directory(expected))
+        }
         Action::Publish {
             expected,
             revision,

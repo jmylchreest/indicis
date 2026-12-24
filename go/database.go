@@ -191,6 +191,17 @@ func (d *Database) Commit(ctx context.Context, expected uint64, changes Changes)
 	return s, err
 }
 
+// PublishDirectory republishes the current generation as a compact version-2 root
+// referencing content-addressed IDIR directory pages.
+func (d *Database) PublishDirectory(ctx context.Context, expected uint64) (DatabaseStats, error) {
+	if d != nil && d.state != nil {
+		d.state.writer.Lock()
+		defer d.state.writer.Unlock()
+	}
+	_, s, err := d.run(ctx, dbRequest{Action: "publish_directory", Expected: expected})
+	return s, err
+}
+
 // Refresh reloads the durable view and reports reused chunks. Commit refreshes automatically.
 func (d *Database) Refresh(ctx context.Context) (DatabaseStats, error) {
 	_, s, err := d.run(ctx, dbRequest{Action: "refresh"})
