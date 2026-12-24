@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -256,6 +258,12 @@ func TestPagedPublishDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
+	if gen, err := p.Generation(ctx); err != nil || gen != 4 {
+		t.Fatalf("Generation: got=%d err=%v", gen, err)
+	}
+	if gen, err := p.Refresh(ctx); err != nil || gen != 4 {
+		t.Fatalf("Refresh no-op: got=%d err=%v", gen, err)
+	}
 	got, s, err := p.Search(ctx, Query{Text: "alpha", Syntax: true})
 	if err != nil || s.Generation != 4 || got.Total != want.Total+1 {
 		t.Fatalf("got=%+v wantTotal=%d stats=%+v err=%v", got, want.Total+1, s, err)
@@ -263,5 +271,14 @@ func TestPagedPublishDirectory(t *testing.T) {
 	fresh, _, err := p.Search(ctx, Query{Text: "fresh"})
 	if err != nil || fresh.Total != 1 {
 		t.Fatalf("fresh=%+v err=%v", fresh, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "commit-5"), []byte("corrupt-manifest"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Refresh(ctx); err == nil {
+		t.Fatal("expected error refreshing corrupt commit-5")
+	}
+	if gen, err := p.Generation(ctx); err != nil || gen != 4 {
+		t.Fatalf("Generation after corrupt refresh: got=%d err=%v", gen, err)
 	}
 }

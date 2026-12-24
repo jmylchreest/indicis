@@ -400,6 +400,18 @@ impl<S: Storage> Database<S> {
             owner: Arc::new(()),
         })
     }
+    /// Reload the latest root manifest without hydrating directory pages.
+    /// Returns `Ok(None)` when already at the latest generation.
+    pub(super) fn reload_root(&mut self) -> Result<Option<u64>, Error> {
+        let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
+        if latest == self.generation() {
+            return Ok(None);
+        }
+        let next = manifest_root(&self.store, latest)?;
+        self.head = next;
+        self.clear_cache();
+        Ok(Some(latest))
+    }
     /// Republish the current generation as a compact `version: 2` root referencing `IDIR` pages.
     /// # Errors
     /// Rejects stale generations, invalid descriptors or storage failures.

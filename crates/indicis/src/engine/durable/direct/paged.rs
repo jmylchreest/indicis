@@ -127,6 +127,7 @@ impl Pages {
 pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
+    dirs: Map<String, Vec<Block>>,
 }
 
 impl<S: Storage> PagedReader<S> {
@@ -142,7 +143,58 @@ impl<S: Storage> PagedReader<S> {
                 blocks: Map::new(),
                 order: Map::new(),
             },
+            dirs: Map::new(),
         })
+    }
+    /// Generation currently pinned by this reader.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.db.generation()
+    }
+    /// Advance to the latest committed generation while reusing unchanged
+    /// content-addressed directory and primary pages. Leaves the current
+    /// snapshot intact if the newer root is missing or invalid.
+    /// # Errors
+    /// Rejects missing, invalid or inaccessible latest manifests.
+    pub fn refresh(&mut self) -> Result<u64, Error> {
+        let Some(latest) = self.db.reload_root()? else {
+            return Ok(self.db.generation());
+        };
+        if self.db.head.version == 2 {
+            let live_dirs: std::collections::BTreeSet<&str> = self
+                .db
+                .head
+                .directory
+                .values()
+                .map(|d| d.name.as_str())
+                .collect();
+            self.dirs
+                .retain(|name, _| live_dirs.contains(name.as_str()));
+        } else {
+            self.dirs.clear();
+            let live_blocks: std::collections::BTreeSet<&str> = self
+                .db
+                .head
+                .blocks
+                .values()
+                .flatten()
+                .map(|b| b.name.as_str())
+                .collect();
+            let mut stale = Vec::new();
+            for key in self.pages.blocks.keys() {
+                if !live_blocks.contains(key.as_str()) {
+                    stale.push(key.clone());
+                }
+            }
+            for key in stale {
+                if let Some(page) = self.pages.blocks.remove(&key) {
+                    self.pages.order.remove(&page.stamp);
+                    self.pages.stats.used -= page.bytes.len();
+                    self.pages.stats.evictions += 1;
+                }
+            }
+        }
+        Ok(latest)
     }
     /// Current page charges and cumulative reads.
     #[must_use]
@@ -152,6 +204,7 @@ impl<S: Storage> PagedReader<S> {
     /// Drop retained pages without closing the lease.
     pub fn trim(&mut self) {
         self.db.store.clear_cache();
+        self.dirs.clear();
         let pages = &mut self.pages;
         pages.stats.evictions += pages.blocks.len() as u64;
         pages.blocks.clear();
@@ -186,12 +239,24 @@ impl<S: Storage> PagedReader<S> {
         let mut acc = Accumulator::new(q);
         let mut matches = Matches::new(q, self.pages.options.workspace);
         if self.db.head.version == 2 {
-            // Stream one bucket directory page at a time without materialising the full directory.
+            // Stream one bucket directory page at a time, reusing unchanged cached pages.
             for entry in self.db.head.directory.values() {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                let blocks = super::super::directory::read(&self.db.store, entry)?;
+                let blocks = if let Some(cached) = self.dirs.get(&entry.name) {
+                    cached.clone()
+                } else {
+                    let loaded = super::super::directory::read(&self.db.store, entry)?;
+                    if self.pages.options.cache > 0 {
+                        // Cap retained directory pages to the 32 bucket slots.
+                        if self.dirs.len() >= 32 {
+                            self.dirs.pop_first();
+                        }
+                        self.dirs.insert(entry.name.clone(), loaded.clone());
+                    }
+                    loaded
+                };
                 for block in blocks.into_iter().filter(|b| b.possible(q, w)) {
                     visit_one(
                         &mut self.pages,
