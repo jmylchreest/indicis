@@ -20,8 +20,10 @@ mod directory;
 mod fragments;
 mod maintenance;
 mod resident;
+mod unified;
 pub use maintenance::*;
 pub use resident::*;
+pub use unified::*;
 #[cfg(feature = "encrypted")]
 mod encrypted;
 pub use backend::{FileStore, Storage};
@@ -408,6 +410,18 @@ impl<S: Storage> Database<S> {
             return Ok(None);
         }
         let next = manifest_root(&self.store, latest)?;
+        self.head = next;
+        self.clear_cache();
+        Ok(Some(latest))
+    }
+    /// Reload the latest manifest, hydrating `IDIR` pages for `version: 2` roots.
+    /// Returns `Ok(None)` when already at the latest generation.
+    pub(super) fn reload(&mut self) -> Result<Option<u64>, Error> {
+        let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
+        if latest == self.generation() {
+            return Ok(None);
+        }
+        let next = manifest(&self.store, latest)?;
         self.head = next;
         self.clear_cache();
         Ok(Some(latest))

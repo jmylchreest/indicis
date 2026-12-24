@@ -1,0 +1,217 @@
+//! Policy-configured reader unifying paged and resident execution behind one surface.
+use super::{
+    Arc, Database, Engine, Error, MemoryBudget, Options, PageOptions, PagedReader, Request,
+    Resident, ResidentOptions, Results, Storage, manifest_root, versions,
+};
+use serde::{Deserialize, Serialize};
+
+/// Desired retention strategy for a unified collection reader.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Residency {
+    /// Stream from storage without retaining decoded pages or derived indexes.
+    Lazy,
+    /// Retain decoded primary pages within `budget` without materialising a full view.
+    #[default]
+    Budgeted,
+    /// Load the authorised generation into memory with optional derived accelerators.
+    Full,
+    /// Choose `Full` when the collection fits within `budget`, `Lazy` when `budget == 0`,
+    /// or `Budgeted` otherwise. `version: 2` roots stay paged to avoid hydrating directories.
+    Automatic,
+}
+
+/// Policy-configured options for opening a durable collection.
+#[derive(Clone, Debug)]
+pub struct OpenOptions {
+    /// Desired retention strategy.
+    pub residency: Residency,
+    /// Optional derived engines enabled when opening in `Full` mode.
+    pub engines: Vec<Engine>,
+    /// Cache policy-defined document analysis and offsets when in `Full` mode.
+    pub prepare: bool,
+    /// Byte ceiling for retained primary pages (paged) or derived structures (resident).
+    pub budget: usize,
+    /// Per-query workspace estimate for paged exact execution (bytes).
+    pub workspace: usize,
+    /// Optional aggregate pool shared across readers and collections.
+    pub shared: Option<Arc<MemoryBudget>>,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            residency: Residency::default(),
+            engines: Vec::new(),
+            prepare: false,
+            budget: 0,
+            workspace: 4 << 20,
+            shared: None,
+        }
+    }
+}
+
+enum Inner<S: Storage> {
+    Paged(Box<PagedReader<S>>),
+    Full {
+        db: Box<Database<S>>,
+        view: Box<Resident>,
+    },
+}
+
+type Allow = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Unified reader configured by [`OpenOptions`] and [`Residency`].
+pub struct CollectionReader<S: Storage> {
+    inner: Inner<S>,
+    residency: Residency,
+    allow: Allow,
+}
+
+impl<S: Storage> CollectionReader<S> {
+    /// Open a committed generation using the requested retention policy.
+    ///
+    /// # Errors
+    /// Rejects missing, invalid or inaccessible manifests, invalid engine options,
+    /// or resource limit violations.
+    pub fn open(
+        store: S,
+        options: OpenOptions,
+        allow: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        let allow: Allow = Arc::new(allow);
+        let effective = match options.residency {
+            Residency::Automatic if options.budget == 0 => Residency::Lazy,
+            Residency::Automatic => {
+                let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
+                let root = manifest_root(&store, latest)?;
+                if root.version == 2 {
+                    Residency::Budgeted
+                } else {
+                    let est: u64 = root
+                        .blocks
+                        .values()
+                        .flatten()
+                        .map(|b| (b.count as u64).saturating_mul(256))
+                        .sum();
+                    if est <= options.budget as u64 {
+                        Residency::Full
+                    } else {
+                        Residency::Budgeted
+                    }
+                }
+            }
+            other => other,
+        };
+        let inner = match effective {
+            Residency::Lazy | Residency::Budgeted => {
+                let cache = if effective == Residency::Lazy {
+                    0
+                } else {
+                    options.budget
+                };
+                let reader = PagedReader::open(
+                    store,
+                    PageOptions {
+                        cache,
+                        workspace: options.workspace,
+                        shared: options.shared,
+                    },
+                )?;
+                Inner::Paged(Box::new(reader))
+            }
+            Residency::Full => {
+                let db = Database::open(store, Options::default())?;
+                let resident_opts = ResidentOptions {
+                    engines: options.engines,
+                    trigram_fields: Vec::new(),
+                    prepare: options.prepare,
+                    budget: options.budget,
+                };
+                let allow_ref = Arc::clone(&allow);
+                let view = db.resident_with(resident_opts, options.shared, move |ns, id| {
+                    allow_ref(ns, id)
+                })?;
+                Inner::Full {
+                    db: Box::new(db),
+                    view: Box::new(view),
+                }
+            }
+            Residency::Automatic => unreachable!("resolved above"),
+        };
+        Ok(Self {
+            inner,
+            residency: effective,
+            allow,
+        })
+    }
+
+    /// Effective residency strategy selected for this reader.
+    #[must_use]
+    pub const fn residency(&self) -> Residency {
+        self.residency
+    }
+
+    /// Committed generation currently pinned by this reader.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        match &self.inner {
+            Inner::Paged(reader) => reader.generation(),
+            Inner::Full { db, .. } => db.generation(),
+        }
+    }
+
+    /// Execute a query against the pinned generation using the active strategy.
+    ///
+    /// # Errors
+    /// Propagates query validation, cancellation, unsupported-plan or resource errors.
+    pub fn search(&mut self, request: &Request) -> Result<Results, Error> {
+        self.search_until(request, || false)
+    }
+
+    /// Execute a query with periodic cancellation polling.
+    ///
+    /// # Errors
+    /// Propagates query validation, cancellation, unsupported-plan or resource errors.
+    pub fn search_until(
+        &mut self,
+        request: &Request,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Results, Error> {
+        match &mut self.inner {
+            Inner::Paged(reader) => {
+                let allow = Arc::clone(&self.allow);
+                reader.search_until(request, |ns, id| allow(ns, id), cancel)
+            }
+            Inner::Full { view, .. } => view.search_until(request, cancel),
+        }
+    }
+
+    /// Refresh the reader to the latest committed generation, reusing unchanged
+    /// pages or chunks. Returns the new generation.
+    ///
+    /// # Errors
+    /// Leaves paged snapshots intact if the latest root is invalid; propagates
+    /// storage and resource errors.
+    pub fn refresh(&mut self) -> Result<u64, Error> {
+        match &mut self.inner {
+            Inner::Paged(reader) => reader.refresh(),
+            Inner::Full { db, view } => {
+                if let Some(latest) = db.reload()? {
+                    let allow = Arc::clone(&self.allow);
+                    let _ = db.refresh(view, |ns, id| allow(ns, id))?;
+                    Ok(latest)
+                } else {
+                    Ok(db.generation())
+                }
+            }
+        }
+    }
+
+    /// Release retained cached pages where supported by the active strategy.
+    pub fn trim(&mut self) {
+        if let Inner::Paged(reader) = &mut self.inner {
+            reader.trim();
+        }
+    }
+}
