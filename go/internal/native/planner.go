@@ -18,12 +18,18 @@ type Capability struct {
 	Version           uint8
 }
 
+type OffloadOptions struct {
+	Dir      string `json:"dir"`
+	MaxBytes uint64 `json:"max_bytes"`
+}
+
 type ResidentOptions struct {
-	TrigramFields []string `json:"trigram_fields,omitempty"`
-	Shared        *Budget  `json:"-"`
-	Engines       []Engine `json:"engines,omitempty"`
-	Prepare       bool     `json:"prepare"`
-	Budget        uint64   `json:"budget"`
+	TrigramFields []string        `json:"trigram_fields,omitempty"`
+	Shared        *Budget         `json:"-"`
+	Offload       *OffloadOptions `json:"-"`
+	Engines       []Engine        `json:"engines,omitempty"`
+	Prepare       bool            `json:"prepare"`
+	Budget        uint64          `json:"budget"`
 }
 
 type Selection struct {
@@ -60,6 +66,10 @@ type Diagnostics struct {
 	MatchingNS            uint64 `json:"matching_ns"`
 	RankingNS             uint64 `json:"ranking_ns"`
 	EncodeNS              uint64 `json:"encode_ns"`
+	OffloadBytes          uint64 `json:"offload_bytes"`
+	Offloads              uint64 `json:"offloads"`
+	Reloads               uint64 `json:"reloads"`
+	OffloadFallbacks      uint64 `json:"offload_fallbacks"`
 	Timing
 }
 
@@ -91,9 +101,10 @@ func (r *Resident) Configure(ctx context.Context, options ResidentOptions) error
 	return call(struct {
 		operation
 		Pool        *pool           `json:"pool,omitempty"`
+		Offload     *OffloadOptions `json:"offload,omitempty"`
 		Options     ResidentOptions `json:"options"`
 		Cancellable bool            `json:"cancellable,omitempty"`
-	}{operation{"ranked", "configure", r.id}, shared, options, ctx.Done() != nil}, &host{ctx: ctx}, nil)
+	}{operation{"ranked", "configure", r.id}, shared, options.Offload, options, ctx.Done() != nil}, &host{ctx: ctx}, nil)
 }
 
 func SearchWith[Q, R any](ctx context.Context, r *Resident, query Q, selection Selection, diagnostics bool) (R, *Diagnostics, error) {

@@ -35,9 +35,51 @@ pub struct ResidentMemory {
     pub shared_derived: usize,
     /// All reservations in the attached pool, including other collections.
     pub pool_used: usize,
+    /// Live scratch bytes offloaded to disk in the attached [`crate::OffloadPool`].
+    pub offload_bytes: u64,
+    /// Cumulative derived chunks offloaded to scratch storage.
+    pub offloads: u64,
+    /// Cumulative derived chunk reloads from scratch storage.
+    pub reloads: u64,
+    /// Cumulative fallback-to-scan events caused by offload quota or I/O errors.
+    pub offload_fallbacks: u64,
 }
 
 impl Resident {
+    /// Attach an opt-in ephemeral disk offload pool for derived chunks that
+    /// exceed the in-memory budget.
+    #[must_use]
+    pub fn with_offload(&self, offload: Arc<crate::OffloadPool>) -> Self {
+        let mut next = self.clone();
+        let mut acc = Acceleration {
+            pool: self.acceleration.pool.clone(),
+            offload: Some(offload),
+            options: self.acceleration.options.clone(),
+            reused: self.acceleration.reused,
+            chunks: self.acceleration.chunks.clone(),
+            spilled: self.acceleration.spilled.clone(),
+            bytes: self.acceleration.bytes,
+            ..Default::default()
+        };
+        acc.offloads = std::sync::atomic::AtomicU64::new(
+            self.acceleration
+                .offloads
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        acc.reloads = std::sync::atomic::AtomicU64::new(
+            self.acceleration
+                .reloads
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        acc.offload_fallbacks = std::sync::atomic::AtomicU64::new(
+            self.acceleration
+                .offload_fallbacks
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        next.acceleration = Arc::new(acc);
+        next
+    }
+
     /// Attach to a host budget. Attaching a different pool drops indexes
     /// from the new snapshot. Existing snapshots keep their original charge.
     #[must_use]
@@ -63,6 +105,12 @@ impl Resident {
         let mut out = ResidentMemory::default();
         let acc = &self.acceleration;
         out.pool_used = acc.pool.as_ref().map_or(0, |p| p.used());
+        out.offload_bytes = acc.offload.as_ref().map_or(0, |p| p.used());
+        out.offloads = acc.offloads.load(std::sync::atomic::Ordering::Relaxed);
+        out.reloads = acc.reloads.load(std::sync::atomic::Ordering::Relaxed);
+        out.offload_fallbacks = acc
+            .offload_fallbacks
+            .load(std::sync::atomic::Ordering::Relaxed);
         for part in self.parts.iter() {
             let chunk = &part.chunk;
             let bytes = chunk.pool.capacity()

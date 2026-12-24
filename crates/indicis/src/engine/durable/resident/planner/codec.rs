@@ -94,7 +94,6 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), Error> {
 ///
 /// # Errors
 /// Returns [`Error::Limit`] if any count exceeds `u32::MAX`.
-#[allow(dead_code)] // Wired into Resident offload in #111 Slice 3.
 pub(super) fn encode(derived: &Derived) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut body = Zeroizing::new(Vec::new());
 
@@ -269,7 +268,6 @@ fn decode_prepared(cur: &mut Cursor<'_>) -> Result<Vec<Vec<Option<Prepared>>>, E
 /// # Errors
 /// Returns [`Error::Invalid`] for bad magic, version, checksum, truncation,
 /// trailing bytes, or forged counts.
-#[allow(dead_code)] // Wired into Resident offload in #111 Slice 3.
 pub(super) fn decode(data: &[u8]) -> Result<Derived, Error> {
     if data.len() < HEADER_LEN {
         return Err(Error::Invalid);
