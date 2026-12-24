@@ -197,13 +197,13 @@ fn versions(store: &impl Storage) -> Result<Vec<u64>, Error> {
     out.sort_unstable();
     Ok(out)
 }
-fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
+fn manifest_root(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     let bytes = store.get(&generation(n))?;
     let (hash, data) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
     if Sha256::digest(data)[..] != *hash {
         return Err(Error::Invalid);
     }
-    let mut m: Manifest = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
+    let m: Manifest = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
     if m.generation != n {
         return Err(Error::Invalid);
     }
@@ -222,11 +222,22 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
                     return Err(Error::Invalid);
                 }
                 entry.validate()?;
-                let blocks = directory::read(store, entry)?;
-                m.blocks.insert(slot, blocks);
             }
         }
         _ => return Err(Error::Invalid),
+    }
+    if let Some(level) = m.compression {
+        codec::check(level)?;
+    }
+    Index::new(m.weights.clone())?;
+    Ok(m)
+}
+fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
+    let mut m = manifest_root(store, n)?;
+    if m.version == 2 {
+        for (&slot, entry) in &m.directory {
+            m.blocks.insert(slot, directory::read(store, entry)?);
+        }
     }
     if m.blocks
         .values()
@@ -234,9 +245,6 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
         .any(|b| !valid_block(&b.name) || b.grams.len() != 256 || b.count == 0)
     {
         return Err(Error::Invalid);
-    }
-    if let Some(level) = m.compression {
-        codec::check(level)?;
     }
     for b in m.blocks.values().flatten() {
         if let Some(level) = b.codec {
@@ -249,11 +257,13 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     if let Some(c) = &m.catalogue {
         c.validate(&m)?;
     }
-    Index::new(m.weights.clone())?;
     Ok(m)
 }
-#[cfg(test)]
-fn publish_paged(store: &mut impl Storage, m: &Manifest, compression: u32) -> Result<(), Error> {
+fn publish_paged(
+    store: &mut impl Storage,
+    m: &Manifest,
+    compression: u32,
+) -> Result<Map<u8, directory::DirEntry>, Error> {
     let mut root = Manifest {
         compression: m.compression,
         catalogue: m.catalogue.clone(),
@@ -274,7 +284,8 @@ fn publish_paged(store: &mut impl Storage, m: &Manifest, compression: u32) -> Re
         }
         root.directory.insert(slot, entry);
     }
-    publish(store, &root)
+    publish(store, &root)?;
+    Ok(root.directory)
 }
 fn publish(store: &mut impl Storage, m: &Manifest) -> Result<(), Error> {
     let mut bytes = Zeroizing::new(vec![0; 32]);
@@ -374,6 +385,29 @@ impl<S: Storage> Database<S> {
             delete: Vec::new(),
         })?;
         Ok(db)
+    }
+    /// Open only the generation root without loading directory pages or data blocks.
+    pub(super) fn open_root(store: S, options: Options) -> Result<Self, Error> {
+        options.validate()?;
+        let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
+        let head = manifest_root(&store, latest)?;
+        Ok(Self {
+            store,
+            head,
+            options,
+            cache: Cache::default(),
+            lease: Arc::new(()),
+            owner: Arc::new(()),
+        })
+    }
+    /// Republish the current generation as a compact `version: 2` root referencing `IDIR` pages.
+    /// # Errors
+    /// Rejects stale generations, invalid descriptors or storage failures.
+    pub fn publish_directory(&mut self, expected: u64) -> Result<u64, Error> {
+        self.check(expected)?;
+        let mut next = self.head.clone();
+        next.version = 2;
+        self.advance(next)
     }
     /// Open the latest committed generation. Unpublished objects are ignored.
     /// # Errors
@@ -724,7 +758,13 @@ impl<S: Storage> Database<S> {
         next.generation = self.generation().checked_add(1).ok_or(Error::Limit)?;
         // An ambiguous publication must also invalidate previously issued views.
         self.lease = Arc::new(());
-        publish(&mut self.store, &next)?;
+        if next.version == 2 {
+            let compression = self.compression();
+            next.directory = publish_paged(&mut self.store, &next, compression)?;
+        } else {
+            next.directory.clear();
+            publish(&mut self.store, &next)?;
+        }
         self.head = next;
         self.clear_cache();
         Ok(self.generation())

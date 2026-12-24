@@ -79,7 +79,6 @@ const fn hex_nibble(b: u8) -> Result<u8, Error> {
 }
 
 /// Encode a non-empty bucket's block descriptors into an `IDIR` v1 object.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn encode(
     blocks: &[Block],
     compression: u32,
