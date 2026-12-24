@@ -383,10 +383,11 @@ impl Objects {
             return;
         }
         for stamp in victims {
-            let key = self.order.remove(&stamp).expect("selected LRU entry");
-            self.entries.remove(&key);
-            self.stats.evictions += 1;
-            self.stats.entries -= 1;
+            if let Some(key) = self.order.remove(&stamp) {
+                self.entries.remove(&key);
+                self.stats.evictions += 1;
+                self.stats.entries -= 1;
+            }
         }
         self.stats.used = remaining;
     }
