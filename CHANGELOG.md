@@ -1,20 +1,28 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.0] - 2026-12-24
 
 ### Fixed
 
 - Paged durable readers now cancel queued Go calls without blocking on native locks, skip trimming on cancelled requests, validate pages before caching or evicting, retry shared-pool claims under contention, group winner projections per block, and attach a fallback Go finaliser.
 - Go now sends the explicit automatic mode flag when opening pooled readers with on-demand retention.
+- Guarded `IDIR` v1 directory decoding against forged huge counts before pre-allocation, enforced combined `dir_bytes` and primary block cache accounting within `PageOptions.cache`, and removed an `expect` from static residency eviction.
 
 ### Changed
 
+- Rewrote `README.md` with the multi-language architecture overview, modular engines, comparison table, consumer links, and containerised benchmark results (`benches/results/container-tantivy.jsonl`, `benches/results/residency-ratios.jsonl`).
+- Updated `docs/residency-architecture.md` with the capability matrix and completed `#77` increments.
 - The static publication matrix checks Rust, purego and JavaScript results together. Rust and Go also compare cache accounting at six memory budget ratios.
 - Limited single-stage static queries can stream sorted postings. Resident token indexes support unanchored OR and trigrams can prune long fuzzy alternatives.
 - Static ranking reuses document lengths and filter results across matching terms and skips unused fusion explanations.
 
 ### Added
 
+- Unified `CollectionReader` (`Residency`: `Lazy`, `Budgeted`, `Full`, `Automatic`) and `OpenOptions` in Rust and Go `purego` (wired through native `open_unified` with `Generation`, `Refresh`, `Trim`, `Revoke` and `page_stats`).
+- `ResidentOptions::all`, `ResidentOptions::with_engines`, `Database::resident_with`, and Go `AllResidentEngines` / `AllResidentOptions`.
+- Mutable `PagedReader::refresh()`, `PagedReader::generation()`, bounded `IDIR` directory page caching with corrupt-commit preservation, and Go `Generation` / `Refresh` parity.
+- `IDIR` v1 content-addressed directory pages, `commit` v2 manifests, lazy per-bucket streaming in `PagedReader`, and Go `Database.PublishDirectory` via `purego`.
+- Exact `syntax`, `analyser`, `fuzzy`, `subsequence`, multi-field weights, highlight spans and filtered/projected vector-only queries in `PagedReader`, with workspace accounting for analytics, projection and spans.
 - Rust and Go can stream exact literal and vector searches from a committed database with configurable primary page retention and query workspace.
 
 - Rust and Go [resource pools](docs/budgeted-static.md#separate-retention-and-static-query-budgets) can separately cap static cache and resident acceleration, reserve static query input and result bytes, and report live charges.

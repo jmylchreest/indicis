@@ -23,7 +23,7 @@ lz4 = ["indicis/lz4"]
 zstd = ["indicis/zstd"]
 
 [dependencies]
-indicis = { default-features = false, path = "../indicis", version = "0.0.10" }
+indicis = { default-features = false, path = "../indicis", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true

@@ -12,7 +12,7 @@ description = "Versioned Indicis ABI for Go bindings"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-indicis = { default-features = false, path = "../indicis", version = "0.0.10" }
+indicis = { default-features = false, path = "../indicis", version = "0.1.0" }
 zeroize.workspace = true
 serde_json.workspace = true
 serde.workspace = true
