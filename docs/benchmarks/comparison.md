@@ -2,6 +2,31 @@
 
 See the [IRB4 rerun and CPU profiles](cpu.md) for one-shot keys, ranked reads, resident searches and the compression experiment. Earlier measurements follow.
 
+## Containerised apples-for-apples: Indicis vs Tantivy (Rust)
+
+Run on 2026-12-24 at commit `4087c2a` using [`benches/tantivy`](../../benches/tantivy/README.md) (5,000 rows, 100 labelled queries at depth 20, exact parity verified across every mode). Each mode ran inside a fresh, equal-sized Podman container (`--cpus=2 --memory=1g --memory-swap=1g --network=none`) on `docker.io/library/debian:trixie-slim` (`sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d`). Host: `Linux 7.3.9-2-cachyos`, `rustc 1.101.0 (4fe83d837 2026-12-22)`. Raw data: [`benches/results/container-tantivy.jsonl`](../../benches/results/container-tantivy.jsonl).
+
+| Mode | Build (ms) | Reopen (ms) | Edit (ms) | Compact (ms) | Disk (B) | Warm p50 (µs) | Warm p95 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Indicis (`scan`) | 19.88 | 3.04 | 2.31 | 21.03 | 210,726 | 22.5 | 34.9 |
+| Indicis (`trigram`) | 21.98 | 8.74 | 1.87 | 35.02 | 210,726 | 12.6 | 14.0 |
+| Indicis (`identifier` prepared) | 13.82 | 11.42 | 1.83 | 31.21 | 211,203 | 23.5 | 27.7 |
+| Tantivy 0.27.0 | 13.85 | 0.32 | 4.22 | 7.26 | 111,449 | 1.1 | 3.6 |
+
+Notes: Tantivy stores only the ID and indexed terms (no original record payloads), while Indicis stores full original records and durable copy-on-write history. On single-document edit + refresh, Indicis (`1.83` to `2.31 ms`) is roughly twice as fast as Tantivy (`4.22 ms`). On exact whole-token lookups, Tantivy's inverted postings lead (`1.1 µs` vs `12.6 µs` trigram); Indicis additionally supports arbitrary substring and identifier matching with caller-owned per-record authorisation.
+
+To reproduce:
+
+```sh
+cd benches/tantivy
+cargo build --release --locked
+for mode in scan trigram identifier tantivy; do
+  podman run --rm --cpus=2 --memory=1g --memory-swap=1g --network=none \
+    -v "$PWD/target/release/indicis-tantivy-reference:/bench:ro" \
+    docker.io/library/debian:trixie-slim /bench "$mode"
+done
+```
+
 Choose the [paged timeline](../segments.md) for newest-first history with an exact limit. Use [ranked storage](../embedded.md) for scoring, projected attributes, frequencies and totals. The public document reader has its own BM25 contract.
 
 ## Top ten newest commands

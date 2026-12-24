@@ -1,8 +1,15 @@
 # Indicis
 
-Indicis is a Rust library for searching local records and static websites. You can find a command from fragments you remember, rank documents by relevance or combine text with embeddings. It runs in your application and needs no search service.
+Indicis is an embeddable, multi-language search engine built to run inside your application with no search service to operate. A single Rust core owns indexing, retrieval, ranking and resource accounting, exposed natively to Rust, to Go via `purego` without CGO, and to JavaScript through portable static publications. Storage, mutability and per-index residency are independent choices, so you can tune memory budgets or swap backends without changing query semantics or silently losing accuracy.
 
-For a static site, build the index in Rust or Go and serve it alongside your pages. The JavaScript reader fetches the parts it needs as you type.
+## Engines, ranking and residency
+
+- **Modular engines:** enable only what you need across `scan`, `trigram`, `equality`, `terms`, `bm25`, `bm25f`/fields, literal, syntax/OR, fuzzy, subsequence and exact vector search. Stable identifiers and versioned formats keep publications compatible while sharing documents, metadata and tokenisation wherever possible.
+- **Ranking, fusion and custom providers:** configure field weights, boosts, recency and metric ordering, combine rankings on one collection with fusion (`rrf-v1`, `weighted-rrf-v1`, `sum-v1`, `max-v1`), or plug in application-defined Rust [extractors, rerankers and snippet providers](docs/extraction.md#rust-providers).
+- **Federated search:** interleave results across independent collections while keeping scoring collection-local and authorisation caller-owned.
+- **Optional per-index residency:** run each collection as `lazy`, `budgeted`, `full` or `automatic` under a shared `MemoryBudget` that tracks primary pages, derived indexes, static caches, workspace and results separately. Under memory pressure Indicis pages, evicts, streams or returns an explicit resource error instead of altering accuracy.
+- **Mutable stores and online compaction:** commit incremental updates with copy-on-write generations, refresh readers while reusing unchanged content-addressed pages, and compact fragmented buckets without blocking active snapshots.
+- **Flexible storage:** keep indexes in memory, on a local filesystem, behind an immutable object loader, or inside host-managed storage such as Bolt.
 
 ## Try it
 
@@ -41,7 +48,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The callback decides which records the caller may search. Use the returned IDs to fetch the original content.
 
+For durable collections with selectable residency (`Lazy`, `Budgeted`, `Full` or `Automatic`), use `CollectionReader::open` in Rust or `indicis.Open` in Go. See the [residency architecture](docs/residency-architecture.md) for the capability matrix across readers.
+
 ## Publish a static index in Go
+
+Static site search uses the same engine core as live local indexes. Build portable publications with BM25, weighted fields, equality filters, typo-tolerant trigrams, fusion plans and optional passages, then serve the generated files alongside your site. The browser reader fetches only the shards needed as you type.
 
 Use `go/search` for the [embedded Rust engine](docs/embedded.md#embedded-rust-with-cgo-disabled)
 and the [separate Go asset module](docs/browser.md#embed-in-a-publisher) for
@@ -119,30 +130,93 @@ for (const hit of await reader.query('roll', 5)) {
 
 Try the [multi-engine example](examples/static/README.md) to compare BM25, weighted fields and reciprocal rank fusion. The [modular browser reader](docs/browser.md) loads only the selected engines.
 
+## How does this compare?
+
+| Solution | Deployment model | Languages | Primary strength | Where Indicis differs |
+| --- | --- | --- | --- | --- |
+| **SQLite FTS5** | Embedded C library | Many (via C/CGO bindings) | Mature full-text inside an existing SQLite DB | One Rust core with no CGO in Go, exact budgeted residency, vector/fusion composition and portable browser static indexes |
+| **Tantivy** | Embedded Rust library | Rust (Python/etc. bindings) | High-throughput inverted full-text search | Adds Go `purego` (no CGO), portable JS static publications, caller-owned per-record auth callbacks and selectable residency |
+| **Bleve** | Embedded Go library | Go | Full-featured Go text indexing | Shares one exact Rust engine across Rust, Go and JS with strict memory budgets, copy-on-write generations and built-in fusion |
+| **Meilisearch** | Standalone server (HTTP) | Any over HTTP | Turnkey hosted or self-hosted search API | Runs in-process with no daemon, network hop or separate sync pipeline, and supports static-file hosting |
+| **Pagefind / Lunr** | Build-time static JS | JS / browser | Easy client-side website search | Uses the same engine as live local/server indexes, adding BM25F, equality filters, fusion and typed query plans |
+| **Elasticsearch / OpenSearch** | Distributed cluster | Any over HTTP | Multi-node sharding, replication and petabyte analytics | Different category: use those for distributed clusters; use Indicis for embedded, single-process or static search |
+
 ## Benchmarks
 
-The [engine matrix](docs/benchmarks/regression.md#engine-matrix) compares Rust and Go across six synthetic corpora. The [paired benchmark workflow](.github/workflows/benchmarks.yml) compares `main` and release tags against the most recent preceding stable release on the same Linux runner. See the [comparison method](docs/benchmarks/regression.md) and [maintenance measurements](docs/benchmarks/maintenance.md).
+The [engine matrix](docs/benchmarks/regression.md#engine-matrix) compares Rust and Go across six synthetic corpora. The [paired benchmark workflow](.github/workflows/benchmarks.yml) compares `main` and release tags against the most recent preceding stable release on the same Linux runner.
 
-The [Go benchmark](go/search/reader_test.go) searches 1,000 synthetic pages for `roll` and returns five hits. Both readers use the same files in memory. Lazy opening saves work on the first search. The eager reader reuses decoded postings for later queries.
+### Containerised apples-for-apples: Indicis vs Tantivy (Rust)
+
+Each mode ran inside a fresh, equal-sized Podman container (`--cpus=2 --memory=1g --memory-swap=1g --network=none`, `debian:trixie-slim`) at commit `4087c2a` on 5,000 rows with 100 labelled queries and exact parity checks. Full reproduction steps and raw JSONL: [docs/benchmarks/comparison.md](docs/benchmarks/comparison.md) and [benches/results/container-tantivy.jsonl](benches/results/container-tantivy.jsonl).
+
+| Mode | Build (ms) | Reopen (ms) | Edit (ms) | Compact (ms) | Disk (B) | Warm p50 (µs) | Warm p95 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Indicis (`scan`) | 19.88 | 3.04 | 2.31 | 21.03 | 210,726 | 22.5 | 34.9 |
+| Indicis (`trigram`) | 21.98 | 8.74 | 1.87 | 35.02 | 210,726 | 12.6 | 14.0 |
+| Indicis (`identifier` prepared) | 13.82 | 11.42 | 1.83 | 31.21 | 211,203 | 23.5 | 27.7 |
+| Tantivy 0.27.0 | 13.85 | 0.32 | 4.22 | 7.26 | 111,449 | 1.1 | 3.6 |
+
+### Resident retrieval (exact parity verified against scan)
+
+From [docs/benchmarks/resident.md](docs/benchmarks/resident.md) (5,164 records, Linux amd64, p50 / p95 in microseconds, 51 samples per cell).
+
+| Language | Profile | Query | Scan (µs) | Automatic (µs) |
+| --- | --- | --- | ---: | ---: |
+| Rust | Weighted | Selective | 1,226.2 / 1,484.5 | 11.9 / 12.7 |
+| Rust | Weighted | Miss | 937.9 / 1,045.6 | 7.6 / 8.1 |
+| Rust | Analysed | Selective | 11,326.9 / 12,261.0 | 31.6 / 33.1 |
+| Go (`purego`, no CGO) | Weighted | Selective | 1,190.7 / 1,288.3 | 17.3 / 22.1 |
+| Go (`purego`, no CGO) | Weighted | Miss | 980.1 / 1,085.7 | 12.3 / 15.4 |
+| Go (`purego`, no CGO) | Analysed | Selective | 10,437.0 / 11,720.6 | 38.6 / 73.5 |
+
+### Local search comparison (1M records)
+
+From [docs/benchmarks/comparison.md](docs/benchmarks/comparison.md) (Linux amd64 session medians; note that the interfaces and storage contracts differ, and containerised apples-for-apples reruns are tracked separately).
+
+| Engine and interface | Common (ms) | Rare (ms) | Missing (ms) | Directory (MB) | Build (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Indicis ranked binary CLI | 645.42 | 0.59 | 0.026 | 10.60 | 18.46 |
+| Indicis paged timeline (fresh CLI) | 5.60 | 9.07 | 5.40 | 6.07 | n/a |
+| SQLite FTS5 in process | 0.32 | 0.04 | 0.033 | 44.52 | 5.89 |
+| Tantivy in process | 18.88 | 0.10 | 0.097 | 15.44 | 3.70 |
+| Meilisearch loopback | 3.04 | 1.50 | 1.532 | 467.43 | 19.69 |
+
+### Static reader (1,000 pages)
+
+The [Go benchmark](go/search/reader_test.go) searches 1,000 synthetic pages for `roll` and returns five hits with both readers using the same files in memory.
 
 | Go static reader | Open and search | Search again |
 | --- | ---: | ---: |
 | Lazy | 3.96 ms | 2.80 ms |
 | Eager | 15.80 ms | 0.64 ms |
 
-These historical measurements predate the migration to Rust. They are medians of five runs on one AMD Ryzen AI 5 340 core with Go 1.27.5 on Linux. They exclude network and disk latency. See the [reproduction steps](docs/benchmarks/provider-benchmarks.md#go-reader-modes).
+These historical measurements predate the migration to Rust. See the [reproduction steps](docs/benchmarks/provider-benchmarks.md#go-reader-modes) and [browser measurements](docs/benchmarks/provider-benchmarks.md#static-readers).
 
-For local Rust search, an [earlier million-record benchmark](docs/benchmarks/cpu.md#one-million-records) found the ten newest `git` keys in 5.38 ms from a fresh process. Full ranking with counts took 240 ms. The [browser measurements](docs/benchmarks/provider-benchmarks.md#static-readers) cover simulated network latency.
+### All benchmark reports
+
+- [Local search comparison](docs/benchmarks/comparison.md)
+- [Resident retrieval](docs/benchmarks/resident.md) and [resident memory](docs/benchmarks/resident-memory.md)
+- [Adaptive resident](docs/benchmarks/adaptive-resident.md) and [restart reuse](docs/benchmarks/resident-restarts.md)
+- [CPU profiles](docs/benchmarks/cpu.md), [codecs](docs/benchmarks/codecs.md) and [fresh processes](docs/benchmarks/fresh.md)
+- [Mutable stores](docs/benchmarks/mutable.md), [maintenance](docs/benchmarks/maintenance.md) and [soak](docs/benchmarks/soak.md)
+- [Regression matrix](docs/benchmarks/regression.md) and [provider benchmarks](docs/benchmarks/provider-benchmarks.md)
+
+## Used by
+
+- **Colophon** (static site generator and portable website search)
+- **Recursh** (local command and history search)
+- **Aide** (planned: code, memory and findings search)
 
 ## Choose a guide
 
-| I want to… | Start here |
+| I want to... | Start here |
 | --- | --- |
 | Search a website with Go or JavaScript | [Static search](docs/static.md) |
 | Fuse engine rankings or federate collections | [Fusion and federation](docs/composition.md) |
 | Filter records or combine text and vectors | [Local search](docs/usage.md) |
 | Find the newest matching commands | [History indexes](docs/segments.md) |
 | Save an index and update it over time | [Embedded storage](docs/embedded.md) |
+| Understand residency and unified readers | [Residency architecture](docs/residency-architecture.md) |
 | Add an extractor, reranker or snippet provider | [Rust providers](docs/extraction.md#rust-providers) |
 
 **Before indexing sensitive data**, read the [privacy guide](docs/privacy.md). The CLI writes unencrypted files and does no automatic secret scanning. Anyone who can fetch a static index can read its published content.
