@@ -327,7 +327,7 @@ fn visit_general_block(
         if evidence.is_none() && similarity.is_none() {
             continue;
         }
-        acc.add(r, q)?;
+        acc.add_charged(r, q, &mut matches.left)?;
         let has_lexical = evidence.is_some();
         let lexical = evidence.map_or(0., |e| e.score);
         #[allow(clippy::cast_precision_loss)]
@@ -410,7 +410,7 @@ fn visit_block(
             if !q.filter.accepts_text(&records[i], row.text) {
                 continue;
             }
-            acc.add(&records[i], q)?;
+            acc.add_charged(&records[i], q, &mut matches.left)?;
         }
         matches.push(
             ranked(row, terms, w, q.order == Order::Recent, (0, i)),
@@ -645,7 +645,7 @@ impl Matches {
                 super::retain(&mut self.top, winner, self.k);
             }
         }
-        let mut budget = 16 << 20;
+        let mut budget = self.left.min(16 << 20);
         let winners: Vec<_> = self
             .top
             .into_sorted_vec()
@@ -715,6 +715,8 @@ impl Matches {
                     && let Some(evidence) =
                         plan.evaluate(q, (&records[winner.index]).into(), w, true)
                 {
+                    let span_bytes = evidence.spans.len() * size_of::<crate::Span>();
+                    budget = budget.checked_sub(span_bytes).ok_or(Error::Limit)?;
                     hit.spans = evidence.spans;
                 }
                 hits[pos] = Some(hit);
