@@ -6,6 +6,7 @@
 //!
 //! Pure Rust over [`Storage`]: no OS mmap and no external dependencies.
 use super::{Error, LIMIT, Storage, codec};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -37,7 +38,8 @@ pub fn valid_posting(name: &str) -> bool {
 }
 
 /// Root-level descriptor for an immutable posting segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostingEntry {
     /// Content-addressed `post-<sha256>` storage key.
     pub name: String,
@@ -47,6 +49,18 @@ pub struct PostingEntry {
     pub term_count: u32,
     /// Whether the payload is compressed via `codec`.
     pub compressed: bool,
+}
+
+impl PostingEntry {
+    /// Validate object name and counts.
+    /// # Errors
+    /// Rejects malformed `post-<sha256>` names or empty document counts.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !valid_posting(&self.name) || self.doc_count == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
 }
 
 /// One posting entry in a term's inverted list.
@@ -518,6 +532,52 @@ impl PostingSegment {
             }
         }
         Ok(best)
+    }
+
+    /// Return all matching document IDs for a multi-term AND intersection using
+    /// skip-list block advancement, sorted in ascending document ID order.
+    /// # Errors
+    /// Rejects corrupt posting blocks.
+    pub fn intersect_and(
+        &self,
+        terms: &[&str],
+        stats: &mut PostingStats,
+    ) -> Result<Vec<u32>, Error> {
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<&DictEntry> = Vec::with_capacity(terms.len());
+        for &t in terms {
+            let Some(e) = self.lookup(t) else {
+                return Ok(Vec::new());
+            };
+            entries.push(e);
+        }
+        entries.sort_by_key(|e| e.doc_freq);
+        let lead = entries[0];
+        let mut tail_cursors: Vec<(usize, usize, Vec<Posting>)> =
+            entries[1..].iter().map(|_| (0, 0, Vec::new())).collect();
+        let mut out = Vec::new();
+        for &skip in &lead.skips {
+            stats.decoded_blocks += 1;
+            for p in self.decode_block(skip)? {
+                stats.postings_seen += 1;
+                let mut matched = true;
+                for (i, other) in entries[1..].iter().enumerate() {
+                    if self
+                        .advance_to(other, &mut tail_cursors[i], p.doc, stats)?
+                        .is_none()
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    out.push(p.doc);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn advance_to(

@@ -168,6 +168,8 @@ struct Manifest {
     blocks: Map<u8, Vec<Block>>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     directory: Map<u8, directory::DirEntry>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    postings: Map<u8, postings::PostingEntry>,
 }
 
 fn bucket(ns: &str, id: &str) -> u8 {
@@ -261,6 +263,9 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
             }
         }
     }
+    for p in m.postings.values() {
+        p.validate()?;
+    }
     if let Some(c) = &m.catalogue {
         c.validate(&m)?;
     }
@@ -279,6 +284,7 @@ fn publish_paged(
         weights: m.weights.clone(),
         blocks: Map::new(),
         directory: Map::new(),
+        postings: m.postings.clone(),
     };
     for (&slot, blocks) in &m.blocks {
         if blocks.is_empty() {
@@ -374,6 +380,7 @@ impl<S: Storage> Database<S> {
             weights,
             blocks: Map::new(),
             directory: Map::new(),
+            postings: Map::new(),
         };
         let mut db = Self {
             store,
@@ -838,6 +845,8 @@ impl<S: Storage> Database<S> {
             } else {
                 next.blocks.insert(slot, blocks);
             }
+            // Invalidate any stale posting segment for the modified bucket.
+            next.postings.remove(&slot);
         }
         let total = next
             .blocks
@@ -914,6 +923,7 @@ impl<S: Storage> Database<S> {
             for entry in m.directory.values() {
                 directory::collect_live(&self.store, entry, &mut live)?;
             }
+            live.extend(m.postings.into_values().map(|p| p.name));
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));
         }
         let unused: Vec<_> = self
@@ -921,7 +931,8 @@ impl<S: Storage> Database<S> {
             .list()?
             .into_iter()
             .filter(|name| {
-                (valid_block(name) || directory::valid_dir(name)) && !live.contains(name)
+                (valid_block(name) || directory::valid_dir(name) || postings::valid_posting(name))
+                    && !live.contains(name)
             })
             .collect();
         if apply {
@@ -934,6 +945,62 @@ impl<S: Storage> Database<S> {
             self.clear_cache();
         }
         Ok(old.len() + unused.len())
+    }
+
+    /// Build optional content-addressed `IPST` v1 inverted posting segments for
+    /// every non-empty bucket in the current generation and publish them as a
+    /// new generation. Existing stores remain readable without postings.
+    ///
+    /// Mutating a bucket automatically invalidates only that bucket's posting
+    /// entry so stale postings can never cause inaccurate results.
+    /// # Errors
+    /// Propagates storage, limit, and format errors.
+    pub fn publish_postings(&mut self) -> Result<u64, Error> {
+        let mut next = self.head.clone();
+        let compression = self.compression();
+        let buckets: Vec<(u8, Vec<Block>)> = self
+            .head
+            .blocks
+            .iter()
+            .map(|(&s, b)| (s, b.clone()))
+            .collect();
+        for (slot, blocks) in buckets {
+            if blocks.is_empty() {
+                next.postings.remove(&slot);
+                continue;
+            }
+            let mut lists: Map<String, Vec<postings::Posting>> = Map::new();
+            let mut doc_id = 0_u32;
+            for block in &blocks {
+                let rows = self.load(block)?;
+                for row in &rows {
+                    let mut counts: Map<&str, u32> = Map::new();
+                    for term in row.text.split_whitespace() {
+                        let c = counts.entry(term).or_default();
+                        *c = c.saturating_add(1);
+                    }
+                    for (term, tf) in counts {
+                        #[allow(clippy::cast_precision_loss)]
+                        let score = tf as f32;
+                        lists.entry(term.to_owned()).or_default().push(
+                            postings::Posting {
+                                doc: doc_id,
+                                tf,
+                                score,
+                            },
+                        );
+                    }
+                    doc_id = doc_id.checked_add(1).ok_or(Error::Limit)?;
+                }
+            }
+            if doc_id == 0 {
+                next.postings.remove(&slot);
+                continue;
+            }
+            let entry = postings::write(&mut self.store, doc_id, &lists, compression)?;
+            next.postings.insert(slot, entry);
+        }
+        self.advance(next)
     }
 }
 
