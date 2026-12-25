@@ -105,11 +105,20 @@ struct DictEntry {
     skips: Vec<SkipBlock>,
 }
 
+/// Encode a 3-byte window as a deterministic UTF-8 trigram key stored inside
+/// `IPST` v1 segments alongside exact token keys.
+#[must_use]
+pub fn trigram_key(gram: &[u8]) -> String {
+    debug_assert_eq!(gram.len(), 3);
+    format!("\0g{:02x}{:02x}{:02x}", gram[0], gram[1], gram[2])
+}
+
 /// Decoded posting segment dictionary and raw block payload region.
 pub struct PostingSegment {
     /// Number of documents covered by this segment.
     pub doc_count: u32,
     dict: Vec<DictEntry>,
+    has_trigrams: bool,
     payload: Zeroizing<Vec<u8>>,
 }
 
@@ -346,9 +355,11 @@ pub fn decode(raw: &[u8]) -> Result<PostingSegment, Error> {
     if !dcur.0.is_empty() {
         return Err(Error::Invalid);
     }
+    let has_trigrams = dict.iter().any(|e| e.term.starts_with("\0g"));
     Ok(PostingSegment {
         doc_count,
         dict,
+        has_trigrams,
         payload: Zeroizing::new(payload_slice.to_vec()),
     })
 }
@@ -547,6 +558,34 @@ impl PostingSegment {
                 })
                 .sum::<usize>(),
         )
+    }
+
+    /// Fast O(log T) trigram-key intersection for literal terms of length `>= 3`.
+    ///
+    /// Returns `Ok(None)` if this segment does not contain trigram keys or any
+    /// query term is shorter than 3 bytes, allowing the caller to fall back to
+    /// [`Self::intersect_substring_and`] with zero accuracy loss.
+    /// # Errors
+    /// Rejects corrupt posting blocks.
+    pub fn intersect_trigram_and(
+        &self,
+        terms: &[&str],
+        stats: &mut PostingStats,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        if !self.has_trigrams || terms.is_empty() || terms.iter().any(|t| t.len() < 3) {
+            return Ok(None);
+        }
+        let mut gram_keys: Vec<String> = Vec::new();
+        for &term in terms {
+            for win in term.as_bytes().windows(3) {
+                let key = trigram_key(win);
+                if !gram_keys.contains(&key) {
+                    gram_keys.push(key);
+                }
+            }
+        }
+        let refs: Vec<&str> = gram_keys.iter().map(String::as_str).collect();
+        self.intersect_and(&refs, stats).map(Some)
     }
 
     /// Return all document IDs where every query term appears as a substring of

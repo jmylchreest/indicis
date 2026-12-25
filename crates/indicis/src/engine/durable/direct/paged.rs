@@ -557,6 +557,9 @@ fn bucket_candidates(
         loaded
     };
     let mut stats = super::super::postings::PostingStats::default();
+    if let Some(docs) = seg.intersect_trigram_and(terms, &mut stats)? {
+        return Ok(Some(docs));
+    }
     Ok(Some(seg.intersect_substring_and(terms, &mut stats)?))
 }
 
