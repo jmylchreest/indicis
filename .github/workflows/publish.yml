@@ -62,8 +62,11 @@ jobs:
             embed_commit=$(git rev-parse --verify "refs/tags/embed/go/v$VERSION^{commit}")
             test "$embed_commit" = "$commit"
           fi
-          # Historical releases before the native migration had no bundled artifacts.
-          if git cat-file -e "$commit:go/internal/native/native.go" 2>/dev/null; then
+          # External native libraries live in indicis-go (referenced by native-release.json);
+          # historical releases before that migration bundled archives inside this repo.
+          if git cat-file -e "$commit:native-release.json" 2>/dev/null; then
+            git cat-file -e "$commit:go/internal/native/native.go"
+          elif git cat-file -e "$commit:go/internal/native/native.go" 2>/dev/null; then
             for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64; do
               git cat-file -e "$commit:go/internal/native/lib/$target.gz"
             done
