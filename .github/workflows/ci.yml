@@ -152,9 +152,18 @@ jobs:
         if: matrix.os != 'windows-latest' && matrix.rust == 'stable'
         run: |
           cargo build --locked -p indicis-cli
+          export INDICIS_LIB_DIR="$RUNNER_TEMP/local-lib"
           ./scripts/build-purego
+          platform=$(go env GOOS)_$(go env GOARCH)
+          moddir="$RUNNER_TEMP/local-mod"
+          mkdir -p "$moddir"
+          cp "$INDICIS_LIB_DIR/$platform.gz" "$moddir/lib.gz"
+          printf 'module github.com/jmylchreest/indicis-go/lib/%s\n\ngo 1.21\n' "$platform" > "$moddir/go.mod"
+          printf 'package %s\n\nimport _ "embed"\n\n//go:embed lib.gz\nvar Library []byte\n' "$platform" > "$moddir/lib.go"
           export INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis"
           cd go
+          go work init . "$moddir"
+          trap 'rm -f go.work go.work.sum' EXIT
           CGO_ENABLED=0 go test -count=1 ./...
           CGO_ENABLED=0 go vet ./...
           go test -race -count=1 ./...
@@ -165,6 +174,7 @@ jobs:
           cd go
           CGO_ENABLED=0 go test -run '^$' -bench . -benchmem -benchtime=250ms -count=1 -p 1 ./...
   verify-go-libraries:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

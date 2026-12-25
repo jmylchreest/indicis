@@ -2,7 +2,6 @@
 
 package native
 
-import _ "embed"
+import lib "github.com/jmylchreest/indicis-go/lib/darwin_amd64"
 
-//go:embed lib/darwin_amd64.gz
-var library []byte
+var library = lib.Library

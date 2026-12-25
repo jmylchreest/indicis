@@ -1,2 +1,12 @@
 github.com/ebitengine/purego v0.10.2 h1:W809HbnvzAxgdm+aOvlSekrM16wGCdT/e76+9tS7gzE=
 github.com/ebitengine/purego v0.10.2/go.mod h1:iIjxzd6CiRiOG0UyXP+V1+jWqUXVjPKLAI0mRfJZTmQ=
+github.com/jmylchreest/indicis-go/lib/darwin_amd64 v0.1.0 h1:a6W8y7ZbvxVPgcSvZYyHhgqlCfjJAOIYuTWkHQfccvg=
+github.com/jmylchreest/indicis-go/lib/darwin_amd64 v0.1.0/go.mod h1:J7RskKn4dYZEVyQhDydQ+AkhPOpOCNz8YJ1YhZl3vjM=
+github.com/jmylchreest/indicis-go/lib/darwin_arm64 v0.1.0 h1:ji0EEH0R305etYdPi5KYAswe8lk4UcWsO1NPS1TURRE=
+github.com/jmylchreest/indicis-go/lib/darwin_arm64 v0.1.0/go.mod h1:ZdKk8IWax2+5XphfojGWr2knaFrX44R+TEYQ6zFiLh0=
+github.com/jmylchreest/indicis-go/lib/linux_amd64 v0.1.0 h1:D5CmEiYwZPX2ceeqXpY5Wj6nk2LonfiUxmkOwziD3/o=
+github.com/jmylchreest/indicis-go/lib/linux_amd64 v0.1.0/go.mod h1:OXap/E+DHQNdetXVc/fk/II0eR5G4jBDsIuzQn6MO3E=
+github.com/jmylchreest/indicis-go/lib/linux_arm64 v0.1.0 h1:ZmsciI8Vparm3bSAf8sMVyFMt49/7WJr7qIaGx2E6f8=
+github.com/jmylchreest/indicis-go/lib/linux_arm64 v0.1.0/go.mod h1:8lPBl+B3FDNX7dBqT8RmJvrYCLDE1fiTcaAbD2lkCV4=
+github.com/jmylchreest/indicis-go/lib/windows_amd64 v0.1.0 h1:ChCwBSPLY1a91hMBuvP/OpyfuKIjseFXAlOz/8jyvz8=
+github.com/jmylchreest/indicis-go/lib/windows_amd64 v0.1.0/go.mod h1:ivaAilmCjF1VZuxgm4S6tFeWkMeGNa7/WMDJhKHdgKc=

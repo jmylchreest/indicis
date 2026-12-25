@@ -1,0 +1,14 @@
+{
+  "origin": "github.com/jmylchreest/indicis-go",
+  "version": "v0.1.0",
+  "engineRevision": "eac6a5fb09ac47076402575eaa6e9c531bfd28e1",
+  "rust": "1.97.1",
+  "zig": "0.17.1",
+  "platforms": {
+    "darwin_amd64": "185489d4a104fb0c671515110427649e4e054fd8e25c6489aa6549cc82edb359",
+    "darwin_arm64": "773333fe9f8134f4ec66035494e42ab69dd79cd916bc7741a77a8e56659dd7cb",
+    "linux_amd64": "e12a640d24dbe5e6085f7f07739a7155fb62496c6727e6e834c40833f2068960",
+    "linux_arm64": "53c47b999c9bbb7c406b2a35b68fd005d0fe42f8437b67dea96eecefda568c38",
+    "windows_amd64": "c0203a23ec3754914ea390325f5ef10e57b5fd2eee8eda93549a09f2ae96e738"
+  }
+}
