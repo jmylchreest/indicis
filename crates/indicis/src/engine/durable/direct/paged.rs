@@ -376,7 +376,8 @@ impl<S: Storage> PagedReader<S> {
                     }
                     let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
                     for block in blocks {
-                        let end = doc_offset.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                        let end = doc_offset
+                            .saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
                         let hit_candidate = candidates.as_ref().is_none_or(|docs| {
                             while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
                                 cand_idx += 1;
@@ -417,7 +418,8 @@ impl<S: Storage> PagedReader<S> {
                 let mut doc_offset = 0_u32;
                 let mut cand_idx = 0_usize;
                 for block in blocks {
-                    let end = doc_offset.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                    let end =
+                        doc_offset.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
                     let hit_candidate = candidates.as_ref().is_none_or(|docs| {
                         while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
                             cand_idx += 1;

@@ -982,13 +982,14 @@ impl<S: Storage> Database<S> {
                     for (term, tf) in counts {
                         #[allow(clippy::cast_precision_loss)]
                         let score = tf as f32;
-                        lists.entry(term.to_owned()).or_default().push(
-                            postings::Posting {
+                        lists
+                            .entry(term.to_owned())
+                            .or_default()
+                            .push(postings::Posting {
                                 doc: doc_id,
                                 tf,
                                 score,
-                            },
-                        );
+                            });
                     }
                     doc_id = doc_id.checked_add(1).ok_or(Error::Limit)?;
                 }
