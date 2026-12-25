@@ -1013,7 +1013,8 @@ impl<S: Storage> Database<S> {
                 next.postings.remove(&slot);
                 continue;
             }
-            let entry = postings::write(&mut self.store, doc_id, &lists, compression)?;
+            let entry =
+                postings::write_with_flags(&mut self.store, doc_id, &lists, compression, true)?;
             next.postings.insert(slot, entry);
         }
         self.advance(next)

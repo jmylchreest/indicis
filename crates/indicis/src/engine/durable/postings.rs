@@ -14,6 +14,9 @@ use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"IPST";
 const VERSION: u8 = 1;
+const VERSION_V2: u8 = 2;
+const FLAG_HAS_TRIGRAMS: u8 = 1 << 0;
+const KNOWN_FLAGS: u8 = FLAG_HAS_TRIGRAMS;
 /// Number of postings stored per compressed block.
 pub const POSTING_BLOCK: usize = 128;
 // Minimum encoded bytes per dictionary entry (4 term_len + 4 offset + 4 doc_freq + 4 block_count + 4 max_score).
@@ -170,6 +173,19 @@ pub fn encode(
     lists: &BTreeMap<String, Vec<Posting>>,
     compression: u32,
 ) -> Result<(PostingEntry, Zeroizing<Vec<u8>>), Error> {
+    encode_with_flags(doc_count, lists, compression, false)
+}
+
+/// Encode sorted term posting lists into an immutable `IPST` v2 segment with an
+/// explicit header flag indicating whether trigram keys (`\0g<hex>`) are indexed.
+/// # Errors
+/// Rejects empty doc counts, unsorted/out-of-range doc IDs, or payloads exceeding the size limit.
+pub fn encode_with_flags(
+    doc_count: u32,
+    lists: &BTreeMap<String, Vec<Posting>>,
+    compression: u32,
+    has_trigrams: bool,
+) -> Result<(PostingEntry, Zeroizing<Vec<u8>>), Error> {
     codec::check(compression)?;
     let mut dict_bytes = Vec::new();
     let mut block_bytes = Vec::new();
@@ -234,11 +250,13 @@ pub fn encode(
     }
 
     let dict_len = u32::try_from(dict_bytes.len()).map_err(|_| Error::Limit)?;
+    let flags = if has_trigrams { FLAG_HAS_TRIGRAMS } else { 0 };
     let mut raw = Zeroizing::new(Vec::with_capacity(
-        17 + dict_bytes.len() + block_bytes.len(),
+        18 + dict_bytes.len() + block_bytes.len(),
     ));
     raw.extend_from_slice(MAGIC);
-    raw.push(VERSION);
+    raw.push(VERSION_V2);
+    raw.push(flags);
     raw.extend_from_slice(&doc_count.to_le_bytes());
     raw.extend_from_slice(&term_count.to_le_bytes());
     raw.extend_from_slice(&dict_len.to_le_bytes());
@@ -294,9 +312,21 @@ impl Cursor<'_> {
 /// out-of-bounds skip offsets, or trailing garbage.
 pub fn decode(raw: &[u8]) -> Result<PostingSegment, Error> {
     let mut cur = Cursor(raw);
-    if &cur.fixed::<4>()? != MAGIC || cur.byte()? != VERSION {
+    if &cur.fixed::<4>()? != MAGIC {
         return Err(Error::Invalid);
     }
+    let version = cur.byte()?;
+    let has_trigrams = match version {
+        VERSION => false,
+        VERSION_V2 => {
+            let flags = cur.byte()?;
+            if flags & !KNOWN_FLAGS != 0 {
+                return Err(Error::Invalid);
+            }
+            flags & FLAG_HAS_TRIGRAMS != 0
+        }
+        _ => return Err(Error::Invalid),
+    };
     let doc_count = cur.u32()?;
     let term_count = usize::try_from(cur.u32()?).map_err(|_| Error::Limit)?;
     let dict_len = usize::try_from(cur.u32()?).map_err(|_| Error::Limit)?;
@@ -355,7 +385,6 @@ pub fn decode(raw: &[u8]) -> Result<PostingSegment, Error> {
     if !dcur.0.is_empty() {
         return Err(Error::Invalid);
     }
-    let has_trigrams = dict.iter().any(|e| e.term.starts_with("\0g"));
     Ok(PostingSegment {
         doc_count,
         dict,
@@ -373,7 +402,20 @@ pub fn write(
     lists: &BTreeMap<String, Vec<Posting>>,
     compression: u32,
 ) -> Result<PostingEntry, Error> {
-    let (entry, payload) = encode(doc_count, lists, compression)?;
+    write_with_flags(store, doc_count, lists, compression, false)
+}
+
+/// Write an encoded `IPST` v2 posting segment with explicit trigram header flag.
+/// # Errors
+/// Returns storage or limit errors.
+pub fn write_with_flags(
+    store: &mut impl Storage,
+    doc_count: u32,
+    lists: &BTreeMap<String, Vec<Posting>>,
+    compression: u32,
+    has_trigrams: bool,
+) -> Result<PostingEntry, Error> {
+    let (entry, payload) = encode_with_flags(doc_count, lists, compression, has_trigrams)?;
     match store.create(&entry.name, &payload) {
         Ok(()) | Err(Error::AlreadyExists) => Ok(entry),
         Err(e) => Err(e),
@@ -578,12 +620,11 @@ impl PostingSegment {
         let mut gram_keys: Vec<String> = Vec::new();
         for &term in terms {
             for win in term.as_bytes().windows(3) {
-                let key = trigram_key(win);
-                if !gram_keys.contains(&key) {
-                    gram_keys.push(key);
-                }
+                gram_keys.push(trigram_key(win));
             }
         }
+        gram_keys.sort_unstable();
+        gram_keys.dedup();
         let refs: Vec<&str> = gram_keys.iter().map(String::as_str).collect();
         self.intersect_and(&refs, stats).map(Some)
     }
