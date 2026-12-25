@@ -86,6 +86,9 @@ jobs:
           - rust: "1.89.0"
             os: macos-latest
     runs-on: ${{ matrix.os }}
+    # A macOS job can be cancelled while it waits for a runner. That must not
+    # fail the run, so macOS stays advisory here as it already is for packaged-go.
+    continue-on-error: ${{ contains(matrix.os, 'macos') }}
     permissions:
       contents: read
     steps:

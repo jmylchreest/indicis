@@ -77,12 +77,20 @@ jobs:
             test "$commit" = "$GITHUB_SHA"
           fi
           # The tag can arrive while the matching main build is still running.
+          run_id=""
           for attempt in {1..60}; do
-            result=$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 --json conclusion --jq '.[0].conclusion // ""')
-            if [[ -n "$result" ]]; then break; fi
+            run_id=$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --limit 5 --json databaseId,status --jq '[.[] | select(.status == "completed")][0].databaseId // ""')
+            if [[ -n "$run_id" ]]; then break; fi
             sleep 20
           done
-          test "$result" = success
+          test -n "$run_id"
+          # Every non-macOS job must pass. macOS jobs stay advisory because a job
+          # waiting for a runner can be cancelled, which must not block a release.
+          blocked=$(gh run view "$run_id" --json jobs --jq '[.jobs[] | select((.name | test("macos")) | not) | select(.conclusion != "success" and .conclusion != "skipped") | .name] | join(", ")')
+          if [[ -n "$blocked" ]]; then
+            echo "::error::non-macOS jobs did not pass on run $run_id: $blocked"
+            exit 1
+          fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Check the selected library without publishing credentials
