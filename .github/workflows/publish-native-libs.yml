@@ -1,0 +1,118 @@
+name: Publish native libraries
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Native module version tag (e.g. v0.2.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build, check tags, and upload artifact without pushing to indicis-go"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      ORIGIN_REPO: jmylchreest/indicis-go
+      RUST_VERSION: "1.97.1"
+      ZIG_VERSION: "0.17.1"
+    steps:
+      - name: Validate version format
+        run: |
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid version: $VERSION (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse to overwrite existing tags on indicis-go
+        run: |
+          for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+            tag="refs/tags/lib/$p/$VERSION"
+            if git ls-remote --exit-code --tags "https://github.com/$ORIGIN_REPO.git" "$tag" >/dev/null 2>&1; then
+              echo "tag already exists on $ORIGIN_REPO: $tag" >&2
+              exit 1
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
+        with:
+          toolchain: 1.97.1
+          targets: aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnullvm
+      - name: Build all five platform libraries
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$TMPDIR/zig.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $TMPDIR/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$TMPDIR/zig"
+          tar -xf "$TMPDIR/zig.tar.xz" -C "$TMPDIR/zig" --strip-components=1
+          export PATH="$TMPDIR/zig:/usr/lib/llvm-18/bin:$PATH"
+          export INDICIS_LIB_DIR="$RUNNER_TEMP/out"
+          mkdir -p "$INDICIS_LIB_DIR"
+          ./scripts/package-purego
+      - name: Generate native-release.json
+        run: |
+          python3 - "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" "$RUST_VERSION" "$ZIG_VERSION" <<'PY'
+          import hashlib, json, pathlib, sys
+          lib_dir, version, rev, rust, zig = sys.argv[1:6]
+          platforms = {}
+          for p in ["darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64"]:
+              data = (pathlib.Path(lib_dir) / f"{p}.gz").read_bytes()
+              platforms[p] = hashlib.sha256(data).hexdigest()
+          manifest = {
+              "origin": "github.com/jmylchreest/indicis-go",
+              "version": version,
+              "engineRevision": rev,
+              "rust": rust,
+              "zig": zig,
+              "platforms": platforms,
+          }
+          out = pathlib.Path(lib_dir) / "native-release.json"
+          out.write_text(json.dumps(manifest, indent=2) + "\n")
+          print(out.read_text())
+          PY
+      - name: Upload built native libraries and manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-native-libs-${{ inputs.version }}
+          path: |
+            ${{ runner.temp }}/out/*.gz
+            ${{ runner.temp }}/out/native-release.json
+          retention-days: 7
+      - name: Publish modules to indicis-go
+        if: ${{ !inputs.dry_run }}
+        env:
+          INDICIS_GO_TOKEN: ${{ secrets.INDICIS_GO_TOKEN }}
+        run: |
+          if [ -z "$INDICIS_GO_TOKEN" ]; then
+            echo "INDICIS_GO_TOKEN secret is required when dry_run=false" >&2
+            exit 1
+          fi
+          work="$RUNNER_TEMP/indicis-go"
+          git clone "https://x-access-token:${INDICIS_GO_TOKEN}@github.com/${ORIGIN_REPO}.git" "$work"
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+            dir="$work/lib/$p"
+            mkdir -p "$dir"
+            cp "$RUNNER_TEMP/out/$p.gz" "$dir/lib.gz"
+            sha=$(sha256sum "$dir/lib.gz" | cut -d' ' -f1)
+            printf 'module github.com/jmylchreest/indicis-go/lib/%s\n\ngo 1.21\n' "$p" > "$dir/go.mod"
+            printf 'package %s\n\nimport _ "embed"\n\n// Library holds the gzip-compressed native library for %s.\n//\n//go:embed lib.gz\nvar Library []byte\n' "$p" "$p" > "$dir/lib.go"
+            printf '{\n  "platform": "%s",\n  "version": "%s",\n  "engineRevision": "%s",\n  "sha256": "%s",\n  "rust": "%s",\n  "zig": "%s"\n}\n' \
+              "$p" "$VERSION" "$GITHUB_SHA" "$sha" "$RUST_VERSION" "$ZIG_VERSION" > "$dir/manifest.json"
+          done
+          git -C "$work" add -A
+          git -C "$work" commit -m "chore: publish $VERSION platform native libraries (${GITHUB_SHA:0:7})"
+          for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+            git -C "$work" tag -a "lib/$p/$VERSION" -m "Release $p $VERSION (${GITHUB_SHA:0:7})"
+          done
+          git -C "$work" push origin main --tags

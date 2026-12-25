@@ -174,7 +174,7 @@ jobs:
           cd go
           CGO_ENABLED=0 go test -run '^$' -bench . -benchmem -benchtime=250ms -count=1 -p 1 ./...
   verify-go-libraries:
-    if: github.event_name != 'pull_request'
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

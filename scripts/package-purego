@@ -15,7 +15,13 @@ case "${1:-}" in
         trap 'rm -rf "$INDICIS_LIB_DIR"' EXIT
     fi
     export INDICIS_LIB_DIR ;;
-  '') unset INDICIS_LIB_DIR ;;
+  '')
+    if [ -n "${INDICIS_LIB_DIR:-}" ]; then
+        mkdir -p "$INDICIS_LIB_DIR"
+        export INDICIS_LIB_DIR
+    else
+        unset INDICIS_LIB_DIR
+    fi ;;
   *) echo 'usage: scripts/package-purego [--check]' >&2; exit 2 ;;
 esac
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
