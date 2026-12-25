@@ -890,9 +890,19 @@ impl<S: Storage> Database<S> {
             return Err(Error::Invalid);
         }
         let versions = self.snapshots()?;
-        let (old, retained) = versions.split_at(versions.len().saturating_sub(keep));
+        let leased: Set<u64> = self.store.leased_generations()?.into_iter().collect();
+        let split = versions.len().saturating_sub(keep);
+        let mut old = Vec::new();
+        let mut retained = Vec::new();
+        for (idx, &v) in versions.iter().enumerate() {
+            if idx >= split || leased.contains(&v) {
+                retained.push(v);
+            } else {
+                old.push(v);
+            }
+        }
         let mut live = Set::new();
-        for &n in retained {
+        for &n in &retained {
             let m = manifest(&self.store, n)?;
             if apply {
                 self.clear_cache();
@@ -915,7 +925,7 @@ impl<S: Storage> Database<S> {
             })
             .collect();
         if apply {
-            for &n in old {
+            for &n in &old {
                 self.store.remove(&generation(n))?;
             }
             for name in &unused {

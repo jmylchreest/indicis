@@ -4,8 +4,11 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use zeroize::Zeroizing;
+
+static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
@@ -33,12 +36,56 @@ pub trait Storage {
     /// # Errors
     /// Fail on I/O errors.
     fn remove(&mut self, name: &str) -> Result<(), Error>;
+    /// Return generation numbers pinned by live external reader leases.
+    /// # Errors
+    /// Fail if lease tracking state cannot be inspected.
+    fn leased_generations(&self) -> Result<Vec<u64>, Error> {
+        Ok(Vec::new())
+    }
 }
 
-/// File-backed exclusive lease on a trusted private directory.
+/// Advisory-locked reader lease pinning a durable generation against GC.
+///
+/// The lock is held on a dedicated `.lock` sidecar so Windows mandatory byte-range
+/// locking never blocks a writer from reading the pinned generation in the sibling
+/// `.gen` file. The OS releases the lock automatically if the owning process exits
+/// or crashes, allowing [`FileStore::leased_generations`] to prune stale files.
+pub struct ReaderLease {
+    _lock: File,
+    lock_path: PathBuf,
+    gen_path: PathBuf,
+}
+
+impl ReaderLease {
+    /// Update the pinned generation recorded in this lease.
+    /// # Errors
+    /// Fail on I/O errors.
+    pub fn update(&self, generation: u64) -> Result<(), Error> {
+        let mut file = File::options()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&self.gen_path)
+            .map_err(io)?;
+        file.write_all(generation.to_string().as_bytes())
+            .map_err(io)?;
+        file.sync_all().map_err(io)?;
+        Ok(())
+    }
+}
+
+impl Drop for ReaderLease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.gen_path);
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
     root: PathBuf,
-    lease: File,
+    lease: Option<File>,
+    read_only: bool,
 }
 
 fn io<T>(_: T) -> Error {
@@ -47,9 +94,14 @@ fn io<T>(_: T) -> Error {
 
 impl FileStore {
     pub(super) fn share(&self) -> Result<Self, Error> {
+        let lease = match &self.lease {
+            Some(f) => Some(f.try_clone().map_err(io)?),
+            None => None,
+        };
         Ok(Self {
             root: self.root.clone(),
-            lease: self.lease.try_clone().map_err(io)?,
+            lease,
+            read_only: self.read_only,
         })
     }
     pub(super) fn size(&self, name: &str) -> Result<u64, Error> {
@@ -59,7 +111,7 @@ impl FileStore {
         }
         Ok(m.len())
     }
-    /// Acquire an exclusive lock. The caller must own the directory.
+    /// Acquire an exclusive writer lock. The caller must own the directory.
     /// # Errors
     /// Fails when a lease is held or the directory is unavailable.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
@@ -72,7 +124,56 @@ impl FileStore {
             .open(root.join(".indicis-lock"))
             .map_err(io)?;
         lease.try_lock().map_err(|_| Error::Cancelled)?;
-        Ok(Self { root, lease })
+        Ok(Self {
+            root,
+            lease: Some(lease),
+            read_only: false,
+        })
+    }
+    /// Open the directory read-only without acquiring the exclusive writer lock.
+    ///
+    /// Mutations (`create` / `remove`) return `Error::Unavailable`. Multiple
+    /// independent reader processes may open the same store concurrently while
+    /// a writer commits, compacts, and collects.
+    /// # Errors
+    /// Fails when the directory does not exist or cannot be canonicalised.
+    pub fn open_readonly(root: impl AsRef<Path>) -> Result<Self, Error> {
+        let root = root.as_ref().canonicalize().map_err(io)?;
+        if !root.is_dir() {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            root,
+            lease: None,
+            read_only: true,
+        })
+    }
+    /// Register a lightweight advisory-locked lease pinning `generation`
+    /// against garbage collection by a concurrent writer process.
+    /// # Errors
+    /// Fail if the `leases/` directory cannot be created or locked.
+    pub fn acquire_lease(&self, generation: u64) -> Result<ReaderLease, Error> {
+        let dir = self.root.join("leases");
+        fs::create_dir_all(&dir).map_err(io)?;
+        let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("lease-{}-{seq}", std::process::id());
+        let lock_path = dir.join(format!("{stem}.lock"));
+        let gen_path = dir.join(format!("{stem}.gen"));
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(io)?;
+        lock.try_lock().map_err(|_| Error::Cancelled)?;
+        let lease = ReaderLease {
+            _lock: lock,
+            lock_path,
+            gen_path,
+        };
+        lease.update(generation)?;
+        Ok(lease)
     }
     fn path(&self, name: &str) -> Result<PathBuf, Error> {
         if name.is_empty()
@@ -117,6 +218,9 @@ impl Storage for FileStore {
         Ok(data)
     }
     fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
         let path = self.path(name)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;
@@ -131,7 +235,90 @@ impl Storage for FileStore {
         self.sync()
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
         fs::remove_file(self.path(name)?).map_err(io)?;
         self.sync()
+    }
+    fn leased_generations(&self) -> Result<Vec<u64>, Error> {
+        let dir = self.root.join("leases");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Ok(Vec::new());
+        };
+        let mut pinned = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = s
+                .strip_prefix("lease-")
+                .and_then(|v| v.strip_suffix(".lock"))
+            else {
+                continue;
+            };
+            let lock_path = entry.path();
+            let gen_path = dir.join(format!("lease-{stem}.gen"));
+            let Ok(file) = File::options().read(true).write(true).open(&lock_path) else {
+                continue;
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    // Owning process is gone; safe to reap stale lease files.
+                    drop(file);
+                    let _ = fs::remove_file(&gen_path);
+                    let _ = fs::remove_file(&lock_path);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let mut buf = String::new();
+                    if let Ok(mut reader) = File::open(&gen_path)
+                        && reader.read_to_string(&mut buf).is_ok()
+                        && let Ok(generation) = buf.trim().parse::<u64>()
+                    {
+                        pinned.push(generation);
+                    }
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Err(Error::Unavailable),
+            }
+        }
+        Ok(pinned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_open_and_mvcc_leases_allow_concurrent_reader() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut writer = FileStore::open(dir.path()).expect("writer");
+        writer.create("commit-1", b"one").expect("write");
+
+        // Second exclusive writer is still rejected.
+        assert!(matches!(FileStore::open(dir.path()), Err(Error::Cancelled)));
+
+        // Lock-free read-only open succeeds while writer lock is held.
+        let mut reader = FileStore::open_readonly(dir.path()).expect("reader");
+        assert_eq!(reader.get("commit-1").expect("read").as_slice(), b"one");
+        assert!(matches!(
+            reader.create("commit-2", b"two"),
+            Err(Error::Unavailable)
+        ));
+        assert!(matches!(reader.remove("commit-1"), Err(Error::Unavailable)));
+
+        // Active reader lease pins generation 1.
+        let lease = reader.acquire_lease(1).expect("lease");
+        assert_eq!(writer.leased_generations().expect("leased"), vec![1]);
+
+        // Advancing lease updates pinned generation.
+        lease.update(2).expect("update");
+        assert_eq!(writer.leased_generations().expect("leased 2"), vec![2]);
+
+        // Dropping lease clears it immediately.
+        drop(lease);
+        assert_eq!(writer.leased_generations().expect("empty"), [] as [u64; 0]);
     }
 }
