@@ -124,6 +124,27 @@ impl Pages {
     }
 }
 
+enum CachedDir {
+    Leaf(Vec<Block>),
+    Node(Vec<super::super::directory::DirChild>),
+}
+
+impl CachedDir {
+    fn est_bytes(&self) -> usize {
+        match self {
+            Self::Leaf(blocks) => dir_size(blocks),
+            Self::Node(children) => children
+                .iter()
+                .map(|c| {
+                    size_of::<super::super::directory::DirChild>()
+                        .saturating_add(c.entry.name.len())
+                        .saturating_add(c.grams.len().saturating_mul(size_of::<u64>()))
+                })
+                .sum(),
+        }
+    }
+}
+
 fn dir_size(blocks: &[Block]) -> usize {
     blocks
         .iter()
@@ -135,22 +156,40 @@ fn dir_size(blocks: &[Block]) -> usize {
         .sum()
 }
 
-fn load_dir(
-    store: &impl Storage,
-    pages: &mut Pages,
-    dirs: &mut Map<String, Vec<Block>>,
-    entry: &super::super::directory::DirEntry,
-) -> Result<Vec<Block>, Error> {
-    if let Some(cached) = dirs.get(&entry.name) {
-        return Ok(cached.clone());
-    }
-    let loaded = super::super::directory::read(store, entry)?;
-    let est = dir_size(&loaded);
+fn cache_dir(pages: &mut Pages, dirs: &mut Map<String, CachedDir>, key: &str, value: CachedDir) {
+    let est = value.est_bytes();
     let used = pages.stats.used.saturating_add(pages.dir_bytes);
     if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
         pages.dir_bytes += est;
-        dirs.insert(entry.name.clone(), loaded.clone());
+        dirs.insert(key.to_owned(), value);
     }
+}
+
+fn load_dir(
+    store: &impl Storage,
+    pages: &mut Pages,
+    dirs: &mut Map<String, CachedDir>,
+    entry: &super::super::directory::DirEntry,
+) -> Result<Vec<Block>, Error> {
+    if let Some(CachedDir::Leaf(cached)) = dirs.get(&entry.name) {
+        return Ok(cached.clone());
+    }
+    let loaded = super::super::directory::read(store, entry)?;
+    cache_dir(pages, dirs, &entry.name, CachedDir::Leaf(loaded.clone()));
+    Ok(loaded)
+}
+
+fn load_dir_node(
+    store: &impl Storage,
+    pages: &mut Pages,
+    dirs: &mut Map<String, CachedDir>,
+    entry: &super::super::directory::DirEntry,
+) -> Result<Vec<super::super::directory::DirChild>, Error> {
+    if let Some(CachedDir::Node(cached)) = dirs.get(&entry.name) {
+        return Ok(cached.clone());
+    }
+    let loaded = super::super::directory::read_node(store, entry)?;
+    cache_dir(pages, dirs, &entry.name, CachedDir::Node(loaded.clone()));
     Ok(loaded)
 }
 
@@ -159,7 +198,7 @@ fn load_dir(
 pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
-    dirs: Map<String, Vec<Block>>,
+    dirs: Map<String, CachedDir>,
     spill: Option<Arc<crate::OffloadPool>>,
 }
 
@@ -207,16 +246,19 @@ impl<S: Storage> PagedReader<S> {
             return Ok(self.db.generation());
         };
         if self.db.head.version == 2 {
-            let live_dirs: std::collections::BTreeSet<&str> = self
-                .db
-                .head
-                .directory
-                .values()
-                .map(|d| d.name.as_str())
-                .collect();
-            self.dirs
-                .retain(|name, _| live_dirs.contains(name.as_str()));
-            self.pages.dir_bytes = self.dirs.values().map(|blocks| dir_size(blocks)).sum();
+            let has_tree = self.db.head.directory.values().any(|d| d.tree);
+            if !has_tree {
+                let live_dirs: std::collections::BTreeSet<&str> = self
+                    .db
+                    .head
+                    .directory
+                    .values()
+                    .map(|d| d.name.as_str())
+                    .collect();
+                self.dirs
+                    .retain(|name, _| live_dirs.contains(name.as_str()));
+                self.pages.dir_bytes = self.dirs.values().map(CachedDir::est_bytes).sum();
+            }
         } else {
             self.dirs.clear();
             self.pages.dir_bytes = 0;
@@ -263,6 +305,7 @@ impl<S: Storage> PagedReader<S> {
     /// Search one page at a time. A failed query never returns a partial page.
     /// # Errors
     /// Reports invalid requests, unsupported plans, cancellation, resource or storage errors.
+    #[allow(clippy::too_many_lines)]
     pub fn search_until(
         &mut self,
         q: &Request,
@@ -288,12 +331,31 @@ impl<S: Storage> PagedReader<S> {
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
         if self.db.head.version == 2 {
-            // Stream one bucket directory page at a time, reusing unchanged cached pages.
-            for entry in self.db.head.directory.values() {
+            // Stream one directory node/leaf at a time, pruning subtrees whose
+            // aggregate trigram blooms cannot satisfy the query.
+            let mut stack: Vec<super::super::directory::DirEntry> = self
+                .db
+                .head
+                .directory
+                .values()
+                .rev()
+                .cloned()
+                .collect();
+            while let Some(entry) = stack.pop() {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, entry)?;
+                if entry.tree {
+                    let children =
+                        load_dir_node(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
+                    for child in children.into_iter().rev() {
+                        if child.possible(q, w) {
+                            stack.push(child.entry);
+                        }
+                    }
+                    continue;
+                }
+                let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
                 for block in blocks.into_iter().filter(|b| b.possible(q, w)) {
                     visit_one(
                         &mut self.pages,
