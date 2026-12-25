@@ -18,6 +18,7 @@ mod direct;
 pub use direct::*;
 mod directory;
 mod fragments;
+pub mod postings;
 mod maintenance;
 mod resident;
 mod unified;
