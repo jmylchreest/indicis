@@ -199,6 +199,7 @@ pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, CachedDir>,
+    posting_cache: Map<String, Arc<super::super::postings::PostingSegment>>,
     spill: Option<Arc<crate::OffloadPool>>,
 }
 
@@ -217,6 +218,7 @@ impl<S: Storage> PagedReader<S> {
                 dir_bytes: 0,
             },
             dirs: Map::new(),
+            posting_cache: Map::new(),
             spill: None,
         })
     }
@@ -284,6 +286,26 @@ impl<S: Storage> PagedReader<S> {
                 }
             }
         }
+        let live_posts: std::collections::BTreeSet<&str> = self
+            .db
+            .head
+            .postings
+            .values()
+            .map(|p| p.name.as_str())
+            .collect();
+        self.posting_cache
+            .retain(|name, _| live_posts.contains(name.as_str()));
+        self.pages.dir_bytes = self
+            .dirs
+            .values()
+            .map(CachedDir::est_bytes)
+            .sum::<usize>()
+            .saturating_add(
+                self.posting_cache
+                    .values()
+                    .map(|p| p.approx_bytes())
+                    .sum::<usize>(),
+            );
         Ok(latest)
     }
     /// Current page charges and cumulative reads.
@@ -295,6 +317,7 @@ impl<S: Storage> PagedReader<S> {
     pub fn trim(&mut self) {
         self.db.store.clear_cache();
         self.dirs.clear();
+        self.posting_cache.clear();
         let pages = &mut self.pages;
         pages.dir_bytes = 0;
         pages.stats.evictions += pages.blocks.len() as u64;
@@ -330,27 +353,121 @@ impl<S: Storage> PagedReader<S> {
         let terms: Vec<_> = q.text.split_whitespace().collect();
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
+        let use_postings = is_direct
+            && !q.subsequence
+            && !q.syntax
+            && q.vector.is_none()
+            && q.analyser.is_none()
+            && !terms.is_empty()
+            && !self.db.head.postings.is_empty();
         if self.db.head.version == 2 {
-            // Stream one directory node/leaf at a time, pruning subtrees whose
-            // aggregate trigram blooms cannot satisfy the query.
-            let mut stack: Vec<super::super::directory::DirEntry> =
-                self.db.head.directory.values().rev().cloned().collect();
-            while let Some(entry) = stack.pop() {
+            // Stream one bucket directory node/leaf at a time, consulting optional
+            // IPST v1 posting segments first and pruning subtrees via trigram blooms.
+            for (&slot, root) in &self.db.head.directory {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                if entry.tree {
-                    let children =
-                        load_dir_node(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
-                    for child in children.into_iter().rev() {
-                        if child.possible(q, w) {
-                            stack.push(child.entry);
-                        }
-                    }
+                let candidates = if use_postings {
+                    bucket_candidates(
+                        &self.db.store,
+                        &mut self.pages,
+                        &mut self.posting_cache,
+                        &self.db.head.postings,
+                        slot,
+                        &terms,
+                    )?
+                } else {
+                    None
+                };
+                if candidates.as_ref().is_some_and(Vec::is_empty) {
                     continue;
                 }
-                let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
-                for block in blocks.into_iter().filter(|b| b.possible(q, w)) {
+                let mut stack: Vec<super::super::directory::DirEntry> = vec![root.clone()];
+                let mut doc_offset = 0_u32;
+                let mut cand_idx = 0_usize;
+                while let Some(entry) = stack.pop() {
+                    if cancel() {
+                        return Err(Error::Cancelled);
+                    }
+                    if entry.tree {
+                        if !child_tree_maybe_matches(&entry, candidates.as_deref(), doc_offset) {
+                            doc_offset = doc_offset
+                                .saturating_add(u32::try_from(entry.rows).unwrap_or(u32::MAX));
+                            continue;
+                        }
+                        let children =
+                            load_dir_node(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
+                        for child in children.into_iter().rev() {
+                            if candidates.is_some() || child.possible(q, w) {
+                                stack.push(child.entry);
+                            }
+                        }
+                        continue;
+                    }
+                    let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
+                    for block in blocks {
+                        let end = doc_offset
+                            .saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                        let hit_candidate = candidates.as_ref().is_none_or(|docs| {
+                            while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
+                                cand_idx += 1;
+                            }
+                            cand_idx < docs.len() && docs[cand_idx] < end
+                        });
+                        doc_offset = end;
+                        if !hit_candidate || !block.possible(q, w) {
+                            continue;
+                        }
+                        visit_one(
+                            &mut self.pages,
+                            &self.db.store,
+                            block,
+                            is_direct,
+                            &plan,
+                            q,
+                            w,
+                            &terms,
+                            &allow,
+                            &cancel,
+                            &mut acc,
+                            &mut matches,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            for (&slot, blocks) in &self.db.head.blocks {
+                let candidates = if use_postings {
+                    bucket_candidates(
+                        &self.db.store,
+                        &mut self.pages,
+                        &mut self.posting_cache,
+                        &self.db.head.postings,
+                        slot,
+                        &terms,
+                    )?
+                } else {
+                    None
+                };
+                if candidates.as_ref().is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                let mut doc_offset = 0_u32;
+                let mut cand_idx = 0_usize;
+                for block in blocks {
+                    let end =
+                        doc_offset.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                    let hit_candidate = candidates.as_ref().is_none_or(|docs| {
+                        while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
+                            cand_idx += 1;
+                        }
+                        cand_idx < docs.len() && docs[cand_idx] < end
+                    });
+                    doc_offset = end;
+                    if !hit_candidate || !block.possible(q, w) {
+                        continue;
+                    }
+                    let block = block.clone();
                     visit_one(
                         &mut self.pages,
                         &self.db.store,
@@ -366,31 +483,6 @@ impl<S: Storage> PagedReader<S> {
                         &mut matches,
                     )?;
                 }
-            }
-        } else {
-            for block in self
-                .db
-                .head
-                .blocks
-                .values()
-                .flatten()
-                .filter(|b| b.possible(q, w))
-            {
-                let block = block.clone();
-                visit_one(
-                    &mut self.pages,
-                    &self.db.store,
-                    block,
-                    is_direct,
-                    &plan,
-                    q,
-                    w,
-                    &terms,
-                    &allow,
-                    &cancel,
-                    &mut acc,
-                    &mut matches,
-                )?;
             }
         }
         let total = matches.total;
@@ -422,6 +514,46 @@ impl<S: Storage> PagedReader<S> {
             && !q.explain
             && !hybrid
     }
+}
+
+fn bucket_candidates(
+    store: &impl Storage,
+    pages: &mut Pages,
+    cache: &mut Map<String, Arc<super::super::postings::PostingSegment>>,
+    postings: &Map<u8, super::super::postings::PostingEntry>,
+    slot: u8,
+    terms: &[&str],
+) -> Result<Option<Vec<u32>>, Error> {
+    let Some(entry) = postings.get(&slot) else {
+        return Ok(None);
+    };
+    let seg = if let Some(cached) = cache.get(&entry.name) {
+        Arc::clone(cached)
+    } else {
+        let loaded = Arc::new(super::super::postings::read(store, entry)?);
+        let est = loaded.approx_bytes();
+        let used = pages.stats.used.saturating_add(pages.dir_bytes);
+        if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
+            pages.dir_bytes = pages.dir_bytes.saturating_add(est);
+            cache.insert(entry.name.clone(), Arc::clone(&loaded));
+        }
+        loaded
+    };
+    let mut stats = super::super::postings::PostingStats::default();
+    Ok(Some(seg.intersect_substring_and(terms, &mut stats)?))
+}
+
+fn child_tree_maybe_matches(
+    entry: &super::super::directory::DirEntry,
+    candidates: Option<&[u32]>,
+    doc_offset: u32,
+) -> bool {
+    let Some(docs) = candidates else {
+        return true;
+    };
+    let end = doc_offset.saturating_add(u32::try_from(entry.rows).unwrap_or(u32::MAX));
+    let start_idx = docs.partition_point(|&d| d < doc_offset);
+    start_idx < docs.len() && docs[start_idx] < end
 }
 
 #[allow(clippy::too_many_arguments)]

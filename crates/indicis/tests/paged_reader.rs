@@ -1133,3 +1133,69 @@ fn workspace_spill_completes_exact_analytics_and_enforces_quota() {
     assert_eq!(tiny_pool.used(), 0);
     assert_eq!(std::fs::read_dir(spill_dir.path()).expect("ls").count(), 0);
 }
+
+#[test]
+fn publish_postings_accelerates_exact_paged_search_and_survives_collect() {
+    use indicis::Storage;
+    let store = CountingStore::new();
+    let rows: Vec<Record> = (0..120)
+        .map(|i| {
+            let text = if i % 15 == 0 {
+                format!("alpha needle item{i}")
+            } else {
+                format!("alpha filler item{i}")
+            };
+            Record::new("ns", format!("{i:04}"), text)
+        })
+        .collect();
+    let mut db = Database::import(store.clone(), Weights::default(), Options::default(), rows)
+        .expect("import");
+
+    let q = Request::literal("alpha needle");
+    let mut without_postings = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("reader without postings");
+    let want = without_postings
+        .search_until(&q, |_, _| true, || false)
+        .expect("search without postings");
+    assert_eq!(want.total, 8);
+    drop(without_postings);
+
+    let post_gen = db.publish_postings().expect("publish postings");
+    assert!(post_gen > 1);
+    let _ = db.collect(post_gen, 1, true).expect("collect");
+    let keys = store.list().expect("list");
+    assert!(keys.iter().any(|k| k.starts_with("post-")));
+
+    let mut with_postings = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("reader with postings");
+    let got = with_postings
+        .search_until(&q, |_, _| true, || false)
+        .expect("search with postings");
+    assert_eq!(got.total, want.total);
+    let got_ids: Vec<_> = got.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
+    let want_ids: Vec<_> = want.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
+    assert_eq!(got_ids, want_ids);
+
+    // Substring/infix literal queries must never return false negatives with postings enabled.
+    let sub = Request::literal("lpha need");
+    let got_sub = with_postings
+        .search_until(&sub, |_, _| true, || false)
+        .expect("substring search with postings");
+    assert_eq!(got_sub.total, want.total);
+    let sub_ids: Vec<_> = got_sub.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
+    assert_eq!(sub_ids, want_ids);
+}

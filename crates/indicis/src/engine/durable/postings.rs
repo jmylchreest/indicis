@@ -6,6 +6,7 @@
 //!
 //! Pure Rust over [`Storage`]: no OS mmap and no external dependencies.
 use super::{Error, LIMIT, Storage, codec};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -37,7 +38,8 @@ pub fn valid_posting(name: &str) -> bool {
 }
 
 /// Root-level descriptor for an immutable posting segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostingEntry {
     /// Content-addressed `post-<sha256>` storage key.
     pub name: String,
@@ -47,6 +49,18 @@ pub struct PostingEntry {
     pub term_count: u32,
     /// Whether the payload is compressed via `codec`.
     pub compressed: bool,
+}
+
+impl PostingEntry {
+    /// Validate object name and counts.
+    /// # Errors
+    /// Rejects malformed `post-<sha256>` names or empty document counts.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !valid_posting(&self.name) || self.doc_count == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
 }
 
 /// One posting entry in a term's inverted list.
@@ -518,6 +532,128 @@ impl PostingSegment {
             }
         }
         Ok(best)
+    }
+
+    /// Estimated retained memory footprint in bytes for cache accounting.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.payload.len().saturating_add(
+            self.dict
+                .iter()
+                .map(|e| {
+                    size_of::<DictEntry>()
+                        .saturating_add(e.term.len())
+                        .saturating_add(e.skips.len().saturating_mul(size_of::<SkipBlock>()))
+                })
+                .sum::<usize>(),
+        )
+    }
+
+    /// Return all document IDs where every query term appears as a substring of
+    /// at least one indexed whitespace-delimited token in the document.
+    ///
+    /// Preserves exact substring/infix parity with `row.text.contains(term)`
+    /// while still skipping all non-matching posting blocks and primary blocks.
+    /// # Errors
+    /// Rejects corrupt posting blocks.
+    pub fn intersect_substring_and(
+        &self,
+        terms: &[&str],
+        stats: &mut PostingStats,
+    ) -> Result<Vec<u32>, Error> {
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut intersection: Option<Vec<u32>> = None;
+        for &term in terms {
+            let mut term_docs: Vec<u32> = Vec::new();
+            for entry in &self.dict {
+                if !entry.term.contains(term) {
+                    continue;
+                }
+                for &skip in &entry.skips {
+                    stats.decoded_blocks += 1;
+                    for p in self.decode_block(skip)? {
+                        stats.postings_seen += 1;
+                        term_docs.push(p.doc);
+                    }
+                }
+            }
+            if term_docs.is_empty() {
+                return Ok(Vec::new());
+            }
+            term_docs.sort_unstable();
+            term_docs.dedup();
+            intersection = Some(match intersection {
+                None => term_docs,
+                Some(prev) => {
+                    let mut merged = Vec::new();
+                    let (mut i, mut j) = (0, 0);
+                    while i < prev.len() && j < term_docs.len() {
+                        match prev[i].cmp(&term_docs[j]) {
+                            std::cmp::Ordering::Less => i += 1,
+                            std::cmp::Ordering::Greater => j += 1,
+                            std::cmp::Ordering::Equal => {
+                                merged.push(prev[i]);
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                    merged
+                }
+            });
+            if intersection.as_ref().is_some_and(Vec::is_empty) {
+                return Ok(Vec::new());
+            }
+        }
+        Ok(intersection.unwrap_or_default())
+    }
+
+    /// Return all matching document IDs for a multi-term AND intersection using
+    /// skip-list block advancement, sorted in ascending document ID order.
+    /// # Errors
+    /// Rejects corrupt posting blocks.
+    pub fn intersect_and(
+        &self,
+        terms: &[&str],
+        stats: &mut PostingStats,
+    ) -> Result<Vec<u32>, Error> {
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<&DictEntry> = Vec::with_capacity(terms.len());
+        for &t in terms {
+            let Some(e) = self.lookup(t) else {
+                return Ok(Vec::new());
+            };
+            entries.push(e);
+        }
+        entries.sort_by_key(|e| e.doc_freq);
+        let lead = entries[0];
+        let mut tail_cursors: Vec<(usize, usize, Vec<Posting>)> =
+            entries[1..].iter().map(|_| (0, 0, Vec::new())).collect();
+        let mut out = Vec::new();
+        for &skip in &lead.skips {
+            stats.decoded_blocks += 1;
+            for p in self.decode_block(skip)? {
+                stats.postings_seen += 1;
+                let mut matched = true;
+                for (i, other) in entries[1..].iter().enumerate() {
+                    if self
+                        .advance_to(other, &mut tail_cursors[i], p.doc, stats)?
+                        .is_none()
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    out.push(p.doc);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn advance_to(
