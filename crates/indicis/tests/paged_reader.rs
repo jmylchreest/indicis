@@ -1199,3 +1199,66 @@ fn publish_postings_accelerates_exact_paged_search_and_survives_collect() {
     let sub_ids: Vec<_> = got_sub.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
     assert_eq!(sub_ids, want_ids);
 }
+
+#[test]
+fn paged_reader_with_lease_pins_generation_and_advances_on_refresh() {
+    use indicis::{Changes, FileStore};
+    let dir = tempfile::tempdir().expect("dir");
+    let writer_store = FileStore::open(dir.path()).expect("writer store");
+    let mut db = Database::import(
+        writer_store,
+        Weights::default(),
+        Options::default(),
+        vec![Record::new("ns", "1", "alpha one")],
+    )
+    .expect("import");
+    let g1 = db.generation();
+
+    let reader_store = FileStore::open_readonly(dir.path()).expect("readonly store");
+    let lease = reader_store.acquire_lease(g1).expect("lease");
+    let mut reader = PagedReader::open(
+        reader_store,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("paged reader")
+    .with_lease(lease);
+
+    // Writer advances two more generations and collects keeping only 1 latest.
+    let g2 = db
+        .commit(
+            g1,
+            Changes {
+                records: vec![Record::new("ns", "2", "beta two")],
+                delete: Vec::new(),
+            },
+        )
+        .expect("commit 2");
+    let g3 = db
+        .commit(
+            g2,
+            Changes {
+                records: vec![Record::new("ns", "3", "gamma three")],
+                delete: Vec::new(),
+            },
+        )
+        .expect("commit 3");
+    let _ = db.collect(g3, 1, true).expect("collect with active lease");
+
+    // Pinned reader can still query generation 1 despite collect(keep=1).
+    let q1 = Request::literal("alpha");
+    assert_eq!(
+        reader
+            .search_until(&q1, |_, _| true, || false)
+            .expect("s1")
+            .total,
+        1
+    );
+
+    // Refreshing advances the lease to g3, allowing g1 to be collected afterward.
+    assert_eq!(reader.refresh().expect("refresh"), g3);
+    assert!(db.collect(g3, 1, true).expect("collect after refresh") > 0);
+}

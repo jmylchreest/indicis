@@ -27,6 +27,7 @@ type OpenOptions struct {
 	Budget    uint64
 	Workspace uint64
 	Shared    *MemoryBudget
+	ReadOnly  bool
 }
 
 // CollectionReader provides a uniform reader surface backed by Rust's
@@ -68,6 +69,7 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*CollectionReader
 		Budget    uint64    `json:"budget"`
 		Workspace uint64    `json:"workspace"`
 		Pool      any       `json:"pool,omitempty"`
+		ReadOnly  bool      `json:"read_only,omitempty"`
 	}{
 		Op:        "database_v1",
 		Action:    "open_unified",
@@ -78,6 +80,7 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*CollectionReader
 		Budget:    opts.Budget,
 		Workspace: workspace,
 		Pool:      pool,
+		ReadOnly:  opts.ReadOnly,
 	}
 	var id native.DatabaseID
 	n, err := native.DatabaseCall(ctx, req, &id)
