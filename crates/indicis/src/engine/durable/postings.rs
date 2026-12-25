@@ -45,7 +45,7 @@ pub struct PostingEntry {
     pub doc_count: u32,
     /// Number of distinct terms in the dictionary.
     pub term_count: u32,
-    /// Whether the payload is compressed via [`codec`].
+    /// Whether the payload is compressed via `codec`.
     pub compressed: bool,
 }
 
@@ -141,7 +141,7 @@ const fn ceil_f32(v: f32) -> f32 {
 ///
 /// Each list must have strictly ascending `doc` IDs `< doc_count`.
 /// # Errors
-/// Rejects empty doc counts, unsorted/out-of-range doc IDs, or payloads exceeding [`LIMIT`].
+/// Rejects empty doc counts, unsorted/out-of-range doc IDs, or payloads exceeding the size limit.
 pub fn encode(
     doc_count: u32,
     lists: &BTreeMap<String, Vec<Posting>>,
@@ -486,17 +486,12 @@ impl PostingSegment {
         // Drive intersection from the rarest term first to skip maximum blocks.
         entries.sort_by_key(|e| e.doc_freq);
         let lead = entries[0];
-        let mut tail_cursors: Vec<(usize, usize, Vec<Posting>)> = entries[1..]
-            .iter()
-            .map(|_| (0, 0, Vec::new()))
-            .collect();
+        let mut tail_cursors: Vec<(usize, usize, Vec<Posting>)> =
+            entries[1..].iter().map(|_| (0, 0, Vec::new())).collect();
         let mut best: Vec<(u32, f32)> = Vec::with_capacity(k);
 
         for &skip in &lead.skips {
-            let tail_upper: f64 = entries[1..]
-                .iter()
-                .map(|e| f64::from(e.max_score))
-                .sum();
+            let tail_upper: f64 = entries[1..].iter().map(|e| f64::from(e.max_score)).sum();
             if best.len() == k
                 && f64::from(skip.max_score) + tail_upper < f64::from(best[best.len() - 1].1)
             {
@@ -509,9 +504,7 @@ impl PostingSegment {
                 let mut total = f64::from(p.score);
                 let mut matched = true;
                 for (i, other) in entries[1..].iter().enumerate() {
-                    if let Some(s) =
-                        self.advance_to(other, &mut tail_cursors[i], p.doc, stats)?
-                    {
+                    if let Some(s) = self.advance_to(other, &mut tail_cursors[i], p.doc, stats)? {
                         total += f64::from(s);
                     } else {
                         matched = false;
@@ -563,9 +556,7 @@ impl PostingSegment {
 }
 
 fn insert_top_k(best: &mut Vec<(u32, f32)>, k: usize, doc: u32, score: f32) {
-    let cmp = |a: &(u32, f32), b: &(u32, f32)| {
-        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-    };
+    let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     if best.len() == k && cmp(&(doc, score), &best[k - 1]).is_gt() {
         return;
     }
@@ -647,7 +638,9 @@ mod tests {
 
             // Skewed top-3 should skip blocks 1..4 via block-max upper bound.
             let mut stats = PostingStats::default();
-            let got = seg.search_term_top_k("skewed", 3, &mut stats).expect("top3");
+            let got = seg
+                .search_term_top_k("skewed", 3, &mut stats)
+                .expect("top3");
             assert_eq!(got.len(), 3);
             assert_eq!(got[0].0, 0);
             assert_eq!(got[1].0, 1);
