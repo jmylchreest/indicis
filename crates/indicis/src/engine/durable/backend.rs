@@ -253,7 +253,9 @@ impl Storage for FileStore {
             let Some(s) = name.to_str() else {
                 continue;
             };
-            let Some(stem) = s.strip_prefix("lease-").and_then(|v| v.strip_suffix(".lock"))
+            let Some(stem) = s
+                .strip_prefix("lease-")
+                .and_then(|v| v.strip_suffix(".lock"))
             else {
                 continue;
             };
