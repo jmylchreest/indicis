@@ -282,3 +282,44 @@ func TestPagedPublishDirectory(t *testing.T) {
 		t.Fatalf("Generation after corrupt refresh: got=%d err=%v", gen, err)
 	}
 }
+
+func TestPagedPublishPostings(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := (NativeClient{}).CreateDatabase(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []Record{
+		{Namespace: "docs", ID: "1", Text: "alpha needle parser"},
+		{Namespace: "docs", ID: "2", Text: "beta runtime"},
+	}
+	if _, err = d.Commit(ctx, 1, Changes{Records: rows}); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	stats, err := d.PublishPostings(ctx, 2)
+	if err != nil || stats.Generation != 3 {
+		d.Close()
+		t.Fatalf("PublishPostings failed: stats=%+v err=%v", stats, err)
+	}
+	if _, err = d.Commit(ctx, 3, Changes{Records: []Record{{Namespace: "docs", ID: "3", Text: "alpha needle extra"}}}); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	if stats, err = d.PublishPostings(ctx, 4); err != nil || stats.Generation != 5 {
+		d.Close()
+		t.Fatalf("incremental PublishPostings failed: stats=%+v err=%v", stats, err)
+	}
+	d.Close()
+
+	p, err := OpenPagedDatabase(ctx, dir, PageOptions{Cache: 1 << 20, Workspace: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	got, s, err := p.Search(ctx, Query{Text: "lpha need"})
+	if err != nil || s.Generation != 5 || got.Total != 2 {
+		t.Fatalf("substring search failed: got=%+v stats=%+v err=%v", got, s, err)
+	}
+}
