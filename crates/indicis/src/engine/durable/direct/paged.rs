@@ -224,7 +224,7 @@ impl<S: Storage> PagedReader<S> {
             lease: None,
         })
     }
-    /// Attach an advisory-locked [`super::super::backend::ReaderLease`] so this
+    /// Attach an advisory-locked `ReaderLease` so this
     /// reader pins its current generation against concurrent GC and advances the
     /// lease automatically on [`Self::refresh`].
     #[must_use]
