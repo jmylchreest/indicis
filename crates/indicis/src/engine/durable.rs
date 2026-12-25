@@ -126,25 +126,29 @@ fn fingerprint<'a>(rows: impl Iterator<Item = &'a Record>, weights: &Weights) ->
     }
     bits
 }
+fn grams_possible(grams: &[u64], q: &Request, w: &Weights) -> bool {
+    if q.subsequence
+        || q.syntax
+        || q.vector.is_some()
+        || q.analyser.is_some()
+        || w.policy
+            .as_ref()
+            .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
+    {
+        return true;
+    }
+    q.text
+        .split_whitespace()
+        .flat_map(|s| s.as_bytes().windows(3))
+        .all(|s| {
+            let bit = gram(s);
+            grams[bit / 64] & (1 << (bit % 64)) != 0
+        })
+}
+
 impl Block {
     fn possible(&self, q: &Request, w: &Weights) -> bool {
-        if q.subsequence
-            || q.syntax
-            || q.vector.is_some()
-            || q.analyser.is_some()
-            || w.policy
-                .as_ref()
-                .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
-        {
-            return true;
-        }
-        q.text
-            .split_whitespace()
-            .flat_map(|s| s.as_bytes().windows(3))
-            .all(|s| {
-                let bit = gram(s);
-                self.grams[bit / 64] & (1 << (bit % 64)) != 0
-            })
+        grams_possible(&self.grams, q, w)
     }
 }
 
@@ -238,7 +242,7 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     let mut m = manifest_root(store, n)?;
     if m.version == 2 {
         for (&slot, entry) in &m.directory {
-            m.blocks.insert(slot, directory::read(store, entry)?);
+            m.blocks.insert(slot, directory::read_all(store, entry)?);
         }
     }
     if m.blocks
@@ -279,11 +283,7 @@ fn publish_paged(
         if blocks.is_empty() {
             continue;
         }
-        let (entry, payload) = directory::encode(blocks, compression)?;
-        match store.create(&entry.name, &payload) {
-            Ok(()) | Err(Error::AlreadyExists) => {}
-            Err(e) => return Err(e),
-        }
+        let entry = directory::write_tree(store, blocks, compression)?;
         root.directory.insert(slot, entry);
     }
     publish(store, &root)?;
@@ -900,7 +900,9 @@ impl<S: Storage> Database<S> {
             if let Some(name) = m.catalogue.and_then(|c| c.ids) {
                 live.insert(name);
             }
-            live.extend(m.directory.into_values().map(|d| d.name));
+            for entry in m.directory.values() {
+                directory::collect_live(&self.store, entry, &mut live)?;
+            }
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));
         }
         let unused: Vec<_> = self
