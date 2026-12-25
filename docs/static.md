@@ -60,6 +60,28 @@ Use `errors.Is(err, search.ErrLimit)` to detect a resource limit. Built-in analy
 
 Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors retain an immutable Rust snapshot and encoded files for re-emission. Custom analysers must be concurrency-safe and are for in-memory queries only. Select a built-in profile with `BuildOptions.AnalyserID` for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. Eager opening allows 256 MiB of decoded shards, cards, passage directories and text windows. It reads every referenced passage so `Emit` can republish to an empty destination after the original filesystem is gone. Use valid UTF-8 document IDs. Close readers and indexes when finished. Rust publication budgets also apply. A body larger than 1 MiB can still supply ranking terms when Go skips its oversized passages.
 
+### Boost a public field at indexing time
+
+The Go publisher and in-memory index accept the same optional field boosts.
+For example, to give a title four occurrences including its original one,
+use these settings with `search.Build` and `search.NewIndex`.
+
+```go
+opts := search.BuildOptions{
+    Boosts: map[string][]search.FieldBoost{
+        "guide": {{Text: "Deploy", Weight: 3}},
+    },
+}
+```
+
+Keys must match document IDs. The built-in analyser tokenises each field.
+A weight from 1 through 32 adds that many copies of its terms to the v1
+frequencies and document length. BM25 saturation and length normalisation
+still apply, so four occurrences need not quadruple the score. The title,
+body preview and passages stay unchanged. Use only public fields because
+their terms are visible in postings. Custom analysers cannot use boosts.
+Changing weights requires a rebuild. Existing browser readers need no update.
+
 ## Loading shards
 
 Use `search.OpenLazy(fsys)` for occasional queries. It reads the manifest, then loads postings on demand and opens cards only for the requested hits. Handle the error from `hits, err := reader.Search(query, limit)` because a later read can fail. Use `search.Open(fsys)` to load the index up front for repeated searches.

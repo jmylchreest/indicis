@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Go static search accepts optional field boosts at build time so existing v1 readers can rank public titles and headings more strongly without changing result cards.
+
 ## [0.1.0] - 2026-12-24
 
 ### Fixed

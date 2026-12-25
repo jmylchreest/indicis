@@ -53,6 +53,9 @@ type BuildOptions struct {
 	// SkipOversizedPassages keeps the preview and full ranking input for
 	// bodies over 1 MiB instead of rejecting the build. Ignored unless Passages is enabled.
 	SkipOversizedPassages bool
+	// Boosts adds weighted public fields by document ID to the static v1
+	// index. Only built-in analysers support boosts. See FieldBoost.
+	Boosts map[string][]FieldBoost
 }
 
 func (o BuildOptions) withDefaults() BuildOptions {
@@ -121,6 +124,13 @@ func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]stri
 		}
 		rows[i] = native.Document(d)
 	}
+	if len(opts.Boosts) != 0 {
+		var err error
+		tokens, err = boostedTokens(docs, opts)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var m Manifest
 	put := func(name string, data []byte) error {
 		if name == opts.ManifestName {
@@ -153,7 +163,7 @@ func NewIndex(docs []Doc, opts BuildOptions) (*Index, error) {
 	custom := opts.Analyser
 	var tokens map[string][]string
 	if custom != nil {
-		if opts.AnalyserID != "" {
+		if opts.AnalyserID != "" || len(opts.Boosts) != 0 {
 			return nil, fmt.Errorf("%w: choose one analyser", ErrInvalid)
 		}
 		tokens = make(map[string][]string, len(docs))
