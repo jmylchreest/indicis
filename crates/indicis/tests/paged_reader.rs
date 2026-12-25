@@ -1189,4 +1189,13 @@ fn publish_postings_accelerates_exact_paged_search_and_survives_collect() {
     let got_ids: Vec<_> = got.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
     let want_ids: Vec<_> = want.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
     assert_eq!(got_ids, want_ids);
+
+    // Substring/infix literal queries must never return false negatives with postings enabled.
+    let sub = Request::literal("alph need");
+    let got_sub = with_postings
+        .search_until(&sub, |_, _| true, || false)
+        .expect("substring search with postings");
+    assert_eq!(got_sub.total, want.total);
+    let sub_ids: Vec<_> = got_sub.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
+    assert_eq!(sub_ids, want_ids);
 }

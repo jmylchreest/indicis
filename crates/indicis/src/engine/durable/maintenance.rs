@@ -190,6 +190,8 @@ impl Compaction {
         for slot in self.slots {
             let blocks = self.db.rewrite(slot, Changes::default())?;
             self.db.head.blocks.insert(slot, blocks);
+            // Compaction may reorder or merge blocks; invalidate bucket postings.
+            self.db.head.postings.remove(&slot);
             self.stats.completed += 1;
             self.stats.written_bytes = limit - self.db.store.left;
             if stop(self.stats) {

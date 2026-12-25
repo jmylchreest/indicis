@@ -199,6 +199,7 @@ pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, CachedDir>,
+    posting_cache: Map<String, Arc<super::super::postings::PostingSegment>>,
     spill: Option<Arc<crate::OffloadPool>>,
 }
 
@@ -217,6 +218,7 @@ impl<S: Storage> PagedReader<S> {
                 dir_bytes: 0,
             },
             dirs: Map::new(),
+            posting_cache: Map::new(),
             spill: None,
         })
     }
@@ -284,6 +286,26 @@ impl<S: Storage> PagedReader<S> {
                 }
             }
         }
+        let live_posts: std::collections::BTreeSet<&str> = self
+            .db
+            .head
+            .postings
+            .values()
+            .map(|p| p.name.as_str())
+            .collect();
+        self.posting_cache
+            .retain(|name, _| live_posts.contains(name.as_str()));
+        self.pages.dir_bytes = self
+            .dirs
+            .values()
+            .map(CachedDir::est_bytes)
+            .sum::<usize>()
+            .saturating_add(
+                self.posting_cache
+                    .values()
+                    .map(|p| p.approx_bytes())
+                    .sum::<usize>(),
+            );
         Ok(latest)
     }
     /// Current page charges and cumulative reads.
@@ -295,6 +317,7 @@ impl<S: Storage> PagedReader<S> {
     pub fn trim(&mut self) {
         self.db.store.clear_cache();
         self.dirs.clear();
+        self.posting_cache.clear();
         let pages = &mut self.pages;
         pages.dir_bytes = 0;
         pages.stats.evictions += pages.blocks.len() as u64;
@@ -345,7 +368,14 @@ impl<S: Storage> PagedReader<S> {
                     return Err(Error::Cancelled);
                 }
                 let candidates = if use_postings {
-                    bucket_candidates(&self.db.store, &self.db.head.postings, slot, &terms)?
+                    bucket_candidates(
+                        &self.db.store,
+                        &mut self.pages,
+                        &mut self.posting_cache,
+                        &self.db.head.postings,
+                        slot,
+                        &terms,
+                    )?
                 } else {
                     None
                 };
@@ -408,7 +438,14 @@ impl<S: Storage> PagedReader<S> {
         } else {
             for (&slot, blocks) in &self.db.head.blocks {
                 let candidates = if use_postings {
-                    bucket_candidates(&self.db.store, &self.db.head.postings, slot, &terms)?
+                    bucket_candidates(
+                        &self.db.store,
+                        &mut self.pages,
+                        &mut self.posting_cache,
+                        &self.db.head.postings,
+                        slot,
+                        &terms,
+                    )?
                 } else {
                     None
                 };
@@ -481,6 +518,8 @@ impl<S: Storage> PagedReader<S> {
 
 fn bucket_candidates(
     store: &impl Storage,
+    pages: &mut Pages,
+    cache: &mut Map<String, Arc<super::super::postings::PostingSegment>>,
     postings: &Map<u8, super::super::postings::PostingEntry>,
     slot: u8,
     terms: &[&str],
@@ -488,9 +527,20 @@ fn bucket_candidates(
     let Some(entry) = postings.get(&slot) else {
         return Ok(None);
     };
-    let seg = super::super::postings::read(store, entry)?;
+    let seg = if let Some(cached) = cache.get(&entry.name) {
+        Arc::clone(cached)
+    } else {
+        let loaded = Arc::new(super::super::postings::read(store, entry)?);
+        let est = loaded.approx_bytes();
+        let used = pages.stats.used.saturating_add(pages.dir_bytes);
+        if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
+            pages.dir_bytes = pages.dir_bytes.saturating_add(est);
+            cache.insert(entry.name.clone(), Arc::clone(&loaded));
+        }
+        loaded
+    };
     let mut stats = super::super::postings::PostingStats::default();
-    Ok(Some(seg.intersect_and(terms, &mut stats)?))
+    Ok(Some(seg.intersect_substring_and(terms, &mut stats)?))
 }
 
 fn child_tree_maybe_matches(
