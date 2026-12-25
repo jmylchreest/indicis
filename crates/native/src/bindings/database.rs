@@ -20,12 +20,16 @@ pub(super) enum Action {
         budget: usize,
         workspace: usize,
         pool: Option<super::ranked::Pool>,
+        #[serde(default)]
+        read_only: bool,
     },
     OpenPaged {
         path: String,
         cache: usize,
         workspace: usize,
         pool: Option<super::ranked::Pool>,
+        #[serde(default)]
+        read_only: bool,
     },
     PageCache {
         id: u64,
@@ -250,9 +254,13 @@ impl State {
 }
 
 fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
-    let files = match FileStore::open(req.path) {
-        Err(Error::Cancelled) => return failure(host, "busy"),
-        other => other?,
+    let files = if req.read_only {
+        FileStore::open_readonly(&req.path)?
+    } else {
+        match FileStore::open(&req.path) {
+            Err(Error::Cancelled) => return failure(host, "busy"),
+            other => other?,
+        }
     };
     let shared = req.pool.map(super::ranked::Pool::resolve).transpose()?;
     let reader = indicis::CollectionReader::open(
@@ -267,6 +275,13 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
         },
         |_, _| true,
     )?;
+    let reader = if req.read_only {
+        let lease_store = FileStore::open_readonly(&req.path)?;
+        let lease = lease_store.acquire_lease(reader.generation())?;
+        reader.with_lease(lease)
+    } else {
+        reader
+    };
     store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
 }
 
@@ -278,18 +293,24 @@ struct OpenUnifiedReq {
     budget: usize,
     workspace: usize,
     pool: Option<super::ranked::Pool>,
+    read_only: bool,
 }
 
 fn open_paged(
     host: &Host,
-    path: String,
+    path: &str,
     cache: usize,
     workspace: usize,
     pool: Option<super::ranked::Pool>,
+    read_only: bool,
 ) -> Result<(), Error> {
-    let files = match FileStore::open(path) {
-        Err(Error::Cancelled) => return failure(host, "busy"),
-        other => other?,
+    let files = if read_only {
+        FileStore::open_readonly(path)?
+    } else {
+        match FileStore::open(path) {
+            Err(Error::Cancelled) => return failure(host, "busy"),
+            other => other?,
+        }
     };
     let shared = pool.map(super::ranked::Pool::resolve).transpose()?;
     let reader = indicis::PagedReader::open(
@@ -300,6 +321,13 @@ fn open_paged(
             shared,
         },
     )?;
+    let reader = if read_only {
+        let lease_store = FileStore::open_readonly(path)?;
+        let lease = lease_store.acquire_lease(reader.generation())?;
+        reader.with_lease(lease)
+    } else {
+        reader
+    };
     store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))))
 }
 
@@ -316,6 +344,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             budget,
             workspace,
             pool,
+            read_only,
         } => open_unified(
             host,
             OpenUnifiedReq {
@@ -326,6 +355,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
                 budget,
                 workspace,
                 pool,
+                read_only,
             },
         ),
         Action::OpenPaged {
@@ -333,7 +363,8 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             cache,
             workspace,
             pool,
-        } => open_paged(host, path, cache, workspace, pool),
+            read_only,
+        } => open_paged(host, &path, cache, workspace, pool, read_only),
         other => run_existing(host, other),
     }
 }

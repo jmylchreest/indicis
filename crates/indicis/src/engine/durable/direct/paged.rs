@@ -201,6 +201,7 @@ pub struct PagedReader<S: Storage> {
     dirs: Map<String, CachedDir>,
     posting_cache: Map<String, Arc<super::super::postings::PostingSegment>>,
     spill: Option<Arc<crate::OffloadPool>>,
+    lease: Option<super::super::backend::ReaderLease>,
 }
 
 impl<S: Storage> PagedReader<S> {
@@ -220,7 +221,20 @@ impl<S: Storage> PagedReader<S> {
             dirs: Map::new(),
             posting_cache: Map::new(),
             spill: None,
+            lease: None,
         })
+    }
+    /// Attach an advisory-locked [`super::super::backend::ReaderLease`] so this
+    /// reader pins its current generation against concurrent GC and advances the
+    /// lease automatically on [`Self::refresh`].
+    #[must_use]
+    pub fn with_lease(mut self, lease: super::super::backend::ReaderLease) -> Self {
+        self.set_lease(lease);
+        self
+    }
+    /// Replace or attach an advisory-locked reader lease in place.
+    pub fn set_lease(&mut self, lease: super::super::backend::ReaderLease) {
+        self.lease = Some(lease);
     }
     /// Attach an opt-in private offload pool so broad-query analytics workspace
     /// can spill intermediate runs to disk when `PageOptions::workspace` would
@@ -306,6 +320,9 @@ impl<S: Storage> PagedReader<S> {
                     .map(|p| p.approx_bytes())
                     .sum::<usize>(),
             );
+        if let Some(lease) = &self.lease {
+            lease.update(latest)?;
+        }
         Ok(latest)
     }
     /// Current page charges and cumulative reads.
