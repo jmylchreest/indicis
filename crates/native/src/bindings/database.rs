@@ -253,34 +253,75 @@ impl State {
     }
 }
 
+fn latest_commit(store: &FileStore) -> Result<u64, Error> {
+    use indicis::Storage;
+    store
+        .list()?
+        .into_iter()
+        .filter_map(|name| name.strip_prefix("commit-")?.parse::<u64>().ok())
+        .max()
+        .ok_or(Error::Unavailable)
+}
+
 fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
-    let files = if req.read_only {
-        FileStore::open_readonly(&req.path)?
+    let shared = req.pool.map(super::ranked::Pool::resolve).transpose()?;
+    let reader = if req.read_only {
+        // Acquire the MVCC lease before opening so a concurrent collect()
+        // cannot reclaim the generation between manifest read and lease write.
+        let mut last_err = Error::Unavailable;
+        let mut opened = None;
+        for _ in 0..3 {
+            let lease_store = FileStore::open_readonly(&req.path)?;
+            let candidate = latest_commit(&lease_store)?;
+            let lease = lease_store.acquire_lease(candidate)?;
+            let files = FileStore::open_readonly(&req.path)?;
+            match indicis::CollectionReader::open(
+                files,
+                indicis::OpenOptions {
+                    residency: req.residency,
+                    engines: req.engines.clone(),
+                    prepare: req.prepare,
+                    budget: req.budget,
+                    workspace: req.workspace,
+                    shared: shared.clone(),
+                },
+                |_, _| true,
+            ) {
+                Ok(reader) => {
+                    if matches!(
+                        reader.residency(),
+                        indicis::Residency::Lazy | indicis::Residency::Budgeted
+                    ) {
+                        lease.update(reader.generation())?;
+                        opened = Some(reader.with_lease(lease));
+                    } else {
+                        drop(lease);
+                        opened = Some(reader);
+                    }
+                    break;
+                }
+                Err(Error::Unavailable) => last_err = Error::Unavailable,
+                Err(e) => return Err(e),
+            }
+        }
+        opened.ok_or(last_err)?
     } else {
-        match FileStore::open(&req.path) {
+        let files = match FileStore::open(&req.path) {
             Err(Error::Cancelled) => return failure(host, "busy"),
             other => other?,
-        }
-    };
-    let shared = req.pool.map(super::ranked::Pool::resolve).transpose()?;
-    let reader = indicis::CollectionReader::open(
-        files,
-        indicis::OpenOptions {
-            residency: req.residency,
-            engines: req.engines,
-            prepare: req.prepare,
-            budget: req.budget,
-            workspace: req.workspace,
-            shared,
-        },
-        |_, _| true,
-    )?;
-    let reader = if req.read_only {
-        let lease_store = FileStore::open_readonly(&req.path)?;
-        let lease = lease_store.acquire_lease(reader.generation())?;
-        reader.with_lease(lease)
-    } else {
-        reader
+        };
+        indicis::CollectionReader::open(
+            files,
+            indicis::OpenOptions {
+                residency: req.residency,
+                engines: req.engines,
+                prepare: req.prepare,
+                budget: req.budget,
+                workspace: req.workspace,
+                shared,
+            },
+            |_, _| true,
+        )?
     };
     store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
 }
@@ -304,29 +345,48 @@ fn open_paged(
     pool: Option<super::ranked::Pool>,
     read_only: bool,
 ) -> Result<(), Error> {
-    let files = if read_only {
-        FileStore::open_readonly(path)?
+    let shared = pool.map(super::ranked::Pool::resolve).transpose()?;
+    let reader = if read_only {
+        // Acquire the MVCC lease before opening so a concurrent collect()
+        // cannot reclaim the generation between manifest read and lease write.
+        let mut last_err = Error::Unavailable;
+        let mut opened = None;
+        for _ in 0..3 {
+            let lease_store = FileStore::open_readonly(path)?;
+            let candidate = latest_commit(&lease_store)?;
+            let lease = lease_store.acquire_lease(candidate)?;
+            let files = FileStore::open_readonly(path)?;
+            match indicis::PagedReader::open(
+                files,
+                indicis::PageOptions {
+                    cache,
+                    workspace,
+                    shared: shared.clone(),
+                },
+            ) {
+                Ok(reader) => {
+                    lease.update(reader.generation())?;
+                    opened = Some(reader.with_lease(lease));
+                    break;
+                }
+                Err(Error::Unavailable) => last_err = Error::Unavailable,
+                Err(e) => return Err(e),
+            }
+        }
+        opened.ok_or(last_err)?
     } else {
-        match FileStore::open(path) {
+        let files = match FileStore::open(path) {
             Err(Error::Cancelled) => return failure(host, "busy"),
             other => other?,
-        }
-    };
-    let shared = pool.map(super::ranked::Pool::resolve).transpose()?;
-    let reader = indicis::PagedReader::open(
-        files,
-        indicis::PageOptions {
-            cache,
-            workspace,
-            shared,
-        },
-    )?;
-    let reader = if read_only {
-        let lease_store = FileStore::open_readonly(path)?;
-        let lease = lease_store.acquire_lease(reader.generation())?;
-        reader.with_lease(lease)
-    } else {
-        reader
+        };
+        indicis::PagedReader::open(
+            files,
+            indicis::PageOptions {
+                cache,
+                workspace,
+                shared,
+            },
+        )?
     };
     store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))))
 }

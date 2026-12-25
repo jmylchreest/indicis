@@ -219,6 +219,9 @@ impl<S: Storage> CollectionReader<S> {
 
     /// Attach an advisory-locked reader lease when running in paged mode so the
     /// pinned generation is protected from concurrent GC and advances on refresh.
+    ///
+    /// In [`Residency::Full`] mode the snapshot is already resident in memory,
+    /// so the lease is released immediately upon return.
     #[must_use]
     pub fn with_lease(mut self, lease: super::backend::ReaderLease) -> Self {
         if let Inner::Paged(reader) = &mut self.inner {
