@@ -50,17 +50,21 @@ impl Derived {
 
 impl Dictionary {
     pub(super) fn candidates(&self, groups: &[Vec<Vec<&str>>]) -> Option<Restriction<'_>> {
-        // Wide expansions and optional branches cannot justify pruning.
-        // Discard this restriction as a whole, never truncate its union.
-        let mut remaining = 256usize;
+        // Wide expansions cannot justify pruning on their own. Skip only the
+        // overflowing AND factor so narrower terms in the same group still
+        // restrict candidates instead of forcing a full-chunk scan.
+        const PER_TERM_LIMIT: usize = 256;
         let mut branches = vec![];
         for group in groups {
             let mut terms = vec![];
             for choices in group {
+                let mut remaining = PER_TERM_LIMIT;
+                let mut overflowed = false;
                 let mut alternatives = vec![Restriction::List(&self.uncovered)];
                 for &choice in choices {
                     if choice.is_empty() || choice.contains(char::is_whitespace) {
-                        return None;
+                        overflowed = true;
+                        break;
                     }
                     for field in self.fields.values() {
                         for (word, ids) in field.range::<str, _>((
@@ -70,18 +74,60 @@ impl Dictionary {
                             if !word.starts_with(choice) {
                                 break;
                             }
-                            remaining = remaining.checked_sub(1)?;
-                            alternatives.push(Restriction::List(ids));
+                            if let Some(left) = remaining.checked_sub(1) {
+                                remaining = left;
+                                alternatives.push(Restriction::List(ids));
+                            } else {
+                                overflowed = true;
+                                break;
+                            }
+                        }
+                        if overflowed {
+                            break;
                         }
                     }
+                    if overflowed {
+                        break;
+                    }
                 }
-                terms.push(Restriction::combine(alternatives, true));
+                if !overflowed {
+                    terms.push(Restriction::combine(alternatives, true));
+                }
             }
             if terms.is_empty() {
+                // An unrestricted OR branch means the union covers all rows.
                 return None;
             }
             branches.push(Restriction::combine(terms, false));
         }
         (!branches.is_empty()).then(|| Restriction::combine(branches, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_prefix_skips_only_overflowing_term_and_keeps_narrow_term() {
+        let mut derived = Derived::default();
+        // 300 distinct terms sharing a broad prefix ("common_").
+        for i in 0_u16..300 {
+            derived
+                .token(0, &format!("common_{i:03}"), i, usize::MAX)
+                .expect("charge");
+        }
+        // One rare exact term on row 42.
+        derived
+            .token(0, "rare_target", 42, usize::MAX)
+            .expect("charge");
+
+        // Multi-term AND: broad term overflows 256 limit, rare term still restricts.
+        let groups = vec![vec![vec!["common_"], vec!["rare_target"]]];
+        let res = derived
+            .dictionary
+            .candidates(&groups)
+            .expect("narrow term must still produce restriction");
+        assert!(res.estimate() <= 2);
     }
 }
