@@ -752,12 +752,22 @@ mod tests {
         // At or below LEAF_MAX_BLOCKS stays a flat IDIR v1 leaf (tree == false).
         let mut store = Mem(BTreeMap::new());
         let small: Vec<Block> = (0..LEAF_MAX_BLOCKS)
-            .map(|i| sample_block(u8::try_from(i).expect("byte"), 10, true, Some(i64::try_from(i).expect("ts"))))
+            .map(|i| {
+                sample_block(
+                    u8::try_from(i).expect("byte"),
+                    10,
+                    true,
+                    Some(i64::try_from(i).expect("ts")),
+                )
+            })
             .collect();
         let flat = write_tree(&mut store, &small, 0).expect("flat write");
         assert!(!flat.tree);
         assert_eq!(store.0.len(), 1);
-        assert_eq!(read_all(&store, &flat).expect("flat read").len(), LEAF_MAX_BLOCKS);
+        assert_eq!(
+            read_all(&store, &flat).expect("flat read").len(),
+            LEAF_MAX_BLOCKS
+        );
 
         // Above LEAF_MAX_BLOCKS promotes to IDRN v1 tree (tree == true).
         let mut large: Vec<Block> = (0..LEAF_MAX_BLOCKS * 2 + 5)

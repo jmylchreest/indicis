@@ -333,14 +333,8 @@ impl<S: Storage> PagedReader<S> {
         if self.db.head.version == 2 {
             // Stream one directory node/leaf at a time, pruning subtrees whose
             // aggregate trigram blooms cannot satisfy the query.
-            let mut stack: Vec<super::super::directory::DirEntry> = self
-                .db
-                .head
-                .directory
-                .values()
-                .rev()
-                .cloned()
-                .collect();
+            let mut stack: Vec<super::super::directory::DirEntry> =
+                self.db.head.directory.values().rev().cloned().collect();
             while let Some(entry) = stack.pop() {
                 if cancel() {
                     return Err(Error::Cancelled);
