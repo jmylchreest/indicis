@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.0] - 2026-12-25
+
+### Added
+
+- Opt-in ephemeral disk offload for budget-bounded `Resident` derived chunks (`OffloadPool`, `SpillHandle`, `ISPL` v1 codec, `Resident::with_offload`, and Go `purego` diagnostics parity).
+- Opt-in private workspace spill for bounded broad-query analytics in `PagedReader` (`PagedReader::with_spill`, exact associative merge, budget refund on flush, and quota enforcement).
+- Threshold-gated multi-level content-addressed directory tree (`IDRN` v1 internal nodes above 64 blocks per bucket, fanout 32, OR'd trigram blooms, copy-on-write deduplication, GC reachability, and per-node cache accounting).
+- Content-addressed disk-backed inverted posting segments (`IPST` v1/v2 with explicit `FLAG_HAS_TRIGRAMS` header flag, 128-doc delta-varint blocks, skip tables, `ceil_f32` block-max upper bounds, exact substring/infix and trigram intersections, `Manifest::postings`, incremental `Database::publish_postings`, compaction invalidation, `posting_cache`, and Go `(*Database).PublishPostings`).
+- Lock-free multi-process read-only open mode (`FileStore::open_readonly`), Windows-safe `.lock`/`.gen` sidecar `ReaderLease`, stale-lease reaping, GC retention of leased generations, `PagedReader::with_lease`/`set_lease`, `CollectionReader::with_lease`, native and Go `OpenOptions.ReadOnly`, and `docs/host-store-leases.md`.
+- Externalised Go native libraries into per-platform modules at `github.com/jmylchreest/indicis-go` (`native-release.json`, `scripts/package-purego --check` SHA-256 verification, scratch `go.work` CI workflow).
+
+### Fixed
+
+- `Terms` dictionary prefix expansion now enforces `PER_TERM_LIMIT = 256` per AND factor instead of discarding the entire query restriction, eliminating the wide-prefix tail-latency spike on identifier queries while keeping OR branches exact.
+- Eliminated the `open()`-to-`acquire_lease()` race window on read-only native opens by acquiring the lease before reading the manifest.
+- Fixed trigram key deduplication in `intersect_trigram_and` to use `sort_unstable` + `dedup`.
+
 ## [0.1.0] - 2026-12-24
 
 ### Fixed
