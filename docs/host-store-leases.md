@@ -1,9 +1,10 @@
-# Multi-Process Readers & Host-Managed KV Backends
+# Multi-Process Readers & Host-Managed Backends
 
-Indicis supports lock-free multi-process read concurrency over `FileStore` using
-immutable content-addressed objects plus advisory-locked MVCC lease sidecars.
+Indicis does not depend on any specific host database. It provides a
+backend-agnostic `Storage` trait with two recommended co-storage patterns for
+durable applications that already own a primary store.
 
-## Filesystem (`FileStore`)
+## Option 1: Sibling Indicis Directory (`FileStore`)
 
 - Writers acquire the exclusive `.indicis-lock` file via `FileStore::open`.
 - Readers open without taking the writer lock via `FileStore::open_readonly`.
@@ -18,10 +19,13 @@ immutable content-addressed objects plus advisory-locked MVCC lease sidecars.
   - Automatically reaps stale `.lock` + `.gen` pairs whose owning process exited or crashed.
 - `PagedReader::refresh()` updates its attached `ReaderLease` automatically when advancing
   to a newer committed generation.
+- Keep the sibling directory in sync incrementally via `Database::commit` +
+  `publish_paged` + `refresh()`.
 
-## Host-Managed KV Backends (Bolt / redb)
+## Option 2: Host-Managed Transactional Backend (`Storage` Adapter)
 
-Host-managed transactional KV stores provide the same guarantees natively without
+Any transactional KV or embedded store (for example, Bolt, redb, or SQLite) can
+implement `Storage` and provide the same snapshot guarantees natively without
 sidecar lease files:
 
 1. Store immutable `commit-<n>`, `dir-*`, `block-*`, and `post-*` objects in a bucket/table.

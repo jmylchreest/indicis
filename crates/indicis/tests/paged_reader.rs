@@ -1251,7 +1251,10 @@ fn paged_reader_with_lease_pins_generation_and_advances_on_refresh() {
     // Pinned reader can still query generation 1 despite collect(keep=1).
     let q1 = Request::literal("alpha");
     assert_eq!(
-        reader.search_until(&q1, |_, _| true, || false).expect("s1").total,
+        reader
+            .search_until(&q1, |_, _| true, || false)
+            .expect("s1")
+            .total,
         1
     );
 
