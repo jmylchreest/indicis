@@ -973,3 +973,163 @@ fn refresh_reuses_unchanged_dirs_and_blocks_and_preserves_on_corrupt_commit() {
     drop(reader);
     assert_eq!(pool.usage().primary, 0);
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn workspace_spill_completes_exact_analytics_and_enforces_quota() {
+    use indicis::{Aggregate, FieldPolicy, Kind, OffloadOptions, OffloadPool};
+    use std::collections::BTreeMap;
+    let store = CountingStore::new();
+    let mut policy = BTreeMap::new();
+    policy.insert(
+        "text".into(),
+        FieldPolicy {
+            kind: Kind::Text,
+            analyser: None,
+            filter: true,
+            sort: false,
+            aggregate: false,
+            project: true,
+            highlight: true,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "bucket".into(),
+        FieldPolicy {
+            kind: Kind::Keyword,
+            analyser: None,
+            filter: true,
+            sort: false,
+            aggregate: true,
+            project: false,
+            highlight: false,
+            similarity: false,
+        },
+    );
+    policy.insert(
+        "score".into(),
+        FieldPolicy {
+            kind: Kind::Integer,
+            analyser: None,
+            filter: true,
+            sort: true,
+            aggregate: true,
+            project: false,
+            highlight: false,
+            similarity: false,
+        },
+    );
+    let weights = Weights {
+        policy: Some(policy),
+        ..Weights::default()
+    };
+    let rows: Vec<Record> = (0..120)
+        .map(|i| {
+            let mut r = Record::new("ns-a", format!("{i:04}"), "alpha common");
+            r.fields.insert("bucket".into(), format!("tag-{i:03}"));
+            r.numbers.insert("score".into(), i64::from(i));
+            r
+        })
+        .collect();
+    let _writer =
+        Database::import(store.clone(), weights, Options::default(), rows).expect("import");
+
+    let mut q = Request::literal("alpha");
+    q.limit = 5;
+    q.facets = ["bucket".into()].into();
+    q.aggregate = Some(Aggregate {
+        by: vec!["bucket".into()],
+        metric: Some("score".into()),
+    });
+
+    // Reference result with plenty of RAM workspace.
+    let mut ref_reader = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 4 << 20,
+            shared: None,
+        },
+    )
+    .expect("ref reader");
+    let want = ref_reader
+        .search_until(&q, |_, _| true, || false)
+        .expect("ref search");
+    assert_eq!(want.total, 120);
+    assert_eq!(want.facets["bucket"].len(), 120);
+    drop(ref_reader);
+
+    // Without spill, a tiny workspace fails with Error::Limit.
+    let mut tight_no_spill = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 2048,
+            shared: None,
+        },
+    )
+    .expect("tight reader");
+    assert!(matches!(
+        tight_no_spill.search_until(&q, |_, _| true, || false),
+        Err(Error::Limit)
+    ));
+    drop(tight_no_spill);
+
+    // With opt-in spill pool, exact same tiny workspace succeeds with bit-exact parity.
+    let spill_dir = tempfile::tempdir().expect("spill dir");
+    let pool = OffloadPool::new(OffloadOptions {
+        dir: spill_dir.path().to_path_buf(),
+        max_bytes: 16 << 20,
+    })
+    .expect("pool");
+    let mut spilled = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 2048,
+            shared: None,
+        },
+    )
+    .expect("spilled reader")
+    .with_spill(pool.clone());
+    let got = spilled
+        .search_until(&q, |_, _| true, || false)
+        .expect("spilled search");
+    assert_eq!(got.total, want.total);
+    assert_eq!(got.facets, want.facets);
+    assert_eq!(
+        got.aggregate
+            .as_ref()
+            .map(|b| (b.count, b.sum, b.min, b.max)),
+        want.aggregate
+            .as_ref()
+            .map(|b| (b.count, b.sum, b.min, b.max))
+    );
+    assert_eq!(pool.used(), 0);
+    assert_eq!(std::fs::read_dir(spill_dir.path()).expect("ls").count(), 0);
+    drop(spilled);
+
+    // Quota exhaustion returns Error::Limit and cleans up all scratch files.
+    let tiny_pool = OffloadPool::new(OffloadOptions {
+        dir: spill_dir.path().to_path_buf(),
+        max_bytes: 16,
+    })
+    .expect("tiny pool");
+    let mut quota_reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 2048,
+            shared: None,
+        },
+    )
+    .expect("quota reader")
+    .with_spill(tiny_pool.clone());
+    assert!(matches!(
+        quota_reader.search_until(&q, |_, _| true, || false),
+        Err(Error::Limit)
+    ));
+    assert_eq!(tiny_pool.used(), 0);
+    assert_eq!(std::fs::read_dir(spill_dir.path()).expect("ls").count(), 0);
+}

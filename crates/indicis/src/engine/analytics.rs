@@ -40,7 +40,7 @@ pub struct Aggregate {
 }
 
 /// A record can contribute to several siblings, once per unique label.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Bucket {
     /// Eligible occurrences.
     pub count: usize,
@@ -162,6 +162,22 @@ fn charge(budget: &mut usize, size: usize) -> Result<(), Error> {
     Ok(())
 }
 impl Bucket {
+    fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.observations = self.observations.saturating_add(other.observations);
+        self.sum = self.sum.saturating_add(other.sum);
+        self.min = match (self.min, other.min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.max = match (self.max, other.max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        for (k, child) in other.children {
+            self.children.entry(k).or_default().merge(child);
+        }
+    }
     fn add(
         &mut self,
         r: super::Row<'_>,
@@ -196,15 +212,34 @@ impl Bucket {
 }
 pub(super) type Facets = Map<String, Map<String, usize>>;
 
+#[derive(Serialize, Deserialize)]
+struct SpilledAnalytics {
+    facets: Facets,
+    root: Option<Bucket>,
+}
+
 pub(super) struct Accumulator {
     budget: usize,
+    spill: Option<std::sync::Arc<crate::OffloadPool>>,
+    spilled: Vec<std::sync::Arc<crate::SpillHandle>>,
+    facet_keys: Vec<String>,
+    has_aggregate: bool,
+    charged: usize,
     pub facets: Facets,
     pub root: Option<Bucket>,
 }
 impl Accumulator {
     pub fn new(q: &Request) -> Self {
+        Self::with_spill(q, None)
+    }
+    pub fn with_spill(q: &Request, spill: Option<std::sync::Arc<crate::OffloadPool>>) -> Self {
         Self {
             budget: 32 << 20,
+            spill,
+            spilled: Vec::new(),
+            facet_keys: q.facets.iter().cloned().collect(),
+            has_aggregate: q.aggregate.is_some(),
+            charged: 0,
             facets: q.facets.iter().map(|k| (k.clone(), Map::new())).collect(),
             root: q.aggregate.as_ref().map(|_| Bucket::default()),
         }
@@ -212,7 +247,9 @@ impl Accumulator {
     pub fn add(&mut self, r: &Record, q: &Request) -> Result<(), Error> {
         self.add_row(r.into(), q)
     }
-    /// Accumulate analytics while charging newly allocated state against an external workspace budget.
+    /// Accumulate analytics while charging newly allocated state against an external
+    /// workspace budget. When an [`crate::OffloadPool`] is attached, flushes the
+    /// in-memory state to private scratch storage before retrying.
     pub fn add_charged(
         &mut self,
         r: &Record,
@@ -220,10 +257,88 @@ impl Accumulator {
         budget: &mut usize,
     ) -> Result<(), Error> {
         let before = self.budget;
+        let res = self.add_row(r.into(), q);
+        let spent = before.saturating_sub(self.budget);
+        if res.is_ok()
+            && let Some(left) = budget.checked_sub(spent)
+        {
+            *budget = left;
+            self.charged = self.charged.saturating_add(spent);
+            return Ok(());
+        }
+        let Some(pool) = self.spill.clone() else {
+            return Err(res.err().unwrap_or(Error::Limit));
+        };
+        if self.facets.values().all(Map::is_empty)
+            && self.root.as_ref().is_none_or(|b| b.count == 0)
+        {
+            return Err(res.err().unwrap_or(Error::Limit));
+        }
+        self.flush(&pool, budget, &|| false)?;
+        if res.is_ok() {
+            // The row was already folded into the flushed run; do not double-count it.
+            return Ok(());
+        }
+        let before = self.budget;
         self.add_row(r.into(), q)?;
         let spent = before.saturating_sub(self.budget);
-        *budget = budget.checked_sub(spent).ok_or(Error::Limit)?;
+        if let Some(left) = budget.checked_sub(spent) {
+            *budget = left;
+            self.charged = self.charged.saturating_add(spent);
+        }
         Ok(())
+    }
+    fn flush(
+        &mut self,
+        pool: &std::sync::Arc<crate::OffloadPool>,
+        budget: &mut usize,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let snap = SpilledAnalytics {
+            facets: std::mem::take(&mut self.facets),
+            root: self.root.take(),
+        };
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&snap).map_err(|_| Error::Invalid)?);
+        let handle = pool.write_until(&bytes, cancel)?;
+        self.spilled.push(handle);
+        self.facets = self
+            .facet_keys
+            .iter()
+            .map(|k| (k.clone(), Map::new()))
+            .collect();
+        self.root = self.has_aggregate.then(Bucket::default);
+        self.budget = 32 << 20;
+        *budget = budget.saturating_add(self.charged);
+        self.charged = 0;
+        Ok(())
+    }
+    /// Merge any spilled analytics runs back into exact final facets and aggregate bucket.
+    pub fn finish_until(
+        mut self,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(Facets, Option<Bucket>), Error> {
+        let runs = std::mem::take(&mut self.spilled);
+        for handle in runs {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let raw = zeroize::Zeroizing::new(handle.read_until(&cancel)?);
+            let part: SpilledAnalytics =
+                serde_json::from_slice(&raw).map_err(|_| Error::Invalid)?;
+            drop(handle);
+            for (name, counts) in part.facets {
+                let dst = self.facets.entry(name).or_default();
+                for (label, count) in counts {
+                    *dst.entry(label).or_default() += count;
+                }
+            }
+            match (&mut self.root, part.root) {
+                (Some(dst), Some(src)) => dst.merge(src),
+                (slot @ None, Some(src)) => *slot = Some(src),
+                _ => {}
+            }
+        }
+        Ok((self.facets, self.root))
     }
     fn add_row(&mut self, r: super::Row<'_>, q: &Request) -> Result<(), Error> {
         for (name, counts) in &mut self.facets {
