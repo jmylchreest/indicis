@@ -90,14 +90,20 @@ jobs:
       - name: Publish modules to indicis-go
         if: ${{ !inputs.dry_run }}
         env:
-          INDICIS_GO_TOKEN: ${{ secrets.INDICIS_GO_TOKEN }}
+          INDICIS_GO_DEPLOY_KEY: ${{ secrets.INDICIS_GO_DEPLOY_KEY }}
         run: |
-          if [ -z "$INDICIS_GO_TOKEN" ]; then
-            echo "INDICIS_GO_TOKEN secret is required when dry_run=false" >&2
+          if [ -z "$INDICIS_GO_DEPLOY_KEY" ]; then
+            echo "INDICIS_GO_DEPLOY_KEY secret is required when dry_run=false" >&2
             exit 1
           fi
+          key_dir=$(mktemp -d)
+          trap 'rm -rf "$key_dir"' EXIT
+          printf '%s\n' "$INDICIS_GO_DEPLOY_KEY" > "$key_dir/id_ed25519"
+          chmod 600 "$key_dir/id_ed25519"
+          ssh-keyscan -t ed25519 github.com > "$key_dir/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $key_dir/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$key_dir/known_hosts -o StrictHostKeyChecking=yes"
           work="$RUNNER_TEMP/indicis-go"
-          git clone "https://x-access-token:${INDICIS_GO_TOKEN}@github.com/${ORIGIN_REPO}.git" "$work"
+          git clone "git@github.com:${ORIGIN_REPO}.git" "$work"
           git -C "$work" config user.name "github-actions[bot]"
           git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
