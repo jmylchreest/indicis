@@ -17,3 +17,5 @@
 /fuzz/artifacts/
 /fuzz/coverage/
 /node_modules/
+/go/go.work
+/go/go.work.sum

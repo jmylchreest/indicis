@@ -1,9 +1,18 @@
 # Embedded Go platform support
 
-The Go module embeds one compressed library on each supported target.
-Consumers can build with `CGO_ENABLED=0`. The release job verifies the five
-assets and `scripts/package-purego --check` compares a fresh build against
-the packaged bytes.
+The Go module imports one compressed native library per supported target from
+the external [`github.com/jmylchreest/indicis-go`](https://github.com/jmylchreest/indicis-go)
+repository (one Go module per platform, tagged `lib/<platform>/v<X.Y.Z>`).
+`native-release.json` pins the engine revision, native module version and
+per-platform SHA-256 digests. Consumers can build with `CGO_ENABLED=0` and no
+Rust toolchain.
+
+For local development against an unpublished Rust build, point `INDICIS_LIB_DIR`
+at a scratch directory, build with `./scripts/build-purego`, and create a
+gitignored `go/go.work` referencing the local platform module.
+
+The release job verifies the five assets and `scripts/package-purego --check`
+compares a fresh build against `native-release.json`.
 
 | GOOS | GOARCH | CI links Go consumer tests | CI runs native queries with CGO disabled |
 | --- | --- | --- | --- |

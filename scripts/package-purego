@@ -1,5 +1,6 @@
 #!/bin/sh
-# Canonical five-target release build. Verification never overwrites the inputs.
+# Canonical five-target release build. Verification checks built SHA-256 digests
+# against native-release.json without overwriting committed files.
 set -eu
 cd "$(dirname "$0")/.."
 test "$(rustc --version | cut -d' ' -f2)" = 1.97.1
@@ -8,7 +9,7 @@ case "${1:-}" in
   --check)
     if [ -n "${INDICIS_REBUILD_DIR:-}" ]; then
         INDICIS_LIB_DIR=$INDICIS_REBUILD_DIR
-        mkdir "$INDICIS_LIB_DIR"
+        mkdir -p "$INDICIS_LIB_DIR"
     else
         INDICIS_LIB_DIR=$(mktemp -d)
         trap 'rm -rf "$INDICIS_LIB_DIR"' EXIT
@@ -23,5 +24,18 @@ do
     INDICIS_ZIG=1 ./scripts/build-purego "$target"
 done
 if [ "${1:-}" = --check ]; then
-    diff -qr go/internal/native/lib "$INDICIS_LIB_DIR"
+    python3 - "$INDICIS_LIB_DIR" <<'PY'
+import hashlib, json, pathlib, sys
+lib_dir = pathlib.Path(sys.argv[1])
+manifest = json.loads(pathlib.Path("native-release.json").read_text())
+ok = True
+for platform, want in sorted(manifest["platforms"].items()):
+    path = lib_dir / f"{platform}.gz"
+    got = hashlib.sha256(path.read_bytes()).hexdigest()
+    if got != want:
+        print(f"mismatch {platform}: got={got} want={want}", file=sys.stderr)
+        ok = False
+if not ok:
+    sys.exit(1)
+PY
 fi
