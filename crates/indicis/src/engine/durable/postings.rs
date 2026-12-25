@@ -572,10 +572,7 @@ impl PostingSegment {
         terms: &[&str],
         stats: &mut PostingStats,
     ) -> Result<Option<Vec<u32>>, Error> {
-        if !self.has_trigrams
-            || terms.is_empty()
-            || terms.iter().any(|t| t.len() < 3)
-        {
+        if !self.has_trigrams || terms.is_empty() || terms.iter().any(|t| t.len() < 3) {
             return Ok(None);
         }
         let mut gram_keys: Vec<String> = Vec::new();

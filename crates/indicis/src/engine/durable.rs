@@ -1000,14 +1000,11 @@ impl<S: Storage> Database<S> {
                             });
                     }
                     for gram_key in seen_grams {
-                        lists
-                            .entry(gram_key)
-                            .or_default()
-                            .push(postings::Posting {
-                                doc: doc_id,
-                                tf: 1,
-                                score: 1.0,
-                            });
+                        lists.entry(gram_key).or_default().push(postings::Posting {
+                            doc: doc_id,
+                            tf: 1,
+                            score: 1.0,
+                        });
                     }
                     doc_id = doc_id.checked_add(1).ok_or(Error::Limit)?;
                 }
