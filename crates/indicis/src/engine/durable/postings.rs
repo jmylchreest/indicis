@@ -537,18 +537,16 @@ impl PostingSegment {
     /// Estimated retained memory footprint in bytes for cache accounting.
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        self.payload
-            .len()
-            .saturating_add(
-                self.dict
-                    .iter()
-                    .map(|e| {
-                        size_of::<DictEntry>()
-                            .saturating_add(e.term.len())
-                            .saturating_add(e.skips.len().saturating_mul(size_of::<SkipBlock>()))
-                    })
-                    .sum::<usize>(),
-            )
+        self.payload.len().saturating_add(
+            self.dict
+                .iter()
+                .map(|e| {
+                    size_of::<DictEntry>()
+                        .saturating_add(e.term.len())
+                        .saturating_add(e.skips.len().saturating_mul(size_of::<SkipBlock>()))
+                })
+                .sum::<usize>(),
+        )
     }
 
     /// Return all document IDs where every query term appears as a substring of
