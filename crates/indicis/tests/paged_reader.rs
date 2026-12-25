@@ -1174,7 +1174,7 @@ fn publish_postings_accelerates_exact_paged_search_and_survives_collect() {
     assert!(keys.iter().any(|k| k.starts_with("post-")));
 
     let mut with_postings = PagedReader::open(
-        store,
+        store.clone(),
         PageOptions {
             cache: 1 << 20,
             workspace: 1 << 20,
@@ -1198,6 +1198,42 @@ fn publish_postings_accelerates_exact_paged_search_and_survives_collect() {
     assert_eq!(got_sub.total, want.total);
     let sub_ids: Vec<_> = got_sub.hits.iter().map(|h| (&h.namespace, &h.id)).collect();
     assert_eq!(sub_ids, want_ids);
+
+    // Mutating one row invalidates and rebuilds only that bucket's posting segment.
+    let posts_before: std::collections::BTreeSet<String> = store
+        .list()
+        .expect("list before")
+        .into_iter()
+        .filter(|k| k.starts_with("post-"))
+        .collect();
+    let updated_gen = db
+        .commit(
+            post_gen,
+            indicis::Changes {
+                records: vec![Record::new("ns", "new-1", "alpha needle extra")],
+                delete: Vec::new(),
+            },
+        )
+        .expect("commit one");
+    let post_gen2 = db
+        .publish_postings_checked(updated_gen)
+        .expect("incremental publish postings");
+    assert!(post_gen2 > updated_gen);
+    let posts_after: std::collections::BTreeSet<String> = store
+        .list()
+        .expect("list after")
+        .into_iter()
+        .filter(|k| k.starts_with("post-"))
+        .collect();
+    assert_eq!(posts_after.difference(&posts_before).count(), 1);
+    assert_eq!(with_postings.refresh().expect("refresh"), post_gen2);
+    assert_eq!(
+        with_postings
+            .search_until(&sub, |_, _| true, || false)
+            .expect("substring after refresh")
+            .total,
+        want.total + 1
+    );
 }
 
 #[test]

@@ -202,6 +202,18 @@ func (d *Database) PublishDirectory(ctx context.Context, expected uint64) (Datab
 	return s, err
 }
 
+// PublishPostings incrementally builds disk-backed IPST v1 posting segments
+// (including trigram keys) for any unindexed or mutated buckets in the current
+// generation, reusing unchanged posting segments verbatim.
+func (d *Database) PublishPostings(ctx context.Context, expected uint64) (DatabaseStats, error) {
+	if d != nil && d.state != nil {
+		d.state.writer.Lock()
+		defer d.state.writer.Unlock()
+	}
+	_, s, err := d.run(ctx, dbRequest{Action: "publish_postings", Expected: expected})
+	return s, err
+}
+
 // Refresh reloads the durable view and reports reused chunks. Commit refreshes automatically.
 func (d *Database) Refresh(ctx context.Context) (DatabaseStats, error) {
 	_, s, err := d.run(ctx, dbRequest{Action: "refresh"})

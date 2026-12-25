@@ -81,6 +81,10 @@ pub(super) enum Action {
         id: u64,
         expected: u64,
     },
+    PublishPostings {
+        id: u64,
+        expected: u64,
+    },
     Publish {
         id: u64,
         expected: u64,
@@ -456,6 +460,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::Refresh { id }
         | Action::Commit { id, .. }
         | Action::PublishDirectory { id, .. }
+        | Action::PublishPostings { id, .. }
         | Action::Publish { id, .. } => id,
     };
     let obj = object(id)?;
@@ -505,6 +510,9 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         } => state.commit(host, expected, changes),
         Action::PublishDirectory { expected, .. } => {
             state.advance(host, |db| db.publish_directory(expected))
+        }
+        Action::PublishPostings { expected, .. } => {
+            state.advance(host, |db| db.publish_postings_checked(expected))
         }
         Action::Publish {
             expected,

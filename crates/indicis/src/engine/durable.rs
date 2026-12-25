@@ -969,15 +969,23 @@ impl<S: Storage> Database<S> {
                 next.postings.remove(&slot);
                 continue;
             }
+            // Incremental: reuse existing posting segments for unmodified buckets.
+            if next.postings.contains_key(&slot) {
+                continue;
+            }
             let mut lists: Map<String, Vec<postings::Posting>> = Map::new();
             let mut doc_id = 0_u32;
             for block in &blocks {
                 let rows = self.load(block)?;
                 for row in &rows {
                     let mut counts: Map<&str, u32> = Map::new();
+                    let mut seen_grams: Set<String> = Set::new();
                     for term in row.text.split_whitespace() {
                         let c = counts.entry(term).or_default();
                         *c = c.saturating_add(1);
+                        for win in term.as_bytes().windows(3) {
+                            seen_grams.insert(postings::trigram_key(win));
+                        }
                     }
                     for (term, tf) in counts {
                         #[allow(clippy::cast_precision_loss)]
@@ -991,6 +999,16 @@ impl<S: Storage> Database<S> {
                                 score,
                             });
                     }
+                    for gram_key in seen_grams {
+                        lists
+                            .entry(gram_key)
+                            .or_default()
+                            .push(postings::Posting {
+                                doc: doc_id,
+                                tf: 1,
+                                score: 1.0,
+                            });
+                    }
                     doc_id = doc_id.checked_add(1).ok_or(Error::Limit)?;
                 }
             }
@@ -1002,6 +1020,14 @@ impl<S: Storage> Database<S> {
             next.postings.insert(slot, entry);
         }
         self.advance(next)
+    }
+
+    /// Checked variant of [`Self::publish_postings`] verifying the current generation.
+    /// # Errors
+    /// Rejects stale `expected` generations or propagates storage/format errors.
+    pub fn publish_postings_checked(&mut self, expected: u64) -> Result<u64, Error> {
+        self.check(expected)?;
+        self.publish_postings()
     }
 }
 
