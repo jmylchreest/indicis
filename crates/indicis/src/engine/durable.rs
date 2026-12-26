@@ -999,7 +999,7 @@ impl<S: Storage> Database<S> {
         Ok(old.len() + unused.len())
     }
 
-    /// Build optional content-addressed `IPST` v1 inverted posting segments for
+    /// Build primary IPST or weighted multi-field IMFP posting segments for
     /// every non-empty bucket in the current generation and publish them as a
     /// new generation. Existing stores remain readable without postings.
     ///
@@ -1019,6 +1019,23 @@ impl<S: Storage> Database<S> {
         for (slot, blocks) in buckets {
             if blocks.is_empty() {
                 next.postings.remove(&slot);
+                continue;
+            }
+            if self.head.weights.fields.len() != 1 || !self.head.weights.fields.contains_key("text")
+            {
+                if let Some(entry) = next.postings.get(&slot)
+                    && postings::weighted::Segment::read(&self.store, entry)?.is_some()
+                {
+                    continue;
+                }
+                let mut builder = postings::weighted::Builder::default();
+                for block in &blocks {
+                    for row in &self.load(block)? {
+                        builder.add(row, &self.head.weights)?;
+                    }
+                }
+                next.postings
+                    .insert(slot, builder.publish(&mut self.store, compression)?);
                 continue;
             }
             // Incremental: reuse existing posting segments for unmodified buckets.

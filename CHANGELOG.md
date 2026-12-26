@@ -6,8 +6,11 @@
 
 - Go writers can defer resident construction until search, pin or refresh to reduce memory during ingestion.
 - Rust and Go bulk writers buffer ordered changes and return the generation after each flush.
+- Rust and Go collection readers can return planner diagnostics alongside results. Weighted literal searches can use disk-backed trigram postings to reduce record decoding.
 
 ### Changed
+
+- Deferred Go writers reuse one OS thread for commits to reduce native memory growth during imports. Close the writer to release the worker.
 
 - Durable writes skip disjoint immutable blocks. Collection verifies retained generations one bucket at a time to reduce peak memory.
 - Paged searches skip record allocation when a required literal is absent from the decoded page.

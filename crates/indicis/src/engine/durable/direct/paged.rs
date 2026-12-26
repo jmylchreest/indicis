@@ -1,4 +1,5 @@
 //! Read a committed generation without constructing a resident view.
+use super::super::postings::{PostingSegment, weighted};
 use super::super::{Block, Bytes, Options, read_block};
 use super::{
     Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
@@ -12,6 +13,69 @@ use std::{
     sync::Arc,
 };
 use zeroize::{Zeroize, Zeroizing};
+
+enum CachedPosting {
+    Primary(PostingSegment),
+    Weighted(weighted::Segment),
+}
+impl CachedPosting {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Primary(p) => p.approx_bytes(),
+            Self::Weighted(p) => p.approx_bytes(),
+        }
+    }
+}
+struct RetainedPosting {
+    segment: Arc<CachedPosting>,
+    _charge: Option<Charge>,
+}
+/// Aggregate paged planner counters for trusted operators. Candidate counts
+/// precede access checks and must not be exposed to untrusted search clients.
+#[derive(Default, Debug, Serialize)]
+pub struct PagedDiagnostics {
+    /// Why no posting lookup was attempted, if any.
+    pub fallback: Option<&'static str>,
+    /// Number of posting segments published on the pinned generation.
+    pub published: usize,
+    /// Buckets for which a posting list supplied a candidate restriction.
+    pub used: usize,
+    /// Buckets scanned without a posting restriction.
+    pub unrestricted: usize,
+    /// Buckets rejected entirely by posting lists.
+    pub rejected: usize,
+    /// Row identifiers returned by posting lists before verification.
+    pub candidates: usize,
+    /// Primary blocks sent to the verifier.
+    pub blocks_visited: usize,
+    /// Primary blocks bypassed by all restrictions combined.
+    pub blocks_skipped: usize,
+    /// Posting lookups served by retained segments.
+    pub posting_hits: usize,
+    /// Posting lookups requiring storage.
+    pub posting_reads: usize,
+    /// Primary page hits during this search including projection.
+    pub hits: u64,
+    /// Primary page misses during this search including projection.
+    pub misses: u64,
+    /// Bytes of primary pages decoded during this search.
+    pub decoded: u64,
+    /// Retained directory and posting byte estimate after the search.
+    pub auxiliary_bytes: usize,
+    /// Retained primary bytes after the search.
+    pub primary_bytes: usize,
+}
+impl PagedDiagnostics {
+    fn bucket(&mut self, candidates: Option<&[u32]>) {
+        if let Some(ids) = candidates {
+            self.used += 1;
+            self.rejected += usize::from(ids.is_empty());
+            self.candidates += ids.len();
+        } else {
+            self.unrestricted += 1;
+        }
+    }
+}
 
 /// Primary page retention and ranking scratch limits, in bytes.
 #[derive(Clone, Debug)]
@@ -199,7 +263,7 @@ pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, CachedDir>,
-    posting_cache: Map<String, Arc<super::super::postings::PostingSegment>>,
+    posting_cache: Map<String, RetainedPosting>,
     spill: Option<Arc<crate::OffloadPool>>,
     lease: Option<super::super::backend::ReaderLease>,
 }
@@ -317,7 +381,7 @@ impl<S: Storage> PagedReader<S> {
             .saturating_add(
                 self.posting_cache
                     .values()
-                    .map(|p| p.approx_bytes())
+                    .map(|p| p.segment.approx_bytes())
                     .sum::<usize>(),
             );
         if let Some(lease) = &self.lease {
@@ -345,12 +409,53 @@ impl<S: Storage> PagedReader<S> {
     /// Search one page at a time. A failed query never returns a partial page.
     /// # Errors
     /// Reports invalid requests, unsupported plans, cancellation, resource or storage errors.
-    #[allow(clippy::too_many_lines)]
     pub fn search_until(
         &mut self,
         q: &Request,
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
+    ) -> Result<Results, Error> {
+        self.execute(q, allow, cancel, None)
+    }
+
+    /// Return results and counters from a single execution on the pinned generation.
+    /// # Errors
+    /// Propagates the same failures as [`Self::search_until`].
+    pub(in crate::engine::durable) fn search_with_diagnostics_until(
+        &mut self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(Results, PagedDiagnostics), Error> {
+        let before = self.stats();
+        let mut d = PagedDiagnostics {
+            published: self.db.head.postings.len(),
+            fallback: Some("empty_namespaces"),
+            ..Default::default()
+        };
+        let result = self.execute(q, allow, cancel, Some(&mut d))?;
+        let after = self.stats();
+        d.hits = after.hits.saturating_sub(before.hits);
+        d.misses = after.misses.saturating_sub(before.misses);
+        d.decoded = after.decoded.saturating_sub(before.decoded);
+        d.auxiliary_bytes = self.pages.dir_bytes;
+        d.primary_bytes = after.used;
+        let total: usize = if self.db.head.version == 2 {
+            self.db.head.directory.values().map(|root| root.count).sum()
+        } else {
+            self.db.head.blocks.values().map(Vec::len).sum()
+        };
+        d.blocks_skipped = total.saturating_sub(d.blocks_visited);
+        Ok((result, d))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute(
+        &mut self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+        mut diagnostics: Option<&mut PagedDiagnostics>,
     ) -> Result<Results, Error> {
         if cancel() {
             return Err(Error::Cancelled);
@@ -370,13 +475,46 @@ impl<S: Storage> PagedReader<S> {
         let terms: Vec<_> = q.text.split_whitespace().collect();
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
-        let use_postings = is_direct
+        let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
+        let use_postings = (is_direct
+            || (weighted
+                && terms.iter().any(|s| s.len() >= 3)
+                && w.policy
+                    .as_ref()
+                    .is_none_or(|p| p.values().all(|f| f.analyser.is_none()))))
             && !q.subsequence
             && !q.syntax
             && q.vector.is_none()
             && q.analyser.is_none()
             && !terms.is_empty()
             && !self.db.head.postings.is_empty();
+        if let Some(d) = &mut diagnostics {
+            d.fallback = if use_postings {
+                None
+            } else if q.subsequence {
+                Some("subsequence")
+            } else if q.syntax {
+                Some("syntax")
+            } else if q.vector.is_some() {
+                Some("vector")
+            } else if q.analyser.is_some() {
+                Some("analyser")
+            } else if terms.is_empty() {
+                Some("empty")
+            } else if weighted && !terms.iter().any(|s| s.len() >= 3) {
+                Some("short_terms")
+            } else if weighted
+                && w.policy
+                    .as_ref()
+                    .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
+            {
+                Some("field_analyser")
+            } else if !is_direct && !weighted {
+                Some("unsupported_fields")
+            } else {
+                Some("unpublished")
+            };
+        }
         if self.db.head.version == 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
             // IPST v1 posting segments first and pruning subtrees via trigram blooms.
@@ -385,17 +523,30 @@ impl<S: Storage> PagedReader<S> {
                     return Err(Error::Cancelled);
                 }
                 let candidates = if use_postings {
+                    if let Some(d) = &mut diagnostics
+                        && let Some(entry) = self.db.head.postings.get(&slot)
+                    {
+                        if self.posting_cache.contains_key(&entry.name) {
+                            d.posting_hits += 1;
+                        } else {
+                            d.posting_reads += 1;
+                        }
+                    }
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
                         &mut self.posting_cache,
                         &self.db.head.postings,
                         slot,
+                        weighted,
                         &terms,
                     )?
                 } else {
                     None
                 };
+                if let Some(d) = &mut diagnostics {
+                    d.bucket(candidates.as_deref());
+                }
                 if candidates.as_ref().is_some_and(Vec::is_empty) {
                     continue;
                 }
@@ -425,6 +576,7 @@ impl<S: Storage> PagedReader<S> {
                     for block in blocks {
                         let end = doc_offset
                             .saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                        let start = doc_offset;
                         let hit_candidate = candidates.as_ref().is_none_or(|docs| {
                             while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
                                 cand_idx += 1;
@@ -435,10 +587,14 @@ impl<S: Storage> PagedReader<S> {
                         if !hit_candidate || !block.possible(q, w) {
                             continue;
                         }
+                        if let Some(d) = &mut diagnostics {
+                            d.blocks_visited += 1;
+                        }
                         visit_one(
                             &mut self.pages,
                             &self.db.store,
                             block,
+                            candidates.as_deref().map(|docs| (start, &docs[cand_idx..])),
                             is_direct,
                             &plan,
                             q,
@@ -455,17 +611,30 @@ impl<S: Storage> PagedReader<S> {
         } else {
             for (&slot, blocks) in &self.db.head.blocks {
                 let candidates = if use_postings {
+                    if let Some(d) = &mut diagnostics
+                        && let Some(entry) = self.db.head.postings.get(&slot)
+                    {
+                        if self.posting_cache.contains_key(&entry.name) {
+                            d.posting_hits += 1;
+                        } else {
+                            d.posting_reads += 1;
+                        }
+                    }
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
                         &mut self.posting_cache,
                         &self.db.head.postings,
                         slot,
+                        weighted,
                         &terms,
                     )?
                 } else {
                     None
                 };
+                if let Some(d) = &mut diagnostics {
+                    d.bucket(candidates.as_deref());
+                }
                 if candidates.as_ref().is_some_and(Vec::is_empty) {
                     continue;
                 }
@@ -474,6 +643,7 @@ impl<S: Storage> PagedReader<S> {
                 for block in blocks {
                     let end =
                         doc_offset.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                    let start = doc_offset;
                     let hit_candidate = candidates.as_ref().is_none_or(|docs| {
                         while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
                             cand_idx += 1;
@@ -485,10 +655,14 @@ impl<S: Storage> PagedReader<S> {
                         continue;
                     }
                     let block = block.clone();
+                    if let Some(d) = &mut diagnostics {
+                        d.blocks_visited += 1;
+                    }
                     visit_one(
                         &mut self.pages,
                         &self.db.store,
                         block,
+                        candidates.as_deref().map(|docs| (start, &docs[cand_idx..])),
                         is_direct,
                         &plan,
                         q,
@@ -536,25 +710,50 @@ impl<S: Storage> PagedReader<S> {
 fn bucket_candidates(
     store: &impl Storage,
     pages: &mut Pages,
-    cache: &mut Map<String, Arc<super::super::postings::PostingSegment>>,
+    cache: &mut Map<String, RetainedPosting>,
     postings: &Map<u8, super::super::postings::PostingEntry>,
     slot: u8,
+    weighted: bool,
     terms: &[&str],
 ) -> Result<Option<Vec<u32>>, Error> {
     let Some(entry) = postings.get(&slot) else {
         return Ok(None);
     };
     let seg = if let Some(cached) = cache.get(&entry.name) {
-        Arc::clone(cached)
+        Arc::clone(&cached.segment)
     } else {
-        let loaded = Arc::new(super::super::postings::read(store, entry)?);
+        let loaded = Arc::new(if weighted {
+            let Some(segment) = weighted::Segment::read(store, entry)? else {
+                return Ok(None);
+            };
+            CachedPosting::Weighted(segment)
+        } else {
+            CachedPosting::Primary(super::super::postings::read(store, entry)?)
+        });
         let est = loaded.approx_bytes();
         let used = pages.stats.used.saturating_add(pages.dir_bytes);
         if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
-            pages.dir_bytes = pages.dir_bytes.saturating_add(est);
-            cache.insert(entry.name.clone(), Arc::clone(&loaded));
+            let charge = pages
+                .options
+                .shared
+                .as_ref()
+                .and_then(|pool| pool.claim_primary(est));
+            if pages.options.shared.is_none() || charge.is_some() {
+                pages.dir_bytes = pages.dir_bytes.saturating_add(est);
+                cache.insert(
+                    entry.name.clone(),
+                    RetainedPosting {
+                        segment: Arc::clone(&loaded),
+                        _charge: charge,
+                    },
+                );
+            }
         }
         loaded
+    };
+    let seg = match seg.as_ref() {
+        CachedPosting::Weighted(s) => return s.intersect(terms, pages.options.workspace),
+        CachedPosting::Primary(s) => s,
     };
     let mut stats = super::super::postings::PostingStats::default();
     if let Some(docs) = seg.intersect_trigram_and(terms, &mut stats)? {
@@ -581,6 +780,7 @@ fn visit_one(
     pages: &mut Pages,
     store: &impl Storage,
     block: Block,
+    candidates: Option<(u32, &[u32])>,
     is_direct: bool,
     plan: &crate::engine::Plan,
     q: &Request,
@@ -597,7 +797,7 @@ fn visit_one(
         )
     } else {
         visit_general_block(
-            pages, store, block, plan, q, w, terms, allow, cancel, acc, matches,
+            pages, store, block, candidates, plan, q, w, terms, allow, cancel, acc, matches,
         )
     }
 }
@@ -607,6 +807,7 @@ fn visit_general_block(
     pages: &mut Pages,
     store: &impl Storage,
     block: Block,
+    candidates: Option<(u32, &[u32])>,
     plan: &crate::engine::Plan,
     q: &Request,
     w: &super::super::Weights,
@@ -638,7 +839,21 @@ fn visit_general_block(
         return Ok(());
     }
     let page = Page::open(&bytes, block.count)?;
-    let records = page.materialise()?;
+    let positions = candidates.and_then(|(start, docs)| {
+        let n = docs.partition_point(|&doc| ((doc - start) as usize) < block.count);
+        // Dense pages are cheaper to materialise linearly.
+        (n <= block.count / 2).then(|| {
+            docs[..n]
+                .iter()
+                .map(|&doc| (doc - start) as usize)
+                .collect::<Vec<_>>()
+        })
+    });
+    let records = if let Some(ids) = &positions {
+        page.materialise_selected(ids)?
+    } else {
+        page.materialise()?
+    };
     let block = Arc::new(block);
     let recent = q.order == Order::Recent;
     for (i, r) in records.iter().enumerate() {
@@ -685,7 +900,7 @@ fn visit_general_block(
                 },
                 score: rank_score,
                 recent,
-                position: (0, i),
+                position: (0, positions.as_ref().map_or(i, |ids| ids[i])),
             },
             &block,
             has_lexical,

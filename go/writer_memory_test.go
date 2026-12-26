@@ -22,6 +22,9 @@ func TestDeferredCommitWorkerLifetime(t *testing.T) {
 	if _, err = db.Commit(stopped, 1, Changes{}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+	if db.state.commits != nil {
+		t.Fatal("cancelled commit started a worker")
+	}
 	for gen := uint64(1); gen <= 3; gen++ {
 		if _, err = db.Commit(ctx, gen, Changes{Records: []Record{{ID: "id", Namespace: "ns", Text: "needle"}}}); err != nil {
 			t.Fatal(err)

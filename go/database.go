@@ -200,6 +200,9 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 	var err error
 	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
 	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_directory") {
+		if err := check(); err != nil {
+			return Result{}, DatabaseStats{}, err
+		}
 		s.runCommit(call)
 	} else {
 		call()
@@ -257,7 +260,7 @@ func (d *Database) PublishDirectory(ctx context.Context, expected uint64) (Datab
 	return s, err
 }
 
-// PublishPostings incrementally builds disk-backed IPST v1 posting segments
+// PublishPostings incrementally builds disk-backed primary or weighted posting segments
 // (including trigram keys) for any unindexed or mutated buckets in the current
 // generation, reusing unchanged posting segments verbatim.
 func (d *Database) PublishPostings(ctx context.Context, expected uint64) (DatabaseStats, error) {
