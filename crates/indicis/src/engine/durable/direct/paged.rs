@@ -322,7 +322,7 @@ impl<S: Storage> PagedReader<S> {
     /// # Errors
     /// Rejects missing, invalid or inaccessible latest manifests.
     pub fn refresh(&mut self) -> Result<u64, Error> {
-        let Some(latest) = self.db.reload_root()? else {
+        let Some(latest) = self.db.reload_root(self.lease.as_mut())? else {
             return Ok(self.db.generation());
         };
         if self.db.head.version == 2 {
@@ -384,9 +384,6 @@ impl<S: Storage> PagedReader<S> {
                     .map(|p| p.segment.approx_bytes())
                     .sum::<usize>(),
             );
-        if let Some(lease) = &self.lease {
-            lease.update(latest)?;
-        }
         Ok(latest)
     }
     /// Current page charges and cumulative reads.

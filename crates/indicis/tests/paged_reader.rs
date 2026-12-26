@@ -1711,3 +1711,51 @@ fn bounded_publication_preserves_results_across_partial_generations() {
         assert_eq!(results(), expected);
     }
 }
+
+#[test]
+fn failed_lease_advance_keeps_the_readers_generation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut db = Database::create(
+        FileStore::open(dir.path()).expect("writer"),
+        Weights::default(),
+        Options::default(),
+    )
+    .expect("create");
+    let files = FileStore::open_readonly(dir.path()).expect("reader");
+    let lease = files.acquire_lease(1).expect("pin");
+    let mut reader = PagedReader::open(
+        files,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("reader")
+    .with_lease(lease);
+    db.commit(
+        1,
+        indicis::Changes {
+            records: vec![Record::new("ns", "1", "added")],
+            delete: vec![],
+        },
+    )
+    .expect("commit");
+    let sidecar = std::fs::read_dir(dir.path().join("leases"))
+        .expect("leases")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "gen"))
+        .expect("sidecar");
+    std::fs::remove_file(&sidecar).expect("remove");
+    std::fs::create_dir(&sidecar).expect("block replacement");
+    assert!(reader.refresh().is_err());
+    assert_eq!(reader.generation(), 1);
+    assert!(db.collect(2, 1, true).is_err());
+    assert_eq!(db.snapshots().expect("intact"), vec![1, 2]);
+    std::fs::remove_dir(&sidecar).expect("unblock");
+    std::fs::write(sidecar, b"1").expect("restore lease");
+    assert_eq!(reader.refresh(), Ok(2));
+    db.collect(2, 1, true).expect("collect");
+    assert_eq!(db.snapshots().expect("advanced"), vec![2]);
+}
