@@ -1018,11 +1018,35 @@ impl<S: Storage> Database<S> {
     /// # Errors
     /// Propagates storage, limit, and format errors.
     pub fn publish_postings(&mut self) -> Result<u64, Error> {
+        self.publish_segments(None)
+    }
+
+    /// Publish at most `buckets` missing or outdated segments in one atomic
+    /// generation. Repeat with the returned generation until it stops changing.
+    /// Unpublished buckets still use exact reads. Mutations invalidate touched
+    /// segments, so schedule batches after a write burst to avoid wasted work.
+    /// This bounds bucket count, not bytes or latency within a bucket.
+    /// # Errors
+    /// Rejects zero budgets, stale generations and storage or format failures.
+    pub fn publish_postings_batch(&mut self, expected: u64, buckets: usize) -> Result<u64, Error> {
+        if buckets == 0 {
+            return Err(Error::Invalid);
+        }
+        self.check(expected)?;
+        self.publish_segments(Some(buckets))
+    }
+
+    fn publish_segments(&mut self, budget: Option<usize>) -> Result<u64, Error> {
+        let mut built = 0;
+        let mut removed = false;
         let mut next = self.head.clone();
         let compression = self.compression();
         for (&slot, blocks) in &next.blocks {
+            if budget == Some(built) {
+                break;
+            }
             if blocks.is_empty() {
-                next.postings.remove(&slot);
+                removed |= next.postings.remove(&slot).is_some();
                 continue;
             }
             if self.head.weights.fields.len() != 1 || !self.head.weights.fields.contains_key("text")
@@ -1033,6 +1057,7 @@ impl<S: Storage> Database<S> {
                 {
                     continue;
                 }
+                built += 1;
                 let mut builder = postings::weighted::Builder::default();
                 for block in blocks {
                     for row in &self.load(block)? {
@@ -1090,6 +1115,10 @@ impl<S: Storage> Database<S> {
             let entry =
                 postings::write_with_flags(&mut self.store, doc_id, &lists, compression, true)?;
             next.postings.insert(slot, entry);
+            built += 1;
+        }
+        if budget.is_some() && built == 0 && !removed {
+            return Ok(self.generation());
         }
         self.advance(next)
     }
