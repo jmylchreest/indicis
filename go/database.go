@@ -43,19 +43,20 @@ type databaseState struct {
 }
 
 type dbRequest struct {
-	Cache     *uint64           `json:"cache,omitempty"`
-	Workspace *uint64           `json:"workspace,omitempty"`
-	Pool      any               `json:"pool,omitempty"`
-	Op        string            `json:"op"`
-	Action    string            `json:"action"`
-	ID        native.DatabaseID `json:"id,omitempty"`
-	Path      string            `json:"path,omitempty"`
-	Weights   map[string]any    `json:"weights,omitempty"`
-	Records   []Record          `json:"records,omitempty"`
-	Revision  uint64            `json:"revision"`
-	Expected  uint64            `json:"expected"`
-	Changes   *Changes          `json:"changes,omitempty"`
-	Query     *Query            `json:"query,omitempty"`
+	DeferResident bool              `json:"defer_resident,omitempty"`
+	Cache         *uint64           `json:"cache,omitempty"`
+	Workspace     *uint64           `json:"workspace,omitempty"`
+	Pool          any               `json:"pool,omitempty"`
+	Op            string            `json:"op"`
+	Action        string            `json:"action"`
+	ID            native.DatabaseID `json:"id,omitempty"`
+	Path          string            `json:"path,omitempty"`
+	Weights       map[string]any    `json:"weights,omitempty"`
+	Records       []Record          `json:"records,omitempty"`
+	Revision      uint64            `json:"revision"`
+	Expected      uint64            `json:"expected"`
+	Changes       *Changes          `json:"changes,omitempty"`
+	Query         *Query            `json:"query,omitempty"`
 }
 
 func newDatabaseState(id native.DatabaseID, revoked *atomic.Bool, revokeOnce *sync.Once, revokedCh chan struct{}) *databaseState {
@@ -108,6 +109,18 @@ func (c NativeClient) CreateDatabase(ctx context.Context, path string) (*Databas
 // OpenDatabase leases a trusted directory and reads the latest committed generation.
 func OpenDatabase(ctx context.Context, path string) (*Database, error) {
 	return openIndex(ctx, dbRequest{Action: "open", Path: path})
+}
+
+// CreateWriter creates a database and requests deferred resident construction.
+// Search, Pin or Refresh materialises the snapshot. Older libraries may build it eagerly.
+func (c NativeClient) CreateWriter(ctx context.Context, path string) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "create", Path: path, Weights: c.Weights, DeferResident: true})
+}
+
+// OpenWriter opens a durable database with the same deferred behaviour as CreateWriter.
+// Use a normal open when immediate validation of all records is required.
+func OpenWriter(ctx context.Context, path string) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "open", Path: path, DeferResident: true})
 }
 
 // OpenHost builds a disposable view of pre-authorised records at a source revision.
