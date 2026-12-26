@@ -1298,3 +1298,45 @@ fn paged_reader_with_lease_pins_generation_and_advances_on_refresh() {
     assert_eq!(reader.refresh().expect("refresh"), g3);
     assert!(db.collect(g3, 1, true).expect("collect after refresh") > 0);
 }
+
+#[test]
+fn literal_prefilter_keeps_sparse_field_and_cross_field_matches() {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("signature".into(), 2.0);
+    let mut row = Record::new("a", "one", "schedule");
+    row.fields.insert("signature".into(), "Résumé 执行".into());
+    // All trigrams occur, but the literal does not.
+    let other = Record::new("a", "two", "sch che hed edu dul ule");
+    let mut db = Database::import(store.clone(), weights, Options::default(), vec![row, other])
+        .expect("import");
+    db.publish_directory(1).expect("publish");
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open");
+    for term in [
+        "schedule",
+        "Résumé",
+        "schedule 执行",
+        "执行",
+        "schedule missing",
+        "",
+    ] {
+        let q = Request::literal(term);
+        let want = db.search(&q, |_, _| true).expect("reference");
+        let got = reader
+            .search_until(&q, |_, _| true, || false)
+            .expect("paged");
+        assert_eq!(
+            serde_json::to_value(got).expect("result"),
+            serde_json::to_value(want).expect("reference"),
+            "{term}"
+        );
+    }
+}
