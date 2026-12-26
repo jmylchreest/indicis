@@ -67,11 +67,9 @@ func (w *BulkWriter) submit(ctx context.Context) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		w.failed = err
 		return err
 	}
 	if err := p.ctx.Err(); err != nil {
-		w.failed = err
 		return err
 	}
 	pending, db, generation := w.pending, w.db, w.generation
