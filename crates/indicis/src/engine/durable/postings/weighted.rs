@@ -31,6 +31,26 @@ fn pack(raw: Zeroizing<Vec<u8>>, compression: u32) -> Result<Zeroizing<Vec<u8>>,
     }
 }
 
+fn store_page(
+    store: &mut impl Storage,
+    page: Zeroizing<Vec<u8>>,
+    compression: u32,
+) -> Result<[u8; 32], Error> {
+    let data = pack(page, compression)?;
+    let digest = Sha256::digest(&data);
+    let name = page_name(&digest);
+    match store.create(&name, &data) {
+        Ok(()) => (),
+        Err(Error::AlreadyExists) => {
+            if store.get(&name)?.as_slice() != data.as_slice() {
+                return Err(Error::Invalid);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(digest.into())
+}
+
 const MAGIC: &[u8; 5] = b"IMFP\x01";
 const HEADER: usize = 13;
 const STRIDE: usize = 7;
@@ -85,8 +105,16 @@ impl Builder {
         let mut entries: Vec<_> = self.lists.into_iter().collect();
         entries.sort_unstable_by_key(|e| e.0);
         let term_count = u32::try_from(entries.len()).map_err(|_| Error::Limit)?;
-        let mut raw = Zeroizing::new(Vec::with_capacity(HEADER + self.bytes));
-        raw.extend_from_slice(MAGIC);
+        let dictionary = HEADER + STRIDE * entries.len();
+        let payload = self.bytes - STRIDE * entries.len();
+        let paged = payload > PAGE;
+        let tail = if paged {
+            payload.div_ceil(PAGE) * 32
+        } else {
+            payload
+        };
+        let mut raw = Zeroizing::new(Vec::with_capacity(dictionary + tail));
+        raw.extend_from_slice(if paged { PAGED } else { MAGIC });
         raw.extend_from_slice(&self.docs.to_le_bytes());
         raw.extend_from_slice(&term_count.to_le_bytes());
         let mut end = HEADER + STRIDE * entries.len();
@@ -95,29 +123,30 @@ impl Builder {
             raw.extend_from_slice(key);
             raw.extend_from_slice(&u32::try_from(end).map_err(|_| Error::Limit)?.to_le_bytes());
         }
-        let split = raw.len();
+        // Preserve the concatenated byte stream, including lists that
+        // cross page boundaries, without materialising a second full copy.
+        let mut page = Zeroizing::new(Vec::new());
         for (_, (_, bytes)) in entries {
-            raw.extend_from_slice(&bytes);
-        }
-        if raw.len() - split > PAGE {
-            let mut root = Zeroizing::new(raw[..split].to_vec());
-            root[..5].copy_from_slice(PAGED);
-            for part in raw[split..].chunks(PAGE) {
-                let data = pack(Zeroizing::new(part.to_vec()), compression)?;
-                let digest = Sha256::digest(&data);
-                let name = page_name(&digest);
-                match store.create(&name, &data) {
-                    Ok(()) => (),
-                    Err(Error::AlreadyExists) => {
-                        if store.get(&name)?.as_slice() != data.as_slice() {
-                            return Err(Error::Invalid);
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-                root.extend_from_slice(&digest);
+            if !paged {
+                raw.extend_from_slice(&bytes);
+                continue;
             }
-            raw = root;
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                let n = rest.len().min(PAGE - page.len());
+                page.extend_from_slice(&rest[..n]);
+                rest = &rest[n..];
+                if page.len() == PAGE {
+                    raw.extend_from_slice(&store_page(
+                        store,
+                        std::mem::take(&mut page),
+                        compression,
+                    )?);
+                }
+            }
+        }
+        if !page.is_empty() {
+            raw.extend_from_slice(&store_page(store, page, compression)?);
         }
         let data = pack(raw, compression)?;
         if data.len() as u64 > LIMIT {
