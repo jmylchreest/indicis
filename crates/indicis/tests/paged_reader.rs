@@ -1298,3 +1298,61 @@ fn paged_reader_with_lease_pins_generation_and_advances_on_refresh() {
     assert_eq!(reader.refresh().expect("refresh"), g3);
     assert!(db.collect(g3, 1, true).expect("collect after refresh") > 0);
 }
+
+#[test]
+fn query_diagnostics_follow_the_pinned_generation() {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let store = CountingStore::new();
+    let mut db = Database::import(
+        store.clone(),
+        Weights::default(),
+        Options::default(),
+        vec![
+            Record::new("ns", "1", "forbidden"),
+            Record::new("ns", "2", "needle"),
+        ],
+    )
+    .expect("import");
+    let query = Request::literal("needle");
+    for residency in [Residency::Budgeted, Residency::Full] {
+        let mut reader = CollectionReader::open(
+            store.clone(),
+            OpenOptions {
+                residency,
+                budget: 1 << 20,
+                ..Default::default()
+            },
+            |_, id| id == "2",
+        )
+        .expect("open");
+        let (result, d) = reader.search_with_diagnostics(&query).expect("diagnostics");
+        assert_eq!(d.residency, residency);
+        assert_eq!(result.total, 1);
+        assert_eq!(reader.search(&query).expect("search").total, result.total);
+        assert!(matches!(
+            reader.search_with_diagnostics_until(&query, || true),
+            Err(Error::Cancelled)
+        ));
+        if residency == Residency::Full {
+            assert!(d.paged.is_none());
+            assert!(d.resident.is_some());
+            continue;
+        }
+        assert_eq!(d.paged.expect("paged").fallback, Some("unpublished"));
+        db.publish_postings().expect("publish");
+        reader.refresh().expect("refresh");
+        let (_, c) = reader
+            .search_with_diagnostics(&Request::literal("no-such-value"))
+            .expect("absent");
+        let counts = c.paged.expect("paged");
+        assert!(counts.used > 0);
+        assert_eq!(counts.published, counts.used);
+        assert_eq!(counts.used, counts.rejected);
+        assert_eq!(counts.blocks_visited, 0);
+        assert_eq!(counts.decoded, 0);
+        let (_, c) = reader.search_with_diagnostics(&query).expect("present");
+        let counts = c.paged.expect("paged");
+        assert_eq!(counts.candidates, 1);
+        assert_eq!(counts.blocks_visited, 1);
+    }
+}

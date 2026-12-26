@@ -13,6 +13,53 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+/// Aggregate paged planner counters for trusted operators. Candidate counts
+/// precede access checks and must not be exposed to untrusted search clients.
+#[derive(Default, Debug, Serialize)]
+pub struct PagedDiagnostics {
+    /// Why no posting lookup was attempted, if any.
+    pub fallback: Option<&'static str>,
+    /// Number of posting segments published on the pinned generation.
+    pub published: usize,
+    /// Buckets for which a posting list supplied a candidate restriction.
+    pub used: usize,
+    /// Buckets scanned without a posting restriction.
+    pub unrestricted: usize,
+    /// Buckets rejected entirely by posting lists.
+    pub rejected: usize,
+    /// Row identifiers returned by posting lists before verification.
+    pub candidates: usize,
+    /// Primary blocks sent to the verifier.
+    pub blocks_visited: usize,
+    /// Primary blocks bypassed by all restrictions combined.
+    pub blocks_skipped: usize,
+    /// Posting lookups served by retained segments.
+    pub posting_hits: usize,
+    /// Posting lookups requiring storage.
+    pub posting_reads: usize,
+    /// Primary page hits during this search including projection.
+    pub hits: u64,
+    /// Primary page misses during this search including projection.
+    pub misses: u64,
+    /// Bytes of primary pages decoded during this search.
+    pub decoded: u64,
+    /// Retained directory and posting byte estimate after the search.
+    pub auxiliary_bytes: usize,
+    /// Retained primary bytes after the search.
+    pub primary_bytes: usize,
+}
+impl PagedDiagnostics {
+    fn bucket(&mut self, candidates: Option<&[u32]>) {
+        if let Some(ids) = candidates {
+            self.used += 1;
+            self.rejected += usize::from(ids.is_empty());
+            self.candidates += ids.len();
+        } else {
+            self.unrestricted += 1;
+        }
+    }
+}
+
 /// Primary page retention and ranking scratch limits, in bytes.
 #[derive(Clone, Debug)]
 pub struct PageOptions {
@@ -345,12 +392,53 @@ impl<S: Storage> PagedReader<S> {
     /// Search one page at a time. A failed query never returns a partial page.
     /// # Errors
     /// Reports invalid requests, unsupported plans, cancellation, resource or storage errors.
-    #[allow(clippy::too_many_lines)]
     pub fn search_until(
         &mut self,
         q: &Request,
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
+    ) -> Result<Results, Error> {
+        self.execute(q, allow, cancel, None)
+    }
+
+    /// Return results and counters from a single execution on the pinned generation.
+    /// # Errors
+    /// Propagates the same failures as [`Self::search_until`].
+    pub fn search_with_diagnostics_until(
+        &mut self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(Results, PagedDiagnostics), Error> {
+        let before = self.stats();
+        let mut d = PagedDiagnostics {
+            published: self.db.head.postings.len(),
+            fallback: Some("empty_namespaces"),
+            ..Default::default()
+        };
+        let result = self.execute(q, allow, cancel, Some(&mut d))?;
+        let after = self.stats();
+        d.hits = after.hits.saturating_sub(before.hits);
+        d.misses = after.misses.saturating_sub(before.misses);
+        d.decoded = after.decoded.saturating_sub(before.decoded);
+        d.auxiliary_bytes = self.pages.dir_bytes;
+        d.primary_bytes = after.used;
+        let total: usize = if self.db.head.version == 2 {
+            self.db.head.directory.values().map(|root| root.count).sum()
+        } else {
+            self.db.head.blocks.values().map(Vec::len).sum()
+        };
+        d.blocks_skipped = total.saturating_sub(d.blocks_visited);
+        Ok((result, d))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute(
+        &mut self,
+        q: &Request,
+        allow: impl Fn(&str, &str) -> bool,
+        cancel: impl Fn() -> bool,
+        mut diagnostics: Option<&mut PagedDiagnostics>,
     ) -> Result<Results, Error> {
         if cancel() {
             return Err(Error::Cancelled);
@@ -370,13 +458,27 @@ impl<S: Storage> PagedReader<S> {
         let terms: Vec<_> = q.text.split_whitespace().collect();
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
-        let use_postings = is_direct
-            && !q.subsequence
-            && !q.syntax
-            && q.vector.is_none()
-            && q.analyser.is_none()
-            && !terms.is_empty()
-            && !self.db.head.postings.is_empty();
+        let fallback = if q.subsequence {
+            Some("subsequence")
+        } else if q.syntax {
+            Some("syntax")
+        } else if q.vector.is_some() {
+            Some("vector")
+        } else if q.analyser.is_some() {
+            Some("analyser")
+        } else if terms.is_empty() {
+            Some("empty")
+        } else if !is_direct {
+            Some("unsupported_fields")
+        } else if self.db.head.postings.is_empty() {
+            Some("unpublished")
+        } else {
+            None
+        };
+        let use_postings = fallback.is_none();
+        if let Some(d) = &mut diagnostics {
+            d.fallback = fallback;
+        }
         if self.db.head.version == 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
             // IPST v1 posting segments first and pruning subtrees via trigram blooms.
@@ -385,6 +487,15 @@ impl<S: Storage> PagedReader<S> {
                     return Err(Error::Cancelled);
                 }
                 let candidates = if use_postings {
+                    if let Some(d) = &mut diagnostics
+                        && let Some(entry) = self.db.head.postings.get(&slot)
+                    {
+                        if self.posting_cache.contains_key(&entry.name) {
+                            d.posting_hits += 1;
+                        } else {
+                            d.posting_reads += 1;
+                        }
+                    }
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
@@ -396,6 +507,9 @@ impl<S: Storage> PagedReader<S> {
                 } else {
                     None
                 };
+                if let Some(d) = &mut diagnostics {
+                    d.bucket(candidates.as_deref());
+                }
                 if candidates.as_ref().is_some_and(Vec::is_empty) {
                     continue;
                 }
@@ -435,6 +549,9 @@ impl<S: Storage> PagedReader<S> {
                         if !hit_candidate || !block.possible(q, w) {
                             continue;
                         }
+                        if let Some(d) = &mut diagnostics {
+                            d.blocks_visited += 1;
+                        }
                         visit_one(
                             &mut self.pages,
                             &self.db.store,
@@ -455,6 +572,15 @@ impl<S: Storage> PagedReader<S> {
         } else {
             for (&slot, blocks) in &self.db.head.blocks {
                 let candidates = if use_postings {
+                    if let Some(d) = &mut diagnostics
+                        && let Some(entry) = self.db.head.postings.get(&slot)
+                    {
+                        if self.posting_cache.contains_key(&entry.name) {
+                            d.posting_hits += 1;
+                        } else {
+                            d.posting_reads += 1;
+                        }
+                    }
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
@@ -466,6 +592,9 @@ impl<S: Storage> PagedReader<S> {
                 } else {
                     None
                 };
+                if let Some(d) = &mut diagnostics {
+                    d.bucket(candidates.as_deref());
+                }
                 if candidates.as_ref().is_some_and(Vec::is_empty) {
                     continue;
                 }
@@ -485,6 +614,9 @@ impl<S: Storage> PagedReader<S> {
                         continue;
                     }
                     let block = block.clone();
+                    if let Some(d) = &mut diagnostics {
+                        d.blocks_visited += 1;
+                    }
                     visit_one(
                         &mut self.pages,
                         &self.db.store,
