@@ -45,6 +45,7 @@ type databaseState struct {
 }
 
 type dbRequest struct {
+	Enabled       *bool             `json:"enabled,omitempty"`
 	Partition     *uint64           `json:"partition,omitempty"`
 	Buckets       int               `json:"buckets,omitempty"`
 	DeferResident bool              `json:"defer_resident,omitempty"`
@@ -201,7 +202,7 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 	var n int
 	var err error
 	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
-	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_postings_batch" || req.Action == "publish_directory" || req.Action == "split_partition" || req.Action == "merge_partition") {
+	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_postings_batch" || req.Action == "publish_directory" || req.Action == "split_partition" || req.Action == "merge_partition" || req.Action == "partition_summaries") {
 		if err := check(); err != nil {
 			return Result{}, DatabaseStats{}, err
 		}

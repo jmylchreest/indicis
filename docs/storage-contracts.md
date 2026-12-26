@@ -149,6 +149,37 @@ A broad query can still visit every partition. Bound parallelism, decoded
 bytes, working memory, temporary disk and transfer sizes independently
 of total stored rows. See [the capacity tracker](https://github.com/jmylchreest/indicis/issues/169).
 
+## Partition summary format
+
+The optional `summaries` field on a version 2 or 3 ranked root maps
+each populated directory ID to 256 unsigned 64-bit JSON integers.
+Use the decimal ID strings from `directory`. The value is the bitwise OR
+of all block trigram masks under that directory. For each consecutive
+three-byte window in each indexed text field, start at zero, multiply by
+257 and add the next byte three times. Reduce modulo 16,384. Bit `i` is
+`1 << (i % 64)` in word `i / 64`. For example, an empty set of trigrams
+gives 256 zero words. A single field containing only `abc` sets bit
+9,510, so word 148 is 274,877,906,944 and all other words are zero.
+The root checksum covers this field. Hydration
+checks the masks against all block descriptors. Only authenticated,
+retained roots should be used for selective reads.
+
+[Partition search](embedded.md#search-across-partitions) checks this
+mask, then existing internal directory child summaries, then individual
+block masks. A positive test always requires further evaluation.
+The parallel path uses primary data for exact matching. It does not
+truncate candidates per partition or require published posting lists.
+
+In a local CLI check, 8,192 records in 33 partitions had text
+`needle sample N` with N cycling from 0 through 82. One also contained
+`unicorn`. The root grew from 5,265 to 27,653 bytes. A literal miss
+went from 33 directory reads to zero, `unicorn` from 33 to one, and
+`needle` stayed at 33. Primary reads stayed at zero, one and 33
+respectively. Results matched the previous CLI at 87eb43e after
+normalising the generation. That CLI rejected the new field and verified
+all rows once summaries were disabled. These are object counts for a
+synthetic workload. They do not establish a latency improvement.
+
 ## First implementation checks
 
 - Export a pinned ranked generation while a writer commits and collects.

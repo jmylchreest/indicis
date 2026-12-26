@@ -4,6 +4,7 @@
 
 ### Added
 
+- Rust, Go and CLI users can [search retained partitions](docs/embedded.md#search-across-partitions) with bounded workers, exact global ranking and stable continuations. Optional root summaries skip irrelevant directories and require upgraded readers.
 - Rust, Go and CLI users can create [private overlays](docs/embedded.md#private-overlays) on a shared plaintext snapshot, edit them independently and export a standalone generation.
 - Rust, Go and CLI writers can inspect, split and merge [ranked partitions](docs/embedded.md#adaptive-partitions). Upgrade all storage tools before opting into version 3.
 - Added a [Rust recovery example](docs/segments.md#rebuild-a-timeline-from-an-encrypted-journal) for encrypted journals with disposable timeline caches.

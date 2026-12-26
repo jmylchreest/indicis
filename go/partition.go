@@ -1,0 +1,95 @@
+package indicis
+
+import (
+	"context"
+	"encoding/json"
+	"unicode/utf8"
+
+	"github.com/jmylchreest/indicis/go/internal/native"
+)
+
+// ErrExpiredCursor indicates a changed snapshot, query, scope or invalid token.
+var ErrExpiredCursor = native.ErrExpiredCursor
+
+// PartitionStats contains pre-authorisation diagnostics for trusted operators.
+type PartitionStats = native.PartitionStats
+
+// PartitionRequest selects one retained generation and a bounded global page.
+// Scope identifies the collection and access revision. Repeat the query unchanged.
+type PartitionRequest struct {
+	Generation              uint64
+	Scope                   string
+	Query                   Query
+	Workers                 int
+	DecodedBytes, Workspace uint64
+	Cursor                  string
+	// Group is a keyword field. Stats and Width select a numeric histogram.
+	Group, Stats string
+	Width        int64
+}
+
+// PartitionSummary describes all matching numeric observations.
+type PartitionSummary struct {
+	Count              uint64
+	Sum                json.Number
+	Mean               float64
+	Min, Max, P50, P95 int64
+	Buckets            map[string]uint64
+}
+
+// PartitionResult contains global counts before pagination.
+type PartitionResult struct {
+	Result
+	Generation uint64
+	Groups     map[string]uint64
+	Summary    *PartitionSummary
+}
+
+// PartitionPage carries one page. Next is empty at the end.
+type PartitionPage struct {
+	Result PartitionResult
+	Next   string
+	Stats  PartitionStats
+}
+
+// SearchPartitions searches a caller-retained, pre-authorised snapshot.
+// The caller must keep all dependencies available for the traversal.
+func SearchPartitions(ctx context.Context, path string, p PartitionRequest) (PartitionPage, error) {
+	if path == "" || !utf8.ValidString(path) || !utf8.ValidString(p.Scope) || p.Generation == 0 || p.Workers < 1 || p.Workers > 16 {
+		return PartitionPage{}, ErrInvalid
+	}
+	type query struct {
+		Query
+		Group string `json:"group,omitempty"`
+		Stats string `json:"stats,omitempty"`
+		Width int64  `json:"width,omitempty"`
+	}
+	request := struct {
+		Generation uint64 `json:"generation"`
+		Scope      string `json:"scope"`
+		Query      query  `json:"query"`
+		Workers    int    `json:"workers"`
+		Decoded    uint64 `json:"decoded_bytes"`
+		Workspace  uint64 `json:"workspace"`
+		Cursor     string `json:"cursor,omitempty"`
+	}{p.Generation, p.Scope, query{p.Query.wire(), p.Group, p.Stats, p.Width}, p.Workers, p.DecodedBytes, p.Workspace, p.Cursor}
+	result, next, stats, err := native.SearchPartitions[PartitionResult](ctx, path, request)
+	if err != nil {
+		return PartitionPage{}, err
+	}
+	if result.Generation != p.Generation {
+		return PartitionPage{}, ErrInvalid
+	}
+	return PartitionPage{result, next, stats}, nil
+}
+
+// PartitionSummaries enables or removes root-level pruning summaries.
+// Upgrade all readers before enabling this optional manifest field.
+func (d *Database) PartitionSummaries(ctx context.Context, expected uint64, enabled bool) (DatabaseStats, error) {
+	if d != nil && d.state != nil {
+		d.state.writer.Lock()
+		defer d.state.writer.Unlock()
+	}
+	_, stats, err := d.run(ctx, dbRequest{Action: "partition_summaries", Expected: expected, Enabled: &enabled})
+	return stats, err
+}

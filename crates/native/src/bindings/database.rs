@@ -10,6 +10,15 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    SearchPartitions {
+        path: String,
+        request: Box<indicis::PartitionRequest>,
+    },
+    PartitionSummaries {
+        id: u64,
+        expected: u64,
+        enabled: bool,
+    },
     CreateOverlay {
         path: String,
         destination: String,
@@ -497,6 +506,14 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::SearchPartitions { path, request } => {
+            let store = FileStore::open_readonly(path)?;
+            match indicis::search_partitions(&store, &request, |_, _| true, || cancelled(host)) {
+                Ok(page) => send_search(host, &page),
+                Err(Error::Expired) => failure(host, "expired"),
+                Err(e) => Err(e),
+            }
+        }
         Action::CreateOverlay {
             path,
             destination,
@@ -558,7 +575,8 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::CreateOverlay { .. }
+        Action::SearchPartitions { .. }
+        | Action::CreateOverlay { .. }
         | Action::ExportSnapshot { .. }
         | Action::VerifySnapshot { .. }
         | Action::OpenUnified(_)
@@ -599,6 +617,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::Commit { id, .. }
         | Action::Locate { id, .. }
         | Action::Routing { id }
+        | Action::PartitionSummaries { id, .. }
         | Action::SplitPartition { id, .. }
         | Action::MergePartition { id, .. }
         | Action::PublishDirectory { id, .. }
@@ -651,6 +670,9 @@ fn dispatch(host: &Host, id: u64, action: Action) -> Result<(), Error> {
             host.reply(&state.db.as_ref().ok_or(Error::Invalid)?.locate(&key))
         }
         Action::Routing { .. } => host.reply(&state.db.as_ref().ok_or(Error::Invalid)?.routing()),
+        Action::PartitionSummaries {
+            expected, enabled, ..
+        } => state.advance(host, |db| db.partition_summaries(expected, enabled)),
         Action::SplitPartition {
             expected,
             partition,
