@@ -417,12 +417,25 @@ impl<S: Storage> Database<S> {
     }
     /// Reload the latest root manifest without hydrating directory pages.
     /// Returns `Ok(None)` when already at the latest generation.
-    pub(super) fn reload_root(&mut self) -> Result<Option<u64>, Error> {
+    pub(super) fn reload_root(
+        &mut self,
+        lease: Option<&mut backend::ReaderLease>,
+    ) -> Result<Option<u64>, Error> {
         let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
         if latest == self.generation() {
             return Ok(None);
         }
         let next = manifest_root(&self.store, latest)?;
+        if let Some(lease) = lease {
+            // A writer may have advanced and collected the candidate while
+            // we read its manifest. Pin it before checking it is still head.
+            // Failure leaves the old root and lease intact.
+            let pin = lease.successor(self.generation(), latest)?;
+            if versions(&self.store)?.last() != Some(&latest) {
+                return Err(Error::Unavailable);
+            }
+            *lease = pin;
+        }
         self.head = next;
         self.clear_cache();
         Ok(Some(latest))
