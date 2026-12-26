@@ -136,3 +136,39 @@ func TestPipelineBackpressureAndFailure(t *testing.T) {
 		t.Fatal(err, w.Generation())
 	}
 }
+
+type cancelDuringEncoding struct{ cancel context.CancelFunc }
+
+func (item cancelDuringEncoding) MarshalJSON() ([]byte, error) {
+	item.cancel()
+	return []byte(`{"namespace":"n","id":"rejected","text":"value"}`), nil
+}
+
+func TestCancelledAdmissionDoesNotReachFlush(t *testing.T) {
+	ctx := context.Background()
+	db, err := (NativeClient{}).CreateWriter(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w, err := db.PipelinedBulkWriter(ctx, 1, BulkOptions{Records: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Upsert(ctx, Record{Namespace: "n", ID: "accepted", Text: "value"}); err != nil {
+		t.Fatal(err)
+	}
+	size := w.bytes
+	call, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := w.appendItem(call, cancelDuringEncoding{cancel}, true); !errors.Is(err, context.Canceled) || w.bytes != size {
+		t.Fatal(err, w.bytes, size)
+	}
+	if err := w.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := db.Search(ctx, Query{Text: "value"})
+	if err != nil || got.Total != 1 {
+		t.Fatal(err, got.Total)
+	}
+}

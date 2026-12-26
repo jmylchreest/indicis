@@ -83,13 +83,28 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) erro
 			return err
 		}
 	}
+	previous := w.pending
 	w.bytes += n
 	if insert {
 		w.pending.Records = append(w.pending.Records, data)
 	} else {
 		w.pending.Delete = append(w.pending.Delete, data)
 	}
-	return w.checkLimit(ctx)
+	if err := w.checkLimit(ctx); err != nil {
+		// Backpressure can outlast the caller. A rejected edit must not be
+		// published by a subsequent Flush with a fresh context.
+		if w.pipeline != nil {
+			if insert {
+				w.pending.Records[len(previous.Records)] = nil
+			} else {
+				w.pending.Delete[len(previous.Delete)] = nil
+			}
+			w.pending = previous
+			w.bytes -= n
+		}
+		return err
+	}
+	return nil
 }
 
 func (w *BulkWriter) checkLimit(ctx context.Context) error {
