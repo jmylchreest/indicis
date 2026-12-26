@@ -244,3 +244,18 @@ multi-field stores are ignored until republished. Mutations invalidate
 changed buckets. One bucket must fit the storage object limit. The cache
 budget bounds retained segments, not transient decoding or process RSS.
 Older paged readers ignore postings for multi-field queries.
+
+### Selective reads for weighted postings
+
+When a bucket's posting lists exceed 128 KiB, publication writes IMFP v2.
+The root holds a sorted dictionary and the hashes of independent 128 KiB
+pages of delta-coded row IDs. Each page uses the collection codec. Readers
+check the root digest, skip missing grams without touching list pages, and
+fetch and verify only the required pages starting with short lists. Sparse
+candidates can go directly to exact verification. The posting cache retains
+dictionaries, while list buffers are transient. Retention follows the live
+and leased roots. Collection removes retired `plist-` objects.
+
+Readers still accept inline v1. Explicit publication upgrades large inline
+segments. Upgrade readers before publishing v2. Earlier experimental readers
+that only understand IMFP v1 cannot decode v2.

@@ -604,7 +604,7 @@ fn bucket_candidates(
         loaded
     };
     let seg = match seg.as_ref() {
-        CachedPosting::Weighted(s) => return s.intersect(terms, pages.options.workspace),
+        CachedPosting::Weighted(s) => return s.intersect(store, terms, pages.options.workspace),
         CachedPosting::Primary(s) => s,
     };
     let mut stats = super::super::postings::PostingStats::default();
