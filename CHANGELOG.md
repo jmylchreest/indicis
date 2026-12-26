@@ -14,6 +14,7 @@
 
 - Durable writes skip disjoint immutable blocks. Collection verifies retained generations one bucket at a time to reduce peak memory.
 - Paged searches skip record allocation when a required literal is absent from the decoded page.
+- Large weighted posting lists now use independently verified pages so selective queries can skip unrelated data. Upgrade readers before publishing IMFP v2.
 
 ## [0.2.0] - 2026-12-25
 

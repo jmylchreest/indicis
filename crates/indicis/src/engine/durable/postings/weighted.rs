@@ -1,4 +1,4 @@
-//! IMFP v1. A bucket-local union of raw trigrams across searchable fields.
+//! IMFP v1 (inline) and v2 (independently authenticated pages). A bucket-local union of raw trigrams across searchable fields.
 //! Keep the sorted dictionary packed even while cached. Each seven-byte entry
 //! holds three literal bytes and the absolute end of one delta-varint list.
 //! Scores, field boundaries and permissions remain the exact verifier's job.
@@ -7,7 +7,29 @@ use super::{
     write_varint,
 };
 use crate::{Record, Weights};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+
+const PAGED: &[u8; 5] = b"IMFP\x02";
+const PAGE: usize = 128 * 1024;
+
+fn page_name(digest: &[u8]) -> String {
+    crate::digest_path("plist-", digest, "")
+}
+pub(in crate::engine::durable) fn is_page(name: &str) -> bool {
+    name.strip_prefix("plist-").is_some_and(|v| {
+        v.len() == 64
+            && v.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+fn pack(raw: Zeroizing<Vec<u8>>, compression: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if compression == 0 {
+        Ok(raw)
+    } else {
+        codec::encode(raw, compression)
+    }
+}
 
 const MAGIC: &[u8; 5] = b"IMFP\x01";
 const HEADER: usize = 13;
@@ -73,14 +95,31 @@ impl Builder {
             raw.extend_from_slice(key);
             raw.extend_from_slice(&u32::try_from(end).map_err(|_| Error::Limit)?.to_le_bytes());
         }
+        let split = raw.len();
         for (_, (_, bytes)) in entries {
             raw.extend_from_slice(&bytes);
         }
-        let data = if compression == 0 {
-            raw
-        } else {
-            codec::encode(raw, compression)?
-        };
+        if raw.len() - split > PAGE {
+            let mut root = Zeroizing::new(raw[..split].to_vec());
+            root[..5].copy_from_slice(PAGED);
+            for part in raw[split..].chunks(PAGE) {
+                let data = pack(Zeroizing::new(part.to_vec()), compression)?;
+                let digest = Sha256::digest(&data);
+                let name = page_name(&digest);
+                match store.create(&name, &data) {
+                    Ok(()) => (),
+                    Err(Error::AlreadyExists) => {
+                        if store.get(&name)?.as_slice() != data.as_slice() {
+                            return Err(Error::Invalid);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+                root.extend_from_slice(&digest);
+            }
+            raw = root;
+        }
+        let data = pack(raw, compression)?;
         if data.len() as u64 > LIMIT {
             return Err(Error::Limit);
         }
@@ -98,6 +137,9 @@ pub(in crate::engine::durable) struct Segment {
     raw: Zeroizing<Vec<u8>>,
     docs: u32,
     terms: usize,
+    paged: bool,
+    compressed: bool,
+    end: usize,
 }
 impl Segment {
     pub(in crate::engine::durable) fn read(
@@ -119,7 +161,11 @@ impl Segment {
             return Ok(None);
         }
         let mut c = Cursor(&raw);
-        if &c.fixed::<5>()? != MAGIC || c.u32()? != entry.doc_count || c.u32()? != entry.term_count
+        let magic = c.fixed::<5>()?;
+        let paged = &magic == PAGED;
+        if (!paged && &magic != MAGIC)
+            || c.u32()? != entry.doc_count
+            || c.u32()? != entry.term_count
         {
             return Err(Error::Invalid);
         }
@@ -132,18 +178,27 @@ impl Segment {
         for _ in 0..terms {
             let key = c.fixed::<3>()?;
             let next = c.u32()? as usize;
-            if prev.is_some_and(|p| p >= key) || next <= end || next > raw.len() {
+            if prev.is_some_and(|p| p >= key) || next <= end || next as u64 > LIMIT {
                 return Err(Error::Invalid);
             }
             prev = Some(key);
             end = next;
         }
-        if end != raw.len() {
+        let split = HEADER + terms * STRIDE;
+        let expected = if paged {
+            split + (end - split).div_ceil(PAGE) * 32
+        } else {
+            end
+        };
+        if expected != raw.len() {
             return Err(Error::Invalid);
         }
         Ok(Some(Self {
             raw,
             docs: entry.doc_count,
+            paged,
+            compressed: entry.compressed,
+            end,
             terms,
         }))
     }
@@ -152,7 +207,58 @@ impl Segment {
         self.raw.capacity()
     }
 
-    fn list(&self, gram: &[u8]) -> Result<&[u8], Error> {
+    pub(in crate::engine::durable) const fn current(&self) -> bool {
+        self.paged || self.end - (HEADER + self.terms * STRIDE) <= PAGE
+    }
+
+    pub(in crate::engine::durable) fn retain_pages(&self, live: &mut BTreeSet<String>) {
+        if self.paged {
+            for digest in self.raw[HEADER + self.terms * STRIDE..].as_chunks::<32>().0 {
+                live.insert(page_name(digest));
+            }
+        }
+    }
+
+    fn fetch(
+        &self,
+        store: &impl Storage,
+        range: std::ops::Range<usize>,
+        cached: &mut Option<(usize, Zeroizing<Vec<u8>>)>,
+        reads: &mut usize,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let split = HEADER + self.terms * STRIDE;
+        let first = (range.start - split) / PAGE;
+        let last = (range.end - 1 - split) / PAGE;
+        let mut out = Zeroizing::new(Vec::with_capacity(range.len()));
+        for page in first..=last {
+            let base = split + page * PAGE;
+            if cached.as_ref().is_none_or(|(index, _)| *index != page) {
+                let at = split + page * 32;
+                let digest = self.raw.get(at..at + 32).ok_or(Error::Invalid)?;
+                let bytes = store.get(&page_name(digest))?;
+                if Sha256::digest(&bytes)[..] != *digest {
+                    return Err(Error::Invalid);
+                }
+                let raw = if self.compressed {
+                    codec::decode_limited(&bytes, PAGE as u64)?
+                } else {
+                    bytes
+                };
+                if raw.len() != (self.end - base).min(PAGE) {
+                    return Err(Error::Invalid);
+                }
+                *cached = Some((page, raw));
+                *reads += 1;
+            }
+            let (_, raw) = cached.as_ref().ok_or(Error::Invalid)?;
+            out.extend_from_slice(
+                &raw[range.start.saturating_sub(base)..(range.end - base).min(PAGE)],
+            );
+        }
+        Ok(out)
+    }
+
+    fn list(&self, gram: &[u8]) -> Result<std::ops::Range<usize>, Error> {
         let mut lo = 0;
         let mut hi = self.terms;
         while lo < hi {
@@ -168,17 +274,19 @@ impl Segment {
                         Cursor(&self.raw[at - 4..]).u32()? as usize
                     };
                     let end = Cursor(&self.raw[at + 3..]).u32()? as usize;
-                    return self.raw.get(start..end).ok_or(Error::Invalid);
+                    return Ok(start..end);
                 }
             }
         }
-        Ok(&[])
+        Ok(0..0)
     }
 
     pub(in crate::engine::durable) fn intersect(
         &self,
+        store: &impl Storage,
         terms: &[&str],
         workspace: usize,
+        reads: &mut usize,
     ) -> Result<Option<Vec<u32>>, Error> {
         let mut lists = Vec::new();
         for gram in terms.iter().flat_map(|t| t.as_bytes().windows(3)) {
@@ -188,7 +296,8 @@ impl Segment {
             }
             lists.push(bytes);
         }
-        lists.sort_unstable_by_key(|l| l.len());
+        lists.sort_unstable_by_key(|l| (l.len(), l.start));
+        lists.dedup();
         let Some(first) = lists.first() else {
             return Ok(None);
         };
@@ -197,8 +306,23 @@ impl Segment {
             return Ok(None);
         }
         let mut hits = Vec::with_capacity(bound);
+        // Nearby grams often share a page. Keep one verified page for this bucket only.
+        let mut cached = None;
         // A subset of necessary grams is conservative. Bound work on repetitive queries.
-        for (i, list) in lists.iter().take(12).enumerate() {
+        for (i, range) in lists.into_iter().take(12).enumerate() {
+            // Verification checks every term. Once candidates are sparse, avoid
+            // reading more independent pages to eliminate a handful of rows.
+            if self.paged && i > 0 && hits.len() <= 4 {
+                break;
+            }
+            let loaded;
+            let list = if self.paged {
+                loaded = self.fetch(store, range, &mut cached, reads)?;
+                loaded.as_slice()
+            } else {
+                self.raw.get(range).ok_or(Error::Invalid)?
+            };
+
             let (mut pos, mut doc, mut keep, mut index) = (0, 0_u32, 0, 0);
             while pos < list.len() {
                 let delta = read_varint(list, &mut pos)?;
@@ -231,5 +355,112 @@ impl Segment {
             }
         }
         Ok(Some(hits))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FileStore;
+
+    #[test]
+    fn only_needed_pages_are_read_and_verified() {
+        for compression in [0, 1] {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut store = FileStore::open(dir.path()).expect("store");
+            let docs = u32::try_from(PAGE + 8).expect("size");
+            let mut builder = Builder {
+                docs,
+                bytes: PAGE + 8 + 2 + 2 * STRIDE,
+                ..Default::default()
+            };
+            builder.lists.insert(*b"abc", (docs, vec![1; PAGE + 8]));
+            builder.lists.insert(*b"xyz", (3, vec![1, 2]));
+            let entry = builder.publish(&mut store, compression).expect("publish");
+            let segment = Segment::read(&store, &entry)
+                .expect("read")
+                .expect("weighted");
+            let mut live = BTreeSet::new();
+            segment.retain_pages(&mut live);
+            assert_eq!(live.len(), 2);
+            let query = |text: &str| segment.intersect(&store, &[text], 2 << 20, &mut 0);
+            assert_eq!(
+                query("abc").expect("cross-page").expect("candidates").len(),
+                PAGE + 8
+            );
+            let first = page_name(&segment.raw[HEADER + 2 * STRIDE..][..32]);
+            std::fs::write(dir.path().join(first), b"corrupt").expect("corrupt");
+            assert_eq!(query("xyz").expect("unrelated page"), Some(vec![0, 2]));
+            assert_eq!(query("absent").expect("miss"), Some(vec![]));
+            assert!(matches!(query("abc"), Err(Error::Invalid)));
+        }
+    }
+
+    #[test]
+    fn collection_keeps_leased_pages_then_reclaims_them() {
+        use crate::{Changes, Database, Options};
+        let dir = tempfile::tempdir().expect("dir");
+        let storage = FileStore::open(dir.path()).expect("open");
+        let mut weights = Weights::default();
+        weights.fields.insert("title".into(), 1.);
+        let slot = super::super::super::bucket("ns", "a");
+        let rows = (0..)
+            .map(|n| n.to_string())
+            .filter(|id| super::super::super::bucket("ns", id) == slot)
+            .take(256)
+            .map(|id| {
+                let value = (0..1024)
+                    .flat_map(|i| [i / 676, i / 26 % 26, i % 26])
+                    .map(|v| char::from(b'a' + u8::try_from(v).expect("letter")))
+                    .collect::<String>();
+                Record::new("ns", id, value)
+            })
+            .collect::<Vec<_>>();
+        let mut db = Database::import(storage, weights, Options::default(), rows).expect("import");
+        let generation = db.publish_postings().expect("publish");
+        let pages = |db: &Database<FileStore>| {
+            db.store
+                .list()
+                .expect("list")
+                .iter()
+                .filter(|k| is_page(k))
+                .count()
+        };
+        assert!(pages(&db) > 0);
+        {
+            use crate::{CollectionReader, OpenOptions, Request, Residency};
+            let mut reader = CollectionReader::open(
+                FileStore::open_readonly(dir.path()).expect("reader store"),
+                OpenOptions {
+                    residency: Residency::Budgeted,
+                    budget: 4 << 20,
+                    ..Default::default()
+                },
+                |_, _| true,
+            )
+            .expect("reader");
+            for expected in [2, 1] {
+                let (hits, diag) = reader
+                    .search_with_diagnostics(&Request::literal("aaa aab"))
+                    .expect("search");
+                assert_eq!(hits.total, 256);
+                assert_eq!(diag.paged.expect("paged").posting_reads, expected);
+            }
+        }
+        let lease = db.store.acquire_lease(generation).expect("lease");
+        let next = db
+            .commit(
+                generation,
+                Changes {
+                    records: vec![Record::new("ns", "a", "other")],
+                    delete: vec![],
+                },
+            )
+            .expect("commit");
+        db.collect(next, 1, true).expect("collect leased");
+        assert!(pages(&db) > 0);
+        drop(lease);
+        db.collect(next, 1, true).expect("collect retired");
+        assert_eq!(pages(&db), 0);
     }
 }

@@ -249,13 +249,35 @@ and end exactly at the payload boundary. Each list encodes increasing
 one-based row numbers as unsigned LEB128 deltas from zero. The existing
 posting compression flag and 64 MiB object limit apply.
 
+### Selective reads for weighted postings
+
+When a bucket's posting lists exceed 128 KiB, publication writes IMFP v2.
+The root holds a sorted dictionary and the hashes of independent 128 KiB
+pages of delta-coded row IDs. Each page uses the collection codec. Readers
+check the root digest, skip missing grams without touching list pages, and
+fetch and verify only the required pages starting with short lists. Sparse
+candidates can go directly to exact verification. The posting cache retains
+dictionaries, while list buffers are transient. Retention follows the live
+and leased roots. Collection removes retired `plist-` objects.
+
+Readers still accept inline v1. Explicit publication upgrades large inline
+segments. Upgrade readers before publishing v2. Earlier experimental readers
+that only understand IMFP v1 cannot decode v2.
+
+The v2 directory uses the same offsets into the logical uncompressed
+stream. Replace the inline lists with one 32-byte SHA-256 digest per
+128 KiB list page, in page order. Each digest covers the stored page
+bytes and gives its lowercase hexadecimal name after the `plist-` prefix.
+Only the final page may be shorter. The root compression flag covers
+both the directory and its pages.
+
 ### Observing a search
 
 Use `CollectionReader::search_with_diagnostics` or Go
 `CollectionReader.SearchWithDiagnostics` with the matching native build.
 The call runs the query once. Full mode returns resident engine selection,
 fallback and execution counters. Paged modes report the effective residency,
-published segments, actual posting reads and cache hits, buckets restricted
+published segments, posting object reads (including list pages) and dictionary cache hits, buckets restricted
 or rejected, blocks visited or skipped, primary page activity and retained
 bytes. Empty fallback means the plan permits posting lookups. Check `used`
 for actual restrictions, especially on partially indexed generations.
