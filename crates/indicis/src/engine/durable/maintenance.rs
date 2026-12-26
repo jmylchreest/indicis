@@ -160,6 +160,7 @@ impl Database<FileStore> {
             owner: self.owner.clone(),
             options: self.options,
             cache: Cache::default(),
+            write_keys: super::WriteKeys::default(),
             lease: Arc::new(()),
         };
         Ok(Compaction { db, slots, stats })
@@ -345,6 +346,7 @@ mod tests {
                 owner: db.owner,
                 head: db.head,
                 cache: db.cache,
+                write_keys: db.write_keys,
                 options: db.options,
                 lease: db.lease,
             };

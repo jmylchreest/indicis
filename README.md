@@ -223,10 +223,6 @@ These historical measurements predate the migration to Rust. See the [reproducti
 
 Indicis is experimental. See the [documentation](docs/README.md), [changelog](CHANGELOG.md) and [contributing guide](CONTRIBUTING.md).
 
-## Licence
-
-Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.
-
 ### Disk-backed weighted literal search
 
 Call `Database::publish_postings` (Go `PublishPostings`) to opt in. For a
@@ -244,3 +240,15 @@ multi-field stores are ignored until republished. Mutations invalidate
 changed buckets. One bucket must fit the storage object limit. The cache
 budget bounds retained segments, not transient decoding or process RSS.
 Older paged readers ignore postings for multi-field queries.
+
+The uncompressed IMFP v1 payload starts with ASCII `IMFP`, byte 1, then
+the row and dictionary counts as little-endian u32 values. Each dictionary
+entry contains three raw bytes in ascending lexicographic order and a
+little-endian u32 absolute end offset. Lists start after the dictionary
+and end exactly at the payload boundary. Each list encodes increasing
+one-based row numbers as unsigned LEB128 deltas from zero. The existing
+posting compression flag and 64 MiB object limit apply.
+
+## Licence
+
+Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.

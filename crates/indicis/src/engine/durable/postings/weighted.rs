@@ -90,10 +90,7 @@ impl Builder {
             term_count,
             compressed: compression != 0,
         };
-        match store.create(&entry.name, &data) {
-            Ok(()) | Err(Error::AlreadyExists) => Ok(entry),
-            Err(e) => Err(e),
-        }
+        super::store_segment(store, entry, &data)
     }
 }
 
