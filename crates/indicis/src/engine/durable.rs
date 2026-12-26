@@ -23,6 +23,8 @@ mod fragments;
 mod maintenance;
 pub mod postings;
 mod resident;
+mod snapshot;
+pub use snapshot::*;
 mod unified;
 pub use maintenance::*;
 pub use resident::*;
@@ -150,6 +152,23 @@ fn grams_possible(grams: &[u64], q: &Request, w: &Weights) -> bool {
 }
 
 impl Block {
+    fn validate(&self) -> Result<(), Error> {
+        if !valid_block(&self.name)
+            || self.grams.len() != 256
+            || self.count == 0
+            || (self.binary && self.count > binary::ROWS)
+        {
+            return Err(Error::Invalid);
+        }
+        if let Some(level) = self.codec {
+            codec::check(level)?;
+            if self.compressed != (level != 0) {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
+
     fn possible(&self, q: &Request, w: &Weights) -> bool {
         grams_possible(&self.grams, q, w)
     }
@@ -210,6 +229,10 @@ fn versions(store: &impl Storage) -> Result<Vec<u64>, Error> {
 }
 fn manifest_root(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     let bytes = store.get(&generation(n))?;
+    decode_root(&bytes, n)
+}
+
+fn decode_root(bytes: &[u8], n: u64) -> Result<Manifest, Error> {
     let (hash, data) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
     if Sha256::digest(data)[..] != *hash {
         return Err(Error::Invalid);
@@ -253,21 +276,8 @@ fn hydrate(store: &impl Storage, mut m: Manifest) -> Result<Manifest, Error> {
             m.blocks.insert(slot, directory::read_all(store, entry)?);
         }
     }
-    if m.blocks.values().flatten().any(|b| {
-        !valid_block(&b.name)
-            || b.grams.len() != 256
-            || b.count == 0
-            || (b.binary && b.count > binary::ROWS)
-    }) {
-        return Err(Error::Invalid);
-    }
-    for b in m.blocks.values().flatten() {
-        if let Some(level) = b.codec {
-            codec::check(level)?;
-            if b.compressed != (level != 0) {
-                return Err(Error::Invalid);
-            }
-        }
+    for block in m.blocks.values().flatten() {
+        block.validate()?;
     }
     for p in m.postings.values() {
         p.validate()?;

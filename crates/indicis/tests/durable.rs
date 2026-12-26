@@ -521,3 +521,149 @@ fn postponed_collection_rechecks_generation_and_live_readers() {
     assert_eq!(db.snapshots().expect("versions"), vec![next]);
     assert_eq!(db.verify(), Ok(1));
 }
+
+#[test]
+fn snapshot_transfer_pins_source_and_resumes_without_rewriting() {
+    use indicis::{CollectionReader, OpenOptions, export_snapshot, verify_snapshot};
+    use std::cell::{Cell, RefCell};
+    let source = tempfile::tempdir().expect("source");
+    let dest = tempfile::tempdir().expect("destination");
+    let rows = (0..1200)
+        .map(|n| Record::new("ns", n.to_string(), "same text"))
+        .collect();
+    let mut db = Database::import(
+        FileStore::open(source.path()).expect("writer"),
+        Weights::default(),
+        Options::default(),
+        rows,
+    )
+    .expect("import");
+    let initial = db.generation();
+    db.publish_directory(initial).expect("directory");
+    let g = db
+        .publish_postings_batch(db.generation(), 3)
+        .expect("partial");
+    let query = Request::literal("same");
+    let expected = db.search(&query, |_, id| id != "2").expect("oracle");
+    let root = format!("commit-{g}");
+    let copy = |cancel: &dyn Fn() -> bool| export_snapshot(source.path(), dest.path(), g, cancel);
+    let started = || {
+        std::fs::read_dir(dest.path())
+            .expect("list")
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy().starts_with("dir-"))
+    };
+    assert!(matches!(copy(&started), Err(Error::Cancelled)));
+    assert!(!dest.path().join(&root).exists());
+    let writer = RefCell::new(db);
+    let advanced = Cell::new(false);
+    let report = copy(&|| {
+        if started()
+            && !advanced.get()
+            && FileStore::open_readonly(source.path())
+                .expect("source")
+                .leased_generations()
+                .expect("leases")
+                .contains(&g)
+        {
+            let mut db = writer.borrow_mut();
+            let mut change = Changes::default();
+            change.records.push(Record::new("ns", "1", "new"));
+            let next = db.commit(g, change).expect("advance");
+            db.collect(next, 1, true).expect("collect");
+            assert!(db.snapshots().expect("pinned").contains(&g));
+            advanced.set(true);
+        }
+        false
+    })
+    .expect("resume");
+    assert!(advanced.get());
+    assert!(report.copied_objects > 0 && report.copied_objects < report.verified_objects);
+    assert!(!dest.path().join(format!("commit-{initial}")).exists());
+    let retry = copy(&|| false).expect("retry");
+    assert_eq!((retry.copied_bytes, retry.copied_objects), (0, 0));
+    let mut db = writer.into_inner();
+    let next = db.generation();
+    db.collect(next, 1, true).expect("release");
+    assert!(!db.snapshots().expect("snapshots").contains(&g));
+    let delta = export_snapshot(source.path(), dest.path(), next, || false).expect("incremental");
+    assert!(delta.copied_bytes > 0 && delta.copied_bytes < delta.verified_bytes);
+    drop(db);
+    source.close().expect("remove source");
+    let checked = verify_snapshot(dest.path(), g, || false).expect("verify");
+    assert_eq!(checked.root_digest, report.root_digest);
+    assert_eq!(checked.verified_bytes, report.verified_bytes);
+    let open = || FileStore::open_readonly(dest.path()).expect("copy");
+    let mut reader =
+        CollectionReader::open_snapshot(open(), g, OpenOptions::default(), |_, id| id != "2")
+            .expect("snapshot");
+    let got = reader.search(&query).expect("detached");
+    assert_eq!(
+        serde_json::to_value(got).expect("actual"),
+        serde_json::to_value(expected).expect("oracle")
+    );
+    let mut latest = Database::open(open(), Options::default()).expect("latest");
+    assert_eq!(latest.verify(), Ok(1200));
+    assert_eq!(latest.search(&query, |_, _| true).expect("new").total, 1199);
+}
+
+#[test]
+fn snapshot_conflicts_and_corruption_prevent_publication() {
+    use indicis::{export_snapshot, verify_snapshot};
+    let src = tempfile::tempdir().expect("source");
+    let dest = tempfile::tempdir().expect("copy");
+    let other = tempfile::tempdir().expect("other");
+    let make = |path: &std::path::Path, text| {
+        Database::import(
+            FileStore::open(path).expect("store"),
+            Weights::default(),
+            Options {
+                compression: 0,
+                ..Default::default()
+            },
+            vec![Record::new("ns", "1", text)],
+        )
+        .expect("build")
+    };
+    let db = make(src.path(), "first");
+    let g = db.generation();
+    let root = format!("commit-{g}");
+    let copy = || export_snapshot(src.path(), dest.path(), g, || false);
+    let files = FileStore::open_readonly(src.path()).expect("files");
+    let block = files
+        .list()
+        .expect("list")
+        .into_iter()
+        .find(|n| n.starts_with("block-"))
+        .expect("block");
+    std::fs::write(dest.path().join(&block), b"corrupt").expect("damage");
+    assert!(matches!(copy(), Err(Error::Invalid)));
+    assert!(!dest.path().join(&root).exists());
+    std::fs::remove_file(dest.path().join(&block)).expect("remove corruption");
+    let report = copy().expect("transfer");
+    assert_eq!(report.copied_bytes, report.verified_bytes);
+    let second = make(other.path(), "second");
+    assert_eq!(g, second.generation());
+    assert!(matches!(
+        export_snapshot(other.path(), dest.path(), g, || false),
+        Err(Error::AlreadyExists)
+    ));
+    assert_eq!(
+        verify_snapshot(dest.path(), g, || false)
+            .expect("original")
+            .root_digest,
+        report.root_digest
+    );
+    std::fs::write(dest.path().join(&block), b"broken").expect("damage");
+    assert!(matches!(
+        verify_snapshot(dest.path(), g, || false),
+        Err(Error::Invalid)
+    ));
+    std::fs::write(src.path().join(block), b"broken").expect("damage source");
+    let fresh = tempfile::tempdir().expect("fresh");
+    assert!(matches!(
+        export_snapshot(src.path(), fresh.path(), g, || false),
+        Err(Error::Invalid)
+    ));
+    assert!(!fresh.path().join(root).exists());
+}

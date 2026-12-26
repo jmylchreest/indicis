@@ -23,6 +23,44 @@ available for the reader's lifetime. A generation number alone cannot
 identify a trusted collection. If a writer can reclaim old data, use a
 [leased reader](host-store-leases.md) instead.
 
+## Export and verify a snapshot
+
+To share generation 3 of a plaintext ranked store, start with an empty
+private directory. Use separate trusted directories for source and destination.
+
+```sh
+mkdir -m 700 copy
+indicis db export-snapshot source 3 copy
+indicis db verify-snapshot copy 3
+```
+
+Rust provides `indicis::export_snapshot(source, destination, 3, || false)`
+and `indicis::verify_snapshot(destination, 3, || false)`. Go provides
+`indicis.ExportSnapshot(ctx, source, destination, 3)` and
+`indicis.VerifySnapshot(ctx, destination, 3)` with a native library that
+supports both actions.
+
+Export leases the source generation, so its lease directory must be writable.
+It locks the destination for writing, checks existing objects by digest,
+copies missing dependencies and publishes the commit last. Retry after
+interruption or uncertain I/O with the same arguments. A different commit
+at the same generation or a damaged existing object fails the export.
+For incremental copies, reuse the destination only for the same collection.
+Even an unchanged export reads and verifies the destination objects.
+
+Verification needs no write access. Keep the generation stable throughout
+verification and subsequent reads. Compare the reported `root_digest`
+with the exporter's SHA-256 of the complete commit file received through
+a trusted channel. This checks the stored bytes reachable from that root.
+It does not authenticate the publisher or rebuild the index. Counts include
+the commit and count shared references on each visit. Use the fixed
+snapshot reader above to query the verified copy.
+
+**The copy contains all namespaces and fields in plaintext.** Export applies
+no reader access filter. Incremental destinations retain earlier generations
+and interrupted copies can leave unpublished objects. Use a fresh directory
+for a single publication and share it only with authorised recipients.
+
 ## Try a ranked store
 
 Run from the repository root with a fresh destination.

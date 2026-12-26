@@ -180,6 +180,13 @@ impl Segment {
         if posting_id(&data) != entry.name {
             return Err(Error::Invalid);
         }
+        Self::from_verified(data, entry)
+    }
+
+    pub(in crate::engine::durable) fn from_verified(
+        data: Zeroizing<Vec<u8>>,
+        entry: &PostingEntry,
+    ) -> Result<Option<Self>, Error> {
         let raw = if entry.compressed {
             codec::decode(&data)?
         } else {
@@ -241,11 +248,20 @@ impl Segment {
     }
 
     pub(in crate::engine::durable) fn retain_pages(&self, live: &mut BTreeSet<String>) {
-        if self.paged {
-            for digest in self.raw[HEADER + self.terms * STRIDE..].as_chunks::<32>().0 {
-                live.insert(page_name(digest));
-            }
-        }
+        live.extend(self.page_names());
+    }
+
+    pub(in crate::engine::durable) fn page_names(&self) -> impl Iterator<Item = String> {
+        let start = if self.paged {
+            HEADER + self.terms * STRIDE
+        } else {
+            self.raw.len()
+        };
+        self.raw[start..]
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|digest| page_name(digest))
     }
 
     fn fetch(
@@ -476,6 +492,9 @@ mod tests {
                 assert_eq!(diag.paged.expect("paged").posting_reads, expected);
             }
         }
+        let copy = tempfile::tempdir().expect("destination");
+        let copied =
+            crate::export_snapshot(dir.path(), copy.path(), generation, || false).expect("copy");
         let lease = db.store.acquire_lease(generation).expect("lease");
         let next = db
             .commit(
@@ -491,5 +510,20 @@ mod tests {
         drop(lease);
         db.collect(next, 1, true).expect("collect retired");
         assert_eq!(pages(&db), 0);
+        let verified =
+            crate::verify_snapshot(copy.path(), generation, || false).expect("verify copy");
+        assert_eq!(copied.root_digest, verified.root_digest);
+        let files = FileStore::open_readonly(copy.path()).expect("open copy");
+        let page = files
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|name| is_page(name))
+            .expect("list page");
+        std::fs::write(copy.path().join(page), b"damaged").expect("corrupt");
+        assert!(matches!(
+            crate::verify_snapshot(copy.path(), generation, || false),
+            Err(Error::Invalid)
+        ));
     }
 }
