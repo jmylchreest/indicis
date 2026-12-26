@@ -2,6 +2,27 @@
 
 Use `Index` for caller-owned memory, `Database<S>` for a durable ranked collection and [paged timelines](segments.md) for literal history lookup. All three run synchronously. The ranked store is experimental. CLI storage is **plaintext**. Rust applications can opt into the encrypted adapter below. Use a private directory, screened data and a trusted client policy. Only expose a collection the caller may access.
 
+## Open a fixed snapshot
+
+Use a fixed snapshot when the host already protects an immutable directory,
+such as a complete copy of a published generation. In Rust, pass a
+`FileStore::open_readonly(path)?` or another `Storage` to
+`CollectionReader::open_snapshot(store, generation, options, allow)`.
+In Go, use `indicis.OpenSnapshot(ctx, path, generation, opts)` and close the
+reader when finished. The Go call requires a native library with the
+`open_snapshot` action. Older libraries reject the request.
+
+Supply a positive generation from a trusted publication. The reader opens
+that exact manifest without listing the directory or creating a lease.
+Lazy and budgeted readers read only the root at open. Other objects are
+checked as needed. Full residency loads the authorised records. Refresh
+returns the same generation even if a newer manifest exists.
+
+The host must authenticate the source and keep every referenced object
+available for the reader's lifetime. A generation number alone cannot
+identify a trusted collection. If a writer can reclaim old data, use a
+[leased reader](host-store-leases.md) instead.
+
 ## Try a ranked store
 
 Run from the repository root with a fresh destination.

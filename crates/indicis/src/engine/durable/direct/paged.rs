@@ -273,8 +273,19 @@ impl<S: Storage> PagedReader<S> {
     /// # Errors
     /// Rejects missing, invalid or inaccessible manifests.
     pub fn open(store: S, options: PageOptions) -> Result<Self, Error> {
-        Ok(Self {
-            db: Database::open_root(store, Options::default())?,
+        let latest = super::super::versions(&store)?
+            .pop()
+            .ok_or(Error::Unavailable)?;
+        let root = super::super::manifest_root(&store, latest)?;
+        Ok(Self::from_database(
+            Database::from_manifest(store, root, Options::default()),
+            options,
+        ))
+    }
+
+    pub(in crate::engine::durable) fn from_database(db: Database<S>, options: PageOptions) -> Self {
+        Self {
+            db,
             pages: Pages {
                 options,
                 stats: PageStats::default(),
@@ -286,7 +297,7 @@ impl<S: Storage> PagedReader<S> {
             posting_cache: Map::new(),
             spill: None,
             lease: None,
-        })
+        }
     }
     /// Attach an advisory-locked `ReaderLease` so this
     /// reader pins its current generation against concurrent GC and advances the

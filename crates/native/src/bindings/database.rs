@@ -10,18 +10,11 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
-    OpenUnified {
-        path: String,
-        residency: indicis::Residency,
-        #[serde(default)]
-        engines: Vec<indicis::Engine>,
-        #[serde(default)]
-        prepare: bool,
-        budget: usize,
-        workspace: usize,
-        pool: Option<super::ranked::Pool>,
-        #[serde(default)]
-        read_only: bool,
+    OpenUnified(OpenUnifiedReq),
+    OpenSnapshot {
+        generation: u64,
+        #[serde(flatten)]
+        options: OpenUnifiedReq,
     },
     OpenPaged {
         path: String,
@@ -395,14 +388,18 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
     store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
 }
 
-struct OpenUnifiedReq {
+#[derive(Deserialize)]
+pub(super) struct OpenUnifiedReq {
     path: String,
     residency: indicis::Residency,
+    #[serde(default)]
     engines: Vec<indicis::Engine>,
+    #[serde(default)]
     prepare: bool,
     budget: usize,
     workspace: usize,
     pool: Option<super::ranked::Pool>,
+    #[serde(default)]
     read_only: bool,
 }
 
@@ -468,28 +465,26 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
-        Action::OpenUnified {
-            path,
-            residency,
-            engines,
-            prepare,
-            budget,
-            workspace,
-            pool,
-            read_only,
-        } => open_unified(
-            host,
-            OpenUnifiedReq {
-                path,
-                residency,
-                engines,
-                prepare,
-                budget,
-                workspace,
-                pool,
-                read_only,
-            },
-        ),
+        Action::OpenUnified(req) => open_unified(host, req),
+        Action::OpenSnapshot {
+            generation,
+            options,
+        } => {
+            let reader = indicis::CollectionReader::open_snapshot(
+                FileStore::open_readonly(&options.path)?,
+                generation,
+                indicis::OpenOptions {
+                    residency: options.residency,
+                    engines: options.engines,
+                    prepare: options.prepare,
+                    budget: options.budget,
+                    workspace: options.workspace,
+                    shared: options.pool.map(super::ranked::Pool::resolve).transpose()?,
+                },
+                |_, _| true,
+            )?;
+            store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
+        }
         Action::OpenPaged {
             path,
             cache,
@@ -503,7 +498,9 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::OpenUnified { .. } | Action::OpenPaged { .. } => return Err(Error::Invalid),
+        Action::OpenUnified(_) | Action::OpenSnapshot { .. } | Action::OpenPaged { .. } => {
+            return Err(Error::Invalid);
+        }
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
         Action::Open {
             path,
