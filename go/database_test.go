@@ -316,3 +316,34 @@ func TestHostBudgetAcrossPublish(t *testing.T) {
 		}
 	}
 }
+
+func TestDeferredWriter(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := (NativeClient{}).CreateWriter(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	row := Record{Namespace: "n", ID: "1", Text: "fresh"}
+	if _, err = d.Commit(ctx, 1, Changes{Records: []Record{row}}); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	w, err := OpenWriter(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for i := 0; i < 2; i++ {
+		r, _, err := w.Search(ctx, Query{Text: "fresh"})
+		if err != nil || len(r.Hits) != 1-i {
+			t.Fatal(r, err)
+		}
+		if i == 0 {
+			if _, err = w.Commit(ctx, 2, Changes{Delete: []Key{{"n", "1"}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
