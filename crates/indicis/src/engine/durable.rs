@@ -1184,28 +1184,6 @@ impl Cache {
 mod legacy {
     use super::*;
     #[test]
-    fn verification_rejects_duplicates_and_misplaced_records() {
-        let tmp = tempfile::tempdir().expect("directory");
-        let mut db = Database::import(
-            FileStore::open(tmp.path()).expect("lease"),
-            Weights::default(),
-            Options::default(),
-            vec![Record::new("a", "1", "item")],
-        )
-        .expect("import");
-        let mut m = db.head.clone();
-        let slot = bucket("a", "1");
-        let blocks = m.blocks.remove(&slot).expect("slot");
-        m.blocks
-            .insert(slot, vec![blocks[0].clone(), blocks[0].clone()]);
-        assert_eq!(db.verify_manifest(&m), Err(Error::Invalid));
-        m.blocks.clear();
-        m.blocks.insert(slot ^ 1, blocks);
-        assert_eq!(db.verify_manifest(&m), Err(Error::Invalid));
-        assert_eq!(db.verify(), Ok(1));
-    }
-
-    #[test]
     fn writer_skips_only_disjoint_blocks() {
         let mut cache = WriteKeys::default();
         let r = Record::new("a", "1", "test");
@@ -1250,6 +1228,28 @@ mod legacy {
         assert!(db.head.blocks[&0].iter().any(|b| b.name == last));
         assert_eq!(db.verify().expect("verify"), binary::ROWS + 9);
     }
+    #[test]
+    fn verification_rejects_duplicates_and_misplaced_records() {
+        let tmp = tempfile::tempdir().expect("directory");
+        let mut db = Database::import(
+            FileStore::open(tmp.path()).expect("lease"),
+            Weights::default(),
+            Options::default(),
+            vec![Record::new("a", "1", "item")],
+        )
+        .expect("import");
+        let mut m = db.head.clone();
+        let slot = bucket("a", "1");
+        let blocks = m.blocks.remove(&slot).expect("slot");
+        m.blocks
+            .insert(slot, vec![blocks[0].clone(), blocks[0].clone()]);
+        assert_eq!(db.verify_manifest(&m), Err(Error::Invalid));
+        m.blocks.clear();
+        m.blocks.insert(slot ^ 1, blocks);
+        assert_eq!(db.verify_manifest(&m), Err(Error::Invalid));
+        assert_eq!(db.verify(), Ok(1));
+    }
+
     #[test]
     fn read_and_upgrade_original_json() {
         let tmp = tempfile::tempdir().expect("dir");

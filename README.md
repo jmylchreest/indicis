@@ -223,10 +223,6 @@ These historical measurements predate the migration to Rust. See the [reproducti
 
 Indicis is experimental. See the [documentation](docs/README.md), [changelog](CHANGELOG.md) and [contributing guide](CONTRIBUTING.md).
 
-## Licence
-
-Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.
-
 ### Disk-backed weighted literal search
 
 Call `Database::publish_postings` (Go `PublishPostings`) to opt in. For a
@@ -245,20 +241,13 @@ changed buckets. One bucket must fit the storage object limit. The cache
 budget bounds retained segments, not transient decoding or process RSS.
 Older paged readers ignore postings for multi-field queries.
 
-### Observing a search
-
-Use `CollectionReader::search_with_diagnostics` or Go
-`CollectionReader.SearchWithDiagnostics` with the matching native build.
-The call runs the query once. Full mode returns resident engine selection,
-fallback and execution counters. Paged modes report the effective residency,
-published segments, actual posting reads and cache hits, buckets restricted
-or rejected, blocks visited or skipped, primary page activity and retained
-bytes. Empty fallback means the plan permits posting lookups. Check `used`
-for actual restrictions, especially on partially indexed generations.
-
-Keep counters within a trusted administrative boundary. They omit input
-values but pre-verification candidates can include inaccessible records.
-Existing search calls keep their original wire format.
+The uncompressed IMFP v1 payload starts with ASCII `IMFP`, byte 1, then
+the row and dictionary counts as little-endian u32 values. Each dictionary
+entry contains three raw bytes in ascending lexicographic order and a
+little-endian u32 absolute end offset. Lists start after the dictionary
+and end exactly at the payload boundary. Each list encodes increasing
+one-based row numbers as unsigned LEB128 deltas from zero. The existing
+posting compression flag and 64 MiB object limit apply.
 
 ### Selective reads for weighted postings
 
@@ -274,3 +263,29 @@ and leased roots. Collection removes retired `plist-` objects.
 Readers still accept inline v1. Explicit publication upgrades large inline
 segments. Upgrade readers before publishing v2. Earlier experimental readers
 that only understand IMFP v1 cannot decode v2.
+
+The v2 directory uses the same offsets into the logical uncompressed
+stream. Replace the inline lists with one 32-byte SHA-256 digest per
+128 KiB list page, in page order. Each digest covers the stored page
+bytes and gives its lowercase hexadecimal name after the `plist-` prefix.
+Only the final page may be shorter. The root compression flag covers
+both the directory and its pages.
+
+### Observing a search
+
+Use `CollectionReader::search_with_diagnostics` or Go
+`CollectionReader.SearchWithDiagnostics` with the matching native build.
+The call runs the query once. Full mode returns resident engine selection,
+fallback and execution counters. Paged modes report the effective residency,
+published segments, posting object reads (including list pages) and dictionary cache hits, buckets restricted
+or rejected, blocks visited or skipped, primary page activity and retained
+bytes. Empty fallback means the plan permits posting lookups. Check `used`
+for actual restrictions, especially on partially indexed generations.
+
+Keep counters within a trusted administrative boundary. They omit input
+values but pre-verification candidates can include inaccessible records.
+Existing search calls keep their original wire format.
+
+## Licence
+
+Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.

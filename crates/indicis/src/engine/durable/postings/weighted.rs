@@ -223,27 +223,34 @@ impl Segment {
         &self,
         store: &impl Storage,
         range: std::ops::Range<usize>,
+        cached: &mut Option<(usize, Zeroizing<Vec<u8>>)>,
+        reads: &mut usize,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let split = HEADER + self.terms * STRIDE;
         let first = (range.start - split) / PAGE;
         let last = (range.end - 1 - split) / PAGE;
         let mut out = Zeroizing::new(Vec::with_capacity(range.len()));
         for page in first..=last {
-            let at = split + page * 32;
-            let digest = self.raw.get(at..at + 32).ok_or(Error::Invalid)?;
-            let bytes = store.get(&page_name(digest))?;
-            if Sha256::digest(&bytes)[..] != *digest {
-                return Err(Error::Invalid);
-            }
-            let raw = if self.compressed {
-                codec::decode_limited(&bytes, PAGE as u64)?
-            } else {
-                bytes
-            };
             let base = split + page * PAGE;
-            if raw.len() != (self.end - base).min(PAGE) {
-                return Err(Error::Invalid);
+            if cached.as_ref().is_none_or(|(index, _)| *index != page) {
+                let at = split + page * 32;
+                let digest = self.raw.get(at..at + 32).ok_or(Error::Invalid)?;
+                let bytes = store.get(&page_name(digest))?;
+                if Sha256::digest(&bytes)[..] != *digest {
+                    return Err(Error::Invalid);
+                }
+                let raw = if self.compressed {
+                    codec::decode_limited(&bytes, PAGE as u64)?
+                } else {
+                    bytes
+                };
+                if raw.len() != (self.end - base).min(PAGE) {
+                    return Err(Error::Invalid);
+                }
+                *cached = Some((page, raw));
+                *reads += 1;
             }
+            let (_, raw) = cached.as_ref().ok_or(Error::Invalid)?;
             out.extend_from_slice(
                 &raw[range.start.saturating_sub(base)..(range.end - base).min(PAGE)],
             );
@@ -279,6 +286,7 @@ impl Segment {
         store: &impl Storage,
         terms: &[&str],
         workspace: usize,
+        reads: &mut usize,
     ) -> Result<Option<Vec<u32>>, Error> {
         let mut lists = Vec::new();
         for gram in terms.iter().flat_map(|t| t.as_bytes().windows(3)) {
@@ -298,6 +306,8 @@ impl Segment {
             return Ok(None);
         }
         let mut hits = Vec::with_capacity(bound);
+        // Nearby grams often share a page. Keep one verified page for this bucket only.
+        let mut cached = None;
         // A subset of necessary grams is conservative. Bound work on repetitive queries.
         for (i, range) in lists.into_iter().take(12).enumerate() {
             // Verification checks every term. Once candidates are sparse, avoid
@@ -307,7 +317,7 @@ impl Segment {
             }
             let loaded;
             let list = if self.paged {
-                loaded = self.fetch(store, range)?;
+                loaded = self.fetch(store, range, &mut cached, reads)?;
                 loaded.as_slice()
             } else {
                 self.raw.get(range).ok_or(Error::Invalid)?
@@ -373,7 +383,7 @@ mod tests {
             let mut live = BTreeSet::new();
             segment.retain_pages(&mut live);
             assert_eq!(live.len(), 2);
-            let query = |text: &str| segment.intersect(&store, &[text], 2 << 20);
+            let query = |text: &str| segment.intersect(&store, &[text], 2 << 20, &mut 0);
             assert_eq!(
                 query("abc").expect("cross-page").expect("candidates").len(),
                 PAGE + 8
@@ -417,6 +427,26 @@ mod tests {
                 .count()
         };
         assert!(pages(&db) > 0);
+        {
+            use crate::{CollectionReader, OpenOptions, Request, Residency};
+            let mut reader = CollectionReader::open(
+                FileStore::open_readonly(dir.path()).expect("reader store"),
+                OpenOptions {
+                    residency: Residency::Budgeted,
+                    budget: 4 << 20,
+                    ..Default::default()
+                },
+                |_, _| true,
+            )
+            .expect("reader");
+            for expected in [2, 1] {
+                let (hits, diag) = reader
+                    .search_with_diagnostics(&Request::literal("aaa aab"))
+                    .expect("search");
+                assert_eq!(hits.total, 256);
+                assert_eq!(diag.paged.expect("paged").posting_reads, expected);
+            }
+        }
         let lease = db.store.acquire_lease(generation).expect("lease");
         let next = db
             .commit(

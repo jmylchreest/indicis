@@ -50,9 +50,9 @@ pub struct PagedDiagnostics {
     pub blocks_visited: usize,
     /// Primary blocks bypassed by all restrictions combined.
     pub blocks_skipped: usize,
-    /// Posting lookups served by retained segments.
+    /// Posting roots served by retained segments.
     pub posting_hits: usize,
-    /// Posting lookups requiring storage.
+    /// Posting objects fetched from storage, including weighted list pages.
     pub posting_reads: usize,
     /// Primary page hits during this search including projection.
     pub hits: u64,
@@ -421,7 +421,7 @@ impl<S: Storage> PagedReader<S> {
     /// Return results and counters from a single execution on the pinned generation.
     /// # Errors
     /// Propagates the same failures as [`Self::search_until`].
-    pub fn search_with_diagnostics_until(
+    pub(in crate::engine::durable) fn search_with_diagnostics_until(
         &mut self,
         q: &Request,
         allow: impl Fn(&str, &str) -> bool,
@@ -476,34 +476,44 @@ impl<S: Storage> PagedReader<S> {
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
         let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
-        let fallback = if q.subsequence {
-            Some("subsequence")
-        } else if q.syntax {
-            Some("syntax")
-        } else if q.vector.is_some() {
-            Some("vector")
-        } else if q.analyser.is_some() {
-            Some("analyser")
-        } else if terms.is_empty() {
-            Some("empty")
-        } else if weighted && !terms.iter().any(|s| s.len() >= 3) {
-            Some("short_terms")
-        } else if weighted
-            && w.policy
-                .as_ref()
-                .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
-        {
-            Some("field_analyser")
-        } else if !is_direct && !weighted {
-            Some("unsupported_fields")
-        } else if self.db.head.postings.is_empty() {
-            Some("unpublished")
-        } else {
-            None
-        };
-        let use_postings = fallback.is_none();
+        let use_postings = (is_direct
+            || (weighted
+                && terms.iter().any(|s| s.len() >= 3)
+                && w.policy
+                    .as_ref()
+                    .is_none_or(|p| p.values().all(|f| f.analyser.is_none()))))
+            && !q.subsequence
+            && !q.syntax
+            && q.vector.is_none()
+            && q.analyser.is_none()
+            && !terms.is_empty()
+            && !self.db.head.postings.is_empty();
         if let Some(d) = &mut diagnostics {
-            d.fallback = fallback;
+            d.fallback = if use_postings {
+                None
+            } else if q.subsequence {
+                Some("subsequence")
+            } else if q.syntax {
+                Some("syntax")
+            } else if q.vector.is_some() {
+                Some("vector")
+            } else if q.analyser.is_some() {
+                Some("analyser")
+            } else if terms.is_empty() {
+                Some("empty")
+            } else if weighted && !terms.iter().any(|s| s.len() >= 3) {
+                Some("short_terms")
+            } else if weighted
+                && w.policy
+                    .as_ref()
+                    .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
+            {
+                Some("field_analyser")
+            } else if !is_direct && !weighted {
+                Some("unsupported_fields")
+            } else {
+                Some("unpublished")
+            };
         }
         if self.db.head.version == 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
@@ -513,21 +523,12 @@ impl<S: Storage> PagedReader<S> {
                     return Err(Error::Cancelled);
                 }
                 let candidates = if use_postings {
-                    if let Some(d) = &mut diagnostics
-                        && let Some(entry) = self.db.head.postings.get(&slot)
-                    {
-                        if self.posting_cache.contains_key(&entry.name) {
-                            d.posting_hits += 1;
-                        } else {
-                            d.posting_reads += 1;
-                        }
-                    }
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
                         &mut self.posting_cache,
-                        &self.db.head.postings,
-                        slot,
+                        self.db.head.postings.get(&slot),
+                        diagnostics.as_deref_mut(),
                         weighted,
                         &terms,
                     )?
@@ -601,21 +602,12 @@ impl<S: Storage> PagedReader<S> {
         } else {
             for (&slot, blocks) in &self.db.head.blocks {
                 let candidates = if use_postings {
-                    if let Some(d) = &mut diagnostics
-                        && let Some(entry) = self.db.head.postings.get(&slot)
-                    {
-                        if self.posting_cache.contains_key(&entry.name) {
-                            d.posting_hits += 1;
-                        } else {
-                            d.posting_reads += 1;
-                        }
-                    }
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
                         &mut self.posting_cache,
-                        &self.db.head.postings,
-                        slot,
+                        self.db.head.postings.get(&slot),
+                        diagnostics.as_deref_mut(),
                         weighted,
                         &terms,
                     )?
@@ -701,17 +693,23 @@ fn bucket_candidates(
     store: &impl Storage,
     pages: &mut Pages,
     cache: &mut Map<String, RetainedPosting>,
-    postings: &Map<u8, super::super::postings::PostingEntry>,
-    slot: u8,
+    entry: Option<&super::super::postings::PostingEntry>,
+    mut diagnostics: Option<&mut PagedDiagnostics>,
     weighted: bool,
     terms: &[&str],
 ) -> Result<Option<Vec<u32>>, Error> {
-    let Some(entry) = postings.get(&slot) else {
+    let Some(entry) = entry else {
         return Ok(None);
     };
     let seg = if let Some(cached) = cache.get(&entry.name) {
+        if let Some(d) = &mut diagnostics {
+            d.posting_hits += 1;
+        }
         Arc::clone(&cached.segment)
     } else {
+        if let Some(d) = &mut diagnostics {
+            d.posting_reads += 1;
+        }
         let loaded = Arc::new(if weighted {
             let Some(segment) = weighted::Segment::read(store, entry)? else {
                 return Ok(None);
@@ -742,7 +740,14 @@ fn bucket_candidates(
         loaded
     };
     let seg = match seg.as_ref() {
-        CachedPosting::Weighted(s) => return s.intersect(store, terms, pages.options.workspace),
+        CachedPosting::Weighted(s) => {
+            let mut reads = 0;
+            let result = s.intersect(store, terms, pages.options.workspace, &mut reads)?;
+            if let Some(d) = diagnostics {
+                d.posting_reads += reads;
+            }
+            return Ok(result);
+        }
         CachedPosting::Primary(s) => s,
     };
     let mut stats = super::super::postings::PostingStats::default();
