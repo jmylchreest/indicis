@@ -346,7 +346,10 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
                         reader.residency(),
                         indicis::Residency::Lazy | indicis::Residency::Budgeted
                     ) {
-                        lease.update(reader.generation())?;
+                        // The reader must match the generation pinned before open.
+                        if reader.generation() != candidate {
+                            continue;
+                        }
                         opened = Some(reader.with_lease(lease));
                     } else {
                         drop(lease);
@@ -419,7 +422,10 @@ fn open_paged(
                 },
             ) {
                 Ok(reader) => {
-                    lease.update(reader.generation())?;
+                    // The reader must match the generation pinned before open.
+                    if reader.generation() != candidate {
+                        continue;
+                    }
                     opened = Some(reader.with_lease(lease));
                     break;
                 }
