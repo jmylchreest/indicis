@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 
 const PAGED: &[u8; 5] = b"IMFP\x02";
-const PAGE: usize = 128 * 1024;
+pub(in crate::engine::durable) const PAGE: usize = 128 * 1024;
 
 fn page_name(digest: &[u8]) -> String {
     crate::digest_path("plist-", digest, "")

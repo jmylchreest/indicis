@@ -10,6 +10,17 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    SnapshotCapabilities,
+    DescribeSnapshot {
+        path: String,
+        generation: u64,
+        collection: String,
+        inventory: Option<String>,
+    },
+    VerifyContract {
+        path: String,
+        contract: Box<indicis::SnapshotContract>,
+    },
     StageReplica {
         path: String,
         destination: String,
@@ -516,6 +527,33 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::SnapshotCapabilities => host.reply(&indicis::snapshot_capabilities()),
+        Action::DescribeSnapshot {
+            path,
+            generation,
+            collection,
+            inventory,
+        } => match indicis::describe_snapshot(
+            path,
+            generation,
+            &collection,
+            inventory.as_deref().map(std::path::Path::new),
+            || cancelled(host),
+        ) {
+            Ok(contract) => host.reply(&contract),
+            Err(Error::AlreadyExists) => failure(host, "conflict"),
+            Err(e) => Err(e),
+        },
+        Action::VerifyContract { path, contract } => {
+            indicis::verify_contract(path, &contract, || cancelled(host))?;
+            host.reply(&contract)
+        }
+        other => run_storage(host, other),
+    }
+}
+
+fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
         Action::StageReplica {
             path,
             destination,
@@ -606,7 +644,10 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::StageReplica { .. }
+        Action::SnapshotCapabilities
+        | Action::DescribeSnapshot { .. }
+        | Action::VerifyContract { .. }
+        | Action::StageReplica { .. }
         | Action::SearchPlaced { .. }
         | Action::SearchPartitions { .. }
         | Action::CreateOverlay { .. }

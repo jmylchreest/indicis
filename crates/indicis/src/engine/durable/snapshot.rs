@@ -4,6 +4,9 @@ use super::{
     decode_root, directory, generation, postings,
 };
 use std::path::Path;
+mod contract;
+use contract::Kind;
+pub use contract::*;
 
 /// Counts include the commit object. Shared references count once per visit.
 #[derive(Debug, Default, Serialize)]
@@ -139,6 +142,7 @@ pub fn create_overlay(
 }
 
 struct Transfer<'a> {
+    inventory: Option<&'a mut contract::Inventory>,
     source: FileStore,
     destination: Option<FileStore>,
     report: SnapshotReport,
@@ -180,6 +184,7 @@ impl<'a> Transfer<'a> {
             return Err(Error::Invalid);
         }
         let mut transfer = Self {
+            inventory: None,
             budget: u64::MAX,
             link: expected.is_some(),
             source,
@@ -214,10 +219,16 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    fn object(&mut self, name: &str, prefix: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    fn object(
+        &mut self,
+        name: &str,
+        kind: Kind,
+        compressed: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
         if (self.cancel)() {
             return Err(Error::Cancelled);
         }
+        let prefix = kind.prefix();
         if !name.starts_with(prefix) || name.len() != prefix.len() + 64 {
             return Err(Error::Invalid);
         }
@@ -238,6 +249,9 @@ impl<'a> Transfer<'a> {
         if crate::digest_path(prefix, &Sha256::digest(&data), "") != name {
             return Err(Error::Invalid);
         }
+        if let Some(inventory) = &mut self.inventory {
+            inventory.object(name, kind, compressed, &data)?;
+        }
         self.record(name, &data, existing)?;
         Ok(data)
     }
@@ -245,7 +259,11 @@ impl<'a> Transfer<'a> {
     fn blocks(&mut self, blocks: Vec<Block>) -> Result<(), Error> {
         for block in blocks {
             block.validate()?;
-            self.object(&block.name, "block-")?;
+            self.object(
+                &block.name,
+                Kind::Primary(block.binary, block.codec),
+                block.compressed,
+            )?;
         }
         Ok(())
     }
@@ -258,7 +276,11 @@ impl<'a> Transfer<'a> {
         // descriptor and defeats the purpose of a streaming snapshot copy.
         let mut stack: Vec<_> = root.directory.into_values().collect();
         while let Some(entry) = stack.pop() {
-            let data = self.object(&entry.name, "dir-")?;
+            let data = self.object(
+                &entry.name,
+                Kind::Directory(entry.tree, entry.codec),
+                entry.compressed,
+            )?;
             let raw = if entry.compressed {
                 codec::decode(&data)?
             } else {
@@ -275,14 +297,14 @@ impl<'a> Transfer<'a> {
             }
         }
         if let Some(name) = root.catalogue.and_then(|c| c.ids) {
-            self.object(&name, "block-")?;
+            self.object(&name, Kind::Catalogue, root.compression != Some(0))?;
         }
         for entry in root.postings.into_values() {
             entry.validate()?;
-            let data = self.object(&entry.name, "post-")?;
+            let data = self.object(&entry.name, Kind::Posting, entry.compressed)?;
             if let Some(segment) = postings::weighted::Segment::from_verified(data, &entry)? {
                 for name in segment.page_names() {
-                    self.object(&name, "plist-")?;
+                    self.object(&name, Kind::Page, entry.compressed)?;
                 }
             }
         }
@@ -412,6 +434,7 @@ pub fn stage_replica(
         return Err(Error::Invalid);
     }
     let mut transfer = Transfer {
+        inventory: None,
         source,
         destination: Some(dst),
         link: false,
