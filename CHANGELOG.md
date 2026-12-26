@@ -10,6 +10,8 @@
 
 ### Changed
 
+- Deferred Go writers reuse one OS thread for commits to reduce native memory growth during imports. Close the writer to release the worker.
+
 - Durable writes skip disjoint immutable blocks. Collection verifies retained generations one bucket at a time to reduce peak memory.
 - Paged searches skip record allocation when a required literal is absent from the decoded page.
 

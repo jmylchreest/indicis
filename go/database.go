@@ -32,6 +32,8 @@ type DatabaseStats struct {
 // Database owns a durable store or a rebuildable host view. Copies share a lifetime.
 type Database struct{ state *databaseState }
 type databaseState struct {
+	deferred   bool
+	commits    chan func()
 	mu         sync.RWMutex
 	revoked    *atomic.Bool
 	revokeOnce *sync.Once
@@ -76,6 +78,10 @@ func (s *databaseState) close() {
 	s.mu.Lock()
 	id := s.id
 	s.id = 0
+	if s.commits != nil {
+		close(s.commits)
+		s.commits = nil
+	}
 	s.mu.Unlock()
 	if id != 0 {
 		runtime.SetFinalizer(s, nil)
@@ -98,6 +104,7 @@ func openIndex(ctx context.Context, req dbRequest) (*Database, error) {
 	}
 	state := newDatabaseState(id, new(atomic.Bool), new(sync.Once), make(chan struct{}))
 	state.bytes = n
+	state.deferred = req.DeferResident
 	return &Database{state}, nil
 }
 
@@ -111,7 +118,35 @@ func OpenDatabase(ctx context.Context, path string) (*Database, error) {
 	return openIndex(ctx, dbRequest{Action: "open", Path: path})
 }
 
+// runCommit is called under the exclusive state lock. Keep successive native
+// allocations on one thread so an import does not grow a separate allocator
+// arena per scheduler thread. The worker must not retain the database between
+// calls, otherwise its finalizer cannot run.
+func (s *databaseState) runCommit(call func()) {
+	if s.commits == nil {
+		s.commits = make(chan func())
+		go commitLoop(s.commits)
+	}
+	done := make(chan any, 1)
+	s.commits <- func() {
+		defer func() { done <- recover() }()
+		call()
+	}
+	if failure := <-done; failure != nil {
+		panic(failure)
+	}
+}
+
+func commitLoop(queue <-chan func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for call := range queue {
+		call()
+	}
+}
+
 // CreateWriter creates a database and requests deferred resident construction.
+// The first durable write starts one OS-thread-bound worker until Close.
 // Search, Pin or Refresh materialises the snapshot. Older libraries may build it eagerly.
 func (c NativeClient) CreateWriter(ctx context.Context, path string) (*Database, error) {
 	return openIndex(ctx, dbRequest{Action: "create", Path: path, Weights: c.Weights, DeferResident: true})
@@ -161,7 +196,17 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 		Result  Result
 	}
 	check := s.check(ctx)
-	n, err := native.DatabaseCallUntil(check, req, &reply, nil)
+	var n int
+	var err error
+	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
+	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_directory") {
+		if err := check(); err != nil {
+			return Result{}, DatabaseStats{}, err
+		}
+		s.runCommit(call)
+	} else {
+		call()
+	}
 	if reply.Failure == "ambiguous" {
 		err = ErrAmbiguous
 	}
