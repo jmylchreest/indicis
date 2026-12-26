@@ -1502,3 +1502,53 @@ fn reject_damaged_posting_on_republication() {
     assert_eq!(db.publish_postings(), Err(Error::Invalid));
     assert_eq!(db.generation(), next);
 }
+
+#[test]
+fn weighted_diagnostics_use_the_published_dictionary() {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let mut row = Record::new("ns", "1", "xyz");
+    row.fields.insert("title".into(), "abc".into());
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options {
+            compression: 0,
+            ..Default::default()
+        },
+        vec![row],
+    )
+    .expect("import");
+    db.publish_postings().expect("publish");
+    // IMFP v1 lists follow the 13-byte header and two sorted seven-byte entries.
+    let expected = b"IMFP\x01\x01\0\0\0\x02\0\0\0abc\x1c\0\0\0xyz\x1d\0\0\0\x01\x01";
+    assert!(
+        store
+            .inner
+            .lock()
+            .expect("lock")
+            .values()
+            .any(|v| v == expected)
+    );
+    let mut reader = CollectionReader::open(
+        store,
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 1 << 20,
+            ..Default::default()
+        },
+        |_, _| true,
+    )
+    .expect("open");
+    let (hits, diagnostics) = reader
+        .search_with_diagnostics(&Request::literal("abc"))
+        .expect("search");
+    let counters = diagnostics.paged.expect("paged");
+    assert_eq!((hits.total, counters.used, counters.candidates), (1, 1, 1));
+    let (_, short) = reader
+        .search_with_diagnostics(&Request::literal("ab"))
+        .expect("short");
+    assert_eq!(short.paged.expect("paged").fallback, Some("short_terms"));
+}
