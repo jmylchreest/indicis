@@ -56,7 +56,8 @@ pub struct ReaderLease {
 impl ReaderLease {
     // Keep both generations pinned until the caller has rechecked the head.
     pub(super) fn successor(&self, current: u64, generation: u64) -> Result<Self, Error> {
-        if fs::read_to_string(&self.gen_path).map_err(io)? != current.to_string() {
+        let recorded = fs::read_to_string(&self.gen_path).map_err(io)?;
+        if recorded.trim() != current.to_string() {
             return Err(Error::Unavailable);
         }
         let root = self
@@ -272,11 +273,11 @@ impl Storage for FileStore {
             };
             let lock_path = entry.path();
             let gen_path = dir.join(format!("lease-{stem}.gen"));
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .map_err(io)?;
+            let file = match File::options().read(true).write(true).open(&lock_path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(e)),
+            };
             match file.try_lock() {
                 Ok(()) => {
                     // Owning process is gone; safe to reap stale lease files.

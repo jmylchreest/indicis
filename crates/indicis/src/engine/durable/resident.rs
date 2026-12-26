@@ -15,7 +15,7 @@ mod planner;
 mod updates;
 use super::super::Row;
 pub use planner::*;
-const MAX: usize = 4_000_000;
+const MAX_BATCH_ROWS: usize = 4_000_000;
 
 #[derive(Clone, Copy)]
 struct Span(u32, u32);
@@ -229,7 +229,6 @@ impl<S: Storage> Database<S> {
         let mut chunks = Vec::new();
         let mut reused = 0;
         let mut remaining = 512usize << 20;
-        let mut rows_left = MAX;
         let old: HashMap<_, _> = prior
             .into_iter()
             .filter(|v| {
@@ -240,7 +239,6 @@ impl<S: Storage> Database<S> {
             .collect();
         for (key, blocks) in &self.head.blocks {
             for b in blocks {
-                rows_left = rows_left.checked_sub(b.count).ok_or(Error::Limit)?;
                 if let Some(c) = old.get(b.name.as_str()) {
                     if c.rows.len() != b.count {
                         return Err(Error::Invalid);
@@ -315,10 +313,10 @@ impl Resident {
         generation: u64,
         unique_texts: bool,
     ) -> Result<Self, Error> {
-        let total = chunks.iter().map(|c| c.rows.len()).sum::<usize>();
-        if total > MAX {
-            return Err(Error::Limit);
-        }
+        let total = chunks
+            .iter()
+            .try_fold(0usize, |n, c| n.checked_add(c.rows.len()))
+            .ok_or(Error::Limit)?;
         let mut counts = HashMap::with_capacity(if unique_texts { 0 } else { total });
         let mut keys = HashSet::with_capacity(total);
         let mut parts = Vec::with_capacity(chunks.len());
@@ -395,7 +393,7 @@ impl Resident {
             batch.weights.check_record(&r)?;
             live.insert((r.namespace.clone(), r.id.clone()), r);
         }
-        if live.len() > MAX {
+        if live.len() > MAX_BATCH_ROWS {
             return Err(Error::Limit);
         }
         let mut chunks = Vec::new();

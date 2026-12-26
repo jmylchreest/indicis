@@ -1,0 +1,63 @@
+# Capacity and resource limits
+
+Choose a storage path before sizing a deployment. A search cache budget
+controls retention. It cannot guarantee a process RSS ceiling.
+
+## Durable ranked collections
+
+There is no fixed four-million-row ceiling on a durable generation.
+Upgrade **all** readers, verifiers and maintenance tools before writing
+larger generations. Older software may fail to open, search or verify them.
+The on-disk encoding is unchanged.
+
+- [Ranked storage](embedded.md) uses 32 hash buckets. This is a layout
+  choice within a collection. An individual decoded object is limited to
+  64 MiB. Primary binary blocks hold up to 4,096 rows. Writers split blocks
+  automatically. Directory entries and posting ordinals have finite widths.
+- [Generation summaries](pages.md) are optional. The writer can skip a
+  catalogue when the frequency column would exceed one 64 MiB object or
+  the decoded inputs exceed 512 MiB. Exact queries can do more work.
+- Weighted posting construction currently rejects more than 64 MiB of
+  encoded lists plus dictionary and header **per bucket**, even when
+  list data would be published in separate pages. This limits publication
+  of the accelerator. The latest primary generation remains readable.
+- Direct searches have a 512 MiB candidate block budget. Paged reads
+  allow a working set smaller than the collection. High-cardinality
+  grouping, exact counts and wide result windows may exhaust workspace.
+  Budget errors are not empty result sets. Propagate them to callers.
+- A durable [resident view](resident.md) can decode at most 512 MiB of
+  block data. A separate resident batch import accepts four million rows.
+  Native chunk transfer limits are 16 MiB per frame and 512 MiB total.
+- A ranked request accepts 4,096 bytes of query text, up to 10,000
+  requested hits or 128 with explanations. The batch path allows 128
+  requests, 10,000 total requested hits and four million candidate
+  matches. The legacy statistics path limits values to four million.
+  These are request limits. They do not count stored records.
+- The block identity cache can discard entries after four million cached
+  keys or 32,768 blocks. Direct search can limit speculative preallocation
+  to four million entries. Neither operation discards indexed rows.
+
+## Other engines
+
+- [Timeline segments](segments.md) accept four million operations per
+  segment and 128 MiB per encoded or decoded frame. A view accepts 256
+  layers. The multi-store recent merge accepts 256 partitions and a
+  10,000-hit window. Hosts must colocate updates and tombstones with
+  their keys. This API provides no cross-store transaction.
+- [Static publishing](static-v3.md) uses a 64 MiB indexed-input and
+  dictionary accounting budget, four million tokens per postings build
+  and four million trigram windows for fuzzy expansion. A static object
+  is limited to 16 MiB. Splitting the finished assets across a CDN does
+  not remove build-time limits.
+- [Static search](static.md) has its own limits. For example, the Rust
+  reader checks 4,096 query bytes, 64 tokens, 128 Unicode scalars per
+  token and 10,000 fuzzy candidates per expansion. Use error-returning
+  Go APIs. The original Index.Search reports errors as nil. Browser
+  passage previews can fall back to the short excerpt independently of
+  matching.
+
+These are scaling constraints, not a complete list of input validation
+rules. Test upgrades with representative text sizes, skew, matches and
+update patterns. The release-only regression test in
+[large_generation.rs](../crates/indicis/tests/large_generation.rs)
+exercises a real boundary crossing and compares results across readers.

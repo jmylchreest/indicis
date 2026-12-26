@@ -88,7 +88,7 @@ This is a synchronous call. Keep the input slice and its maps unchanged until re
 
 ## Query execution
 
-The resident view loads [IRB4 and IRB5 bitmaps](pages.md) from immutable blocks and checks content identifiers. Use `db verify` for full recomputation of derived metadata. Filtered blocks, older formats and Go batches build their own authorised bitmaps. A single indexed fragment borrows its bitmap and reuses counts computed for this authorised view. Each chunk pools strings and stores offsets, with extra attributes only for records that have them. Construction accepts at most four million records and 512 MiB of decoded durable input. These limits do not bound process RSS.
+The resident view loads [IRB4 and IRB5 bitmaps](pages.md) from immutable blocks and checks content identifiers. Use `db verify` for full recomputation of derived metadata. Filtered blocks, older formats and Go batches build their own authorised bitmaps. A single indexed fragment borrows its bitmap and reuses counts computed for this authorised view. Each chunk pools strings and stores offsets, with extra attributes only for records that have them. A resident view of a durable collection accepts at most 512 MiB of decoded input. The separate in-memory batch import accepts at most four million rows. These limits do not bound process RSS.
 
 Recent unfiltered literal searches intersect exact fragment bitmaps and count first occurrences of each distinct text. Unindexed fragments require substring checks. Verification and ranking borrow pooled text and sparse attributes. Only requested output fields, labels, spans and hit identities are copied. Dense vector tiles group four rows at a time and preserve dimension order. Queries still score every eligible vector.
 
