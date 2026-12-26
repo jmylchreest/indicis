@@ -336,6 +336,7 @@ pub struct Database<S: Storage> {
     head: Manifest,
     options: Options,
     cache: Cache,
+    write_keys: WriteKeys,
     lease: Arc<()>,
     owner: Arc<()>,
 }
@@ -387,6 +388,7 @@ impl<S: Storage> Database<S> {
             head,
             options,
             cache: Cache::default(),
+            write_keys: WriteKeys::default(),
             lease: Arc::new(()),
             owner: Arc::new(()),
         };
@@ -406,6 +408,7 @@ impl<S: Storage> Database<S> {
             head,
             options,
             cache: Cache::default(),
+            write_keys: WriteKeys::default(),
             lease: Arc::new(()),
             owner: Arc::new(()),
         })
@@ -455,6 +458,7 @@ impl<S: Storage> Database<S> {
             head,
             options,
             cache: Cache::default(),
+            write_keys: WriteKeys::default(),
             lease: Arc::new(()),
             owner: Arc::new(()),
         })
@@ -474,6 +478,7 @@ impl<S: Storage> Database<S> {
             head: prior.clone(),
             options,
             cache: Cache::default(),
+            write_keys: WriteKeys::default(),
             lease: Arc::new(()),
             owner: Arc::new(()),
         };
@@ -692,6 +697,7 @@ impl<S: Storage> Database<S> {
         {
             return Err(err);
         }
+        self.write_keys.remember(&name, rows);
         Ok(Block {
             latest: rows.first().map(|r| r.time),
             name,
@@ -723,7 +729,17 @@ impl<S: Storage> Database<S> {
             );
         }
         let compact = pending.is_empty();
+        let probes: std::collections::HashSet<_> = pending
+            .iter()
+            .map(|(ns, id)| self.write_keys.digest(ns, id))
+            .collect();
         for (i, b) in blocks.iter().enumerate() {
+            // Keep tail packing and compaction unchanged. Only skip immutable
+            // blocks written by this handle whose keys provably miss every edit.
+            if !compact && i + 1 < blocks.len() && self.write_keys.disjoint(&b.name, &probes) {
+                chunks.push(b.clone());
+                continue;
+            }
             let rows = self.load(b)?;
             let mut rewrite = compact;
             let keys: Vec<_> = rows
@@ -1042,6 +1058,40 @@ pub struct StoragePlan {
     pub candidates: usize,
 }
 
+// Ephemeral, per-writer fingerprints. A collision only forces an exact read.
+// Bound both payload and map overhead even with many tiny obsolete blocks.
+#[derive(Default)]
+struct WriteKeys {
+    seed: std::collections::hash_map::RandomState,
+    blocks: Map<String, Box<[u64]>>,
+    count: usize,
+}
+impl WriteKeys {
+    fn digest(&self, ns: &str, id: &str) -> u64 {
+        use std::hash::BuildHasher;
+        self.seed.hash_one((ns, id))
+    }
+    fn remember(&mut self, name: &str, rows: &[&Record]) {
+        if self.blocks.len() >= 32768 || self.count + rows.len() > 4_000_000 {
+            self.blocks.clear();
+            self.count = 0;
+        }
+        let keys = rows
+            .iter()
+            .map(|r| self.digest(&r.namespace, &r.id))
+            .collect();
+        if let Some(old) = self.blocks.insert(name.to_owned(), keys) {
+            self.count -= old.len();
+        }
+        self.count += rows.len();
+    }
+    fn disjoint(&self, name: &str, probes: &std::collections::HashSet<u64>) -> bool {
+        self.blocks
+            .get(name)
+            .is_some_and(|keys| keys.iter().all(|h| !probes.contains(h)))
+    }
+}
+
 type Bytes = Arc<Zeroizing<Vec<u8>>>;
 #[derive(Default)]
 struct Cache {
@@ -1069,6 +1119,19 @@ impl Cache {
 #[cfg(test)]
 mod legacy {
     use super::*;
+    #[test]
+    fn writer_skips_only_disjoint_blocks() {
+        let mut cache = WriteKeys::default();
+        let r = Record::new("a", "1", "test");
+        let probes = std::collections::HashSet::from([cache.digest("a", "1")]);
+        assert!(!cache.disjoint("missing", &probes));
+        cache.remember("block", &[&r]);
+        assert!(!cache.disjoint("block", &probes));
+        assert!(cache.disjoint(
+            "block",
+            &std::collections::HashSet::from([cache.digest("b", "1")])
+        ));
+    }
     #[test]
     fn deleting_one_row_preserves_unaffected_block() {
         let tmp = tempfile::tempdir().expect("dir");
