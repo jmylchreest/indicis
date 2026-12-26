@@ -10,7 +10,7 @@ use std::path::Path;
 pub struct SnapshotReport {
     /// Selected generation.
     pub generation: u64,
-    /// Lowercase SHA-256 of the complete stored commit, including its checksum.
+    /// Lowercase SHA-256 of the resolved commit, including its checksum.
     pub root_digest: String,
     /// Number of references checked, including reused objects.
     pub verified_objects: u64,
@@ -57,7 +57,10 @@ pub fn export_snapshot(
     let source = FileStore::open_readonly(source)?;
     let _lease = source.acquire_lease(number)?;
     let destination = FileStore::open(destination)?;
-    Transfer::run(source, Some(destination), number, &cancel)
+    if destination.base.is_some() {
+        return Err(Error::Invalid);
+    }
+    Transfer::run(source, Some(destination), number, None, &cancel)
 }
 
 /// Verify the content identities of every object reachable from a retained
@@ -76,13 +79,70 @@ pub fn verify_snapshot(
     if number == 0 {
         return Err(Error::Invalid);
     }
-    Transfer::run(FileStore::open_readonly(source)?, None, number, &cancel)
+    Transfer::run(
+        FileStore::open_readonly(source)?,
+        None,
+        number,
+        None,
+        &cancel,
+    )
+}
+
+/// Fork a trusted plaintext snapshot into an empty private directory on the
+/// same filesystem.
+///
+/// Immutable dependencies are hard-linked under a private
+/// retention directory. Open the result normally at generation one.
+///
+/// Supply the source commit digest through a trusted channel. Keep the source
+/// stable through creation. Both directories must be in one trust domain.
+///
+/// # Errors
+/// Rejects an unexpected identity, non-empty destination, unsupported links,
+/// cancellation or I/O failure. After uncertain I/O check for generation one.
+pub fn create_overlay(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    number: u64,
+    digest: &str,
+    cancel: impl Fn() -> bool,
+) -> Result<SnapshotReport, Error> {
+    if number == 0 || digest.len() != 64 {
+        return Err(Error::Invalid);
+    }
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let source = FileStore::open_readonly(source)?;
+    let mut destination = FileStore::open(destination)?;
+    if source.root == destination.root
+        || destination.base.is_some()
+        || destination.list()?.iter().any(|k| k != ".indicis-lock")
+    {
+        return Err(Error::AlreadyExists);
+    }
+    let stage = tempfile::tempdir_in(&destination.root).map_err(|_| Error::Unavailable)?;
+    let files = FileStore::open(stage.path())?;
+    let report = Transfer::run(source, Some(files), number, Some(digest), &cancel)?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    std::fs::rename(stage.path(), destination.root.join(super::overlay::BASE))
+        .map_err(|_| Error::Unavailable)?;
+    destination.sync()?;
+    destination.base = super::overlay::Base::load(&destination.root)?;
+    let base = destination.base.as_ref().ok_or(Error::Invalid)?;
+    let mut root = decode_root(&base.files.get("root")?, number)?;
+    root.generation = 1;
+    super::publish(&mut destination, &root)?;
+    Ok(report)
 }
 
 struct Transfer<'a> {
     source: FileStore,
     destination: Option<FileStore>,
     report: SnapshotReport,
+    link: bool,
     cancel: &'a dyn Fn() -> bool,
 }
 
@@ -91,6 +151,7 @@ impl<'a> Transfer<'a> {
         source: FileStore,
         destination: Option<FileStore>,
         number: u64,
+        expected: Option<&str>,
         cancel: &'a dyn Fn() -> bool,
     ) -> Result<SnapshotReport, Error> {
         if cancel() {
@@ -114,7 +175,11 @@ impl<'a> Transfer<'a> {
             root_digest: crate::digest_path("", &Sha256::digest(&bytes), ""),
             ..SnapshotReport::default()
         };
+        if expected.is_some_and(|digest| digest != report.root_digest) {
+            return Err(Error::Invalid);
+        }
         let mut transfer = Self {
+            link: expected.is_some(),
             source,
             destination,
             report,
@@ -124,7 +189,7 @@ impl<'a> Transfer<'a> {
         if cancel() {
             return Err(Error::Cancelled);
         }
-        transfer.record(&name, &bytes, existing)?;
+        transfer.record(if transfer.link { "root" } else { &name }, &bytes, existing)?;
         Ok(transfer.report)
     }
 
@@ -153,6 +218,13 @@ impl<'a> Transfer<'a> {
         let (data, existing) = if let Some(dst) = &self.destination
             && dst.contains(name)?
         {
+            (dst.get(name)?, true)
+        } else if self.link {
+            // Verify the pinned inode itself. A concurrent unlink before the
+            // link succeeds can only abort the unpublished transfer.
+            let dst = self.destination.as_ref().ok_or(Error::Invalid)?;
+            std::fs::hard_link(self.source.read_path(name)?, dst.path(name)?)
+                .map_err(|_| Error::Unavailable)?;
             (dst.get(name)?, true)
         } else {
             (self.source.get(name)?, false)

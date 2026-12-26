@@ -121,3 +121,63 @@ func TestSnapshotDestinationErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPrivateOverlay(t *testing.T) {
+	ctx := context.Background()
+	src, dst := t.TempDir(), t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Commit(ctx, 1, Changes{Records: []Record{{Namespace: "ns", ID: "a", Text: "base"}, {Namespace: "ns", ID: "b", Text: "base"}}}); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := VerifySnapshot(ctx, src, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if _, err = CreateOverlay(stopped, src, dst, 2, verified.RootDigest); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err = CreateOverlay(ctx, src, dst, 2, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	report, err := CreateOverlay(ctx, src, dst, 2, verified.RootDigest)
+	if err != nil || report.RootDigest != verified.RootDigest || report.CopiedObjects != 1 {
+		t.Fatal(report, err)
+	}
+	if _, err = CreateOverlay(ctx, src, dst, 2, verified.RootDigest); !errors.Is(err, ErrSnapshotConflict) {
+		t.Fatal(err)
+	}
+	local, err := OpenWriter(ctx, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	if _, err = local.Commit(ctx, 1, Changes{Records: []Record{{Namespace: "ns", ID: "a", Text: "private"}}, Delete: []Key{{Namespace: "ns", ID: "b"}}}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := local.Compact(ctx, CompactionBudget{Buckets: 1, Bytes: 1 << 20, Force: true})
+	if err != nil || s.Generation != 3 || s.Buckets != 1 {
+		t.Fatal(s, err)
+	}
+	local.Close()
+	reader, err := OpenSnapshot(ctx, dst, 3, OpenOptions{Residency: ResidencyLazy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for text, total := range map[string]int{"base": 0, "private": 1} {
+		got, _, err := reader.Search(ctx, Query{Text: text})
+		if err != nil || int(got.Total) != total {
+			t.Fatal(text, got.Total, err)
+		}
+	}
+	base, _, err := db.Search(ctx, Query{Text: "base"})
+	if err != nil || base.Total != 2 {
+		t.Fatal(base.Total, err)
+	}
+}

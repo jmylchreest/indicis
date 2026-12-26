@@ -10,6 +10,12 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    CreateOverlay {
+        path: String,
+        destination: String,
+        generation: u64,
+        digest: String,
+    },
     ExportSnapshot {
         path: String,
         destination: String,
@@ -491,6 +497,19 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::CreateOverlay {
+            path,
+            destination,
+            generation,
+            digest,
+        } => match indicis::create_overlay(path, destination, generation, &digest, || {
+            cancelled(host)
+        }) {
+            Ok(report) => host.reply(&report),
+            Err(Error::AlreadyExists) => failure(host, "conflict"),
+            Err(Error::Cancelled) => failure(host, "busy"),
+            Err(err) => Err(err),
+        },
         Action::ExportSnapshot {
             path,
             destination,
@@ -539,7 +558,8 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::ExportSnapshot { .. }
+        Action::CreateOverlay { .. }
+        | Action::ExportSnapshot { .. }
         | Action::VerifySnapshot { .. }
         | Action::OpenUnified(_)
         | Action::OpenSnapshot { .. }

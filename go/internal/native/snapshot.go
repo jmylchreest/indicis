@@ -16,15 +16,18 @@ type SnapshotReport struct {
 	CopiedBytes     uint64 `json:"copied_bytes"`
 }
 
-func Snapshot(ctx context.Context, path, destination string, generation uint64) (SnapshotReport, error) {
+func Snapshot(ctx context.Context, path, destination string, generation uint64, digest string) (SnapshotReport, error) {
 	req := struct {
 		Op          string `json:"op"`
 		Action      string `json:"action"`
 		Path        string `json:"path"`
 		Destination string `json:"destination,omitempty"`
 		Generation  uint64 `json:"generation"`
-	}{"database_v1", "verify_snapshot", path, destination, generation}
-	if destination != "" {
+		Digest      string `json:"digest,omitempty"`
+	}{"database_v1", "verify_snapshot", path, destination, generation, digest}
+	if digest != "" {
+		req.Action = "create_overlay"
+	} else if destination != "" {
 		req.Action = "export_snapshot"
 	}
 	var out struct {
