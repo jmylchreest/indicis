@@ -566,6 +566,7 @@ impl<S: Storage> PagedReader<S> {
                     for block in blocks {
                         let end = doc_offset
                             .saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                        let start = doc_offset;
                         let hit_candidate = candidates.as_ref().is_none_or(|docs| {
                             while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
                                 cand_idx += 1;
@@ -583,6 +584,7 @@ impl<S: Storage> PagedReader<S> {
                             &mut self.pages,
                             &self.db.store,
                             block,
+                            candidates.as_deref().map(|docs| (start, &docs[cand_idx..])),
                             is_direct,
                             &plan,
                             q,
@@ -631,6 +633,7 @@ impl<S: Storage> PagedReader<S> {
                 for block in blocks {
                     let end =
                         doc_offset.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
+                    let start = doc_offset;
                     let hit_candidate = candidates.as_ref().is_none_or(|docs| {
                         while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
                             cand_idx += 1;
@@ -649,6 +652,7 @@ impl<S: Storage> PagedReader<S> {
                         &mut self.pages,
                         &self.db.store,
                         block,
+                        candidates.as_deref().map(|docs| (start, &docs[cand_idx..])),
                         is_direct,
                         &plan,
                         q,
@@ -766,6 +770,7 @@ fn visit_one(
     pages: &mut Pages,
     store: &impl Storage,
     block: Block,
+    candidates: Option<(u32, &[u32])>,
     is_direct: bool,
     plan: &crate::engine::Plan,
     q: &Request,
@@ -782,7 +787,7 @@ fn visit_one(
         )
     } else {
         visit_general_block(
-            pages, store, block, plan, q, w, terms, allow, cancel, acc, matches,
+            pages, store, block, candidates, plan, q, w, terms, allow, cancel, acc, matches,
         )
     }
 }
@@ -792,6 +797,7 @@ fn visit_general_block(
     pages: &mut Pages,
     store: &impl Storage,
     block: Block,
+    candidates: Option<(u32, &[u32])>,
     plan: &crate::engine::Plan,
     q: &Request,
     w: &super::super::Weights,
@@ -823,7 +829,21 @@ fn visit_general_block(
         return Ok(());
     }
     let page = Page::open(&bytes, block.count)?;
-    let records = page.materialise()?;
+    let positions = candidates.and_then(|(start, docs)| {
+        let n = docs.partition_point(|&doc| ((doc - start) as usize) < block.count);
+        // Dense pages are cheaper to materialise linearly.
+        (n <= block.count / 2).then(|| {
+            docs[..n]
+                .iter()
+                .map(|&doc| (doc - start) as usize)
+                .collect::<Vec<_>>()
+        })
+    });
+    let records = if let Some(ids) = &positions {
+        page.materialise_selected(ids)?
+    } else {
+        page.materialise()?
+    };
     let block = Arc::new(block);
     let recent = q.order == Order::Recent;
     for (i, r) in records.iter().enumerate() {
@@ -870,7 +890,7 @@ fn visit_general_block(
                 },
                 score: rank_score,
                 recent,
-                position: (0, i),
+                position: (0, positions.as_ref().map_or(i, |ids| ids[i])),
             },
             &block,
             has_lexical,
