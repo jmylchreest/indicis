@@ -8,6 +8,46 @@ Use `Segments::from_disjoint(blocks)?` for up to 256 segments whose `(namespace,
 
 For updates, deletions or overlapping journals use `append` in order. You can also append to a disjoint view after opening it. To compare both paths, run `cargo run --release -p indicis --example disjoint`. The timer excludes segment construction.
 
+## Rebuild a timeline from an encrypted journal
+
+The [Rust integration test](../crates/indicis/tests/encrypted_journal.rs)
+models a host with a private command journal and a disposable segment
+cache. Run it with synthetic records from the repository root.
+
+```sh
+cargo test --locked -p indicis --features encrypted --test encrypted_journal
+```
+
+The host supplies a trusted checkpoint containing the ordered identities
+of committed batches. The test keeps this checkpoint and the two independent
+store keys in memory across file reopens. A real host must durably publish
+the checkpoint after writing the batches, authenticate it and protect
+against rollback. Directory listings can include uncommitted writes.
+
+1. Open the journal and cache in separate private directories with
+   [independent keys](embedded.md). Use a cache per authorised scope.
+   Include the source batch identity and indexing version in each cache
+   name. Rebuild under a fresh scope when permissions or policy change.
+2. Load each encrypted segment in checkpoint order. On a cache miss or
+   decode error, read and verify that journal batch, build its segment
+   and try to cache it. An immutable damaged entry can cause repeated
+   misses until the host retires it.
+3. Append each segment to a private view so replacements and deletions
+   take effect. Publish only the complete view. If a required batch cannot
+   be recovered, serving a prefix could reveal a deleted command.
+
+Choose the verification policy explicitly. With `EveryBatch`, a warm
+cache saves segment construction while the host still reads, decrypts and
+checks every committed journal batch. Use this when source corruption
+must fail the read even on a cache hit.
+
+With `OnCacheMiss` and two committed batches the test reads one journal batch after an
+append, zero on a warm reopen and both after discarding the cache.
+A warm reopen still decrypts every referenced segment and holds the
+timeline in memory. It cannot establish journal health. Verify backups
+separately. The example assumes at most 256 layers and pre-authorised
+records. Larger histories need compaction or multiple bounded views.
+
 ## Rank shell history
 
 Use `Segments::candidates` when the caller needs to count executions or rank matches before taking a page. Each item borrows a namespace and ID. Order is unspecified. Repeated commands with different keys yield separate items. Replacements and tombstones follow the same visibility rules as `recent`.
