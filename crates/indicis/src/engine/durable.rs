@@ -484,7 +484,7 @@ impl<S: Storage> Database<S> {
             lease: Arc::new(()),
             owner: Arc::new(()),
         };
-        db.view(&prior, &[])?;
+        db.verify_manifest(&prior)?;
         db.head.generation = expected;
         db.advance(prior)?;
         Ok(db)
@@ -525,6 +525,49 @@ impl<S: Storage> Database<S> {
         cancel: &impl Fn() -> bool,
     ) -> Result<Index, Error> {
         let mut index = Index::new(m.weights.clone())?;
+        self.visit_checked(m, queries, cancel, |_, r| {
+            if Arc::make_mut(&mut index.data)
+                .entry(r.namespace.clone())
+                .or_default()
+                .insert(r.id.clone(), r)
+                .is_some()
+            {
+                return Err(Error::Invalid);
+            }
+            Ok(())
+        })?;
+        index.generation = m.generation;
+        index.epoch.store(m.generation, super::Ordering::Release);
+        Ok(index)
+    }
+
+    // Records are checked against their deterministic bucket before visiting.
+    // Equal keys cannot cross buckets, so retain exact keys for only one slot.
+    fn verify_manifest(&mut self, m: &Manifest) -> Result<usize, Error> {
+        Index::new(m.weights.clone())?;
+        let mut keys = Set::new();
+        let mut current = None;
+        let mut count = 0;
+        self.visit_checked(m, &[], &|| false, |slot, r| {
+            if current != Some(slot) {
+                keys.clear();
+                current = Some(slot);
+            }
+            if !keys.insert((r.namespace.clone(), r.id.clone())) {
+                return Err(Error::Invalid);
+            }
+            count += 1;
+            Ok(())
+        })?;
+        Ok(count)
+    }
+    fn visit_checked(
+        &mut self,
+        m: &Manifest,
+        queries: &[Request],
+        cancel: &impl Fn() -> bool,
+        mut visit: impl FnMut(u8, Arc<Record>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut remaining = 4_000_000usize;
         let mut bytes_left = 512usize << 20;
         for q in queries {
@@ -552,26 +595,17 @@ impl<S: Storage> Database<S> {
                 }
                 for r in rows {
                     m.weights.check_record(&r)?;
-                    // This private view runs ranked queries only. Avoid building
-                    // a second, time-ordered index for each read.
-                    if bucket(&r.namespace, &r.id) != *slot
-                        || Arc::make_mut(&mut index.data)
-                            .entry(r.namespace.clone())
-                            .or_default()
-                            .insert(r.id.clone(), r)
-                            .is_some()
-                    {
+                    if bucket(&r.namespace, &r.id) != *slot {
                         return Err(Error::Invalid);
                     }
+                    visit(*slot, r)?;
                 }
             }
         }
         if queries.is_empty() {
             self.check_catalogue(m)?;
         }
-        index.generation = m.generation;
-        index.epoch.store(m.generation, super::Ordering::Release);
-        Ok(index)
+        Ok(())
     }
     /// Search the current generation with application access checks.
     /// # Errors
@@ -666,7 +700,7 @@ impl<S: Storage> Database<S> {
     pub fn verify(&mut self) -> Result<usize, Error> {
         self.clear_cache();
         let latest = manifest(&self.store, self.generation())?;
-        Ok(self.view(&latest, &[])?.data.values().map(Map::len).sum())
+        self.verify_manifest(&latest)
     }
     /// Export the current live data and settings to an authorised caller.
     /// # Errors
@@ -901,7 +935,7 @@ impl<S: Storage> Database<S> {
         self.check(expected)?;
         let prior = manifest(&self.store, target)?;
         self.clear_cache();
-        self.view(&prior, &[])?;
+        self.verify_manifest(&prior)?;
         self.advance(prior)
     }
     /// Count or explicitly remove old manifests and unreachable data, keeping
@@ -933,7 +967,7 @@ impl<S: Storage> Database<S> {
             let m = manifest(&self.store, n)?;
             if apply {
                 self.clear_cache();
-                self.view(&m, &[])?;
+                self.verify_manifest(&m)?;
             }
             if let Some(name) = m.catalogue.and_then(|c| c.ids) {
                 live.insert(name);
@@ -1166,6 +1200,28 @@ mod legacy {
         assert!(db.head.blocks[&0].iter().any(|b| b.name == last));
         assert_eq!(db.verify().expect("verify"), binary::ROWS + 9);
     }
+    #[test]
+    fn verification_rejects_duplicates_and_misplaced_records() {
+        let tmp = tempfile::tempdir().expect("directory");
+        let mut db = Database::import(
+            FileStore::open(tmp.path()).expect("lease"),
+            Weights::default(),
+            Options::default(),
+            vec![Record::new("a", "1", "item")],
+        )
+        .expect("import");
+        let mut m = db.head.clone();
+        let slot = bucket("a", "1");
+        let blocks = m.blocks.remove(&slot).expect("slot");
+        m.blocks
+            .insert(slot, vec![blocks[0].clone(), blocks[0].clone()]);
+        assert_eq!(db.verify_manifest(&m), Err(Error::Invalid));
+        m.blocks.clear();
+        m.blocks.insert(slot ^ 1, blocks);
+        assert_eq!(db.verify_manifest(&m), Err(Error::Invalid));
+        assert_eq!(db.verify(), Ok(1));
+    }
+
     #[test]
     fn read_and_upgrade_original_json() {
         let tmp = tempfile::tempdir().expect("dir");
