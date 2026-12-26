@@ -93,6 +93,11 @@ pub(super) enum Action {
         id: u64,
         expected: u64,
     },
+    PublishPostingsBatch {
+        id: u64,
+        expected: u64,
+        buckets: usize,
+    },
     Publish {
         id: u64,
         expected: u64,
@@ -227,7 +232,14 @@ impl State {
         // A failed sync or post-commit refresh may leave a newer manifest on disk.
         // Block reads until the caller reopens and reconciles the generation.
         self.uncertain = true;
+        let previous = db.generation();
         match apply(db) {
+            // An already complete bounded publication did not change the
+            // manifest. Keep any prepared maintenance job and resident view.
+            Ok(generation) if generation == previous => {
+                self.uncertain = false;
+                return host.reply(&self.stats);
+            }
             Ok(generation) => self.stats.generation = generation,
             Err(Error::Unavailable | Error::AlreadyExists) => return failure(host, "ambiguous"),
             Err(e) => {
@@ -525,6 +537,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::Commit { id, .. }
         | Action::PublishDirectory { id, .. }
         | Action::PublishPostings { id, .. }
+        | Action::PublishPostingsBatch { id, .. }
         | Action::Publish { id, .. } => id,
     };
     let obj = object(id)?;
@@ -567,6 +580,9 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         Action::PublishDirectory { expected, .. } => {
             state.advance(host, |db| db.publish_directory(expected))
         }
+        Action::PublishPostingsBatch {
+            expected, buckets, ..
+        } => state.advance(host, |db| db.publish_postings_batch(expected, buckets)),
         Action::PublishPostings { expected, .. } => {
             state.advance(host, |db| db.publish_postings_checked(expected))
         }

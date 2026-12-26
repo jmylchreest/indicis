@@ -45,6 +45,7 @@ type databaseState struct {
 }
 
 type dbRequest struct {
+	Buckets       int               `json:"buckets,omitempty"`
 	DeferResident bool              `json:"defer_resident,omitempty"`
 	Cache         *uint64           `json:"cache,omitempty"`
 	Workspace     *uint64           `json:"workspace,omitempty"`
@@ -199,7 +200,7 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 	var n int
 	var err error
 	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
-	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_directory") {
+	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_postings_batch" || req.Action == "publish_directory") {
 		if err := check(); err != nil {
 			return Result{}, DatabaseStats{}, err
 		}
@@ -273,6 +274,23 @@ func (d *Database) PublishPostings(ctx context.Context, expected uint64) (Databa
 		defer d.state.writer.Unlock()
 	}
 	_, s, err := d.run(ctx, dbRequest{Action: "publish_postings", Expected: expected})
+	return s, err
+}
+
+// PublishPostingsBatch publishes up to buckets missing or outdated segments,
+// returning the unchanged generation when complete. Call between write bursts
+// with the last confirmed generation. Unpublished buckets remain searchable.
+// This requires native support. Older libraries reject the action rather
+// than silently performing an unbounded publication.
+func (d *Database) PublishPostingsBatch(ctx context.Context, expected uint64, buckets int) (DatabaseStats, error) {
+	if buckets < 1 {
+		return DatabaseStats{}, ErrInvalid
+	}
+	if d != nil && d.state != nil {
+		d.state.writer.Lock()
+		defer d.state.writer.Unlock()
+	}
+	_, s, err := d.run(ctx, dbRequest{Action: "publish_postings_batch", Expected: expected, Buckets: buckets})
 	return s, err
 }
 
