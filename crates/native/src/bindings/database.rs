@@ -153,6 +153,11 @@ pub(super) enum Action {
         id: u64,
         expected: u64,
     },
+    PublishWeightedPages {
+        id: u64,
+        expected: u64,
+        buckets: usize,
+    },
     PublishPostingsBatch {
         id: u64,
         expected: u64,
@@ -712,6 +717,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::MergePartition { id, .. }
         | Action::PublishDirectory { id, .. }
         | Action::PublishPostings { id, .. }
+        | Action::PublishWeightedPages { id, .. }
         | Action::PublishPostingsBatch { id, .. }
         | Action::Publish { id, .. } => id,
     };
@@ -776,6 +782,9 @@ fn dispatch(host: &Host, id: u64, action: Action) -> Result<(), Error> {
         Action::PublishDirectory { expected, .. } => {
             state.advance(host, |db| db.publish_directory(expected))
         }
+        Action::PublishWeightedPages {
+            expected, buckets, ..
+        } => state.advance(host, |db| db.publish_weighted_pages(expected, buckets)),
         Action::PublishPostingsBatch {
             expected, buckets, ..
         } => state.advance(host, |db| db.publish_postings_batch(expected, buckets)),

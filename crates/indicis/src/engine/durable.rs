@@ -1078,6 +1078,14 @@ impl<S: Storage> Database<S> {
                     && let Some(segment) = postings::weighted::Segment::read(&self.store, &entry)?
                 {
                     segment.retain_pages(&mut live);
+                    segment.visit_runs(
+                        None,
+                        |name| {
+                            live.insert(name.to_owned());
+                            self.store.get(name)
+                        },
+                        |_| {},
+                    )?;
                 }
                 live.insert(entry.name);
             }
@@ -1117,7 +1125,7 @@ impl<S: Storage> Database<S> {
     /// # Errors
     /// Propagates storage, limit, and format errors.
     pub fn publish_postings(&mut self) -> Result<u64, Error> {
-        self.publish_segments(None)
+        self.publish_segments(None, false)
     }
 
     /// Publish at most `buckets` missing or outdated segments in one atomic
@@ -1132,10 +1140,25 @@ impl<S: Storage> Database<S> {
             return Err(Error::Invalid);
         }
         self.check(expected)?;
-        self.publish_segments(Some(buckets))
+        self.publish_segments(Some(buckets), false)
     }
 
-    fn publish_segments(&mut self, budget: Option<usize>) -> Result<u64, Error> {
+    /// Opt into IMFP3 for up to `buckets` weighted segments. Repeat until
+    /// the generation stops changing. Upgrade readers and maintenance tools first.
+    /// # Errors
+    /// Rejects primary-only databases, zero budgets, stale generations and I/O errors.
+    pub fn publish_weighted_pages(&mut self, expected: u64, buckets: usize) -> Result<u64, Error> {
+        if buckets == 0
+            || (self.head.weights.fields.len() == 1
+                && self.head.weights.fields.contains_key("text"))
+        {
+            return Err(Error::Invalid);
+        }
+        self.check(expected)?;
+        self.publish_segments(Some(buckets), true)
+    }
+
+    fn publish_segments(&mut self, budget: Option<usize>, runs: bool) -> Result<u64, Error> {
         let mut built = 0;
         let mut removed = false;
         let mut next = self.head.clone();
@@ -1152,11 +1175,22 @@ impl<S: Storage> Database<S> {
             {
                 if let Some(entry) = next.postings.get(&slot)
                     && postings::weighted::Segment::read(&self.store, entry)?
-                        .is_some_and(|s| s.current())
+                        .is_some_and(|s| if runs { s.runs() } else { s.current() })
                 {
                     continue;
                 }
                 built += 1;
+                if runs {
+                    let mut builder = postings::weighted::Runs::new(compression);
+                    for block in blocks {
+                        for row in &self.load(block)? {
+                            builder.add(&mut self.store, row, &self.head.weights)?;
+                        }
+                    }
+                    next.postings
+                        .insert(slot, builder.publish(&mut self.store)?);
+                    continue;
+                }
                 let mut builder = postings::weighted::Builder::default();
                 for block in blocks {
                     for row in &self.load(block)? {

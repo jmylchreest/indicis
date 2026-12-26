@@ -304,6 +304,11 @@ impl<'a> Transfer<'a> {
             entry.validate()?;
             let data = self.object(&entry.name, Kind::Posting, entry.compressed)?;
             if let Some(segment) = postings::weighted::Segment::from_verified(data, &entry)? {
+                segment.visit_runs(
+                    None,
+                    |name| self.object(name, Kind::Page, entry.compressed),
+                    |_| {},
+                )?;
                 for name in segment.page_names() {
                     self.object(&name, Kind::Page, entry.compressed)?;
                 }

@@ -55,6 +55,7 @@ const FORMATS: &[&str] = &[
     "ipst-2",
     "imfp-1",
     "imfp-2",
+    "imfp-3",
     "plist-1",
     "raw",
 ];
@@ -120,6 +121,7 @@ impl Kind {
                 Some(b"IPST\x02") => "ipst-2",
                 Some(b"IMFP\x01") => "imfp-1",
                 Some(b"IMFP\x02") => "imfp-2",
+                Some(b"IMFP\x03") => "imfp-3",
                 _ => return Err(Error::Invalid),
             },
             Self::Page => "plist-1",
