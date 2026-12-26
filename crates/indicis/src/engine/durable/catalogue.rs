@@ -8,6 +8,10 @@ use std::collections::HashMap;
 // A text ID is its first row ordinal within this generation. Its first slot
 // holds the frequency with the high bit set. Subsequent slots reference it.
 const FIRST: u32 = 1 << 31;
+// A duplicate-frequency slot is four bytes. The entire optional column
+// must fit one decoded object and leave the high bit free for FIRST.
+// Larger generations still work without the catalogue.
+const MAX_CATALOGUE_ROWS: usize = (super::LIMIT / 4) as usize;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Catalogue {
@@ -23,7 +27,7 @@ impl Catalogue {
             .flatten()
             .try_fold(0usize, |sum, b| sum.checked_add(b.count))
             .ok_or(Error::Limit)?;
-        if n > 4_000_000
+        if n > MAX_CATALOGUE_ROWS
             || self.ids.as_ref().is_some_and(|s| !valid_block(s))
             || self.totals.len() > 49
             || self.totals.get(&0).is_none_or(|counts| counts[0] != n)
@@ -128,6 +132,13 @@ impl Catalogue {
 type Built = Option<(Catalogue, Zeroizing<Vec<u8>>)>;
 impl<S: Storage> Database<S> {
     fn build_catalogue(&self, m: &Manifest) -> Result<Built, Error> {
+        let mut slots = MAX_CATALOGUE_ROWS;
+        for b in m.blocks.values().flatten() {
+            let Some(left) = slots.checked_sub(b.count) else {
+                return Ok(None);
+            };
+            slots = left;
+        }
         let mut budget = 512usize << 20;
         let mut buffers = Vec::new();
         for b in m.blocks.values().flatten() {
