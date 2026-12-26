@@ -3,8 +3,6 @@ package indicis
 import (
 	"context"
 	"encoding/json"
-	"maps"
-	"slices"
 )
 
 // BulkOptions limits the operation count and summed JSON item sizes (including
@@ -18,7 +16,7 @@ type BulkWriter struct {
 	db         *Database
 	generation uint64
 	options    BulkOptions
-	pending    Changes
+	pending    bulkChanges
 	bytes      int
 	failed     error
 }
@@ -41,7 +39,14 @@ func (d *Database) BulkWriter(expected uint64, opts BulkOptions) (*BulkWriter, e
 // Generation returns the starting generation or last confirmed commit.
 func (w *BulkWriter) Generation() uint64 { return w.generation }
 
-func (w *BulkWriter) reserve(ctx context.Context, item any, insert bool) error {
+// Each Marshal result is an owned snapshot. Keep the exact bytes used for
+// admission so flushing cannot observe later mutations to nested maps or slices.
+type bulkChanges struct {
+	Records []json.RawMessage `json:"records,omitempty"`
+	Delete  []json.RawMessage `json:"delete,omitempty"`
+}
+
+func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) error {
 	if w.failed != nil {
 		return w.failed
 	}
@@ -63,7 +68,12 @@ func (w *BulkWriter) reserve(ctx context.Context, item any, insert bool) error {
 		}
 	}
 	w.bytes += n
-	return nil
+	if insert {
+		w.pending.Records = append(w.pending.Records, data)
+	} else {
+		w.pending.Delete = append(w.pending.Delete, data)
+	}
+	return w.checkLimit(ctx)
 }
 
 func (w *BulkWriter) checkLimit(ctx context.Context) error {
@@ -73,36 +83,14 @@ func (w *BulkWriter) checkLimit(ctx context.Context) error {
 	return nil
 }
 
-func cloneLists[T any](m map[string][]T) map[string][]T {
-	out := maps.Clone(m)
-	for k, v := range out {
-		out[k] = slices.Clone(v)
-	}
-	return out
-}
-
 // Upsert buffers a complete replacement and flushes at a limit.
 func (w *BulkWriter) Upsert(ctx context.Context, r Record) error {
-	if err := w.reserve(ctx, r, true); err != nil {
-		return err
-	}
-	r.Fields = maps.Clone(r.Fields)
-	r.Numbers = maps.Clone(r.Numbers)
-	r.Tags = cloneLists(r.Tags)
-	r.Metrics = cloneLists(r.Metrics)
-	r.Vectors = cloneLists(r.Vectors)
-	r.Nulls = slices.Clone(r.Nulls)
-	w.pending.Records = append(w.pending.Records, r)
-	return w.checkLimit(ctx)
+	return w.appendItem(ctx, r, true)
 }
 
 // Delete removes a key in stream order.
 func (w *BulkWriter) Delete(ctx context.Context, k Key) error {
-	if err := w.reserve(ctx, k, false); err != nil {
-		return err
-	}
-	w.pending.Delete = append(w.pending.Delete, k)
-	return w.checkLimit(ctx)
+	return w.appendItem(ctx, k, false)
 }
 
 // Flush commits any pending edits. An empty flush leaves the generation unchanged.
@@ -110,13 +98,13 @@ func (w *BulkWriter) Flush(ctx context.Context) error {
 	if w.failed != nil || w.bytes == 0 {
 		return w.failed
 	}
-	st, err := w.db.Commit(ctx, w.generation, w.pending)
+	st, err := w.db.commit(ctx, w.generation, &w.pending)
 	if err != nil {
 		w.failed = err
 		return err
 	}
 	w.generation = st.Generation
-	w.pending = Changes{}
+	w.pending = bulkChanges{}
 	w.bytes = 0
 	return nil
 }

@@ -57,7 +57,7 @@ type dbRequest struct {
 	Records       []Record          `json:"records,omitempty"`
 	Revision      uint64            `json:"revision"`
 	Expected      uint64            `json:"expected"`
-	Changes       *Changes          `json:"changes,omitempty"`
+	Changes       any               `json:"changes,omitempty"`
 	Query         *Query            `json:"query,omitempty"`
 }
 
@@ -241,11 +241,15 @@ func (d *Database) Stats(ctx context.Context) (DatabaseStats, error) {
 // Commit atomically applies a durable batch against the expected generation.
 // Cancellation after native admission cannot abort publication.
 func (d *Database) Commit(ctx context.Context, expected uint64, changes Changes) (DatabaseStats, error) {
+	return d.commit(ctx, expected, &changes)
+}
+
+func (d *Database) commit(ctx context.Context, expected uint64, changes any) (DatabaseStats, error) {
 	if d != nil && d.state != nil {
 		d.state.writer.Lock()
 		defer d.state.writer.Unlock()
 	}
-	_, s, err := d.run(ctx, dbRequest{Action: "commit", Expected: expected, Changes: &changes})
+	_, s, err := d.run(ctx, dbRequest{Action: "commit", Expected: expected, Changes: changes})
 	return s, err
 }
 
