@@ -545,7 +545,7 @@ impl<S: Storage> Database<S> {
     // Equal keys cannot cross buckets, so retain exact keys for only one slot.
     fn verify_manifest(&mut self, m: &Manifest) -> Result<usize, Error> {
         Index::new(m.weights.clone())?;
-        let mut keys = Set::new();
+        let mut keys = std::collections::HashSet::new();
         let mut current = None;
         let mut count = 0;
         self.visit_checked(m, &[], &|| false, |slot, r| {
@@ -1020,13 +1020,7 @@ impl<S: Storage> Database<S> {
     pub fn publish_postings(&mut self) -> Result<u64, Error> {
         let mut next = self.head.clone();
         let compression = self.compression();
-        let buckets: Vec<(u8, Vec<Block>)> = self
-            .head
-            .blocks
-            .iter()
-            .map(|(&s, b)| (s, b.clone()))
-            .collect();
-        for (slot, blocks) in buckets {
+        for (&slot, blocks) in &next.blocks {
             if blocks.is_empty() {
                 next.postings.remove(&slot);
                 continue;
@@ -1040,7 +1034,7 @@ impl<S: Storage> Database<S> {
                     continue;
                 }
                 let mut builder = postings::weighted::Builder::default();
-                for block in &blocks {
+                for block in blocks {
                     for row in &self.load(block)? {
                         builder.add(row, &self.head.weights)?;
                     }
@@ -1055,7 +1049,7 @@ impl<S: Storage> Database<S> {
             }
             let mut lists: Map<String, Vec<postings::Posting>> = Map::new();
             let mut doc_id = 0_u32;
-            for block in &blocks {
+            for block in blocks {
                 let rows = self.load(block)?;
                 for row in &rows {
                     let mut counts: Map<&str, u32> = Map::new();
