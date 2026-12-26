@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 use zeroize::Zeroizing;
 mod backend;
 mod binary;
+mod bulk;
+pub use bulk::*;
 mod catalogue;
 mod codec;
 #[cfg(feature = "providers")]
