@@ -54,6 +54,19 @@ pub struct ReaderLease {
 }
 
 impl ReaderLease {
+    // Keep both generations pinned until the caller has rechecked the head.
+    pub(super) fn successor(&self, current: u64, generation: u64) -> Result<Self, Error> {
+        if fs::read_to_string(&self.gen_path).map_err(io)? != current.to_string() {
+            return Err(Error::Unavailable);
+        }
+        let root = self
+            .lock_path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(Error::Invalid)?;
+        FileStore::open_readonly(root)?.acquire_lease(generation)
+    }
+
     /// Update the pinned generation recorded in this lease.
     /// # Errors
     /// Fail on I/O errors.
