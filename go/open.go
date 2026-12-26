@@ -133,6 +133,10 @@ func (c *CollectionReader) acquire(ctx context.Context) (*databaseState, error) 
 }
 
 func (c *CollectionReader) call(ctx context.Context, action string, trim bool, out any) error {
+	return c.callQuery(ctx, action, trim, nil, out)
+}
+
+func (c *CollectionReader) callQuery(ctx context.Context, action string, trim bool, q *Query, out any) error {
 	s, err := c.acquire(ctx)
 	if err != nil {
 		return err
@@ -152,7 +156,8 @@ func (c *CollectionReader) call(ctx context.Context, action string, trim bool, o
 		Action string            `json:"action"`
 		ID     native.DatabaseID `json:"id"`
 		Trim   bool              `json:"trim,omitempty"`
-	}{"database_v1", action, s.id, trim}
+		Query  *Query            `json:"query,omitempty"`
+	}{"database_v1", action, s.id, trim, q}
 	_, err = native.DatabaseCallUntil(check, req, out, nil)
 	if !trim {
 		if stopped := check(); stopped != nil {
@@ -217,4 +222,39 @@ func (c *CollectionReader) Refresh(ctx context.Context) (uint64, error) {
 func (c *CollectionReader) Trim(ctx context.Context) error {
 	var out PageStats
 	return c.call(ctx, "page_cache", true, &out)
+}
+
+// PagedDiagnostics reports query-local counters. Candidates precede access
+// checks. Only expose this information to trusted operators.
+type PagedDiagnostics struct {
+	BlocksSkipped                                       uint64 `json:"blocks_skipped"`
+	PostingHits                                         uint64 `json:"posting_hits"`
+	PostingReads                                        uint64 `json:"posting_reads"`
+	Fallback                                            string
+	Published, Used, Unrestricted, Rejected, Candidates uint64
+	BlocksVisited                                       uint64 `json:"blocks_visited"`
+	Hits, Misses, Decoded                               uint64
+	AuxiliaryBytes                                      uint64 `json:"auxiliary_bytes"`
+	PrimaryBytes                                        uint64 `json:"primary_bytes"`
+}
+
+// SearchDiagnostics reports the effective mode and one set of execution counters.
+type SearchDiagnostics struct {
+	Residency Residency
+	Paged     *PagedDiagnostics
+	Resident  *Diagnostics
+}
+
+// SearchWithDiagnostics returns results and counters from the same execution.
+// Requires a native library with read_diagnostics support.
+func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (Result, SearchDiagnostics, error) {
+	var reply struct {
+		Result      Result
+		Diagnostics SearchDiagnostics
+	}
+	q = q.wire()
+	if err := c.callQuery(ctx, "read_diagnostics", false, &q, &reply); err != nil {
+		return Result{}, SearchDiagnostics{}, err
+	}
+	return reply.Result, reply.Diagnostics, nil
 }

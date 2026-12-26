@@ -5,6 +5,18 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Query-local diagnostics for trusted callers. Contains no query or field values.
+/// Paged candidate counts can include unauthorised records.
+#[derive(Serialize)]
+pub struct SearchDiagnostics {
+    /// Effective mode after automatic selection.
+    pub residency: Residency,
+    /// Paged execution counters for lazy and budgeted readers.
+    pub paged: Option<super::PagedDiagnostics>,
+    /// Resident engine choices and execution counters for full readers.
+    pub resident: Option<super::Diagnostics>,
+}
+
 /// Desired retention strategy for a unified collection reader.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -185,6 +197,54 @@ impl<S: Storage> CollectionReader<S> {
             }
             Inner::Full { view, .. } => view.search_until(request, cancel),
         }
+    }
+
+    /// Run once and return per-query planner diagnostics.
+    /// # Errors
+    /// Propagates planning and search errors.
+    pub fn search_with_diagnostics(
+        &mut self,
+        q: &Request,
+    ) -> Result<(Results, SearchDiagnostics), Error> {
+        self.search_with_diagnostics_until(q, || false)
+    }
+
+    /// Cancellable variant of [`Self::search_with_diagnostics`].
+    /// # Errors
+    /// No partial results or counters are returned on failure.
+    pub fn search_with_diagnostics_until(
+        &mut self,
+        q: &Request,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(Results, SearchDiagnostics), Error> {
+        let mut d = SearchDiagnostics {
+            residency: self.residency,
+            paged: None,
+            resident: None,
+        };
+        let results = match &mut self.inner {
+            Inner::Paged(reader) => {
+                let (r, p) = reader.search_with_diagnostics_until(
+                    q,
+                    |ns, id| (self.allow)(ns, id),
+                    cancel,
+                )?;
+                d.paged = Some(p);
+                r
+            }
+            Inner::Full { view, .. } => {
+                let mut counters = super::Diagnostics::default();
+                let r = view.search_with_until(
+                    q,
+                    &super::Selection::default(),
+                    Some(&mut counters),
+                    cancel,
+                )?;
+                d.resident = Some(counters);
+                r
+            }
+        };
+        Ok((results, d))
     }
 
     /// Refresh the reader to the latest committed generation, reusing unchanged

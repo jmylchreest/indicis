@@ -271,6 +271,21 @@ bytes and gives its lowercase hexadecimal name after the `plist-` prefix.
 Only the final page may be shorter. The root compression flag covers
 both the directory and its pages.
 
+### Observing a search
+
+Use `CollectionReader::search_with_diagnostics` or Go
+`CollectionReader.SearchWithDiagnostics` with the matching native build.
+The call runs the query once. Full mode returns resident engine selection,
+fallback and execution counters. Paged modes report the effective residency,
+published segments, posting object reads (including list pages) and dictionary cache hits, buckets restricted
+or rejected, blocks visited or skipped, primary page activity and retained
+bytes. Empty fallback means the plan permits posting lookups. Check `used`
+for actual restrictions, especially on partially indexed generations.
+
+Keep counters within a trusted administrative boundary. They omit input
+values but pre-verification candidates can include inaccessible records.
+Existing search calls keep their original wire format.
+
 ## Licence
 
 Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.

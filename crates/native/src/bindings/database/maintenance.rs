@@ -96,9 +96,14 @@ pub(super) fn run(host: &Host, id: u64, work: Work) -> Result<(), Error> {
                 .stats(),
         ),
         Work::Pin => {
-            let pin = state.db.as_ref().ok_or(Error::Invalid)?.pin(&state.view)?;
+            state.ensure_view()?;
+            let pin = state
+                .db
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .pin(state.view.as_ref().ok_or(Error::Invalid)?)?;
             let copy = State {
-                view: pin.view().clone(),
+                view: Some(pin.view().clone()),
                 stats: state.stats,
                 db: None,
                 replay: None,

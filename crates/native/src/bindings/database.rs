@@ -42,10 +42,14 @@ pub(super) enum Action {
     Create {
         path: String,
         #[serde(default)]
+        defer_resident: bool,
+        #[serde(default)]
         weights: Box<Weights>,
     },
     Open {
         path: String,
+        #[serde(default)]
+        defer_resident: bool,
     },
     Host {
         revision: u64,
@@ -53,6 +57,10 @@ pub(super) enum Action {
         weights: Box<Weights>,
         #[serde(default)]
         records: Vec<Record>,
+    },
+    ReadDiagnostics {
+        id: u64,
+        query: Box<Request>,
     },
     Read {
         id: u64,
@@ -114,7 +122,7 @@ struct Replay {
 
 pub(super) struct State {
     db: Option<Database<FileStore>>,
-    view: Resident,
+    view: Option<Resident>,
     stats: Stats,
     replay: Option<Replay>,
     uncertain: bool,
@@ -129,7 +137,12 @@ fn failure(host: &Host, code: &str) -> Result<(), Error> {
     host.reply(&serde_json::json!({"failure":code}))
 }
 
-fn open(host: &Host, path: String, create: Option<Weights>) -> Result<(), Error> {
+fn open(
+    host: &Host,
+    path: String,
+    create: Option<Weights>,
+    defer_resident: bool,
+) -> Result<(), Error> {
     let store = match FileStore::open(path) {
         Err(Error::Cancelled) => return failure(host, "busy"),
         other => other?,
@@ -142,7 +155,11 @@ fn open(host: &Host, path: String, create: Option<Weights>) -> Result<(), Error>
     } else {
         Database::open(store, Options::default())?
     };
-    let view = db.resident(|_, _| true)?;
+    let view = if defer_resident {
+        None
+    } else {
+        Some(db.resident(|_, _| true)?)
+    };
     let generation = db.generation();
     register(host, Some(db), view, generation, 0)
 }
@@ -150,7 +167,7 @@ fn open(host: &Host, path: String, create: Option<Weights>) -> Result<(), Error>
 fn register(
     host: &Host,
     db: Option<Database<FileStore>>,
-    view: Resident,
+    view: Option<Resident>,
     generation: u64,
     revision: u64,
 ) -> Result<(), Error> {
@@ -171,6 +188,32 @@ fn register(
 }
 
 impl State {
+    // Writers can defer the snapshot until the first operation that needs it.
+    fn ensure_view(&mut self) -> Result<(), Error> {
+        if self.view.is_none() {
+            self.view = Some(
+                self.db
+                    .as_ref()
+                    .ok_or(Error::Invalid)?
+                    .resident(|_, _| true)?,
+            );
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self, host: &Host) -> Result<(), Error> {
+        self.stats.chunks_reused = if let Some(view) = &mut self.view {
+            self.db
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .refresh(view, |_, _| true)?
+        } else {
+            self.ensure_view()?;
+            0
+        };
+        host.reply(&self.stats)
+    }
+
     fn commit(&mut self, host: &Host, expected: u64, changes: Changes) -> Result<(), Error> {
         self.advance(host, |db| db.commit(expected, changes))
     }
@@ -193,10 +236,12 @@ impl State {
             }
         }
         self.job = None;
-        let Ok(reused) = db.refresh(&mut self.view, |_, _| true) else {
-            return failure(host, "ambiguous");
-        };
-        self.stats.chunks_reused = reused;
+        if let Some(view) = &mut self.view {
+            let Ok(reused) = db.refresh(view, |_, _| true) else {
+                return failure(host, "ambiguous");
+            };
+            self.stats.chunks_reused = reused;
+        }
         self.uncertain = false;
         host.reply(&self.stats)
     }
@@ -209,17 +254,18 @@ impl State {
         if self.db.is_some() || self.pin.is_some() {
             return Err(Error::Invalid);
         }
+        let view = self.view.as_mut().ok_or(Error::Invalid)?;
         if let Some((options, pool)) = configure {
             let attached = pool
-                .map(|p| p.resolve().map(|pool| self.view.with_budget(pool)))
+                .map(|p| p.resolve().map(|pool| view.with_budget(pool)))
                 .transpose()?;
             let next = attached
                 .as_ref()
-                .unwrap_or(&self.view)
+                .unwrap_or(view)
                 .configured_until(options, || cancelled(host))?;
-            self.view = next;
+            *view = next;
         }
-        host.reply(&self.view.memory())
+        host.reply(&view.memory())
     }
 
     fn publish(
@@ -244,8 +290,12 @@ impl State {
         if expected != self.stats.revision || revision <= expected {
             return Err(Error::Cancelled);
         }
-        let (next, reused) = self.view.edited_until(changes, || cancelled(host))?;
-        self.view = next;
+        let (next, reused) = self
+            .view
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .edited_until(changes, || cancelled(host))?;
+        self.view = Some(next);
         self.stats.revision = revision;
         self.stats.generation += 1;
         self.stats.chunks_reused = reused;
@@ -437,8 +487,15 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
         Action::OpenUnified { .. } | Action::OpenPaged { .. } => return Err(Error::Invalid),
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
-        Action::Open { path } => return open(host, path, None),
-        Action::Create { path, weights } => return open(host, path, Some(*weights)),
+        Action::Open {
+            path,
+            defer_resident,
+        } => return open(host, path, None, defer_resident),
+        Action::Create {
+            path,
+            weights,
+            defer_resident,
+        } => return open(host, path, Some(*weights), defer_resident),
         Action::Host {
             revision,
             weights,
@@ -450,9 +507,10 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
                 records,
                 queries: vec![],
             })?;
-            return register(host, None, view, 1, revision);
+            return register(host, None, Some(view), 1, revision);
         }
         Action::PageCache { id, .. }
+        | Action::ReadDiagnostics { id, .. }
         | Action::Read { id, .. }
         | Action::ConfigureHost { id, .. }
         | Action::HostMemory { id }
@@ -479,7 +537,8 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     }
     match action {
         Action::Read { query, .. } => {
-            let view = state.view.clone();
+            state.ensure_view()?;
+            let view = state.view.clone().ok_or(Error::Invalid)?;
             let snapshot = state.stats;
             drop(state);
             let polls = std::cell::Cell::new(0_u32);
@@ -495,16 +554,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         }
         Action::HostMemory { .. } => state.host_memory(host, None),
         Action::Stats { .. } => host.reply(&state.stats),
-        Action::Refresh { .. } => {
-            let State {
-                db, view, stats, ..
-            } = &mut *state;
-            stats.chunks_reused = db
-                .as_ref()
-                .ok_or(Error::Invalid)?
-                .refresh(view, |_, _| true)?;
-            host.reply(stats)
-        }
+        Action::Refresh { .. } => state.refresh(host),
         Action::Commit {
             expected, changes, ..
         } => state.commit(host, expected, changes),
@@ -525,13 +575,17 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
 }
 
 fn reply(host: &Host, result: indicis::Results, snapshot: Stats) -> Result<(), Error> {
-    let bytes = Zeroizing::new(
-        serde_json::to_vec(&Reply {
+    send_search(
+        host,
+        &Reply {
             result,
             stats: snapshot,
-        })
-        .map_err(|_| Error::Invalid)?,
-    );
+        },
+    )
+}
+
+fn send_search(host: &Host, report: &impl Serialize) -> Result<(), Error> {
+    let bytes = Zeroizing::new(serde_json::to_vec(report).map_err(|_| Error::Invalid)?);
     if bytes.len() > 64 << 20 {
         return Err(Error::Limit);
     }
@@ -575,6 +629,12 @@ impl Drop for RestoreUnified<'_> {
             *slot = Some(reader);
         }
     }
+}
+
+#[derive(Serialize)]
+struct Report {
+    result: indicis::Results,
+    diagnostics: indicis::SearchDiagnostics,
 }
 
 fn unified(
@@ -623,6 +683,18 @@ fn unified(
             let stats = reader.page_stats().unwrap_or_default();
             drop(guard);
             host.reply(&stats)
+        }
+        Action::ReadDiagnostics { query, .. } => {
+            let (result, diagnostics) =
+                reader.search_with_diagnostics_until(&query, || cancelled(host))?;
+            drop(guard);
+            send_search(
+                host,
+                &Report {
+                    result,
+                    diagnostics,
+                },
+            )
         }
         Action::Read { query, .. } => {
             let result = reader.search_until(&query, || cancelled(host))?;
