@@ -159,6 +159,101 @@ fn stream_multiple_blocks() {
     }
 }
 
+#[test]
+fn immutable_reader_never_lists_writes_or_advances() {
+    use indicis::{CollectionReader, OpenOptions, Residency, Storage};
+    struct Source(CountingStore);
+    impl Storage for Source {
+        fn list(&self) -> Result<Vec<String>, Error> {
+            panic!("listing unavailable")
+        }
+        fn create(&mut self, _: &str, _: &[u8]) -> Result<(), Error> {
+            panic!("immutable")
+        }
+        fn remove(&mut self, _: &str) -> Result<(), Error> {
+            panic!("immutable")
+        }
+        fn get(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+            self.0.get(name)
+        }
+    }
+    let store = CountingStore::new();
+    let mut db = Database::import(
+        store.clone(),
+        Weights::default(),
+        Options::default(),
+        vec![
+            Record::new("ns", "1", "original"),
+            Record::new("ns", "2", "original"),
+        ],
+    )
+    .expect("import");
+    let first = db.generation();
+    let second = db.publish_directory(first).expect("directory");
+    db.commit(
+        second,
+        indicis::Changes {
+            records: vec![Record::new("ns", "1", "replacement")],
+            delete: vec![],
+        },
+    )
+    .expect("write");
+    let open = |generation, residency| {
+        CollectionReader::open_snapshot(
+            Source(store.clone()),
+            generation,
+            OpenOptions {
+                residency,
+                budget: 1 << 20,
+                ..Default::default()
+            },
+            |_, id| id == "1",
+        )
+    };
+    for generation in [first, second] {
+        for mode in [
+            Residency::Full,
+            Residency::Lazy,
+            Residency::Budgeted,
+            Residency::Automatic,
+        ] {
+            store.reset_reads();
+            let mut reader = open(generation, mode).expect("open retained generation");
+            if reader.residency() != Residency::Full {
+                assert_eq!(store.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+            }
+            assert_eq!(reader.refresh(), Ok(generation));
+            assert_eq!(
+                reader
+                    .search(&Request::literal("original"))
+                    .expect("search")
+                    .total,
+                1
+            );
+            reader.trim();
+            assert_eq!(
+                reader
+                    .search(&Request::literal("replacement"))
+                    .expect("search")
+                    .total,
+                0
+            );
+        }
+    }
+    assert!(matches!(open(0, Residency::Lazy), Err(Error::Invalid)));
+    assert!(matches!(
+        open(999, Residency::Lazy),
+        Err(Error::Unavailable)
+    ));
+    store
+        .inner
+        .lock()
+        .expect("lock")
+        .get_mut(&format!("commit-{first}"))
+        .expect("root")[0] ^= 1;
+    assert!(matches!(open(first, Residency::Lazy), Err(Error::Invalid)));
+}
+
 #[derive(Clone)]
 struct CountingStore {
     inner: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,

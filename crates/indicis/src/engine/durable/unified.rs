@@ -78,6 +78,7 @@ pub struct CollectionReader<S: Storage> {
     inner: Inner<S>,
     residency: Residency,
     allow: Allow,
+    immutable: bool,
 }
 
 impl<S: Storage> CollectionReader<S> {
@@ -91,12 +92,41 @@ impl<S: Storage> CollectionReader<S> {
         options: OpenOptions,
         allow: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let allow: Allow = Arc::new(allow);
+        let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
+        Self::open_generation(store, latest, options, Arc::new(allow), false)
+    }
+
+    /// Open a fixed generation in a caller-retained immutable store.
+    ///
+    /// This never lists the store or acquires a lease. The caller must authenticate
+    /// the source and retain every referenced object until the reader is dropped.
+    /// Refresh stays on this generation. Use a leased reader for a live store.
+    ///
+    /// # Errors
+    /// Rejects zero, missing or invalid generations and unsupported options.
+    pub fn open_snapshot(
+        store: S,
+        generation: u64,
+        options: OpenOptions,
+        allow: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        if generation == 0 {
+            return Err(Error::Invalid);
+        }
+        Self::open_generation(store, generation, options, Arc::new(allow), true)
+    }
+
+    fn open_generation(
+        store: S,
+        generation: u64,
+        options: OpenOptions,
+        allow: Allow,
+        immutable: bool,
+    ) -> Result<Self, Error> {
+        let root = manifest_root(&store, generation)?;
         let effective = match options.residency {
             Residency::Automatic if options.budget == 0 => Residency::Lazy,
             Residency::Automatic => {
-                let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
-                let root = manifest_root(&store, latest)?;
                 if root.version == 2 {
                     Residency::Budgeted
                 } else {
@@ -122,18 +152,19 @@ impl<S: Storage> CollectionReader<S> {
                 } else {
                     options.budget
                 };
-                let reader = PagedReader::open(
-                    store,
+                let reader = PagedReader::from_database(
+                    Database::from_manifest(store, root, Options::default()),
                     PageOptions {
                         cache,
                         workspace: options.workspace,
                         shared: options.shared,
                     },
-                )?;
+                );
                 Inner::Paged(Box::new(reader))
             }
             Residency::Full => {
-                let db = Database::open(store, Options::default())?;
+                let head = super::hydrate(&store, root)?;
+                let db = Database::from_manifest(store, head, Options::default());
                 let resident_opts = ResidentOptions {
                     engines: options.engines,
                     trigram_fields: Vec::new(),
@@ -154,6 +185,7 @@ impl<S: Storage> CollectionReader<S> {
         Ok(Self {
             inner,
             residency: effective,
+            immutable,
             allow,
         })
     }
@@ -254,6 +286,9 @@ impl<S: Storage> CollectionReader<S> {
     /// Leaves paged snapshots intact if the latest root is invalid; propagates
     /// storage and resource errors.
     pub fn refresh(&mut self) -> Result<u64, Error> {
+        if self.immutable {
+            return Ok(self.generation());
+        }
         match &mut self.inner {
             Inner::Paged(reader) => reader.refresh(),
             Inner::Full { db, view } => {

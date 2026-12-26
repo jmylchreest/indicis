@@ -41,6 +41,21 @@ type CollectionReader struct {
 // Open opens a durable collection at path using the requested Residency policy.
 // Call Close when done.
 func Open(ctx context.Context, path string, opts OpenOptions) (*CollectionReader, error) {
+	return openCollection(ctx, path, opts, 0)
+}
+
+// OpenSnapshot reads a fixed generation without listing or writing to path.
+// The caller must authenticate the source and retain all objects until Close.
+// Refresh stays on this generation. Use Open with ReadOnly for a live store.
+// Requires a native library that supports the open_snapshot action.
+func OpenSnapshot(ctx context.Context, path string, generation uint64, opts OpenOptions) (*CollectionReader, error) {
+	if generation == 0 {
+		return nil, ErrInvalid
+	}
+	return openCollection(ctx, path, opts, generation)
+}
+
+func openCollection(ctx context.Context, path string, opts OpenOptions, generation uint64) (*CollectionReader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -60,16 +75,17 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*CollectionReader
 		return nil, err
 	}
 	req := struct {
-		Op        string    `json:"op"`
-		Action    string    `json:"action"`
-		Path      string    `json:"path"`
-		Residency Residency `json:"residency"`
-		Engines   []Engine  `json:"engines,omitempty"`
-		Prepare   bool      `json:"prepare,omitempty"`
-		Budget    uint64    `json:"budget"`
-		Workspace uint64    `json:"workspace"`
-		Pool      any       `json:"pool,omitempty"`
-		ReadOnly  bool      `json:"read_only,omitempty"`
+		Generation uint64    `json:"generation,omitempty"`
+		Op         string    `json:"op"`
+		Action     string    `json:"action"`
+		Path       string    `json:"path"`
+		Residency  Residency `json:"residency"`
+		Engines    []Engine  `json:"engines,omitempty"`
+		Prepare    bool      `json:"prepare,omitempty"`
+		Budget     uint64    `json:"budget"`
+		Workspace  uint64    `json:"workspace"`
+		Pool       any       `json:"pool,omitempty"`
+		ReadOnly   bool      `json:"read_only,omitempty"`
 	}{
 		Op:        "database_v1",
 		Action:    "open_unified",
@@ -81,6 +97,11 @@ func Open(ctx context.Context, path string, opts OpenOptions) (*CollectionReader
 		Workspace: workspace,
 		Pool:      pool,
 		ReadOnly:  opts.ReadOnly,
+	}
+	if generation != 0 {
+		req.Action = "open_snapshot"
+		req.Generation = generation
+		req.ReadOnly = true
 	}
 	var id native.DatabaseID
 	n, err := native.DatabaseCall(ctx, req, &id)
