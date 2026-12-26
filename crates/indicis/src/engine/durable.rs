@@ -801,7 +801,11 @@ impl<S: Storage> Database<S> {
             }
             // Pack inserts into the tail to avoid one new block per small commit.
             rewrite |= i + 1 == blocks.len() && !pending.is_empty() && !changes.records.is_empty();
-            if !rewrite {
+            if rewrite {
+                // Evict before packing replacements. A failed publication can
+                // only cause an extra exact read on retry, never a false skip.
+                self.write_keys.forget(&b.name);
+            } else {
                 chunks.push(b.clone());
             }
             for (r, key) in rows.into_iter().zip(keys) {
@@ -1146,18 +1150,22 @@ impl WriteKeys {
         use std::hash::BuildHasher;
         self.seed.hash_one((ns, id))
     }
+    fn forget(&mut self, name: &str) {
+        if let Some(keys) = self.blocks.remove(name) {
+            self.count -= keys.len();
+        }
+    }
     fn remember(&mut self, name: &str, rows: &[&Record]) {
+        self.forget(name);
         if self.blocks.len() >= 32768 || self.count + rows.len() > 4_000_000 {
-            self.blocks.clear();
-            self.count = 0;
+            // Cache misses always fall back to reading the block.
+            return;
         }
         let keys = rows
             .iter()
             .map(|r| self.digest(&r.namespace, &r.id))
             .collect();
-        if let Some(old) = self.blocks.insert(name.to_owned(), keys) {
-            self.count -= old.len();
-        }
+        self.blocks.insert(name.to_owned(), keys);
         self.count += rows.len();
     }
     fn disjoint(&self, name: &str, probes: &std::collections::HashSet<u64>) -> bool {
@@ -1206,6 +1214,30 @@ mod legacy {
             "block",
             &std::collections::HashSet::from([cache.digest("b", "1")])
         ));
+    }
+    #[test]
+    fn repeated_tail_replacement_tracks_live_keys() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let mut db = Database::import(
+            FileStore::open(tmp.path()).expect("lease"),
+            Weights::default(),
+            Options::default(),
+            vec![],
+        )
+        .expect("create");
+        for i in 0..64 {
+            db.commit(
+                db.generation(),
+                Changes {
+                    records: vec![Record::new("a", "id", format!("revision {i}"))],
+                    delete: vec![],
+                },
+            )
+            .expect("commit");
+            assert_eq!(db.write_keys.count, 1);
+            assert_eq!(db.write_keys.blocks.len(), 1);
+        }
+        assert_eq!(db.verify().expect("verify"), 1);
     }
     #[test]
     fn deleting_one_row_preserves_unaffected_block() {
