@@ -119,7 +119,11 @@ impl<S: Storage> Database<S> {
         };
         let buffers = self.buffers(q, &cancel)?;
         let w = &self.head.weights;
-        let estimated = buffers.iter().map(|(_, n)| n).sum::<usize>().min(4_000_000);
+        // Bound speculative allocation independently of collection size.
+        let estimated = buffers
+            .iter()
+            .fold(0usize, |sum, (_, n)| sum.saturating_add(*n))
+            .min(4_000_000);
         let mut acc = super::super::analytics::Accumulator::new(q);
         let mut top = BinaryHeap::<Ranked<'_>>::new();
         let mut counts = HashMap::new();
@@ -155,9 +159,6 @@ impl<S: Storage> Database<S> {
                     acc.add(r, q)?;
                 }
                 total += 1;
-                if total > 4_000_000 {
-                    return Err(Error::Limit);
-                }
                 if total == 4096 && counts.len() > 3072 && block < 2 {
                     counts.reserve(estimated.saturating_sub(counts.len()));
                 }
@@ -234,9 +235,6 @@ impl<S: Storage> Database<S> {
                 }
                 let similarity = v.score_slice(values)?;
                 total += 1;
-                if total > 4_000_000 {
-                    return Err(Error::Limit);
-                }
                 *counts.entry(row.text).or_insert(0usize) += 1;
                 retain(
                     &mut top,

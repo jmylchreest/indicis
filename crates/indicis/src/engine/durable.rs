@@ -250,11 +250,12 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
             m.blocks.insert(slot, directory::read_all(store, entry)?);
         }
     }
-    if m.blocks
-        .values()
-        .flatten()
-        .any(|b| !valid_block(&b.name) || b.grams.len() != 256 || b.count == 0)
-    {
+    if m.blocks.values().flatten().any(|b| {
+        !valid_block(&b.name)
+            || b.grams.len() != 256
+            || b.count == 0
+            || (b.binary && b.count > binary::ROWS)
+    }) {
         return Err(Error::Invalid);
     }
     for b in m.blocks.values().flatten() {
@@ -581,7 +582,7 @@ impl<S: Storage> Database<S> {
         cancel: &impl Fn() -> bool,
         mut visit: impl FnMut(u8, Arc<Record>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut remaining = 4_000_000usize;
+        let mut visited = 0usize;
         let mut bytes_left = 512usize << 20;
         for q in queries {
             q.plan_for(&m.weights)?;
@@ -594,7 +595,7 @@ impl<S: Storage> Database<S> {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                remaining = remaining.checked_sub(b.count).ok_or(Error::Limit)?;
+                visited = visited.checked_add(b.count).ok_or(Error::Limit)?;
                 let raw = self.cache.get(&self.store, b, self.options.cache_blocks)?;
                 if !queries.is_empty() {
                     bytes_left = bytes_left.checked_sub(raw.len()).ok_or(Error::Limit)?;
@@ -921,11 +922,8 @@ impl<S: Storage> Database<S> {
             .blocks
             .values()
             .flatten()
-            .map(|b| b.count)
-            .sum::<usize>();
-        if total > 4_000_000 {
-            return Err(Error::Limit);
-        }
+            .try_fold(0usize, |n, b| n.checked_add(b.count))
+            .ok_or(Error::Limit)?;
         next.catalogue = None;
         if inserted >= 1024 && inserted >= total / 8 {
             self.summarise(&mut next)?;

@@ -1106,10 +1106,7 @@ impl Matches {
         has_lexical: bool,
         similarity: Option<f64>,
     ) -> Result<(), Error> {
-        self.total += 1;
-        if self.total > 4_000_000 {
-            return Err(Error::Limit);
-        }
+        self.total = self.total.checked_add(1).ok_or(Error::Limit)?;
         let row = item.row;
         let group = if let Some(&id) = self.ids.get(row.text) {
             id
