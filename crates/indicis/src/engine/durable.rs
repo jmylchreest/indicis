@@ -22,6 +22,8 @@ mod directory;
 mod fragments;
 mod maintenance;
 mod overlay;
+mod partition;
+pub use partition::*;
 pub mod postings;
 mod resident;
 mod routing;
@@ -188,6 +190,8 @@ struct Manifest {
     version: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     splits: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summaries: Option<Map<u64, Vec<u64>>>,
     generation: u64,
     weights: Weights,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
@@ -251,6 +255,15 @@ fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
         return Err(Error::Invalid);
     }
     m.validate_routing()?;
+    if let Some(summaries) = &m.summaries
+        && (m.version < 2
+            || summaries.len() != m.directory.len()
+            || summaries
+                .iter()
+                .any(|(slot, bits)| bits.len() != 256 || !m.directory.contains_key(slot)))
+    {
+        return Err(Error::Invalid);
+    }
     match m.version {
         1 => {
             if !m.directory.is_empty() {
@@ -286,6 +299,13 @@ fn hydrate(store: &impl Storage, mut m: Manifest) -> Result<Manifest, Error> {
     for block in m.blocks.values().flatten() {
         block.validate()?;
     }
+    if let Some(summaries) = &m.summaries
+        && m.blocks
+            .iter()
+            .any(|(slot, blocks)| summaries.get(slot) != Some(&partition::summary(blocks)))
+    {
+        return Err(Error::Invalid);
+    }
     for p in m.postings.values() {
         p.validate()?;
     }
@@ -305,6 +325,7 @@ fn publish_paged(
         catalogue: m.catalogue.clone(),
         version: m.version.max(2),
         splits: m.splits.clone(),
+        summaries: m.summaries.clone(),
         generation: m.generation,
         weights: m.weights.clone(),
         blocks: Map::new(),
@@ -418,6 +439,7 @@ impl<S: Storage> Database<S> {
             catalogue: None,
             version: 1,
             splits: vec![],
+            summaries: None,
             generation: 0,
             weights,
             blocks: Map::new(),
@@ -888,6 +910,14 @@ impl<S: Storage> Database<S> {
         next.generation = self.generation().checked_add(1).ok_or(Error::Limit)?;
         // An ambiguous publication must also invalidate previously issued views.
         self.lease = Arc::new(());
+        if next.summaries.is_some() {
+            next.summaries = Some(
+                next.blocks
+                    .iter()
+                    .map(|(&id, blocks)| (id, partition::summary(blocks)))
+                    .collect(),
+            );
+        }
         if next.version >= 2 {
             let compression = self.compression();
             next.directory = publish_paged(&mut self.store, &next, Some(&self.head), compression)?;

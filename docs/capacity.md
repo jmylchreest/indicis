@@ -18,6 +18,13 @@ The on-disk encoding is unchanged.
   This limits practical fan-out. An individual decoded object is limited to
   64 MiB. Primary binary blocks hold up to 4,096 rows. Writers split blocks
   automatically. Directory entries and posting ordinals have finite widths.
+- [Partition search](embedded.md#search-across-partitions) allows up to
+  16 workers. It retains every eligible match for exact global ranking.
+  The estimated ranking charge is the binary row size estimate plus
+  1,024 bytes per match. Primary byte and workspace limits apply per
+  page. A worker can decode a full block before the shared byte check.
+  Optional masks add 256 JSON integers per populated partition to the
+  64 MiB root. The existing limit of 10,000 hits per page still applies.
 - [Generation summaries](pages.md) are optional. The writer can skip a
   catalogue when the frequency column would exceed one 64 MiB object or
   the decoded inputs exceed 512 MiB. Exact queries can do more work.

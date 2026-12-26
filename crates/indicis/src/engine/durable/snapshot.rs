@@ -302,7 +302,12 @@ fn export_multi_leaf_directory() {
         .filter(|id| bucket("ns", id) == 0)
         .take(count)
     {
-        let row = Record::new("ns", &id, "needle");
+        let text = if blocks.is_empty() {
+            "needle selective"
+        } else {
+            "needle"
+        };
+        let row = Record::new("ns", &id, text);
         blocks.push(db.write_chunk(&[&row]).expect("chunk"));
     }
     let mut manifest = db.head.clone();
@@ -310,6 +315,20 @@ fn export_multi_leaf_directory() {
     manifest.blocks.insert(0, blocks);
     let pages = publish_paged(&mut db.store, &manifest, None, codec::DEFAULT).expect("publish");
     assert!(pages[&0].tree);
+    let request = crate::PartitionRequest {
+        query: Request::literal("selective"),
+        generation: 2,
+        scope: "tree".into(),
+        workers: 2,
+        workspace: 1 << 20,
+        decoded_bytes: 1 << 20,
+        cursor: None,
+    };
+    let page = crate::search_partitions(&db.store, &request, |_, _| true, || false).expect("prune");
+    assert_eq!(page.result.total, 1);
+    assert_eq!(page.stats.directories, 2);
+    assert_eq!(page.stats.subtrees_pruned, 1);
+    assert_eq!(page.stats.blocks, 1);
     export_snapshot(src.path(), dst.path(), 2, || false).expect("export");
     verify_snapshot(dst.path(), 2, || false).expect("verify");
     let mut copy = Database::open(

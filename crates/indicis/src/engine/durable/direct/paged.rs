@@ -530,6 +530,11 @@ impl<S: Storage> PagedReader<S> {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
+                if let Some(summaries) = &self.db.head.summaries
+                    && !super::super::grams_possible(&summaries[&slot], q, w)
+                {
+                    continue;
+                }
                 let candidates = if use_postings {
                     bucket_candidates(
                         &self.db.store,

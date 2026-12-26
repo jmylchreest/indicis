@@ -64,6 +64,8 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   verify-snapshot DIR N       Check the stored objects and report the root digest
   commit DIR EXPECTED         Apply a batch of changes
   locate DIR                  Resolve the JSON key on stdin to a partition
+  partition-page DIR          Read a partition request on stdin
+  summaries DIR EXPECTED BOOL Enable or disable root summaries
   routing DIR                 Show current partition IDs and counts
   split DIR EXPECTED LEAF     Split one leaf and enable adaptive routing
   merge DIR EXPECTED PARENT   Merge two leaf siblings
@@ -86,6 +88,14 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     let path = Path::new(&dir);
     let op = op.to_str().ok_or(Error::Invalid)?;
     let args = args.collect::<Vec<_>>();
+    if op == "partition-page" && args.is_empty() {
+        return emit(&indicis::search_partitions(
+            &FileStore::open_readonly(path)?,
+            &decode(input)?,
+            |_, _| true,
+            || false,
+        )?);
+    }
     if matches!(op, "create-overlay" | "export-snapshot" | "verify-snapshot") {
         return snapshot(op, path, &args);
     }
@@ -144,6 +154,9 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
         }
         ("commit", [n]) => emit(&db.commit(number(n)?, decode(input)?)?),
         ("locate", []) => emit(&db.locate(&decode(input)?)),
+        ("summaries", [head, enabled]) => {
+            emit(&db.partition_summaries(number(head)?, number(enabled)?)?)
+        }
         ("routing", []) => emit(&db.routing()),
         ("split", [n, id]) => emit(&db.split_partition(number(n)?, number(id)?)?),
         ("merge", [n, id]) => emit(&db.merge_partition(number(n)?, number(id)?)?),

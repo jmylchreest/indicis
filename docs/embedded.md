@@ -176,6 +176,86 @@ version 3 snapshots during maintenance. Use current tools for collection.
 
 See [capacity limits](capacity.md) and the [routing format](storage-contracts.md#routing-and-movement).
 
+## Search across partitions
+
+Use `indicis::search_partitions(&store, &request, allow, cancel)` in Rust
+or `indicis.SearchPartitions(ctx, path, request)` in Go. Both use a
+`PartitionRequest` and return a `PartitionPage`. The CLI and Go bindings
+assume a pre-authorised collection. Rust calls the access predicate on
+worker threads. Keep it stable and thread-safe.
+
+Hold the requested generation for the entire traversal through an
+immutable copy or a lease. Choose a scope string that identifies the
+collection, caller and authorisation revision. The host must supply and
+validate this scope. When access changes, stop serving the old scope.
+
+For example, with a retained generation 3, run the following command.
+
+```sh
+indicis db partition-page demo <<'JSON'
+{
+  "generation": 3,
+  "scope": "demo/reader-7/revision-4",
+  "workers": 4,
+  "decoded_bytes": 33554432,
+  "workspace": 16777216,
+  "query": {"text":"git", "order":"recent", "limit":20}
+}
+JSON
+```
+
+Read `result` for hits and global counts. Pass `next` as `cursor` in the
+next request until it is absent or null (empty string in Go). Keep the
+original query, including offset and limit, unchanged. Workers and budgets
+can change. A cursor binds the logical commit, scope, query and next
+position. A mismatch returns `Error::Expired` or `ErrExpiredCursor`.
+A retired snapshot fails the read. Cursors carry no access rights.
+The checksum detects mismatches. Authenticate untrusted client state
+separately. Treat `stats` as private operator diagnostics because pruning
+counts include work before authorisation.
+
+Each request starts up to 16 workers across eligible partitions. Each
+worker reads directory pages and primary blocks, checks access and
+collects every match. The coordinator orders matches by namespace and ID
+before computing global frequencies, hybrid ranks, distinct winners,
+groups, aggregates and the requested page. This preserves the scan's
+floating-point accumulation and tie order. A broad request can visit
+every partition. The coordinator repeats this work on each page without
+holding server-side cursor state.
+
+`decoded_bytes` limits the total decompressed primary bytes admitted per
+request. `workspace` charges an estimate for each retained match and its
+ranking data. The counters are shared across workers. Exhaustion fails
+the whole page. Root and directory data, thread stacks, transient block
+decoding, analytics and reply allocation require additional memory.
+See [capacity limits](capacity.md).
+
+### Optional partition summaries
+
+The parallel search works with existing snapshots. To skip entire
+partitions before opening their directories, publish root summaries.
+**Upgrade all readers and maintenance tools first.** Older readers
+reject the extra manifest field. Enabling summaries on an inline store
+also promotes it to a paged root. Writers maintain summaries on
+subsequent generations. Existing paged readers also use them.
+
+```sh
+indicis db summaries demo 3 true
+indicis db summaries demo 4 false
+```
+
+In Rust use `db.partition_summaries(expected, enabled)`. In Go use
+`db.PartitionSummaries(ctx, expected, enabled)`. A change publishes a
+successor. An unchanged setting returns the current generation. Disabling
+the option removes the field from the next root. Keep using updated
+tools for retained generations containing it.
+
+A literal miss can avoid all directory and primary reads. Syntax,
+analysers, vectors and subsequence matching bypass trigram exclusions.
+Short or frequent terms can visit all partitions. Larger roots cost
+more to read on every page. Measure with representative queries before
+enabling summaries. See [the format and example measurements](storage-contracts.md#partition-summary-format).
+
 ## Try a ranked store
 
 Run from the repository root with a fresh destination.
