@@ -105,8 +105,14 @@ impl Builder {
             for part in raw[split..].chunks(PAGE) {
                 let data = pack(Zeroizing::new(part.to_vec()), compression)?;
                 let digest = Sha256::digest(&data);
-                match store.create(&page_name(&digest), &data) {
-                    Ok(()) | Err(Error::AlreadyExists) => (),
+                let name = page_name(&digest);
+                match store.create(&name, &data) {
+                    Ok(()) => (),
+                    Err(Error::AlreadyExists) => {
+                        if store.get(&name)?.as_slice() != data.as_slice() {
+                            return Err(Error::Invalid);
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
                 root.extend_from_slice(&digest);
@@ -123,10 +129,7 @@ impl Builder {
             term_count,
             compressed: compression != 0,
         };
-        match store.create(&entry.name, &data) {
-            Ok(()) | Err(Error::AlreadyExists) => Ok(entry),
-            Err(e) => Err(e),
-        }
+        super::store_segment(store, entry, &data)
     }
 }
 
