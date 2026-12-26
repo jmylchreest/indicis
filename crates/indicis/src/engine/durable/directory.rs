@@ -477,7 +477,7 @@ pub(super) fn read_all(store: &impl Storage, entry: &DirEntry) -> Result<Vec<Blo
     if !entry.tree {
         return read(store, entry);
     }
-    let mut out = Vec::with_capacity(entry.count);
+    let mut out = Vec::with_capacity(entry.count.min(LEAF_MAX_BLOCKS));
     let mut stack = vec![entry.clone()];
     while let Some(node) = stack.pop() {
         if node.tree {

@@ -269,6 +269,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn visit(&mut self, root: Manifest) -> Result<(), Error> {
+        let root = super::ranges::expand(root, |name| self.object(name, Kind::Range, false))?;
         for blocks in root.blocks.into_values() {
             self.blocks(blocks)?;
         }
@@ -414,16 +415,6 @@ pub fn stage_replica(
         return Err(Error::Invalid);
     }
     let mut root = decode_root(&bytes, plan.generation)?;
-    let ids: super::Set<_> = plan.partitions.iter().copied().collect();
-    root.directory.retain(|id, _| ids.contains(id));
-    root.blocks.retain(|id, _| ids.contains(id));
-    if root.directory.len() + root.blocks.len() != plan.partitions.len() {
-        return Err(Error::Invalid);
-    }
-    // The partition reader needs only primary data. Never publish a partial
-    // commit under the database namespace.
-    root.catalogue = None;
-    root.postings.clear();
     let dst = FileStore::open(destination)?;
     if dst.base.is_some() || dst.root == source.root {
         return Err(Error::Invalid);
@@ -446,6 +437,17 @@ pub fn stage_replica(
             ..SnapshotReport::default()
         },
     };
+    root = super::ranges::expand(root, |name| transfer.object(name, Kind::Range, false))?;
+    let ids: super::Set<_> = plan.partitions.iter().copied().collect();
+    root.directory.retain(|id, _| ids.contains(id));
+    root.blocks.retain(|id, _| ids.contains(id));
+    if root.directory.len() + root.blocks.len() != plan.partitions.len() {
+        return Err(Error::Invalid);
+    }
+    // The partition reader needs only primary data. Never publish a partial
+    // commit under the database namespace.
+    root.catalogue = None;
+    root.postings.clear();
     transfer.visit(root)?;
     if cancel() {
         return Err(Error::Cancelled);

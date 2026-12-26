@@ -12,19 +12,24 @@ The on-disk encoding is unchanged.
 
 - [Ranked storage](embedded.md#adaptive-partitions) starts with 32 hash
   buckets. Explicit splits extend a leaf from five to at most 62 hash bits.
-  The root stores split IDs and per-leaf directory references. It must fit
+  With versions 2 and 3 the root stores split IDs and per-leaf directory references. It must fit
   in one 64 MiB object. Writers retain block descriptors for the whole
   generation and a migration tracks the keys in the affected range.
   This limits practical fan-out. An individual decoded object is limited to
   64 MiB. Primary binary blocks hold up to 4,096 rows. Writers split blocks
   automatically. Directory entries and posting ordinals have finite widths.
+- [Version 4 range commits](range-commits.md) move split IDs, summaries
+  and references into a tree under at most 32 root pointers. The opt-in
+  file writer limits key tracking to the input batch and active range.
+  Readers still expand the routing tree. Regular writers and maintenance
+  still load block descriptors.
 - [Partition search](embedded.md#search-across-partitions) allows up to
   16 workers. It retains every eligible match for exact global ranking.
   The estimated ranking charge is the binary row size estimate plus
   1,024 bytes per match. Primary byte and workspace limits apply per
   page. A worker can decode a full block before the shared byte check.
   Optional masks add 256 JSON integers per populated partition to the
-  64 MiB root. The existing limit of 10,000 hits per page still applies.
+  64 MiB root in versions 2 and 3. The existing limit of 10,000 hits per page still applies.
 - [Generation summaries](pages.md) are optional. The writer can skip a
   catalogue when the frequency column would exceed one 64 MiB object or
   the decoded inputs exceed 512 MiB. Exact queries can do more work.

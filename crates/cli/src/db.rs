@@ -65,6 +65,7 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   describe-snapshot DIR N COLLECTION [FILE]  Describe a retained snapshot and optionally create its inventory
   verify-contract DIR         Check a trusted contract from stdin
   verify-snapshot DIR N       Check the stored objects and report the root digest
+  commit-ranges DIR EXPECTED  Apply edits and opt into version 4 routing pages
   commit DIR EXPECTED         Apply a batch of changes
   locate DIR                  Resolve the JSON key on stdin to a partition
   stage-replica DIR DEST      Stage primary partitions from a JSON transfer plan
@@ -231,7 +232,8 @@ fn compression(level: u32) -> Result<(), Error> {
 fn snapshot_command(op: &str) -> bool {
     matches!(
         op,
-        "create-overlay"
+        "commit-ranges"
+            | "create-overlay"
             | "export-snapshot"
             | "verify-snapshot"
             | "describe-snapshot"
@@ -241,6 +243,12 @@ fn snapshot_command(op: &str) -> bool {
 
 fn snapshot(op: &str, path: &Path, args: &[OsString], input: impl BufRead) -> Result<(), Error> {
     match (op, args) {
+        ("commit-ranges", [n]) => emit(&indicis::commit_ranges(
+            path,
+            number(n)?,
+            decode(input)?,
+            || false,
+        )?),
         ("describe-snapshot", [n, collection, rest @ ..]) if rest.len() <= 1 => {
             emit(&indicis::describe_snapshot(
                 path,

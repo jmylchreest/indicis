@@ -49,7 +49,7 @@ func (d *Database) Locate(ctx context.Context, key Key) (PartitionLocation, erro
 	return location, err
 }
 
-// SplitPartition upgrades the durable store to version 3 and splits a single leaf.
+// SplitPartition splits a leaf, preserving version 4 or upgrading older stores to version 3.
 // Upgrade all readers before the first split.
 func (d *Database) SplitPartition(ctx context.Context, expected, leaf uint64) (DatabaseStats, error) {
 	return d.repartition(ctx, "split_partition", expected, leaf)
@@ -67,4 +67,33 @@ func (d *Database) repartition(ctx context.Context, action string, expected, id 
 	}
 	_, stats, err := d.run(ctx, dbRequest{Action: action, Expected: expected, Partition: &id})
 	return stats, err
+}
+
+// CommitRanges takes the exclusive file writer lease and opts into version 4.
+// Close existing writers first. An empty batch upgrades without changing rows.
+// Check the published generation before retrying after an I/O failure.
+func CommitRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
+	if path == "" || !utf8.ValidString(path) || expected == 0 {
+		return 0, ErrInvalid
+	}
+	var reply struct {
+		Generation uint64
+		Failure    string
+	}
+	req := dbRequest{Action: "commit_ranges", Path: path, Expected: expected, Changes: changes}
+	req.Op = "database_v1"
+	if _, err := native.DatabaseCall(ctx, req, &reply); err != nil {
+		return 0, err
+	}
+	switch reply.Failure {
+	case "busy":
+		return 0, ErrBusy
+	case "stale":
+		return 0, ErrStaleGeneration
+	case "":
+		if reply.Generation > expected && reply.Generation == expected+1 {
+			return reply.Generation, nil
+		}
+	}
+	return 0, ErrInvalid
 }

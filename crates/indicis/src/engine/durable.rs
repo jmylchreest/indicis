@@ -27,7 +27,9 @@ pub use placement::*;
 mod partition;
 pub use partition::*;
 pub mod postings;
+mod ranges;
 mod resident;
+pub use ranges::commit_ranges;
 mod routing;
 pub use routing::*;
 mod snapshot;
@@ -190,6 +192,8 @@ struct Manifest {
     #[serde(rename = "catalog")]
     catalogue: Option<catalogue::Catalogue>,
     version: u8,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    ranges: Map<u64, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     splits: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,7 +241,7 @@ fn versions(store: &impl Storage) -> Result<Vec<u64>, Error> {
 }
 fn manifest_root(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     let bytes = store.get(&generation(n))?;
-    decode_root(&bytes, n)
+    ranges::expand(decode_root(&bytes, n)?, |name| store.get(name))
 }
 
 fn decode_root(bytes: &[u8], n: u64) -> Result<Manifest, Error> {
@@ -257,6 +261,7 @@ fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
         return Err(Error::Invalid);
     }
     m.validate_routing()?;
+    ranges::validate(&m)?;
     if let Some(summaries) = &m.summaries
         && (m.version < 2
             || summaries.len() != m.directory.len()
@@ -272,7 +277,7 @@ fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
                 return Err(Error::Invalid);
             }
         }
-        2 | 3 => {
+        2..=4 => {
             if !m.blocks.is_empty() {
                 return Err(Error::Invalid);
             }
@@ -325,6 +330,7 @@ fn publish_paged(
     let mut root = Manifest {
         compression: m.compression,
         catalogue: m.catalogue.clone(),
+        ranges: Map::new(),
         version: m.version.max(2),
         splits: m.splits.clone(),
         summaries: m.summaries.clone(),
@@ -353,7 +359,12 @@ fn publish_paged(
         }
         root.directory.insert(slot, entry);
     }
-    publish(store, &root)?;
+    if root.version == 4 {
+        let compact = ranges::pack(store, &root, &|| false)?;
+        publish(store, &compact)?;
+    } else {
+        publish(store, &root)?;
+    }
     Ok(root.directory)
 }
 fn publish(store: &mut impl Storage, m: &Manifest) -> Result<(), Error> {
@@ -440,6 +451,7 @@ impl<S: Storage> Database<S> {
             compression: None,
             catalogue: None,
             version: 1,
+            ranges: Map::new(),
             splits: vec![],
             summaries: None,
             generation: 0,
@@ -499,7 +511,7 @@ impl<S: Storage> Database<S> {
         self.clear_cache();
         Ok(Some(latest))
     }
-    /// Reload the latest manifest, hydrating `IDIR` pages for version 2 and 3 roots.
+    /// Reload the latest manifest, hydrating `IDIR` pages for version 2 to 4 roots.
     /// Returns `Ok(None)` when already at the latest generation.
     pub(super) fn reload(&mut self) -> Result<Option<u64>, Error> {
         let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
@@ -876,16 +888,23 @@ impl<S: Storage> Database<S> {
         }
         // The newest page is an independent authenticated object. Older pages
         // stay large to preserve compression and bound directory growth.
-        let mut sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
+        let sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
+        self.pack_rows(&mut chunks, sorted, compact || blocks.is_empty())?;
+        Ok(chunks)
+    }
+    fn pack_rows(
+        &mut self,
+        chunks: &mut Vec<Block>,
+        mut sorted: Vec<&Record>,
+        compact: bool,
+    ) -> Result<(), Error> {
         sorted.sort_unstable_by(|a, b| {
             b.time
                 .cmp(&a.time)
                 .then_with(|| a.namespace.cmp(&b.namespace))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let mut capacity = if sorted.len() >= 512
-            && (compact || blocks.is_empty() || sorted.len() >= binary::ROWS)
-        {
+        let mut capacity = if sorted.len() >= 512 && (compact || sorted.len() >= binary::ROWS) {
             64
         } else {
             binary::ROWS
@@ -906,7 +925,7 @@ impl<S: Storage> Database<S> {
         if !part.is_empty() {
             chunks.push(self.write_chunk(&part)?);
         }
-        Ok(chunks)
+        Ok(())
     }
     fn advance(&mut self, mut next: Manifest) -> Result<u64, Error> {
         next.generation = self.generation().checked_add(1).ok_or(Error::Limit)?;
@@ -1038,7 +1057,12 @@ impl<S: Storage> Database<S> {
         }
         let mut live = Set::new();
         for &n in &retained {
-            let m = manifest(&self.store, n)?;
+            let bytes = self.store.get(&generation(n))?;
+            let root = ranges::expand(decode_root(&bytes, n)?, |name| {
+                live.insert(name.to_owned());
+                self.store.get(name)
+            })?;
+            let m = hydrate(&self.store, root)?;
             if apply {
                 self.clear_cache();
                 self.verify_manifest(&m)?;
@@ -1065,6 +1089,7 @@ impl<S: Storage> Database<S> {
             .into_iter()
             .filter(|name| {
                 (valid_block(name)
+                    || ranges::valid(name)
                     || directory::valid_dir(name)
                     || postings::valid_posting(name)
                     || postings::weighted::is_page(name))

@@ -10,6 +10,11 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    CommitRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+    },
     SnapshotCapabilities,
     DescribeSnapshot {
         path: String,
@@ -527,6 +532,16 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::CommitRanges {
+            path,
+            expected,
+            changes,
+        } => match indicis::commit_ranges(path, expected, changes, || cancelled(host)) {
+            Ok(generation) => host.reply(&serde_json::json!({"generation":generation})),
+            Err(Error::Cancelled) => failure(host, "busy"),
+            Err(Error::Expired) => failure(host, "stale"),
+            Err(e) => Err(e),
+        },
         Action::SnapshotCapabilities => host.reply(&indicis::snapshot_capabilities()),
         Action::DescribeSnapshot {
             path,
@@ -644,7 +659,8 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::SnapshotCapabilities
+        Action::CommitRanges { .. }
+        | Action::SnapshotCapabilities
         | Action::DescribeSnapshot { .. }
         | Action::VerifyContract { .. }
         | Action::StageReplica { .. }

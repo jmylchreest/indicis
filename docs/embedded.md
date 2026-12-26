@@ -124,6 +124,8 @@ Do not distribute the overlay directory as a filtered copy.
 
 ## Adaptive partitions
 
+For large routing maps or incremental file writes, see [version 4 range commits](range-commits.md). The following migration instructions cover versions 1 to 3.
+
 A durable writer can split a busy hash range or merge two cold siblings.
 **Upgrade all readers, writers, verifiers and maintenance tools before the
 first split.** It publishes a version 3 manifest. Existing version 1 and

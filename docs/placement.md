@@ -70,7 +70,7 @@ corrupt copies. A successful page reports recovered failures.
 ## Compatibility and limits
 
 A replica stores the resolved commit bytes as `replica-<digest>`, where
-the suffix is the lowercase SHA-256 of those bytes. The selected primary
+the suffix is the lowercase SHA-256 of those bytes. For version 4, each replica also stores the complete routing tree. The selected primary
 blocks and directory pages retain their original content names and
 codecs. No posting lists, catalogue objects or database commits are
 created. A root file can already exist from an earlier transfer to that

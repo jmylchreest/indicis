@@ -104,7 +104,7 @@ throughout. Hashes are lowercase hexadecimal SHA-256 strings.
 | `version` | Contract version 1, u32 |
 | `collection` | Host identity of 1 to 1,024 UTF-8 bytes |
 | `generation` | Positive u64 in the collection |
-| `manifest` | Ranked manifest version 1, 2 or 3, u8 |
+| `manifest` | Ranked manifest version 1 to 4, u8 |
 | `root_digest`, `root_bytes` | Hash and u64 length of the resolved commit, including the 32-byte checksum |
 | `required` | Sorted, duplicate-free ASCII array of required format and codec names |
 | `inventory_digest` | Hash of the exact inventory bytes including the final LF |
@@ -127,7 +127,10 @@ Emit all other Unicode directly without normalisation.
    `decoded`, `digest`. Lengths are u64 bytes. Hash the stored payload
    before decompression. The name is `commit-N` for the root or a kind
    prefix followed by the digest for a dependency.
-3. Visit the root first. For inline blocks, visit ascending numeric leaf
+3. Visit the root first. In version 4, visit raw routing pages next,
+   in descending root ID order and depth first, second child before
+   first. Skip null children. Then use the expanded directory and
+   posting maps as below. For inline blocks, visit ascending numeric leaf
    IDs and preserve block array order. For paged roots visit descending
    numeric leaf IDs. Emit each directory before its children. Visit
    children depth first in reverse encoded order and preserve block
@@ -138,7 +141,8 @@ Emit all other Unicode directly without normalisation.
 
 | Name prefix | Formats |
 | --- | --- |
-| `commit-` | `manifest-1`, `manifest-2`, `manifest-3` |
+| `commit-` | `manifest-1`, `manifest-2`, `manifest-3`, `manifest-4` |
+| `range-` | [`range-1`](range-commits.md#version-4-format) |
 | `dir-` | `idir-1` leaf or `idrn-1` node |
 | `block-` | `json-1`, `irb2`, `irb3`, `irb4`, `irb5` or `catalogue-1` |
 | `post-` | `ipst-1`, `ipst-2`, `imfp-1`, `imfp-2` |
@@ -149,7 +153,7 @@ manifest compression preference, `summaries-1` when summaries are
 present and `catalogue-1` when a catalogue is present. Codecs are
 `raw`, `gzip` (levels 1 to 9), `lz4` and `zstd`. The root is raw.
 Stored and decoded objects are individually limited to 64 MiB, with
-a 128 KiB decoded limit for list pages. Reject overflow before summing
+a 128 KiB decoded limit for list pages and 16 KiB for routing pages. Reject overflow before summing
 lengths or allocating a range. A range-backed host must verify that
 offset plus stored length fits the backing object before reading.
 

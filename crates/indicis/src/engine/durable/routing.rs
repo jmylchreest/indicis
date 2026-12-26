@@ -5,7 +5,7 @@ use super::{
 };
 
 const BASE: u64 = 32;
-const MAX_DEPTH: u32 = 62;
+pub(super) const MAX_DEPTH: u32 = 62;
 
 pub(super) fn hash(ns: &str, id: &str) -> u64 {
     let mut h = Sha256::new();
@@ -17,7 +17,7 @@ pub(super) fn hash(ns: &str, id: &str) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-const fn marker(id: u64) -> u64 {
+pub(super) const fn marker(id: u64) -> u64 {
     1 << (id + BASE).ilog2()
 }
 
@@ -26,7 +26,7 @@ fn parent(id: u64) -> Option<u64> {
     (bit > BASE).then(|| ((bit / 2) | ((id + BASE) & (bit / 2 - 1))) - BASE)
 }
 
-const fn children(id: u64) -> [u64; 2] {
+pub(super) const fn children(id: u64) -> [u64; 2] {
     let bit = marker(id);
     [id + bit, id + 2 * bit]
 }
@@ -43,7 +43,7 @@ impl Manifest {
     }
 
     pub(super) fn validate_routing(&self) -> Result<(), Error> {
-        if (self.version == 3) == self.splits.is_empty()
+        if (self.version != 4 && (self.version == 3) == self.splits.is_empty())
             || self.splits.windows(2).any(|pair| pair[0] >= pair[1])
             || self.splits.iter().any(|&id| {
                 id >= (1 << MAX_DEPTH) - BASE || parent(id).is_some_and(|p| !self.split(p))
@@ -142,7 +142,7 @@ impl<S: Storage> Database<S> {
         }
     }
 
-    /// Split one leaf under the exclusive writer lease. Opts into version 3.
+    /// Split one leaf under the exclusive writer lease. Preserves version 4 or opts into version 3.
     /// # Errors
     /// Rejects stale generations, non-leaves, excessive depth and failed validation or I/O.
     pub fn split_partition(&mut self, expected: u64, id: u64) -> Result<u64, Error> {
@@ -159,7 +159,7 @@ impl<S: Storage> Database<S> {
         self.migrate(next, &[id], &children(id))
     }
 
-    /// Merge two leaf siblings by parent ID. The final merge returns to version 2.
+    /// Merge two leaf siblings by parent ID. The final version 3 merge returns to version 2.
     /// # Errors
     /// Rejects stale generations, missing or subdivided siblings and failed validation or I/O.
     pub fn merge_partition(&mut self, expected: u64, id: u64) -> Result<u64, Error> {
@@ -184,7 +184,9 @@ impl<S: Storage> Database<S> {
         sources: &[u64],
         targets: &[u64],
     ) -> Result<u64, Error> {
-        next.version = if next.splits.is_empty() { 2 } else { 3 };
+        if next.version != 4 {
+            next.version = if next.splits.is_empty() { 2 } else { 3 };
+        }
         // Catalogue ordinals span the collection. Posting ordinals are local.
         next.catalogue = None;
         let mut keys = std::collections::HashSet::new();
