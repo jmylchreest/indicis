@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use zeroize::Zeroizing;
 
+pub(super) mod weighted;
 const MAGIC: &[u8; 4] = b"IPST";
 const VERSION: u8 = 1;
 const VERSION_V2: u8 = 2;
@@ -416,8 +417,22 @@ pub fn write_with_flags(
     has_trigrams: bool,
 ) -> Result<PostingEntry, Error> {
     let (entry, payload) = encode_with_flags(doc_count, lists, compression, has_trigrams)?;
-    match store.create(&entry.name, &payload) {
-        Ok(()) | Err(Error::AlreadyExists) => Ok(entry),
+    store_segment(store, entry, &payload)
+}
+
+fn store_segment(
+    store: &mut impl Storage,
+    entry: PostingEntry,
+    data: &[u8],
+) -> Result<PostingEntry, Error> {
+    match store.create(&entry.name, data) {
+        Ok(()) => Ok(entry),
+        Err(Error::AlreadyExists) => {
+            if store.get(&entry.name)?.as_slice() != data {
+                return Err(Error::Invalid);
+            }
+            Ok(entry)
+        }
         Err(e) => Err(e),
     }
 }
