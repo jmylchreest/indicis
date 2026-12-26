@@ -975,7 +975,14 @@ impl<S: Storage> Database<S> {
             for entry in m.directory.values() {
                 directory::collect_live(&self.store, entry, &mut live)?;
             }
-            live.extend(m.postings.into_values().map(|p| p.name));
+            for entry in m.postings.into_values() {
+                if (m.weights.fields.len() != 1 || !m.weights.fields.contains_key("text"))
+                    && let Some(segment) = postings::weighted::Segment::read(&self.store, &entry)?
+                {
+                    segment.retain_pages(&mut live);
+                }
+                live.insert(entry.name);
+            }
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));
         }
         let unused: Vec<_> = self
@@ -983,7 +990,10 @@ impl<S: Storage> Database<S> {
             .list()?
             .into_iter()
             .filter(|name| {
-                (valid_block(name) || directory::valid_dir(name) || postings::valid_posting(name))
+                (valid_block(name)
+                    || directory::valid_dir(name)
+                    || postings::valid_posting(name)
+                    || postings::weighted::is_page(name))
                     && !live.contains(name)
             })
             .collect();
@@ -1024,7 +1034,8 @@ impl<S: Storage> Database<S> {
             if self.head.weights.fields.len() != 1 || !self.head.weights.fields.contains_key("text")
             {
                 if let Some(entry) = next.postings.get(&slot)
-                    && postings::weighted::Segment::read(&self.store, entry)?.is_some()
+                    && postings::weighted::Segment::read(&self.store, entry)?
+                        .is_some_and(|s| s.current())
                 {
                     continue;
                 }
