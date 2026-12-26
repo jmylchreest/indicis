@@ -2,10 +2,10 @@
 
 This design guides [the storage implementation](https://github.com/jmylchreest/indicis/issues/170).
 For the APIs available today, see [embedded storage](embedded.md) and
-[reader leases](host-store-leases.md). The first implementation target is
-a read-only snapshot of an existing ranked generation. A consumer should
-be able to open it without a directory listing, write permission or a
-running service.
+[reader leases](host-store-leases.md). A consumer can now open a fixed
+ranked snapshot without a directory listing, write permission or a running
+service. For a host that owns its records, see the [encrypted journal
+example](segments.md#rebuild-a-timeline-from-an-encrypted-journal).
 
 ## What applications own
 
