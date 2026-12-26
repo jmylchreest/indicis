@@ -4,6 +4,7 @@
 
 ### Added
 
+- Rust, Go and CLI writers can inspect, split and merge [ranked partitions](docs/embedded.md#adaptive-partitions). Upgrade all storage tools before opting into version 3.
 - Added a [Rust recovery example](docs/segments.md#rebuild-a-timeline-from-an-encrypted-journal) for encrypted journals with disposable timeline caches.
 - Rust, Go and CLI users can export a ranked generation, reuse verified objects on subsequent exports and verify a copy independently.
 - Rust and Go readers can open a fixed, caller-retained generation without listing the store or writing a lease.

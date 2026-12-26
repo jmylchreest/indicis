@@ -62,6 +62,10 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   export-snapshot DIR N DEST  Copy generation N into an existing private directory
   verify-snapshot DIR N       Check the stored objects and report the root digest
   commit DIR EXPECTED         Apply a batch of changes
+  locate DIR                  Resolve the JSON key on stdin to a partition
+  routing DIR                 Show current partition IDs and counts
+  split DIR EXPECTED LEAF     Split one leaf and enable adaptive routing
+  merge DIR EXPECTED PARENT   Merge two leaf siblings
   compact DIR EXPECTED        Rewrite live records
   rollback DIR EXPECTED N     Restore generation N
   recover DIR EXPECTED N      Recover from a damaged head using generation N
@@ -139,21 +143,16 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
             let index = db.resident(|_, _| true)?;
             shell(|q| index.search(q), input)
         }
-        ("compression", []) => {
-            let level = db.compression();
-            let codec = match level {
-                Options::LZ4 => "lz4",
-                Options::ZSTD => "zstd",
-                0 => "raw",
-                _ => "gzip",
-            };
-            emit(&serde_json::json!({"codec":codec,"compression":level}))
-        }
+        ("compression", []) => compression(db.compression()),
         ("snapshots", []) => emit(&db.snapshots()?),
         ("verify", []) => {
             emit(&serde_json::json!({"generation":db.generation(),"live":db.verify()?}))
         }
         ("commit", [n]) => emit(&db.commit(number(n)?, decode(input)?)?),
+        ("locate", []) => emit(&db.locate(&decode(input)?)),
+        ("routing", []) => emit(&db.routing()),
+        ("split", [n, id]) => emit(&db.split_partition(number(n)?, number(id)?)?),
+        ("merge", [n, id]) => emit(&db.merge_partition(number(n)?, number(id)?)?),
         ("compact", [n]) => emit(&db.compact(number(n)?)?),
         ("rollback", [n, target]) => emit(&db.rollback(number(n)?, number(target)?)?),
         ("gc", [n, keep]) => emit(&db.collect(number(n)?, number(keep)?, false)?),
@@ -199,4 +198,14 @@ pub fn publish(
         Ok(())
     };
     indicis::publish_static(&docs, options, analyser, passages, put)
+}
+
+fn compression(level: u32) -> Result<(), Error> {
+    let codec = match level {
+        Options::LZ4 => "lz4",
+        Options::ZSTD => "zstd",
+        0 => "raw",
+        _ => "gzip",
+    };
+    emit(&serde_json::json!({"codec":codec,"compression":level}))
 }

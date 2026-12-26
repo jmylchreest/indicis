@@ -79,11 +79,24 @@ reference has expired from its own local listing.
 
 ## Routing and movement
 
-Preserve the existing 32-bucket routing rule for existing generations.
-Introduce adaptive routing only through an explicit version change. A
-paged directory maps disjoint hash prefixes to logical partitions.
-Use the same namespace and record identity for inserts, updates and
-deletes. Moving a partition between stores does not change its identity.
+[Local ranked writers](embedded.md#adaptive-partitions) use the low five
+hash bits for versions 1 and 2. Version 3 adds a strictly increasing
+`splits` array of internal partition IDs. Begin with leaves 0 through 31.
+Each split replaces one leaf with both children, even for empty ranges.
+Every internal node must have its ancestors listed. Only leaves may own
+directory or posting entries. Primary descriptors remain in paged trees.
+
+Hash the little-endian 64-bit namespace byte length, namespace bytes
+and ID bytes together with SHA-256. Read the first eight bytes as a
+little-endian unsigned integer. At depth `d`, encode a leaf as
+`(1 << d) + low_d_bits - 32`. If that ID is split, consume one more bit.
+Depth is bounded at 62. The manifest generation pins the routing map.
+Inserts, replacements and deletes use the same rule. Placement and block
+encoding do not enter the hash.
+
+The current implementation fences concurrent edits with an exclusive
+local writer throughout migration. Distributed ownership and live
+cross-store movement remain host responsibilities.
 
 For example, split prefix `01` into `010` and `011`. Build both children
 from a pinned parent, replay changes through a known commit boundary,
