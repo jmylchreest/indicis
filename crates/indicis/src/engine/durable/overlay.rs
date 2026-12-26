@@ -10,7 +10,7 @@ pub(super) const BASE: &str = ".indicis-base";
 const MAGIC: &[u8] = b"IOV1";
 
 pub(super) fn shared(name: &str) -> bool {
-    ["block-", "dir-", "post-", "plist-"]
+    ["range-", "block-", "dir-", "post-", "plist-"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
 }
@@ -54,7 +54,7 @@ impl Base {
         // Explicit tombstones suppress leaves emptied by deletion or rerouting.
         let tombstones = if self.root.version == 1 && head.version == 1 {
             diff(&self.root.blocks, &mut head.blocks)
-        } else if self.root.version >= 2 && head.version >= 2 {
+        } else if (2..=3).contains(&self.root.version) && (2..=3).contains(&head.version) {
             diff(&self.root.directory, &mut head.directory)
         } else {
             // Crossing between inline and paged roots replaces all descriptors.
@@ -94,7 +94,7 @@ impl Base {
         }
         if self.root.version == 1 && head.version == 1 {
             inherit(&self.root.blocks, &mut head.blocks, &tombstones)?;
-        } else if self.root.version >= 2 && head.version >= 2 {
+        } else if (2..=3).contains(&self.root.version) && (2..=3).contains(&head.version) {
             inherit(&self.root.directory, &mut head.directory, &tombstones)?;
         } else if !tombstones.is_empty() {
             return Err(Error::Invalid);

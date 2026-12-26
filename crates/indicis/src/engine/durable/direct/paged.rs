@@ -328,7 +328,7 @@ impl<S: Storage> PagedReader<S> {
     /// content-addressed directory and primary pages. Leaves the current
     /// snapshot intact if the newer root is missing or invalid.
     ///
-    /// On version 2 and 3 roots this avoids reading `dir-*` pages; stale `block-*`
+    /// On version 2 to 4 roots this avoids reading `dir-*` pages; stale `block-*`
     /// entries remain until evicted by LRU pressure or [`Self::trim`].
     /// # Errors
     /// Rejects missing, invalid or inaccessible latest manifests.

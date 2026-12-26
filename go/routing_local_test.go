@@ -93,3 +93,67 @@ func TestAdaptiveRouting(t *testing.T) {
 		t.Fatal(after, err)
 	}
 }
+
+func TestCommitRanges(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = CommitRanges(ctx, dir, 1, Changes{}); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
+	}
+	db.Close()
+	var edits Changes
+	for i := 0; i < 500; i++ {
+		edits.Records = append(edits.Records, Record{Namespace: "ns", ID: strconv.Itoa(i), Text: "needle"})
+	}
+	if n, err := CommitRanges(ctx, dir, 1, edits); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if _, err = CommitRanges(ctx, dir, 1, edits); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatal(err)
+	}
+	changes := Changes{Records: []Record{{Namespace: "ns", ID: "1", Text: "new"}}, Delete: []Key{{Namespace: "ns", ID: "2"}}}
+	if n, err := CommitRanges(ctx, dir, 2, changes); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+	db, err = OpenWriter(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	routing, err := db.Routing(ctx)
+	if err != nil || routing.Version != 4 || routing.Generation != 3 {
+		t.Fatal(routing, err)
+	}
+	replica := t.TempDir()
+	var ids []uint64
+	plan := Placement{Roots: []string{replica}, Partitions: map[uint64][]string{}}
+	for _, part := range routing.Partitions {
+		if part.Rows > 0 {
+			ids = append(ids, part.ID)
+			plan.Partitions[part.ID] = plan.Roots
+		}
+	}
+	contract, err := DescribeSnapshot(ctx, dir, 3, "example", "")
+	if err != nil || contract.Manifest != 4 {
+		t.Fatal(contract, err)
+	}
+	plan.Digest = contract.RootDigest
+	if _, err = StageReplica(ctx, dir, replica, ReplicaTransfer{Generation: 3, Digest: plan.Digest, Partitions: ids, Budget: 8 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	placed, err := SearchPlaced(ctx, plan, PartitionRequest{Generation: 3, Scope: "trusted", Workers: 2, DecodedBytes: 4 << 20, Workspace: 4 << 20, Query: Query{Text: "needle", Limit: 5}})
+	if err != nil || placed.Result.Total != 498 {
+		t.Fatal(placed, err)
+	}
+	for _, n := range []uint64{2, 3} {
+		req := PartitionRequest{Generation: n, Scope: "trusted", Workers: 2, DecodedBytes: 4 << 20, Workspace: 4 << 20, Query: Query{Text: "needle", Limit: 5}}
+		got, err := SearchPartitions(ctx, dir, req)
+		if err != nil || got.Result.Total != 500-2*int(n-2) {
+			t.Fatal(got, err)
+		}
+	}
+}

@@ -29,7 +29,7 @@ pub enum Residency {
     /// Load the authorised generation into memory with optional derived accelerators.
     Full,
     /// Choose `Full` when the collection fits within `budget`, `Lazy` when `budget == 0`,
-    /// or `Budgeted` otherwise. version 2 and 3 roots stay paged to avoid hydrating directories.
+    /// or `Budgeted` otherwise. version 2 to 4 roots stay paged to avoid hydrating directories.
     Automatic,
 }
 

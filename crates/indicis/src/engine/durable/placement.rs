@@ -118,6 +118,7 @@ pub fn search_placed(
         })
         .collect();
     let page = partition::routed(
+        &roots,
         &bytes,
         |id| stores.get(&id).ok_or(Error::Unavailable),
         request,

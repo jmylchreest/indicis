@@ -101,6 +101,8 @@ overlay support on the receiving side beyond support for its ranked format.
 
 ## Routing and movement
 
+[Version 4](range-commits.md#version-4-format) stores the same logical prefixes in immutable routing pages.
+
 [Local ranked writers](embedded.md#adaptive-partitions) use the low five
 hash bits for versions 1 and 2. Version 3 adds a strictly increasing
 `splits` array of internal partition IDs. Begin with leaves 0 through 31.

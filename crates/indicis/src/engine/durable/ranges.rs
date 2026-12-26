@@ -1,0 +1,516 @@
+//! Version four keeps only the first five routing bits in the commit.
+//! The incremental writer never expands the complete tree.
+use super::{
+    Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
+    Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, decode, decode_root, directory,
+    generation, partition, postings, publish, read_block,
+    routing::{MAX_DEPTH, children, hash, marker},
+};
+use std::path::Path;
+
+const BASE: u64 = 32;
+const PAGE_LIMIT: usize = 16 << 10;
+const TARGET: usize = 4 << 20;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    id: u64,
+    node: Node,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Node {
+    Branch([Option<String>; 2]),
+    Leaf {
+        directory: directory::DirEntry,
+        summary: Option<Vec<u64>>,
+        posting: Option<postings::PostingEntry>,
+    },
+}
+
+pub(super) fn valid(name: &str) -> bool {
+    name.strip_prefix("range-").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+pub(super) fn validate(root: &Manifest) -> Result<(), Error> {
+    if root.version == 4 {
+        if !root.splits.is_empty()
+            || !root.directory.is_empty()
+            || !root.postings.is_empty()
+            || root
+                .ranges
+                .iter()
+                .any(|(&id, name)| id >= BASE || !valid(name))
+        {
+            return Err(Error::Invalid);
+        }
+    } else if !root.ranges.is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn address(data: &[u8]) -> String {
+    crate::digest_path("range-", &Sha256::digest(data), "")
+}
+
+fn parse(id: u64, name: &str, data: &[u8], summaries: bool) -> Result<Node, Error> {
+    if data.len() > PAGE_LIMIT || address(data) != name {
+        return Err(Error::Invalid);
+    }
+    let page: Page = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
+    if page.id != id {
+        return Err(Error::Invalid);
+    }
+    match &page.node {
+        Node::Branch(pair) => {
+            if marker(id).ilog2() >= MAX_DEPTH || pair.iter().flatten().any(|n| !valid(n)) {
+                return Err(Error::Invalid);
+            }
+        }
+        Node::Leaf {
+            directory,
+            summary,
+            posting,
+        } => {
+            directory.validate()?;
+            if directory.count > directory.rows
+                || summary.as_ref().map(Vec::len) != summaries.then_some(256)
+            {
+                return Err(Error::Invalid);
+            }
+            if let Some(p) = posting {
+                p.validate()?;
+            }
+        }
+    }
+    Ok(page.node)
+}
+
+fn put(store: &mut impl Storage, id: u64, node: Node) -> Result<String, Error> {
+    let data = serde_json::to_vec(&Page { id, node }).map_err(|_| Error::Invalid)?;
+    if data.len() > PAGE_LIMIT {
+        return Err(Error::Limit);
+    }
+    let name = address(&data);
+    match store.create(&name, &data) {
+        Ok(()) => (),
+        Err(Error::AlreadyExists) => {
+            if *store.get(&name)? != data {
+                return Err(Error::Invalid);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(name)
+}
+
+pub(super) fn expand(
+    mut root: Manifest,
+    mut read: impl FnMut(&str) -> Result<Zeroizing<Vec<u8>>, Error>,
+) -> Result<Manifest, Error> {
+    if root.version != 4 || root.ranges.is_empty() {
+        return Ok(root);
+    }
+    let mut todo: Vec<_> = std::mem::take(&mut root.ranges).into_iter().collect();
+    let mut total = 0usize;
+    while let Some((id, name)) = todo.pop() {
+        match parse(id, &name, &read(&name)?, root.summaries.is_some())? {
+            Node::Branch(pair) => {
+                root.splits.push(id);
+                for (child, n) in children(id).into_iter().zip(pair) {
+                    if let Some(key) = n {
+                        todo.push((child, key));
+                    }
+                }
+            }
+            Node::Leaf {
+                directory,
+                summary,
+                posting,
+            } => {
+                total = total.checked_add(directory.rows).ok_or(Error::Limit)?;
+                root.directory.insert(id, directory);
+                if let (Some(s), Some(bits)) = (&mut root.summaries, summary) {
+                    s.insert(id, bits);
+                }
+                if let Some(p) = posting {
+                    root.postings.insert(id, p);
+                }
+            }
+        }
+    }
+    root.splits.sort_unstable();
+    root.validate_routing()?;
+    Ok(root)
+}
+
+fn subtree(
+    store: &mut impl Storage,
+    root: &Manifest,
+    id: u64,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<String>, Error> {
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let node = if root.splits.binary_search(&id).is_ok() {
+        let [a, b] = children(id);
+        Node::Branch([
+            subtree(store, root, a, cancel)?,
+            subtree(store, root, b, cancel)?,
+        ])
+    } else if let Some(entry) = root.directory.get(&id) {
+        Node::Leaf {
+            directory: entry.clone(),
+            summary: root.summaries.as_ref().map(|s| s[&id].clone()),
+            posting: root.postings.get(&id).cloned(),
+        }
+    } else {
+        return Ok(None);
+    };
+    put(store, id, node).map(Some)
+}
+
+pub(super) fn pack(
+    store: &mut impl Storage,
+    root: &Manifest,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Manifest, Error> {
+    let mut ranges = Map::new();
+    for id in 0..BASE {
+        if let Some(name) = subtree(store, root, id, cancel)? {
+            ranges.insert(id, name);
+        }
+    }
+    Ok(Manifest {
+        version: 4,
+        ranges,
+        blocks: Map::new(),
+        directory: Map::new(),
+        postings: Map::new(),
+        compression: root.compression,
+        weights: root.weights.clone(),
+        generation: root.generation,
+        splits: Vec::new(),
+        summaries: root.summaries.as_ref().map(|_| Map::new()),
+        catalogue: root.catalogue.clone(),
+    })
+}
+
+type Edits = Map<(String, String), Option<Arc<Record>>>;
+
+const fn belongs(id: u64, bits: u64) -> bool {
+    let bit = marker(id);
+    (bit | (bits & (bit - 1))) - BASE == id
+}
+
+fn size(rows: &Edits) -> usize {
+    rows.values()
+        .flatten()
+        .fold(0usize, |n, r| n.saturating_add(binary::estimated_size(r)))
+}
+
+fn divide(id: u64, edits: Edits) -> [Edits; 2] {
+    let mut pair = [Map::new(), Map::new()];
+    for (key, value) in edits {
+        let index = usize::from(hash(&key.0, &key.1) & marker(id) != 0);
+        pair[index].insert(key, value);
+    }
+    pair
+}
+
+struct Writer<'a> {
+    db: Database<FileStore>,
+    cancel: &'a dyn Fn() -> bool,
+}
+
+impl Writer<'_> {
+    fn check(&self) -> Result<(), Error> {
+        if (self.cancel)() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+    fn build(&mut self, id: u64, rows: Edits) -> Result<Option<String>, Error> {
+        self.check()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let node = if rows.len() > binary::ROWS || (rows.len() > 1 && size(&rows) > TARGET) {
+            if marker(id).ilog2() >= MAX_DEPTH {
+                return Err(Error::Limit);
+            }
+            let [a, b] = children(id);
+            let [left, right] = divide(id, rows);
+            Node::Branch([self.build(a, left)?, self.build(b, right)?])
+        } else {
+            let mut blocks = Vec::new();
+            self.db.pack_rows(
+                &mut blocks,
+                rows.values().flatten().map(AsRef::as_ref).collect(),
+                true,
+            )?;
+            self.db.write_keys = WriteKeys::default();
+            let compression = self.db.compression();
+            let directory = directory::write_tree(&mut self.db.store, &blocks, compression)?;
+            if directory::read_all(&self.db.store, &directory)? != blocks {
+                return Err(Error::Invalid);
+            }
+            Node::Leaf {
+                directory,
+                summary: self
+                    .db
+                    .head
+                    .summaries
+                    .as_ref()
+                    .map(|_| partition::summary(&blocks)),
+                posting: None,
+            }
+        };
+        put(&mut self.db.store, id, node).map(Some)
+    }
+
+    fn edit(
+        &mut self,
+        id: u64,
+        old: Option<String>,
+        edits: Edits,
+        insert_only: bool,
+    ) -> Result<Option<String>, Error> {
+        self.check()?;
+        if edits.is_empty() {
+            return Ok(old);
+        }
+        if let Some(name) = old {
+            let data = self.db.store.get(&name)?;
+            match parse(id, &name, &data, self.db.head.summaries.is_some())? {
+                Node::Branch([l, r]) => {
+                    let [a, b] = children(id);
+                    let [left, right] = divide(id, edits);
+                    let node = Node::Branch([
+                        self.edit(a, l, left, insert_only)?,
+                        self.edit(b, r, right, insert_only)?,
+                    ]);
+                    return put(&mut self.db.store, id, node).map(Some);
+                }
+                Node::Leaf {
+                    directory, summary, ..
+                } => return self.rewrite(id, directory, summary, edits, insert_only),
+            }
+        }
+        let mut rows = edits;
+        rows.retain(|_, v| v.is_some());
+        self.build(id, rows)
+    }
+
+    fn rewrite(
+        &mut self,
+        id: u64,
+        entry: directory::DirEntry,
+        summary: Option<Vec<u64>>,
+        edits: Edits,
+        insert_only: bool,
+    ) -> Result<Option<String>, Error> {
+        let mut rows = Edits::new();
+        let mut staged = None;
+        let mut count = 0usize;
+        let expected = entry.rows;
+        let mut todo = vec![entry];
+        let mut mask = vec![0u64; 256];
+        let mut bytes = 0usize;
+        while let Some(page) = todo.pop() {
+            self.check()?;
+            if page.tree {
+                todo.extend(
+                    directory::read_node(&self.db.store, &page)?
+                        .into_iter()
+                        .map(|c| c.entry),
+                );
+                continue;
+            }
+            for block in directory::read(&self.db.store, &page)? {
+                self.check()?;
+                block.validate()?;
+                let batch = decode(&read_block(&self.db.store, &block)?, &block)?;
+                if super::fingerprint(batch.iter().map(AsRef::as_ref), &self.db.head.weights)
+                    != block.grams
+                {
+                    return Err(Error::Invalid);
+                }
+                for (word, bits) in mask.iter_mut().zip(&block.grams) {
+                    *word |= bits;
+                }
+                count = count.checked_add(batch.len()).ok_or(Error::Limit)?;
+                for row in batch {
+                    self.db.head.weights.check_record(&row)?;
+                    if !belongs(id, hash(&row.namespace, &row.id)) {
+                        return Err(Error::Invalid);
+                    }
+                    bytes = bytes.saturating_add(binary::estimated_size(&row));
+                    if rows
+                        .insert((row.namespace.clone(), row.id.clone()), Some(row))
+                        .is_some()
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
+                // Repartition a legacy oversized leaf incrementally. Flush only
+                // between blocks so a single valid large record always fits.
+                if count < expected && (rows.len() >= binary::ROWS || bytes >= TARGET) {
+                    staged = self.edit(id, staged, std::mem::take(&mut rows), true)?;
+                    bytes = 0;
+                }
+            }
+        }
+        if count != expected || summary.is_some_and(|s| s != mask) {
+            return Err(Error::Invalid);
+        }
+        if staged.is_some() {
+            staged = self.edit(id, staged, rows, true)?;
+            return self.edit(id, staged, edits, insert_only);
+        }
+        for (key, value) in edits {
+            if value.is_some() {
+                if rows.insert(key, value).is_some() && insert_only {
+                    return Err(Error::Invalid);
+                }
+            } else {
+                rows.remove(&key);
+            }
+        }
+        self.build(id, rows)
+    }
+}
+
+// FileStore::list would allocate one name per immutable object on every edit.
+fn latest(store: &FileStore, cancel: &dyn Fn() -> bool) -> Result<u64, Error> {
+    let mut head = 0;
+    for (i, file) in std::fs::read_dir(&store.root)
+        .map_err(|_| Error::Unavailable)?
+        .enumerate()
+    {
+        if i % 256 == 0 && cancel() {
+            return Err(Error::Cancelled);
+        }
+        let name = file
+            .map_err(|_| Error::Unavailable)?
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::Invalid)?;
+        if let Some(s) = name.strip_prefix("commit-") {
+            let n = s.parse::<u64>().map_err(|_| Error::Invalid)?;
+            if n == 0 || generation(n) != name {
+                return Err(Error::Invalid);
+            }
+            head = head.max(n);
+        }
+    }
+    Ok(head)
+}
+
+fn promote(
+    store: &mut FileStore,
+    mut root: Manifest,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Manifest, Error> {
+    if root.version == 4 {
+        return Ok(root);
+    }
+    for (id, blocks) in std::mem::take(&mut root.blocks) {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        for b in &blocks {
+            b.validate()?;
+        }
+        let entry = directory::write_tree(
+            store,
+            &blocks,
+            root.compression.unwrap_or(super::codec::DEFAULT),
+        )?;
+        if directory::read_all(store, &entry)? != blocks {
+            return Err(Error::Invalid);
+        }
+        root.directory.insert(id, entry);
+    }
+    for p in root.postings.values() {
+        p.validate()?;
+    }
+    pack(store, &root, cancel)
+}
+
+/// Atomically edit a file store using version four routing pages.
+///
+/// Close other writers first. Even an empty batch opts into the new format.
+/// Upgrade all readers before committing. Reopen after uncertain publication.
+///
+/// # Errors
+/// Rejects stale heads with `Expired`, lock contention or cancellation with
+/// `Cancelled`, and invalid edits, failed reads or unrepresentable splits.
+pub fn commit_ranges(
+    path: impl AsRef<Path>,
+    expected: u64,
+    changes: Changes,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
+    if expected == 0 {
+        return Err(Error::Invalid);
+    }
+    let next = expected.checked_add(1).ok_or(Error::Limit)?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let mut store = FileStore::open(path)?;
+    if latest(&store, &cancel)? != expected {
+        return Err(Error::Expired);
+    }
+    let mut root = decode_root(&store.get(&generation(expected))?, expected)?;
+    let mut touched = Map::<u64, Edits>::new();
+    for row in changes.records {
+        root.weights.check_record(&row)?;
+        let id = hash(&row.namespace, &row.id) & (BASE - 1);
+        touched
+            .entry(id)
+            .or_default()
+            .insert((row.namespace.clone(), row.id.clone()), Some(Arc::new(row)));
+    }
+    for key in changes.delete {
+        if key.namespace.is_empty()
+            || key.namespace.len() > 256
+            || key.id.is_empty()
+            || key.id.len() > 1024
+        {
+            return Err(Error::Invalid);
+        }
+        let id = hash(&key.namespace, &key.id) & (BASE - 1);
+        touched
+            .entry(id)
+            .or_default()
+            .insert((key.namespace, key.id), None);
+    }
+    root.catalogue = None;
+    let head = promote(&mut store, root, &cancel)?;
+    let mut writer = Writer {
+        db: Database::from_manifest(store, head, Options::default()),
+        cancel: &cancel,
+    };
+    for (id, edits) in touched {
+        let old = writer.db.head.ranges.remove(&id);
+        if let Some(name) = writer.edit(id, old, edits, false)? {
+            writer.db.head.ranges.insert(id, name);
+        }
+    }
+    writer.db.head.generation = next;
+    writer.db.head.compression = Some(writer.db.compression());
+    writer.check()?;
+    publish(&mut writer.db.store, &writer.db.head)?;
+    Ok(next)
+}

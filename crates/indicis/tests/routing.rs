@@ -282,3 +282,217 @@ fn depth_limit_stops_a_single_hot_key_without_wrapping_ids() {
     .expect("deep routing");
     assert_eq!(db.verify().expect("hot key"), 1);
 }
+
+#[test]
+fn range_commit_preserves_readers_retention_and_rollback() {
+    use indicis::{commit_ranges, describe_snapshot, verify_contract};
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    let open = || FileStore::open(path).expect("writer");
+    let read = || FileStore::open_readonly(path).expect("reader");
+    let mut db = Database::import(open(), Weights::default(), Options::default(), records())
+        .expect("import");
+    db.split_partition(1, 0).expect("split");
+    db.partition_summaries(2, true).expect("summaries");
+    db.publish_postings_checked(3).expect("postings");
+    let q = Request::literal("needle");
+    let expected = oracle(&q);
+    assert_eq!(
+        commit_ranges(path, 4, Changes::default(), || false),
+        Err(Error::Cancelled)
+    );
+    drop(db);
+    let mut reader =
+        CollectionReader::open(read(), OpenOptions::default(), |_, _| true).expect("reader");
+    let pin = read().acquire_lease(4).expect("lease");
+    assert_eq!(
+        commit_ranges(path, 3, Changes::default(), || false),
+        Err(Error::Expired)
+    );
+    commit_ranges(path, 4, Changes::default(), || false).expect("upgrade");
+    let root = manifest(path, 5);
+    assert_eq!(root["version"], 4);
+    assert!(root["directory"].is_null());
+    assert_eq!(root["ranges"].as_object().expect("roots").len(), 32);
+    assert_eq!(reader.refresh().expect("new"), 5);
+    check_readers(path, 5, &q, &expected);
+    let report = describe_snapshot(path, 5, "test", None, || false).expect("contract");
+    assert!(report.required.iter().any(|s| s == "range-1"));
+    let copy = tempfile::tempdir().expect("copy");
+    indicis::export_snapshot(path, copy.path(), 5, || false).expect("export");
+    verify_contract(copy.path(), &report, || false).expect("contract");
+    let overlay = tempfile::tempdir().expect("overlay");
+    indicis::create_overlay(path, overlay.path(), 5, &report.root_digest, || false)
+        .expect("overlay");
+    let edits = || Changes {
+        records: vec![
+            Record::new("ns", "0000", "first"),
+            Record::new("ns", "0000", "last"),
+        ],
+        delete: vec![Key {
+            namespace: "ns".into(),
+            id: "0001".into(),
+        }],
+    };
+    commit_ranges(path, 5, edits(), || false).expect("edit");
+    commit_ranges(overlay.path(), 1, edits(), || false).expect("overlay edit");
+    let new = manifest(path, 6);
+    assert!(
+        root["ranges"]
+            .as_object()
+            .expect("roots")
+            .iter()
+            .filter(|(id, name)| new["ranges"][id] != **name)
+            .count()
+            <= 2
+    );
+    assert_eq!(result(reader.search(&q).expect("old")), expected);
+    assert_eq!(reader.refresh().expect("refresh"), 6);
+    assert_eq!(reader.search(&q).expect("new").total, 1198);
+    let mut db = Database::open(open(), Options::default()).expect("reopen");
+    assert_eq!(db.verify().expect("valid"), 1199);
+    db.compact(6).expect("compact");
+    db.collect(7, 1, true).expect("collect");
+    assert_eq!(db.routing().version, 4);
+    check_readers(path, 4, &q, &expected);
+    check_readers(copy.path(), 5, &q, &expected);
+    let mut fork = Database::open(
+        FileStore::open(overlay.path()).expect("fork"),
+        Options::default(),
+    )
+    .expect("fork");
+    assert_eq!(
+        fork.search_all(&Request::literal("last"))
+            .expect("find")
+            .total,
+        1
+    );
+    db.rollback(7, 4).expect("rollback");
+    assert_eq!(db.routing().version, 3);
+    check_readers(path, 8, &q, &expected);
+    drop(pin);
+}
+
+#[test]
+fn range_edits_split_skew_and_fail_closed() {
+    use indicis::commit_ranges;
+    let tmp = tempfile::tempdir().expect("store");
+    let path = tmp.path();
+    let open = || FileStore::open(path).expect("open");
+    let db = Database::create(open(), Weights::default(), Options::default()).expect("empty");
+    let rows: Vec<_> = (0..)
+        .map(|i| Key {
+            namespace: "ns".into(),
+            id: i.to_string(),
+        })
+        .filter(|k| db.locate(k).partition == 0)
+        .take(4097)
+        .map(|k| Record::new(k.namespace, k.id, "needle"))
+        .collect();
+    drop(db);
+    let batch = |a: usize, b: usize| Changes {
+        records: rows[a..b].to_vec(),
+        delete: vec![],
+    };
+    let staged = || {
+        std::fs::read_dir(path)
+            .expect("files")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("range-"))
+    };
+    assert_eq!(
+        commit_ranges(path, 1, batch(0, 4095), staged),
+        Err(Error::Cancelled)
+    );
+    assert!(!path.join("commit-2").exists());
+    for (i, (start, end)) in [(0, 4095), (4095, 4096), (4096, 4097)]
+        .into_iter()
+        .enumerate()
+    {
+        commit_ranges(path, i as u64 + 1, batch(start, end), || false).expect("write");
+        let mut db = Database::open(open(), Options::default()).expect("cold");
+        assert_eq!(
+            db.routing().partitions.len(),
+            if end > 4096 { 33 } else { 32 }
+        );
+        assert_eq!(db.verify().expect("valid"), end);
+    }
+    let file = path.join(manifest(path, 4)["ranges"]["0"].as_str().expect("page"));
+    std::fs::write(file, b"broken").expect("corrupt");
+    assert!(Database::open(open(), Options::default()).is_err());
+    assert_eq!(
+        commit_ranges(path, 4, batch(0, 1), || false),
+        Err(Error::Invalid)
+    );
+    assert!(!path.join("commit-5").exists());
+    let mut recovered = Database::recover(open(), Options::default(), 4, 3).expect("recover");
+    assert_eq!(recovered.verify().expect("valid"), 4096);
+}
+
+#[test]
+fn range_wire_vector_rejects_relocated_nodes() {
+    let tmp = tempfile::tempdir().expect("store");
+    let path = tmp.path();
+    let open = || FileStore::open(path).expect("open");
+    let mut db = Database::create(open(), Weights::default(), Options::default()).expect("create");
+    db.split_partition(1, 0).expect("empty branch");
+    drop(db);
+    indicis::commit_ranges(path, 2, Changes::default(), || false).expect("upgrade");
+    let name = "range-5da79ac6c96eeb2974ceff17eed23ae23b873d3d755a33a246655757079f0d43";
+    assert_eq!(
+        std::fs::read(path.join(name)).expect("page"),
+        br#"{"id":0,"node":{"branch":[null,null]}}"#
+    );
+    let mut root = manifest(path, 3);
+    assert_eq!(root["ranges"]["0"], name);
+    root["ranges"] = serde_json::json!({"1":name});
+    let bytes = serde_json::to_vec(&root).expect("encode");
+    let mut corrupt = Sha256::digest(&bytes).to_vec();
+    corrupt.extend(bytes);
+    std::fs::write(path.join("commit-3"), corrupt).expect("relocate");
+    assert!(matches!(
+        Database::open(open(), Options::default()),
+        Err(Error::Invalid)
+    ));
+}
+
+#[test]
+fn range_migration_streams_multiple_blocks_of_one_existing_leaf() {
+    let tmp = tempfile::tempdir().expect("store");
+    let path = tmp.path();
+    let open = || FileStore::open(path).expect("open");
+    let rows: Vec<_> = (0..)
+        .map(|i| i.to_string())
+        .filter(|id| {
+            let mut h = Sha256::new();
+            h.update(2u64.to_le_bytes());
+            h.update(b"ns");
+            h.update(id.as_bytes());
+            h.finalize()[0].trailing_zeros() >= 5
+        })
+        .take(8300)
+        .map(|id| Record::new("ns", id, "needle"))
+        .collect();
+    let first = rows[0].id.clone();
+    let db =
+        Database::import(open(), Weights::default(), Options::default(), rows).expect("import");
+    assert_eq!(db.routing().partitions[0].rows, 8300);
+    drop(db);
+    let edits = Changes {
+        delete: vec![Key {
+            namespace: "ns".into(),
+            id: first,
+        }],
+        ..Changes::default()
+    };
+    indicis::commit_ranges(path, 1, edits, || false).expect("migrate");
+    let mut db = Database::open(open(), Options::default()).expect("reopen");
+    assert!(db.routing().partitions.iter().all(|p| p.rows <= 4096));
+    assert_eq!(db.verify().expect("verify"), 8299);
+    assert_eq!(
+        db.search_all(&Request::literal("needle"))
+            .expect("search")
+            .total,
+        8299
+    );
+}

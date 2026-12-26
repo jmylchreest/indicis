@@ -40,6 +40,8 @@ const FORMATS: &[&str] = &[
     "manifest-1",
     "manifest-2",
     "manifest-3",
+    "manifest-4",
+    "range-1",
     "summaries-1",
     "catalogue-1",
     "json-1",
@@ -81,6 +83,7 @@ const fn encoding(level: u32) -> &'static str {
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
+    Range,
     Primary(bool, Option<u32>),
     Directory(bool, Option<u32>),
     Catalogue,
@@ -91,6 +94,7 @@ pub(super) enum Kind {
 impl Kind {
     pub(super) const fn prefix(self) -> &'static str {
         match self {
+            Self::Range => "range-",
             Self::Primary(_, _) | Self::Catalogue => "block-",
             Self::Directory(_, _) => "dir-",
             Self::Posting => "post-",
@@ -99,6 +103,7 @@ impl Kind {
     }
     fn format(self, raw: &[u8]) -> Result<&'static str, Error> {
         Ok(match self {
+            Self::Range => "range-1",
             Self::Primary(false, _) => "json-1",
             Self::Primary(true, _) => match raw.get(..4) {
                 Some(b"IRB2") => "irb2",
@@ -242,7 +247,7 @@ pub fn verify_contract(
 ) -> Result<(), Error> {
     let available = snapshot_capabilities();
     if expected.version != 1
-        || !(1..=3).contains(&expected.manifest)
+        || !(1..=4).contains(&expected.manifest)
         || expected.required.iter().any(|v| !available.contains(v))
     {
         return Err(Error::Unavailable);

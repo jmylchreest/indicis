@@ -328,7 +328,7 @@ pub fn search_partitions(
     }
     validate(request)?;
     let bytes = store.get(&generation(request.generation))?;
-    routed(&bytes, |_| Ok(store), request, allow, cancel)
+    routed(store, &bytes, |_| Ok(store), request, allow, cancel)
 }
 
 pub(super) fn validate(request: &PartitionRequest) -> Result<(), Error> {
@@ -343,13 +343,19 @@ pub(super) fn validate(request: &PartitionRequest) -> Result<(), Error> {
 }
 
 pub(super) fn routed<'a, S: Storage + Sync + 'a>(
+    store: &S,
     bytes: &[u8],
     resolve: impl Fn(u64) -> Result<&'a S, Error> + Sync,
     request: &PartitionRequest,
     allow: impl Fn(&str, &str) -> bool + Sync,
     cancel: impl Fn() -> bool,
 ) -> Result<PartitionPage, Error> {
-    let root = decode_root(bytes, request.generation)?;
+    let root = super::ranges::expand(decode_root(bytes, request.generation)?, |name| {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        store.get(name)
+    })?;
     let q = &request.query;
     let plan = q.plan_for(&root.weights)?;
     if !q.minimum_revisions.is_empty() {
