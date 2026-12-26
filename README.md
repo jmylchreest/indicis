@@ -223,10 +223,6 @@ These historical measurements predate the migration to Rust. See the [reproducti
 
 Indicis is experimental. See the [documentation](docs/README.md), [changelog](CHANGELOG.md) and [contributing guide](CONTRIBUTING.md).
 
-## Licence
-
-Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.
-
 ### Disk-backed weighted literal search
 
 Call `Database::publish_postings` (Go `PublishPostings`) to opt in. For a
@@ -245,6 +241,14 @@ changed buckets. One bucket must fit the storage object limit. The cache
 budget bounds retained segments, not transient decoding or process RSS.
 Older paged readers ignore postings for multi-field queries.
 
+The uncompressed IMFP v1 payload starts with ASCII `IMFP`, byte 1, then
+the row and dictionary counts as little-endian u32 values. Each dictionary
+entry contains three raw bytes in ascending lexicographic order and a
+little-endian u32 absolute end offset. Lists start after the dictionary
+and end exactly at the payload boundary. Each list encodes increasing
+one-based row numbers as unsigned LEB128 deltas from zero. The existing
+posting compression flag and 64 MiB object limit apply.
+
 ### Selective reads for weighted postings
 
 When a bucket's posting lists exceed 128 KiB, publication writes IMFP v2.
@@ -259,3 +263,14 @@ and leased roots. Collection removes retired `plist-` objects.
 Readers still accept inline v1. Explicit publication upgrades large inline
 segments. Upgrade readers before publishing v2. Earlier experimental readers
 that only understand IMFP v1 cannot decode v2.
+
+The v2 directory uses the same offsets into the logical uncompressed
+stream. Replace the inline lists with one 32-byte SHA-256 digest per
+128 KiB list page, in page order. Each digest covers the stored page
+bytes and gives its lowercase hexadecimal name after the `plist-` prefix.
+Only the final page may be shorter. The root compression flag covers
+both the directory and its pages.
+
+## Licence
+
+Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.
