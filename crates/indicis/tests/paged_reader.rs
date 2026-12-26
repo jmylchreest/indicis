@@ -1300,6 +1300,48 @@ fn paged_reader_with_lease_pins_generation_and_advances_on_refresh() {
 }
 
 #[test]
+fn literal_prefilter_keeps_sparse_field_and_cross_field_matches() {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("signature".into(), 2.0);
+    let mut row = Record::new("a", "one", "schedule");
+    row.fields.insert("signature".into(), "Résumé 执行".into());
+    // All trigrams occur, but the literal does not.
+    let other = Record::new("a", "two", "scheduling module");
+    let mut db = Database::import(store.clone(), weights, Options::default(), vec![row, other])
+        .expect("import");
+    db.publish_directory(1).expect("publish");
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open");
+    for term in [
+        "schedule",
+        "Résumé",
+        "schedule 执行",
+        "执行",
+        "schedule missing",
+        "",
+    ] {
+        let q = Request::literal(term);
+        let want = db.search(&q, |_, _| true).expect("reference");
+        let got = reader
+            .search_until(&q, |_, _| true, || false)
+            .expect("paged");
+        assert_eq!(
+            serde_json::to_value(got).expect("result"),
+            serde_json::to_value(want).expect("reference"),
+            "{term}"
+        );
+    }
+}
+
+#[test]
 fn query_diagnostics_follow_the_pinned_generation() {
     use indicis::{CollectionReader, OpenOptions, Residency};
     let store = CountingStore::new();
@@ -1355,4 +1397,108 @@ fn query_diagnostics_follow_the_pinned_generation() {
         assert_eq!(counts.candidates, 1);
         assert_eq!(counts.blocks_visited, 1);
     }
+}
+
+#[test]
+fn weighted_postings_verify_cross_field_literals_and_refresh() {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 3.);
+    let row = |id: &str, value: &str| {
+        let mut r = Record::new("ns", id, "alpha");
+        r.fields.insert("title".into(), value.into());
+        r
+    };
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options::default(),
+        vec![
+            row("hidden", "βeta"),
+            row("ok", "βeta"),
+            row("split", "βet eta"),
+            Record::new("ns", "missing", "alpha"),
+        ],
+    )
+    .expect("import");
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open");
+    let run = |reader: &mut PagedReader<_>, text: &str| {
+        reader
+            .search_until(&Request::literal(text), |_, id| id != "hidden", || false)
+            .expect("search")
+    };
+    let terms = ["βeta", "lpha βeta", "a βeta", "ta", "absent", "alpha"];
+    let expected = terms.map(|t| run(&mut reader, t));
+    assert_eq!(expected[0].total, 1);
+    let g = db.publish_postings().expect("publish");
+    reader.refresh().expect("refresh");
+    for (term, want) in terms.iter().zip(expected) {
+        let got = run(&mut reader, term);
+        assert_eq!(got.total, want.total);
+        assert_eq!(
+            serde_json::to_value(got.hits).expect("hits"),
+            serde_json::to_value(want.hits).expect("hits")
+        );
+    }
+    let gen2 = db
+        .commit(
+            g,
+            indicis::Changes {
+                records: vec![row("ok", "updated")],
+                delete: vec![],
+            },
+        )
+        .expect("update");
+    reader.refresh().expect("refresh");
+    assert_eq!(run(&mut reader, "updated").total, 1);
+    db.publish_postings_checked(gen2).expect("republish");
+    reader.refresh().expect("refresh");
+    assert_eq!(run(&mut reader, "βeta").total, 0);
+    assert_eq!(run(&mut reader, "updated").total, 1);
+}
+
+#[test]
+fn reject_damaged_posting_on_republication() {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 3.);
+    let mut row = Record::new("ns", "1", "abc");
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options::default(),
+        vec![row.clone()],
+    )
+    .expect("import");
+    let generation = db.publish_postings().expect("publish");
+    {
+        let mut objects = store.inner.lock().expect("lock");
+        let (_, bytes) = objects
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("post-"))
+            .expect("posting");
+        bytes[0] ^= 1;
+        drop(objects);
+    }
+    // A different timestamp invalidates the bucket but produces identical postings.
+    row.time = 1;
+    let next = db
+        .commit(
+            generation,
+            indicis::Changes {
+                records: vec![row],
+                delete: vec![],
+            },
+        )
+        .expect("commit");
+    assert_eq!(db.publish_postings(), Err(Error::Invalid));
+    assert_eq!(db.generation(), next);
 }
