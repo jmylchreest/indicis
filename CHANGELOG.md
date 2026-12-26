@@ -5,6 +5,12 @@
 ### Added
 
 - Go writers can defer resident construction until search, pin or refresh to reduce memory during ingestion.
+- Rust and Go bulk writers buffer ordered changes and return the generation after each flush.
+
+### Changed
+
+- Durable writes skip disjoint immutable blocks. Collection verifies retained generations one bucket at a time to reduce peak memory.
+- Paged searches skip record allocation when a required literal is absent from the decoded page.
 
 ## [0.2.0] - 2026-12-25
 

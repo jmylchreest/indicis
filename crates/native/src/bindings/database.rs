@@ -197,6 +197,19 @@ impl State {
         Ok(())
     }
 
+    fn refresh(&mut self, host: &Host) -> Result<(), Error> {
+        self.stats.chunks_reused = if let Some(view) = &mut self.view {
+            self.db
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .refresh(view, |_, _| true)?
+        } else {
+            self.ensure_view()?;
+            0
+        };
+        host.reply(&self.stats)
+    }
+
     fn commit(&mut self, host: &Host, expected: u64, changes: Changes) -> Result<(), Error> {
         self.advance(host, |db| db.commit(expected, changes))
     }
@@ -536,17 +549,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         }
         Action::HostMemory { .. } => state.host_memory(host, None),
         Action::Stats { .. } => host.reply(&state.stats),
-        Action::Refresh { .. } => {
-            state.ensure_view()?;
-            let State {
-                db, view, stats, ..
-            } = &mut *state;
-            stats.chunks_reused = db
-                .as_ref()
-                .ok_or(Error::Invalid)?
-                .refresh(view.as_mut().ok_or(Error::Invalid)?, |_, _| true)?;
-            host.reply(stats)
-        }
+        Action::Refresh { .. } => state.refresh(host),
         Action::Commit {
             expected, changes, ..
         } => state.commit(host, expected, changes),
