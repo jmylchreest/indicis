@@ -31,7 +31,7 @@ fn crosses_former_live_row_ceiling() {
     assert_eq!(want.total, N + 1);
     drop(db);
     let mut reader = PagedReader::open(
-        open(),
+        FileStore::open_readonly(dir.path()).expect("reader"),
         PageOptions {
             cache: 8 << 20,
             workspace: 32 << 20,
@@ -55,14 +55,28 @@ fn crosses_former_live_row_ceiling() {
             .total,
         1
     );
-    drop(reader);
+
     let mut db = Database::open(open(), Options::default()).expect("reopen");
     let mut remove = Changes::default();
     remove.delete.push(Key {
         namespace: "s".into(),
         id: "last".into(),
     });
-    db.commit(g, remove).expect("delete");
+    let deleted = db.commit(g, remove).expect("delete");
     assert_eq!(db.search(&narrow, |_, _| true).expect("deleted").total, 0);
     assert_eq!(db.verify().expect("verify delete"), N);
+    let count = |reader: &mut PagedReader<FileStore>| {
+        reader
+            .search_until(&narrow, |_, _| true, || false)
+            .expect("query")
+            .total
+    };
+    assert_eq!(count(&mut reader), 1);
+    assert_eq!(reader.refresh().expect("refresh delete"), deleted);
+    assert_eq!(count(&mut reader), 0);
+    let restored = db.rollback(deleted, g).expect("restore large generation");
+    let compacted = db.compact(restored).expect("compact large generation");
+    assert_eq!(reader.refresh().expect("refresh compacted"), compacted);
+    assert_eq!(count(&mut reader), 1);
+    assert_eq!(db.verify().expect("verify compacted"), N + 1);
 }

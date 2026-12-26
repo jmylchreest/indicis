@@ -33,8 +33,8 @@ The on-disk encoding is unchanged.
   requests, 10,000 total requested hits and four million candidate
   matches. The legacy statistics path limits values to four million.
   These are request limits. They do not count stored records.
-- The block identity cache can discard entries after four million cached
-  keys or 32,768 blocks. Direct search can limit speculative preallocation
+- The block identity cache stops admitting new entries at four million cached
+  keys or 32,768 blocks and retires rewritten blocks. Direct search can limit speculative preallocation
   to four million entries. Neither operation discards indexed rows.
 
 ## Other engines
