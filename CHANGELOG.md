@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Go writers can defer resident construction until search, pin or refresh to reduce memory during ingestion.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
