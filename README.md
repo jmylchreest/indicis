@@ -226,3 +226,21 @@ Indicis is experimental. See the [documentation](docs/README.md), [changelog](CH
 ## Licence
 
 Original Indicis work uses the [MIT licence](LICENSE). The Colophon-derived components retain [Apache-2.0](go/search/LICENSE). See [NOTICE](NOTICE) for the file list.
+
+### Disk-backed weighted literal search
+
+Call `Database::publish_postings` (Go `PublishPostings`) to opt in. For a
+multi-field collection, IMFP v1 stores a sorted dictionary of three-byte
+windows and delta-coded, one-based row numbers per bucket. A row occurs
+once per window even if several weighted fields contain it. Intersecting up
+to twelve short lists rejects impossible blocks. The normal verifier still
+checks field boundaries, permissions, filters, complete terms and ranking.
+Terms shorter than three bytes contribute no windows. Requests without a
+usable window, analysed fields, syntax, vector and subsequence plans fall
+back to normal paged execution.
+
+The primary text format remains IPST. Existing primary-only segments in
+multi-field stores are ignored until republished. Mutations invalidate
+changed buckets. One bucket must fit the storage object limit. The cache
+budget bounds retained segments, not transient decoding or process RSS.
+Older paged readers ignore postings for multi-field queries.
