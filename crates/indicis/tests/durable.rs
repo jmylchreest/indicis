@@ -485,3 +485,39 @@ fn disabled_codecs_cannot_publish() {
         }
     }
 }
+
+#[test]
+fn postponed_collection_rechecks_generation_and_live_readers() {
+    let dir = tempfile::tempdir().expect("dir");
+    let files = || FileStore::open(dir.path()).expect("writer");
+    let mut db = Database::create(files(), Weights::default(), Options::default()).expect("create");
+    let old = db
+        .commit(
+            1,
+            Changes {
+                records: vec![Record::new("docs", "a", "old")],
+                ..Changes::default()
+            },
+        )
+        .expect("commit");
+    let reader = FileStore::open_readonly(dir.path()).expect("reader");
+    let lease = reader.acquire_lease(old).expect("pin");
+    let next = db
+        .commit(
+            old,
+            Changes {
+                records: vec![Record::new("docs", "a", "new")],
+                ..Changes::default()
+            },
+        )
+        .expect("change");
+    drop(db);
+    let mut db = Database::open(files(), Options::default()).expect("reopen");
+    assert_eq!(db.collect(old, 1, true), Err(Error::Cancelled));
+    db.collect(next, 1, true).expect("collect");
+    assert_eq!(db.snapshots().expect("versions"), vec![old, next]);
+    drop(lease);
+    db.collect(next, 1, true).expect("retry");
+    assert_eq!(db.snapshots().expect("versions"), vec![next]);
+    assert_eq!(db.verify(), Ok(1));
+}
