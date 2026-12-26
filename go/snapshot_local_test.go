@@ -51,3 +51,73 @@ func TestOpenSnapshot(t *testing.T) {
 		t.Fatal("opened missing generation")
 	}
 }
+
+func TestSnapshotTransfer(t *testing.T) {
+	ctx := context.Background()
+	src, dst := t.TempDir(), t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Commit(ctx, 1, Changes{Records: []Record{{Namespace: "ns", ID: "1", Text: "original"}}}); err != nil {
+		t.Fatal(err)
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err = ExportSnapshot(stopped, src, dst, 2); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err = ExportSnapshot(ctx, src, src, 2); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err = ExportSnapshot(ctx, src, dst, 0); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	report, err := ExportSnapshot(ctx, src, dst, 2)
+	if err != nil || report.Generation != 2 || report.CopiedObjects < 2 || report.CopiedBytes == 0 || report.VerifiedBytes != report.CopiedBytes {
+		t.Fatal(report, err)
+	}
+	retry, err := ExportSnapshot(ctx, src, dst, 2)
+	if err != nil || retry.CopiedObjects != 0 || retry.CopiedBytes != 0 || retry.RootDigest != report.RootDigest {
+		t.Fatal(retry, err)
+	}
+	verified, err := VerifySnapshot(ctx, dst, 2)
+	if err != nil || verified != retry {
+		t.Fatal(verified, err)
+	}
+	r, err := OpenSnapshot(ctx, dst, 2, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, _, err := r.Search(ctx, Query{Text: "original"})
+	if err != nil || got.Total != 1 {
+		t.Fatal(got.Total, err)
+	}
+}
+
+func TestSnapshotDestinationErrors(t *testing.T) {
+	ctx := context.Background()
+	src, dst := t.TempDir(), t.TempDir()
+	for _, path := range []string{src, dst} {
+		db, err := (NativeClient{}).CreateWriter(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Commit(ctx, 1, Changes{Records: []Record{{Namespace: "ns", ID: "1", Text: filepath.Base(path)}}}); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if path == dst {
+			if _, err = ExportSnapshot(ctx, src, dst, 2); !errors.Is(err, ErrBusy) {
+				db.Close()
+				t.Fatal(err)
+			}
+		}
+		db.Close()
+	}
+	if _, err := ExportSnapshot(ctx, src, dst, 2); !errors.Is(err, ErrSnapshotConflict) {
+		t.Fatal(err)
+	}
+}

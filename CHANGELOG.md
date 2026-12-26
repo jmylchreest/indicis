@@ -4,6 +4,7 @@
 
 ### Added
 
+- Rust, Go and CLI users can export a ranked generation, reuse verified objects on subsequent exports and verify a copy independently.
 - Rust and Go readers can open a fixed, caller-retained generation without listing the store or writing a lease.
 - Go writers can defer resident construction until search, pin or refresh to reduce memory during ingestion.
 - Rust and Go bulk writers buffer ordered changes and return the generation after each flush.

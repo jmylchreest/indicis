@@ -185,6 +185,15 @@ impl FileStore {
         lease.update(generation)?;
         Ok(lease)
     }
+    pub(super) fn contains(&self, name: &str) -> Result<bool, Error> {
+        match fs::symlink_metadata(self.path(name)?) {
+            Ok(m) if m.is_file() => Ok(true),
+            Ok(_) => Err(Error::Invalid),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io(e)),
+        }
+    }
+
     fn path(&self, name: &str) -> Result<PathBuf, Error> {
         if name.is_empty()
             || name.len() > 100

@@ -59,6 +59,8 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   snapshots DIR               List committed generations
   verify DIR                  Check the current generation
   export DIR                  Write the live records to stdout
+  export-snapshot DIR N DEST  Copy generation N into an existing private directory
+  verify-snapshot DIR N       Check the stored objects and report the root digest
   commit DIR EXPECTED         Apply a batch of changes
   compact DIR EXPECTED        Rewrite live records
   rollback DIR EXPECTED N     Restore generation N
@@ -79,6 +81,16 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     let path = Path::new(&dir);
     let op = op.to_str().ok_or(Error::Invalid)?;
     let args = args.collect::<Vec<_>>();
+    match (op, args.as_slice()) {
+        ("export-snapshot", [n, dest]) => {
+            return emit(&indicis::export_snapshot(path, dest, number(n)?, || false)?);
+        }
+        ("verify-snapshot", [n]) => {
+            return emit(&indicis::verify_snapshot(path, number(n)?, || false)?);
+        }
+        ("export-snapshot" | "verify-snapshot", _) => return Err(Error::Invalid),
+        _ => (),
+    }
     let options = std::env::var_os("INDICIS_OPTIONS")
         .map(|s| decode(s.to_str().ok_or(Error::Invalid)?.as_bytes()))
         .transpose()?

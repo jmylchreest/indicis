@@ -10,6 +10,15 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    ExportSnapshot {
+        path: String,
+        destination: String,
+        generation: u64,
+    },
+    VerifySnapshot {
+        path: String,
+        generation: u64,
+    },
     OpenUnified(OpenUnifiedReq),
     OpenSnapshot {
         generation: u64,
@@ -465,6 +474,21 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::ExportSnapshot {
+            path,
+            destination,
+            generation,
+        } => match indicis::export_snapshot(path, destination, generation, || cancelled(host)) {
+            Ok(report) => host.reply(&report),
+            Err(Error::AlreadyExists) => failure(host, "conflict"),
+            Err(Error::Cancelled) => failure(host, "busy"),
+            Err(err) => Err(err),
+        },
+        Action::VerifySnapshot { path, generation } => {
+            host.reply(&indicis::verify_snapshot(path, generation, || {
+                cancelled(host)
+            })?)
+        }
         Action::OpenUnified(req) => open_unified(host, req),
         Action::OpenSnapshot {
             generation,
@@ -498,7 +522,11 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::OpenUnified(_) | Action::OpenSnapshot { .. } | Action::OpenPaged { .. } => {
+        Action::ExportSnapshot { .. }
+        | Action::VerifySnapshot { .. }
+        | Action::OpenUnified(_)
+        | Action::OpenSnapshot { .. }
+        | Action::OpenPaged { .. } => {
             return Err(Error::Invalid);
         }
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
