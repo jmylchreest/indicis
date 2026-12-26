@@ -58,13 +58,24 @@ func SearchPartitions(ctx context.Context, path string, p PartitionRequest) (Par
 	if path == "" || !utf8.ValidString(path) || !utf8.ValidString(p.Scope) || p.Generation == 0 || p.Workers < 1 || p.Workers > 16 {
 		return PartitionPage{}, ErrInvalid
 	}
+	page, err := native.SearchPartitions[PartitionResult](ctx, path, nil, p.wire())
+	if err != nil {
+		return PartitionPage{}, err
+	}
+	if page.Result.Generation != p.Generation {
+		return PartitionPage{}, ErrInvalid
+	}
+	return PartitionPage{page.Result, page.Next, page.Stats}, nil
+}
+
+func (p PartitionRequest) wire() any {
 	type query struct {
 		Query
 		Group string `json:"group,omitempty"`
 		Stats string `json:"stats,omitempty"`
 		Width int64  `json:"width,omitempty"`
 	}
-	request := struct {
+	return struct {
 		Generation uint64 `json:"generation"`
 		Scope      string `json:"scope"`
 		Query      query  `json:"query"`
@@ -73,14 +84,6 @@ func SearchPartitions(ctx context.Context, path string, p PartitionRequest) (Par
 		Workspace  uint64 `json:"workspace"`
 		Cursor     string `json:"cursor,omitempty"`
 	}{p.Generation, p.Scope, query{p.Query.wire(), p.Group, p.Stats, p.Width}, p.Workers, p.DecodedBytes, p.Workspace, p.Cursor}
-	result, next, stats, err := native.SearchPartitions[PartitionResult](ctx, path, request)
-	if err != nil {
-		return PartitionPage{}, err
-	}
-	if result.Generation != p.Generation {
-		return PartitionPage{}, ErrInvalid
-	}
-	return PartitionPage{result, next, stats}, nil
 }
 
 // PartitionSummaries enables or removes root-level pruning summaries.

@@ -372,3 +372,83 @@ fn summary_wire_vector_and_inconsistent_mask() {
         Err(Error::Invalid)
     ));
 }
+
+#[test]
+fn placed_search_verifies_replicas_and_preserves_pages() {
+    use indicis::{Placement, ReplicaTransfer, search_placed, stage_replica, verify_snapshot};
+    let source = tempfile::tempdir().expect("source");
+    let a = tempfile::tempdir().expect("a");
+    let b = tempfile::tempdir().expect("b");
+    let mut db = Database::import(
+        FileStore::open(source.path()).expect("store"),
+        Weights::default(),
+        Options::default(),
+        records(),
+    )
+    .expect("import");
+    db.partition_summaries(1, true).expect("page");
+    let digest = verify_snapshot(source.path(), 2, || false)
+        .expect("verify")
+        .root_digest;
+    let mut plan = ReplicaTransfer {
+        generation: 2,
+        digest: digest.clone(),
+        partitions: (0..32).collect(),
+        budget: 1,
+    };
+    let stage = |path: &std::path::Path, plan: &ReplicaTransfer| {
+        stage_replica(source.path(), path, plan, || false)
+    };
+    assert!(matches!(stage(a.path(), &plan), Err(Error::Limit)));
+    plan.budget = u64::MAX;
+    let full = stage(a.path(), &plan).expect("full");
+    plan.budget = full.copied_bytes - 1;
+    assert!(matches!(stage(b.path(), &plan), Err(Error::Limit)));
+    let root = format!("replica-{digest}");
+    assert!(!b.path().join(&root).exists());
+    let retry = stage(b.path(), &plan).expect("resume");
+    assert!(retry.copied_bytes < full.copied_bytes);
+    plan.budget = 0;
+    assert_eq!(stage(b.path(), &plan).expect("reuse").copied_bytes, 0);
+    plan.partitions.push(32);
+    assert!(matches!(stage(a.path(), &plan), Err(Error::Invalid)));
+    let paths = vec![a.path().to_owned(), b.path().to_owned()];
+    let mut placement = Placement {
+        digest,
+        roots: paths.clone(),
+        partitions: (0..32).map(|id| (id, paths.clone())).collect(),
+    };
+    let mut q = Request::literal("needle");
+    q.filter = indicis::Filter::Range("size".into(), 2, 23);
+    q.limit = 20;
+    let mut req = page(q, 2);
+    let reader = FileStore::open_readonly(source.path()).expect("open");
+    let first = search_partitions(&reader, &req, allow, || false).expect("source");
+    req.cursor = first.next;
+    let second = search_partitions(&reader, &req, allow, || false).expect("next");
+    drop(reader);
+    drop(db);
+    source.close().expect("remove source");
+    std::fs::write(a.path().join(&root), b"bad").expect("damage root");
+    let block = FileStore::open_readonly(a.path())
+        .expect("open")
+        .list()
+        .expect("files")
+        .into_iter()
+        .find(|n| n.starts_with("block-"))
+        .expect("block");
+    std::fs::write(a.path().join(&block), b"bad").expect("damage block");
+    let got = search_placed(&placement, &req, allow, || false).expect("fallback");
+    assert_eq!(got.failures, 2);
+    assert_eq!(got.attempts, 67);
+    assert_eq!(got.page.next, second.next);
+    assert_eq!(
+        serde_json::to_value(got.page.result).expect("page"),
+        serde_json::to_value(second.result).expect("source")
+    );
+    placement.partitions.remove(&0);
+    assert!(search_placed(&placement, &req, allow, || false).is_err());
+    placement.partitions.insert(0, paths);
+    std::fs::remove_file(b.path().join(&block)).expect("remove");
+    assert!(search_placed(&placement, &req, allow, || false).is_err());
+}

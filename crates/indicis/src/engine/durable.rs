@@ -22,6 +22,8 @@ mod directory;
 mod fragments;
 mod maintenance;
 mod overlay;
+mod placement;
+pub use placement::*;
 mod partition;
 pub use partition::*;
 pub mod postings;

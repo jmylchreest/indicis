@@ -64,6 +64,8 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   verify-snapshot DIR N       Check the stored objects and report the root digest
   commit DIR EXPECTED         Apply a batch of changes
   locate DIR                  Resolve the JSON key on stdin to a partition
+  stage-replica DIR DEST      Stage primary partitions from a JSON transfer plan
+  placed-page MAP             Search with a trusted placement JSON file
   partition-page DIR          Read a partition request on stdin
   summaries DIR EXPECTED BOOL Enable or disable root summaries
   routing DIR                 Show current partition IDs and counts
@@ -88,13 +90,8 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     let path = Path::new(&dir);
     let op = op.to_str().ok_or(Error::Invalid)?;
     let args = args.collect::<Vec<_>>();
-    if op == "partition-page" && args.is_empty() {
-        return emit(&indicis::search_partitions(
-            &FileStore::open_readonly(path)?,
-            &decode(input)?,
-            |_, _| true,
-            || false,
-        )?);
+    if matches!(op, "stage-replica" | "placed-page" | "partition-page") {
+        return partitions(op, path, &args, input);
     }
     if matches!(op, "create-overlay" | "export-snapshot" | "verify-snapshot") {
         return snapshot(op, path, &args);
@@ -232,4 +229,34 @@ fn snapshot(op: &str, path: &Path, args: &[OsString]) -> Result<(), Error> {
         ("verify-snapshot", [n]) => emit(&indicis::verify_snapshot(path, number(n)?, || false)?),
         _ => Err(Error::Invalid),
     }
+}
+
+fn partitions(op: &str, path: &Path, args: &[OsString], input: impl BufRead) -> Result<(), Error> {
+    if op == "stage-replica"
+        && let [dest] = args
+    {
+        return emit(&indicis::stage_replica(
+            path,
+            dest,
+            &decode(input)?,
+            || false,
+        )?);
+    }
+    if op == "placed-page" && args.is_empty() {
+        return emit(&indicis::search_placed(
+            &decode(std::fs::File::open(path).map_err(|_| Error::Unavailable)?)?,
+            &decode(input)?,
+            |_, _| true,
+            || false,
+        )?);
+    }
+    if op == "partition-page" && args.is_empty() {
+        return emit(&indicis::search_partitions(
+            &FileStore::open_readonly(path)?,
+            &decode(input)?,
+            |_, _| true,
+            || false,
+        )?);
+    }
+    Err(Error::Invalid)
 }

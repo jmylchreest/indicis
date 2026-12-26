@@ -114,8 +114,8 @@ fn continuation(request: &PartitionRequest, root: &[u8]) -> Result<(Sha256, usiz
     Ok((h, offset))
 }
 
-struct Work<'a, S, F> {
-    store: &'a S,
+struct Work<'a, 's, S, F> {
+    resolve: &'a (dyn Fn(u64) -> Result<&'s S, Error> + Sync),
     root: &'a Manifest,
     request: &'a PartitionRequest,
     allow: &'a F,
@@ -164,7 +164,7 @@ fn charge(left: &AtomicUsize, bytes: usize) -> Result<(), Error> {
     }
 }
 
-impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, S, F> {
+impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, '_, S, F> {
     fn scan(&self) -> Result<Output, Error> {
         let mut out = Output::default();
         let q = &self.request.query;
@@ -174,8 +174,9 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, S, F> {
             if self.stop.load(Relaxed) {
                 break;
             }
+            let store = (self.resolve)(slot)?;
             if let Some(blocks) = self.root.blocks.get(&slot) {
-                self.blocks(slot, blocks, &plan, &mut out)?;
+                self.blocks(store, slot, blocks, &plan, &mut out)?;
                 continue;
             }
             let mut todo = vec![self.root.directory[&slot].clone()];
@@ -185,7 +186,7 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, S, F> {
                 }
                 out.stats.directories += 1;
                 if entry.tree {
-                    for child in directory::read_node(self.store, &entry)? {
+                    for child in directory::read_node(store, &entry)? {
                         if child.possible(q, w) {
                             todo.push(child.entry);
                         } else {
@@ -193,7 +194,13 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, S, F> {
                         }
                     }
                 } else {
-                    self.blocks(slot, &directory::read(self.store, &entry)?, &plan, &mut out)?;
+                    self.blocks(
+                        store,
+                        slot,
+                        &directory::read(store, &entry)?,
+                        &plan,
+                        &mut out,
+                    )?;
                 }
             }
         }
@@ -202,6 +209,7 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, S, F> {
 
     fn blocks(
         &self,
+        store: &S,
         slot: u64,
         blocks: &[Block],
         plan: &Plan,
@@ -217,7 +225,7 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, S, F> {
             if !block.possible(q, w) {
                 continue;
             }
-            let raw = read_block(self.store, block)?;
+            let raw = read_block(store, block)?;
             charge(&self.decoded, raw.len())?;
             out.stats.blocks += 1;
             let rows = decode(&raw, block)?;
@@ -258,7 +266,7 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, S, F> {
 }
 
 fn execute<S: Storage + Sync, F: Fn(&str, &str) -> bool + Sync>(
-    work: &Work<'_, S, F>,
+    work: &Work<'_, '_, S, F>,
     cancel: &impl Fn() -> bool,
 ) -> Result<Output, Error> {
     std::thread::scope(|scope| {
@@ -318,6 +326,12 @@ pub fn search_partitions(
     if cancel() {
         return Err(Error::Cancelled);
     }
+    validate(request)?;
+    let bytes = store.get(&generation(request.generation))?;
+    routed(&bytes, |_| Ok(store), request, allow, cancel)
+}
+
+pub(super) fn validate(request: &PartitionRequest) -> Result<(), Error> {
     if request.generation == 0
         || request.scope.is_empty()
         || request.scope.len() > 1024
@@ -325,14 +339,23 @@ pub fn search_partitions(
     {
         return Err(Error::Invalid);
     }
-    let bytes = store.get(&generation(request.generation))?;
-    let root = decode_root(&bytes, request.generation)?;
+    Ok(())
+}
+
+pub(super) fn routed<'a, S: Storage + Sync + 'a>(
+    bytes: &[u8],
+    resolve: impl Fn(u64) -> Result<&'a S, Error> + Sync,
+    request: &PartitionRequest,
+    allow: impl Fn(&str, &str) -> bool + Sync,
+    cancel: impl Fn() -> bool,
+) -> Result<PartitionPage, Error> {
+    let root = decode_root(bytes, request.generation)?;
     let q = &request.query;
     let plan = q.plan_for(&root.weights)?;
     if !q.minimum_revisions.is_empty() {
         return Err(Error::Unavailable);
     }
-    let (binding, offset) = continuation(request, &bytes)?;
+    let (binding, offset) = continuation(request, bytes)?;
     let slots: Vec<_> = root
         .blocks
         .keys()
@@ -345,7 +368,7 @@ pub fn search_partitions(
         })
         .collect();
     let work = Work {
-        store,
+        resolve: &resolve,
         root: &root,
         request,
         allow: &allow,
