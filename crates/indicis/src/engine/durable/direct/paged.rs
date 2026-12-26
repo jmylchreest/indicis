@@ -653,7 +653,7 @@ fn visit_one(
         )
     } else {
         visit_general_block(
-            pages, store, block, candidates, plan, q, w, allow, cancel, acc, matches,
+            pages, store, block, candidates, plan, q, w, terms, allow, cancel, acc, matches,
         )
     }
 }
@@ -667,6 +667,7 @@ fn visit_general_block(
     plan: &crate::engine::Plan,
     q: &Request,
     w: &super::super::Weights,
+    terms: &[&str],
     allow: &impl Fn(&str, &str) -> bool,
     cancel: &impl Fn() -> bool,
     acc: &mut Accumulator,
@@ -676,6 +677,23 @@ fn visit_general_block(
         return Err(Error::Cancelled);
     }
     let bytes = pages.load(store, &block)?;
+    // IRB stores text and sparse strings verbatim. A required literal absent
+    // from the whole decoded buffer cannot occur in any searchable field.
+    // Matches in metadata or across boundaries still need exact verification.
+    if !q.syntax
+        && !q.subsequence
+        && q.vector.is_none()
+        && q.analyser.is_none()
+        && !w
+            .policy
+            .as_ref()
+            .is_some_and(|fields| fields.values().any(|f| f.analyser.is_some()))
+        && let Some(term) = terms.iter().max_by_key(|t| t.len())
+        && term.len() >= 3
+        && memchr::memmem::find(&bytes, term.as_bytes()).is_none()
+    {
+        return Ok(());
+    }
     let page = Page::open(&bytes, block.count)?;
     let positions = candidates.and_then(|(start, docs)| {
         let n = docs.partition_point(|&doc| ((doc - start) as usize) < block.count);

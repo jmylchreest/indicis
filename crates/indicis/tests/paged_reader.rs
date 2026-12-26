@@ -4,6 +4,83 @@ use indicis::{
 };
 
 #[test]
+fn sparse_posting_projection_preserves_original_page_positions() {
+    use indicis::{FieldPolicy, Kind};
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let field = |kind| FieldPolicy {
+        kind,
+        analyser: None,
+        filter: true,
+        sort: false,
+        aggregate: false,
+        project: true,
+        highlight: false,
+        similarity: false,
+    };
+    weights.policy = Some(
+        [
+            ("text".into(), field(Kind::Text)),
+            ("title".into(), field(Kind::Text)),
+            ("seq".into(), field(Kind::Integer)),
+            (
+                "vec".into(),
+                FieldPolicy {
+                    filter: false,
+                    project: false,
+                    similarity: true,
+                    ..field(Kind::Vector(2))
+                },
+            ),
+        ]
+        .into(),
+    );
+    let rows = (0..4096)
+        .map(|i| {
+            let mut row = Record::new("docs", format!("{i:04}"), format!("item {i}"));
+            if i % 107 == 0 {
+                row.fields.insert("title".into(), "needle".into());
+            }
+            row.numbers.insert("seq".into(), i);
+            row.vectors.insert("vec".into(), vec![0.5, 0.7]);
+            row.time = i;
+            row
+        })
+        .collect();
+    let mut db =
+        Database::import(store.clone(), weights, Options::default(), rows).expect("import");
+    let mut query = Request::literal("needle");
+    query.limit = 50;
+    query.select = ["text", "title", "seq"].map(String::from).into();
+    query.order = indicis::Order::Recent;
+    query.filter = indicis::Filter::Range("seq".into(), 107, 4000);
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open");
+    let run = |r: &mut PagedReader<_>| {
+        r.search_until(&query, |_, _| true, || false)
+            .expect("search")
+    };
+    let want = run(&mut reader);
+    assert!(want.total > 30);
+    db.publish_postings().expect("publish");
+    reader.refresh().expect("refresh");
+    let got = run(&mut reader);
+    assert_eq!(got.total, want.total);
+    assert_eq!(
+        serde_json::to_value(got.hits).expect("hits"),
+        serde_json::to_value(want.hits).expect("hits")
+    );
+}
+
+#[test]
 fn stream_multiple_blocks() {
     let dir = tempfile::tempdir().expect("directory");
     let open = || FileStore::open(dir.path()).expect("lease");
@@ -1300,6 +1377,48 @@ fn paged_reader_with_lease_pins_generation_and_advances_on_refresh() {
 }
 
 #[test]
+fn literal_prefilter_keeps_sparse_field_and_cross_field_matches() {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("signature".into(), 2.0);
+    let mut row = Record::new("a", "one", "schedule");
+    row.fields.insert("signature".into(), "Résumé 执行".into());
+    // All trigrams occur, but the literal does not.
+    let other = Record::new("a", "two", "scheduling module");
+    let mut db = Database::import(store.clone(), weights, Options::default(), vec![row, other])
+        .expect("import");
+    db.publish_directory(1).expect("publish");
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open");
+    for term in [
+        "schedule",
+        "Résumé",
+        "schedule 执行",
+        "执行",
+        "schedule missing",
+        "",
+    ] {
+        let q = Request::literal(term);
+        let want = db.search(&q, |_, _| true).expect("reference");
+        let got = reader
+            .search_until(&q, |_, _| true, || false)
+            .expect("paged");
+        assert_eq!(
+            serde_json::to_value(got).expect("result"),
+            serde_json::to_value(want).expect("reference"),
+            "{term}"
+        );
+    }
+}
+
+#[test]
 fn weighted_postings_verify_cross_field_literals_and_refresh() {
     let store = CountingStore::new();
     let mut weights = Weights::default();
@@ -1366,78 +1485,39 @@ fn weighted_postings_verify_cross_field_literals_and_refresh() {
 }
 
 #[test]
-fn sparse_posting_projection_preserves_original_page_positions() {
-    use indicis::{FieldPolicy, Kind};
+fn reject_damaged_posting_on_republication() {
     let store = CountingStore::new();
     let mut weights = Weights::default();
-    weights.fields.insert("title".into(), 2.);
-    let field = |kind| FieldPolicy {
-        kind,
-        analyser: None,
-        filter: true,
-        sort: false,
-        aggregate: false,
-        project: true,
-        highlight: false,
-        similarity: false,
-    };
-    weights.policy = Some(
-        [
-            ("text".into(), field(Kind::Text)),
-            ("title".into(), field(Kind::Text)),
-            ("seq".into(), field(Kind::Integer)),
-            (
-                "vec".into(),
-                FieldPolicy {
-                    filter: false,
-                    project: false,
-                    similarity: true,
-                    ..field(Kind::Vector(2))
-                },
-            ),
-        ]
-        .into(),
-    );
-    let rows = (0..4096)
-        .map(|i| {
-            let mut row = Record::new("docs", format!("{i:04}"), format!("item {i}"));
-            if i % 107 == 0 {
-                row.fields.insert("title".into(), "needle".into());
-            }
-            row.numbers.insert("seq".into(), i);
-            row.vectors.insert("vec".into(), vec![0.5, 0.7]);
-            row.time = i;
-            row
-        })
-        .collect();
-    let mut db =
-        Database::import(store.clone(), weights, Options::default(), rows).expect("import");
-    let mut query = Request::literal("needle");
-    query.limit = 50;
-    query.select = ["text", "title", "seq"].map(String::from).into();
-    query.order = indicis::Order::Recent;
-    query.filter = indicis::Filter::Range("seq".into(), 107, 4000);
-    let mut reader = PagedReader::open(
-        store,
-        PageOptions {
-            cache: 1 << 20,
-            workspace: 1 << 20,
-            shared: None,
-        },
+    weights.fields.insert("title".into(), 3.);
+    let mut row = Record::new("ns", "1", "abc");
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options::default(),
+        vec![row.clone()],
     )
-    .expect("open");
-    let run = |r: &mut PagedReader<_>| {
-        r.search_until(&query, |_, _| true, || false)
-            .expect("search")
-    };
-    let want = run(&mut reader);
-    assert!(want.total > 30);
-    db.publish_postings().expect("publish");
-    reader.refresh().expect("refresh");
-    let got = run(&mut reader);
-    assert_eq!(got.total, want.total);
-    assert_eq!(
-        serde_json::to_value(got.hits).expect("hits"),
-        serde_json::to_value(want.hits).expect("hits")
-    );
+    .expect("import");
+    let generation = db.publish_postings().expect("publish");
+    {
+        let mut objects = store.inner.lock().expect("lock");
+        let (_, bytes) = objects
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("post-"))
+            .expect("posting");
+        bytes[0] ^= 1;
+        drop(objects);
+    }
+    // A different timestamp invalidates the bucket but produces identical postings.
+    row.time = 1;
+    let next = db
+        .commit(
+            generation,
+            indicis::Changes {
+                records: vec![row],
+                delete: vec![],
+            },
+        )
+        .expect("commit");
+    assert_eq!(db.publish_postings(), Err(Error::Invalid));
+    assert_eq!(db.generation(), next);
 }
