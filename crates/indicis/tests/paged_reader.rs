@@ -1629,3 +1629,85 @@ fn weighted_diagnostics_use_the_published_dictionary() {
         .expect("short");
     assert_eq!(short.paged.expect("paged").fallback, Some("short_terms"));
 }
+
+#[test]
+fn bounded_publication_preserves_results_across_partial_generations() {
+    for weighted in [false, true] {
+        let store = CountingStore::new();
+        let mut weights = Weights::default();
+        if weighted {
+            weights.fields.insert("title".into(), 3.);
+        }
+        let rows = (0..160)
+            .map(|i| {
+                let mut r = Record::new("ns", i.to_string(), "alpha");
+                if weighted {
+                    r.fields.insert("title".into(), "beta".into());
+                }
+                r
+            })
+            .collect();
+        let mut db =
+            Database::import(store.clone(), weights, Options::default(), rows).expect("import");
+        let results = || {
+            let mut reader = PagedReader::open(
+                store.clone(),
+                PageOptions {
+                    cache: 1 << 20,
+                    workspace: 1 << 20,
+                    shared: None,
+                },
+            )
+            .expect("reader");
+            ["alpha", "alpha beta", "absent", "changed"].map(|term| {
+                let result = reader
+                    .search_until(&Request::literal(term), |_, id| id != "2", || false)
+                    .expect("query");
+                (
+                    result.total,
+                    serde_json::to_value(result.hits).expect("hits"),
+                )
+            })
+        };
+        let before = results();
+        let first = db.generation();
+        assert_eq!(db.publish_postings_batch(first, 0), Err(Error::Invalid));
+        let partial = db.publish_postings_batch(first, 1).expect("partial");
+        assert_eq!(partial, first + 1);
+        assert_eq!(db.publish_postings_batch(first, 1), Err(Error::Cancelled));
+        assert_eq!(results(), before);
+        drop(db);
+        let mut db = Database::open(store.clone(), Options::default()).expect("resume");
+        let mut g = db
+            .commit(
+                partial,
+                indicis::Changes {
+                    records: vec![Record::new("ns", "1", "changed")],
+                    delete: vec![indicis::Key {
+                        namespace: "ns".into(),
+                        id: "3".into(),
+                    }],
+                },
+            )
+            .expect("change");
+        let expected = results();
+        assert_eq!(expected[0].0, 157);
+        assert_eq!(expected[3].0, 1);
+        let mut steps = 0;
+        loop {
+            let next = db.publish_postings_batch(g, 4).expect("resume publication");
+            assert_eq!(results(), expected);
+            if next == g {
+                break;
+            }
+            steps += 1;
+            assert!(steps <= 8);
+            g = next;
+        }
+        assert!(steps > 1);
+        db.collect(g, 1, true).expect("collect");
+        assert_eq!(results(), expected);
+        db.publish_postings().expect("full publication");
+        assert_eq!(results(), expected);
+    }
+}
