@@ -61,6 +61,9 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   export DIR                  Write the live records to stdout
   create-overlay DIR N DIGEST DEST  Fork a trusted snapshot into an empty private directory
   export-snapshot DIR N DEST  Copy generation N into an existing private directory
+  snapshot-capabilities       List supported snapshot requirements
+  describe-snapshot DIR N COLLECTION [FILE]  Describe a retained snapshot and optionally create its inventory
+  verify-contract DIR         Check a trusted contract from stdin
   verify-snapshot DIR N       Check the stored objects and report the root digest
   commit DIR EXPECTED         Apply a batch of changes
   locate DIR                  Resolve the JSON key on stdin to a partition
@@ -86,6 +89,12 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
         help();
         return Ok(());
     }
+    if op == "snapshot-capabilities" {
+        if args.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        return emit(&indicis::snapshot_capabilities());
+    }
     let dir = args.next().ok_or(Error::Invalid)?;
     let path = Path::new(&dir);
     let op = op.to_str().ok_or(Error::Invalid)?;
@@ -93,14 +102,10 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     if matches!(op, "stage-replica" | "placed-page" | "partition-page") {
         return partitions(op, path, &args, input);
     }
-    if matches!(op, "create-overlay" | "export-snapshot" | "verify-snapshot") {
-        return snapshot(op, path, &args);
+    if snapshot_command(op) {
+        return snapshot(op, path, &args, input);
     }
-    let options = std::env::var_os("INDICIS_OPTIONS")
-        .map(|s| decode(s.to_str().ok_or(Error::Invalid)?.as_bytes()))
-        .transpose()?
-        .unwrap_or_else(Options::default);
-    options.validate()?;
+    let options = storage_options()?;
     if op == "import" || op == "create" {
         let batch: Batch = match (op, args.as_slice()) {
             ("import", [file]) => open(Path::new(file))?,
@@ -204,6 +209,15 @@ pub fn publish(
     indicis::publish_static(&docs, options, analyser, passages, put)
 }
 
+fn storage_options() -> Result<Options, Error> {
+    let options = std::env::var_os("INDICIS_OPTIONS")
+        .map(|s| decode(s.to_str().ok_or(Error::Invalid)?.as_bytes()))
+        .transpose()?
+        .unwrap_or_else(Options::default);
+    options.validate()?;
+    Ok(options)
+}
+
 fn compression(level: u32) -> Result<(), Error> {
     let codec = match level {
         Options::LZ4 => "lz4",
@@ -214,8 +228,33 @@ fn compression(level: u32) -> Result<(), Error> {
     emit(&serde_json::json!({"codec":codec,"compression":level}))
 }
 
-fn snapshot(op: &str, path: &Path, args: &[OsString]) -> Result<(), Error> {
+fn snapshot_command(op: &str) -> bool {
+    matches!(
+        op,
+        "create-overlay"
+            | "export-snapshot"
+            | "verify-snapshot"
+            | "describe-snapshot"
+            | "verify-contract"
+    )
+}
+
+fn snapshot(op: &str, path: &Path, args: &[OsString], input: impl BufRead) -> Result<(), Error> {
     match (op, args) {
+        ("describe-snapshot", [n, collection, rest @ ..]) if rest.len() <= 1 => {
+            emit(&indicis::describe_snapshot(
+                path,
+                number(n)?,
+                collection.to_str().ok_or(Error::Invalid)?,
+                rest.first().map(Path::new),
+                || false,
+            )?)
+        }
+        ("verify-contract", []) => {
+            let contract = decode(input)?;
+            indicis::verify_contract(path, &contract, || false)?;
+            emit(&contract)
+        }
         ("create-overlay", [n, digest, dest]) => emit(&indicis::create_overlay(
             path,
             dest,

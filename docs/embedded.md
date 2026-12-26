@@ -4,6 +4,8 @@ Use `Index` for caller-owned memory, `Database<S>` for a durable ranked collecti
 
 ## Open a fixed snapshot
 
+Use a [snapshot contract](snapshot-contract.md) to check a trusted root, object inventory and reader capabilities before opening a shared copy.
+
 Use a fixed snapshot when the host already protects an immutable directory,
 such as a complete copy of a published generation. In Rust, pass a
 `FileStore::open_readonly(path)?` or another `Storage` to

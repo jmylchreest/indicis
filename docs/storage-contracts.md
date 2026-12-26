@@ -27,6 +27,8 @@ must never imply loading the entire collection into memory.
 
 ## Object and root contracts
 
+[Snapshot contract v1](snapshot-contract.md) defines the portable ranked root, required capabilities and streamed reference inventory for a retained plaintext generation.
+
 Keep the existing exclusive `Storage` API available to local writers.
 A read-only source needs only bounded reads by immutable identity.
 An archive maps these reads to byte ranges. A host can map them to a
