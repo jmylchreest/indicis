@@ -10,8 +10,12 @@ Upgrade **all** readers, verifiers and maintenance tools before writing
 larger generations. Older software may fail to open, search or verify them.
 The on-disk encoding is unchanged.
 
-- [Ranked storage](embedded.md) uses 32 hash buckets. This is a layout
-  choice within a collection. An individual decoded object is limited to
+- [Ranked storage](embedded.md#adaptive-partitions) starts with 32 hash
+  buckets. Explicit splits extend a leaf from five to at most 62 hash bits.
+  The root stores split IDs and per-leaf directory references. It must fit
+  in one 64 MiB object. Writers retain block descriptors for the whole
+  generation and a migration tracks the keys in the affected range.
+  This limits practical fan-out. An individual decoded object is limited to
   64 MiB. Primary binary blocks hold up to 4,096 rows. Writers split blocks
   automatically. Directory entries and posting ordinals have finite widths.
 - [Generation summaries](pages.md) are optional. The writer can skip a

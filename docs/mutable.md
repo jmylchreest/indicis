@@ -39,6 +39,8 @@ If Bolt or another host already owns the records, use `view, err := client.OpenH
 
 All operations check cancellation on entry to Go and native execution. Searches poll during scoring and discard results on cancellation. Host edits poll while rebuilding chunks and immediately before the swap. Cancellation after the last poll can race with success. Lock waits, serialisation, individual chunk construction, global counts, opens, refresh and durable writes after admission can delay return. An admitted durable write reports its publication outcome even if the deadline expires. See [update measurements](benchmarks/mutable.md).
 
+For partition inspection, splitting and sibling merges see [adaptive partitions](embedded.md#adaptive-partitions).
+
 ## Online maintenance
 
 Use one scheduler per durable database. These synchronous [Go operations](../go/maintenance.go) share the existing exclusive file lease. Run preparation in a background goroutine if needed.

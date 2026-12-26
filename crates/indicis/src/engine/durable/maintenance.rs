@@ -87,7 +87,7 @@ impl Storage for Stage {
 /// Detached source generation. Keeps both the writer lease and source blocks pinned.
 pub struct Compaction {
     db: Database<Stage>,
-    slots: Vec<u8>,
+    slots: Vec<u64>,
     stats: MaintenanceStats,
 }
 

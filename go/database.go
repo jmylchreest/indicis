@@ -45,6 +45,7 @@ type databaseState struct {
 }
 
 type dbRequest struct {
+	Partition     *uint64           `json:"partition,omitempty"`
 	Buckets       int               `json:"buckets,omitempty"`
 	DeferResident bool              `json:"defer_resident,omitempty"`
 	Cache         *uint64           `json:"cache,omitempty"`
@@ -200,7 +201,7 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 	var n int
 	var err error
 	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
-	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_postings_batch" || req.Action == "publish_directory") {
+	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_postings_batch" || req.Action == "publish_directory" || req.Action == "split_partition" || req.Action == "merge_partition") {
 		if err := check(); err != nil {
 			return Result{}, DatabaseStats{}, err
 		}
@@ -254,8 +255,7 @@ func (d *Database) commit(ctx context.Context, expected uint64, changes any) (Da
 	return s, err
 }
 
-// PublishDirectory republishes the current generation as a compact version-2 root
-// referencing content-addressed IDIR directory pages.
+// PublishDirectory publishes directory pages while preserving the current routing map.
 func (d *Database) PublishDirectory(ctx context.Context, expected uint64) (DatabaseStats, error) {
 	if d != nil && d.state != nil {
 		d.state.writer.Lock()

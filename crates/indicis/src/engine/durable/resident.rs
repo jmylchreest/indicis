@@ -2,7 +2,7 @@
 use super::super::{Candidate, finish};
 use super::{
     Arc, Block, Database, Error, Index, Map, Record, Request, Results, Storage, Weights, Zeroizing,
-    binary::Page, bucket, fragments::Fragments, read_block,
+    binary::Page, fragments::Fragments, read_block,
 };
 use crate::{Batch, Filter, Order};
 use std::{
@@ -279,7 +279,7 @@ impl<S: Storage> Database<S> {
                 }
                 for r in &records {
                     self.head.weights.check_record(r)?;
-                    if bucket(&r.namespace, &r.id) != *key {
+                    if self.head.route(&r.namespace, &r.id) != *key {
                         return Err(Error::Invalid);
                     }
                 }

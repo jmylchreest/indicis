@@ -23,6 +23,8 @@ mod fragments;
 mod maintenance;
 pub mod postings;
 mod resident;
+mod routing;
+pub use routing::*;
 mod snapshot;
 pub use snapshot::*;
 mod unified;
@@ -94,7 +96,7 @@ pub struct Changes {
     pub delete: Vec<Key>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Block {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,22 +185,21 @@ struct Manifest {
     #[serde(rename = "catalog")]
     catalogue: Option<catalogue::Catalogue>,
     version: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    splits: Vec<u64>,
     generation: u64,
     weights: Weights,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
-    blocks: Map<u8, Vec<Block>>,
+    blocks: Map<u64, Vec<Block>>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
-    directory: Map<u8, directory::DirEntry>,
+    directory: Map<u64, directory::DirEntry>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
-    postings: Map<u8, postings::PostingEntry>,
+    postings: Map<u64, postings::PostingEntry>,
 }
 
-fn bucket(ns: &str, id: &str) -> u8 {
-    let mut hasher = Sha256::new();
-    hasher.update((ns.len() as u64).to_le_bytes());
-    hasher.update(ns.as_bytes());
-    hasher.update(id.as_bytes());
-    hasher.finalize()[0] & 31
+#[cfg(test)]
+fn bucket(ns: &str, id: &str) -> u64 {
+    routing::hash(ns, id) & 31
 }
 fn object(data: &[u8]) -> String {
     crate::digest_path("block-", &Sha256::digest(data), "")
@@ -241,20 +242,18 @@ fn decode_root(bytes: &[u8], n: u64) -> Result<Manifest, Error> {
     if m.generation != n {
         return Err(Error::Invalid);
     }
+    m.validate_routing()?;
     match m.version {
         1 => {
             if !m.directory.is_empty() {
                 return Err(Error::Invalid);
             }
         }
-        2 => {
+        2 | 3 => {
             if !m.blocks.is_empty() {
                 return Err(Error::Invalid);
             }
-            for (&slot, entry) in &m.directory {
-                if slot >= 32 {
-                    return Err(Error::Invalid);
-                }
+            for entry in m.directory.values() {
                 entry.validate()?;
             }
         }
@@ -271,7 +270,7 @@ fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
 }
 
 fn hydrate(store: &impl Storage, mut m: Manifest) -> Result<Manifest, Error> {
-    if m.version == 2 {
+    if m.version >= 2 {
         for (&slot, entry) in &m.directory {
             m.blocks.insert(slot, directory::read_all(store, entry)?);
         }
@@ -290,12 +289,14 @@ fn hydrate(store: &impl Storage, mut m: Manifest) -> Result<Manifest, Error> {
 fn publish_paged(
     store: &mut impl Storage,
     m: &Manifest,
+    previous: Option<&Manifest>,
     compression: u32,
-) -> Result<Map<u8, directory::DirEntry>, Error> {
+) -> Result<Map<u64, directory::DirEntry>, Error> {
     let mut root = Manifest {
         compression: m.compression,
         catalogue: m.catalogue.clone(),
-        version: 2,
+        version: m.version.max(2),
+        splits: m.splits.clone(),
         generation: m.generation,
         weights: m.weights.clone(),
         blocks: Map::new(),
@@ -306,7 +307,19 @@ fn publish_paged(
         if blocks.is_empty() {
             continue;
         }
+        if let Some(old) = previous
+            && let Some(entry) = old.directory.get(&slot)
+            && old.blocks.get(&slot) == Some(blocks)
+        {
+            root.directory.insert(slot, entry.clone());
+            continue;
+        }
         let entry = directory::write_tree(store, blocks, compression)?;
+        if previous.is_some_and(|old| old.splits != m.splits)
+            && directory::read_all(store, &entry)? != *blocks
+        {
+            return Err(Error::Invalid);
+        }
         root.directory.insert(slot, entry);
     }
     publish(store, &root)?;
@@ -393,6 +406,7 @@ impl<S: Storage> Database<S> {
             compression: None,
             catalogue: None,
             version: 1,
+            splits: vec![],
             generation: 0,
             weights,
             blocks: Map::new(),
@@ -450,7 +464,7 @@ impl<S: Storage> Database<S> {
         self.clear_cache();
         Ok(Some(latest))
     }
-    /// Reload the latest manifest, hydrating `IDIR` pages for `version: 2` roots.
+    /// Reload the latest manifest, hydrating `IDIR` pages for version 2 and 3 roots.
     /// Returns `Ok(None)` when already at the latest generation.
     pub(super) fn reload(&mut self) -> Result<Option<u64>, Error> {
         let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
@@ -462,13 +476,13 @@ impl<S: Storage> Database<S> {
         self.clear_cache();
         Ok(Some(latest))
     }
-    /// Republish the current generation as a compact `version: 2` root referencing `IDIR` pages.
+    /// Publish directory pages while preserving the current routing map.
     /// # Errors
     /// Rejects stale generations, invalid descriptors or storage failures.
     pub fn publish_directory(&mut self, expected: u64) -> Result<u64, Error> {
         self.check(expected)?;
         let mut next = self.head.clone();
-        next.version = 2;
+        next.version = next.version.max(2);
         self.advance(next)
     }
     /// Open the latest committed generation. Unpublished objects are ignored.
@@ -581,7 +595,7 @@ impl<S: Storage> Database<S> {
         m: &Manifest,
         queries: &[Request],
         cancel: &impl Fn() -> bool,
-        mut visit: impl FnMut(u8, Arc<Record>) -> Result<(), Error>,
+        mut visit: impl FnMut(u64, Arc<Record>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut visited = 0usize;
         let mut bytes_left = 512usize << 20;
@@ -610,7 +624,7 @@ impl<S: Storage> Database<S> {
                 }
                 for r in rows {
                     m.weights.check_record(&r)?;
-                    if bucket(&r.namespace, &r.id) != *slot {
+                    if m.route(&r.namespace, &r.id) != *slot {
                         return Err(Error::Invalid);
                     }
                     visit(*slot, r)?;
@@ -760,7 +774,7 @@ impl<S: Storage> Database<S> {
         })
     }
 
-    fn rewrite(&mut self, slot: u8, changes: Changes) -> Result<Vec<Block>, Error> {
+    fn rewrite(&mut self, slot: u64, changes: Changes) -> Result<Vec<Block>, Error> {
         let mut live = Map::new();
         let mut chunks = Vec::new();
         let blocks = self.head.blocks.get(&slot).cloned().unwrap_or_default();
@@ -811,7 +825,7 @@ impl<S: Storage> Database<S> {
             }
             for (r, key) in rows.into_iter().zip(keys) {
                 self.head.weights.check_record(&r)?;
-                if bucket(&r.namespace, &r.id) != slot
+                if self.head.route(&r.namespace, &r.id) != slot
                     || live.insert(key, rewrite.then_some(r)).is_some()
                 {
                     return Err(Error::Invalid);
@@ -863,9 +877,9 @@ impl<S: Storage> Database<S> {
         next.generation = self.generation().checked_add(1).ok_or(Error::Limit)?;
         // An ambiguous publication must also invalidate previously issued views.
         self.lease = Arc::new(());
-        if next.version == 2 {
+        if next.version >= 2 {
             let compression = self.compression();
-            next.directory = publish_paged(&mut self.store, &next, compression)?;
+            next.directory = publish_paged(&mut self.store, &next, Some(&self.head), compression)?;
         } else {
             next.directory.clear();
             publish(&mut self.store, &next)?;
@@ -884,11 +898,11 @@ impl<S: Storage> Database<S> {
     }
     fn apply(&mut self, changes: Changes) -> Result<u64, Error> {
         let inserted = changes.records.len();
-        let mut touched = Map::<u8, Changes>::new();
+        let mut touched = Map::<u64, Changes>::new();
         for r in changes.records {
             self.head.weights.check_record(&r)?;
             touched
-                .entry(bucket(&r.namespace, &r.id))
+                .entry(self.head.route(&r.namespace, &r.id))
                 .or_default()
                 .records
                 .push(r);
@@ -902,7 +916,7 @@ impl<S: Storage> Database<S> {
                 return Err(Error::Invalid);
             }
             touched
-                .entry(bucket(&key.namespace, &key.id))
+                .entry(self.head.route(&key.namespace, &key.id))
                 .or_default()
                 .delete
                 .push(key);
@@ -941,6 +955,7 @@ impl<S: Storage> Database<S> {
         for (slot, blocks) in &mut next.blocks {
             *blocks = self.rewrite(*slot, Changes::default())?;
         }
+        next.postings.clear();
         self.summarise(&mut next)?;
         self.advance(next)
     }
@@ -1364,7 +1379,7 @@ mod legacy {
 
         let mut v2 = db.head.clone();
         v2.generation = 2;
-        publish_paged(&mut db.store, &v2, codec::DEFAULT).expect("publish v2");
+        publish_paged(&mut db.store, &v2, None, codec::DEFAULT).expect("publish v2");
         let root_bytes = db.store.get(&generation(2)).expect("root");
         let root: Manifest = serde_json::from_slice(&root_bytes[32..]).expect("json");
         assert_eq!(root.version, 2);

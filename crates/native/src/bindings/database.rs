@@ -87,6 +87,23 @@ pub(super) enum Action {
         expected: u64,
         changes: Changes,
     },
+    Locate {
+        id: u64,
+        key: indicis::Key,
+    },
+    Routing {
+        id: u64,
+    },
+    SplitPartition {
+        id: u64,
+        expected: u64,
+        partition: u64,
+    },
+    MergePartition {
+        id: u64,
+        expected: u64,
+        partition: u64,
+    },
     PublishDirectory {
         id: u64,
         expected: u64,
@@ -560,11 +577,19 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::Stats { id }
         | Action::Refresh { id }
         | Action::Commit { id, .. }
+        | Action::Locate { id, .. }
+        | Action::Routing { id }
+        | Action::SplitPartition { id, .. }
+        | Action::MergePartition { id, .. }
         | Action::PublishDirectory { id, .. }
         | Action::PublishPostings { id, .. }
         | Action::PublishPostingsBatch { id, .. }
         | Action::Publish { id, .. } => id,
     };
+    dispatch(host, id, action)
+}
+
+fn dispatch(host: &Host, id: u64, action: Action) -> Result<(), Error> {
     let obj = object(id)?;
     if let Object::Unified(reader) = &*obj {
         return unified(host, reader, action);
@@ -602,6 +627,20 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         Action::Commit {
             expected, changes, ..
         } => state.commit(host, expected, changes),
+        Action::Locate { key, .. } => {
+            host.reply(&state.db.as_ref().ok_or(Error::Invalid)?.locate(&key))
+        }
+        Action::Routing { .. } => host.reply(&state.db.as_ref().ok_or(Error::Invalid)?.routing()),
+        Action::SplitPartition {
+            expected,
+            partition,
+            ..
+        } => state.advance(host, |db| db.split_partition(expected, partition)),
+        Action::MergePartition {
+            expected,
+            partition,
+            ..
+        } => state.advance(host, |db| db.merge_partition(expected, partition)),
         Action::PublishDirectory { expected, .. } => {
             state.advance(host, |db| db.publish_directory(expected))
         }

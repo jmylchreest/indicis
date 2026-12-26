@@ -236,7 +236,7 @@ fn export_multi_leaf_directory() {
     let mut manifest = db.head.clone();
     manifest.generation = 2;
     manifest.blocks.insert(0, blocks);
-    let pages = publish_paged(&mut db.store, &manifest, codec::DEFAULT).expect("publish");
+    let pages = publish_paged(&mut db.store, &manifest, None, codec::DEFAULT).expect("publish");
     assert!(pages[&0].tree);
     export_snapshot(src.path(), dst.path(), 2, || false).expect("export");
     verify_snapshot(dst.path(), 2, || false).expect("verify");

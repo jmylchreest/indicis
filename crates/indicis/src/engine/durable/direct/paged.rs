@@ -328,7 +328,7 @@ impl<S: Storage> PagedReader<S> {
     /// content-addressed directory and primary pages. Leaves the current
     /// snapshot intact if the newer root is missing or invalid.
     ///
-    /// On `version: 2` roots this avoids reading `dir-*` pages; stale `block-*`
+    /// On version 2 and 3 roots this avoids reading `dir-*` pages; stale `block-*`
     /// entries remain until evicted by LRU pressure or [`Self::trim`].
     /// # Errors
     /// Rejects missing, invalid or inaccessible latest manifests.
@@ -336,7 +336,7 @@ impl<S: Storage> PagedReader<S> {
         let Some(latest) = self.db.reload_root(self.lease.as_mut())? else {
             return Ok(self.db.generation());
         };
-        if self.db.head.version == 2 {
+        if self.db.head.version >= 2 {
             let has_tree = self.db.head.directory.values().any(|d| d.tree);
             if !has_tree {
                 let live_dirs: std::collections::BTreeSet<&str> = self
@@ -448,7 +448,7 @@ impl<S: Storage> PagedReader<S> {
         d.decoded = after.decoded.saturating_sub(before.decoded);
         d.auxiliary_bytes = self.pages.dir_bytes;
         d.primary_bytes = after.used;
-        let total: usize = if self.db.head.version == 2 {
+        let total: usize = if self.db.head.version >= 2 {
             self.db.head.directory.values().map(|root| root.count).sum()
         } else {
             self.db.head.blocks.values().map(Vec::len).sum()
@@ -523,7 +523,7 @@ impl<S: Storage> PagedReader<S> {
                 Some("unpublished")
             };
         }
-        if self.db.head.version == 2 {
+        if self.db.head.version >= 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
             // IPST v1 posting segments first and pruning subtrees via trigram blooms.
             for (&slot, root) in &self.db.head.directory {

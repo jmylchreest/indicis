@@ -61,6 +61,62 @@ no reader access filter. Incremental destinations retain earlier generations
 and interrupted copies can leave unpublished objects. Use a fresh directory
 for a single publication and share it only with authorised recipients.
 
+## Adaptive partitions
+
+A durable writer can split a busy hash range or merge two cold siblings.
+**Upgrade all readers, writers, verifiers and maintenance tools before the
+first split.** It publishes a version 3 manifest. Existing version 1 and
+2 generations remain readable and ordinary writes preserve their format.
+
+For a store at generation 1, inspect the map and split leaf 0. Its children
+have IDs 32 and 64. Merge them by specifying their parent.
+
+```sh
+indicis db routing demo
+echo '{"namespace":"ns","id":"1"}' | indicis db locate demo
+indicis db split demo 1 0
+indicis db routing demo
+indicis db merge demo 2 0
+```
+
+| Rust writer | Go writer | Result |
+| --- | --- | --- |
+| `db.routing()` | `db.Routing(ctx)` | Generation, format version, leaf IDs, parent IDs, depths, row and block counts |
+| `db.locate(&key)` | `db.Locate(ctx, key)` | Generation and leaf ID even for an absent key |
+| `db.split_partition(head, leaf)` | `db.SplitPartition(ctx, head, leaf)` | Publish both children at once |
+| `db.merge_partition(head, parent)` | `db.MergePartition(ctx, head, parent)` | Publish their common parent |
+
+Use the generation returned by the map as the expected head. On a stale
+write, inspect a fresh map before choosing a range again. Go requires a
+native library with these actions. Treat IDs as unsigned 64-bit integers
+throughout, including when consuming CLI JSON.
+
+Collect write rates and bytes per generation and leaf using sampled
+lookups. Split on sustained pressure from many keys. Splitting cannot
+distribute writes to one key. Keep those writes ordered under one owner.
+Leave a cooldown before merging cold siblings. The host chooses when
+to move data and where to place objects.
+
+Each operation holds the exclusive writer lease through validation and
+publication. Writes wait for it. The writer checks the affected records,
+reuses whole blocks when possible, and checks staged routes and key
+coverage before publishing one successor. Other paged ranges keep their
+directory references. An inline store first gains directory pages.
+The changed ranges lose their posting accelerators and the collection
+loses its optional frequency catalogue. Searches remain exact. Rebuild
+postings as needed and use compaction to regenerate eligible summaries.
+
+Keep a lease or retain the prior generation through validation.
+After uncertain I/O, reopen and inspect the latest generation. If the
+parent is still current, retry against it. If cutover succeeded, merge
+siblings from deepest to shallowest to preserve subsequent edits.
+The last merge returns to version 2. Alternatively, rollback republishes
+a retained snapshot **including its data**, which discards intervening
+edits from the new head. Older tools may still encounter retained
+version 3 snapshots during maintenance. Use current tools for collection.
+
+See [capacity limits](capacity.md) and the [routing format](storage-contracts.md#routing-and-movement).
+
 ## Try a ranked store
 
 Run from the repository root with a fresh destination.
@@ -128,7 +184,7 @@ A failed import can leave an unpublished directory. Use a fresh destination for 
 
 ## Storage contract
 
-`FileStore::open` takes an exclusive advisory lease on an existing private directory, including during reads. Use a local filesystem with reliable locking. Each key hashes to one of 32 buckets. A commit validates every block of each touched bucket. It reuses unchanged blocks and repacks edited records and any insert tail into immutable blocks targeting 1 MiB before compression. The writer estimates size directly from fields. Compaction repacks all live records. SHA-256 names permit reuse of identical blocks. Files are synced and published without overwrite, then the checksummed manifest is published last. Unix also syncs the directory. Power loss guarantees depend on the filesystem and platform. Readers ignore orphan blocks and reject a damaged head. Checksums detect accidental corruption. They provide no authentication or encryption.
+`FileStore::open` takes an exclusive advisory lease on an existing private directory, including during reads. Use a local filesystem with reliable locking. New stores start with 32 hash buckets. A host can [split and merge individual ranges](#adaptive-partitions). A commit validates every block of each touched bucket. It reuses unchanged blocks and repacks edited records and any insert tail into immutable blocks targeting 1 MiB before compression. The writer estimates size directly from fields. Compaction repacks all live records. SHA-256 names permit reuse of identical blocks. Files are synced and published without overwrite, then the checksummed manifest is published last. Unix also syncs the directory. Power loss guarantees depend on the filesystem and platform. Readers ignore orphan blocks and reject a damaged head. Checksums detect accidental corruption. They provide no authentication or encryption.
 
 An application can implement `Storage` over an object backend with exclusive access, consistent listing, bounded reads, durable atomic create-if-absent and ordered removal. Reserve the entire prefix for the database. Return `AlreadyExists` only on a name conflict. A concrete network backend and concurrent writers remain outside the library.
 

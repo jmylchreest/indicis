@@ -29,7 +29,7 @@ pub enum Residency {
     /// Load the authorised generation into memory with optional derived accelerators.
     Full,
     /// Choose `Full` when the collection fits within `budget`, `Lazy` when `budget == 0`,
-    /// or `Budgeted` otherwise. `version: 2` roots stay paged to avoid hydrating directories.
+    /// or `Budgeted` otherwise. version 2 and 3 roots stay paged to avoid hydrating directories.
     Automatic,
 }
 
@@ -127,7 +127,7 @@ impl<S: Storage> CollectionReader<S> {
         let effective = match options.residency {
             Residency::Automatic if options.budget == 0 => Residency::Lazy,
             Residency::Automatic => {
-                if root.version == 2 {
+                if root.version >= 2 {
                     Residency::Budgeted
                 } else {
                     let est: u64 = root
