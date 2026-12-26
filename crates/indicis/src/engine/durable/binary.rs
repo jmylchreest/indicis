@@ -380,9 +380,23 @@ impl<'a> Page<'a> {
                 v
             })
             .collect();
-        self.fill(&mut out, None)?;
+        self.fill(&mut out, Some)?;
         Ok(out)
     }
+    // Keep page ordinals separate from compact output positions. Sparse
+    // columns are traversed once, regardless of the number of selected rows.
+    pub fn materialise_selected(&self, positions: &[usize]) -> Result<Vec<Record>, Error> {
+        let mut out = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            let r = self.rows.get(pos).ok_or(Error::Invalid)?;
+            let mut v = Record::new(r.ns, r.id, r.text);
+            v.time = r.time;
+            out.push(v);
+        }
+        self.fill(&mut out, |pos| positions.binary_search(&pos).ok())?;
+        Ok(out)
+    }
+
     pub fn attributes(&self, only: Option<usize>) -> Result<Vec<Record>, Error> {
         let mut out: Vec<_> = self
             .rows
@@ -395,7 +409,9 @@ impl<'a> Page<'a> {
                 v
             })
             .collect();
-        self.fill(&mut out, only)?;
+        self.fill(&mut out, |pos| {
+            only.map_or(Some(pos), |n| (n == pos).then_some(0))
+        })?;
         Ok(out)
     }
     // Stream the common vector-only layout. Rich and legacy blocks use the
@@ -455,7 +471,7 @@ impl<'a> Page<'a> {
         &self,
         s: &mut Input<'_>,
         out: &mut [Record],
-        only: Option<usize>,
+        index: impl Fn(usize) -> Option<usize>,
     ) -> Result<(), Error> {
         for i in 0..self.rows.len() {
             let n = s.size()?;
@@ -470,12 +486,10 @@ impl<'a> Page<'a> {
                 }
                 let (values, rest) = s.0.split_at_checked(len * 4).ok_or(Error::Invalid)?;
                 s.0 = rest;
-                if only.is_some_and(|pos| pos != i) {
+                let Some(target) = index(i) else {
                     continue;
-                }
-                let row = out
-                    .get_mut(if only.is_some() { 0 } else { i })
-                    .ok_or(Error::Invalid)?;
+                };
+                let row = out.get_mut(target).ok_or(Error::Invalid)?;
                 let v = values
                     .as_chunks::<4>()
                     .0
@@ -490,7 +504,11 @@ impl<'a> Page<'a> {
         }
         Ok(())
     }
-    fn fill(&self, out: &mut [Record], only: Option<usize>) -> Result<(), Error> {
+    fn fill(
+        &self,
+        out: &mut [Record],
+        index: impl Fn(usize) -> Option<usize>,
+    ) -> Result<(), Error> {
         let mut s = self.tail;
         for numeric in [false, true] {
             for _ in 0..s.size()? {
@@ -503,17 +521,15 @@ impl<'a> Page<'a> {
                     if i >= self.rows.len() {
                         return Err(Error::Invalid);
                     }
-                    if only.is_some_and(|n| n != i) {
+                    let Some(target) = index(i) else {
                         if numeric {
                             s.integer()?;
                         } else {
                             s.text()?;
                         }
                         continue;
-                    }
-                    let row = out
-                        .get_mut(if only.is_some() { 0 } else { i })
-                        .ok_or(Error::Invalid)?;
+                    };
+                    let row = out.get_mut(target).ok_or(Error::Invalid)?;
                     let duplicate = if numeric {
                         row.numbers.insert(k.into(), s.integer()?).is_some()
                     } else {
@@ -535,13 +551,11 @@ impl<'a> Page<'a> {
             if i >= self.rows.len() {
                 return Err(Error::Invalid);
             }
-            if only.is_some_and(|n| n != i) {
+            let Some(target) = index(i) else {
                 s.blob()?;
                 continue;
-            }
-            let r = out
-                .get_mut(if only.is_some() { 0 } else { i })
-                .ok_or(Error::Invalid)?;
+            };
+            let r = out.get_mut(target).ok_or(Error::Invalid)?;
             if self.terms.is_some() {
                 (r.tags, r.metrics, r.nulls) =
                     serde_json::from_slice(s.blob()?).map_err(|_| Error::Invalid)?;
@@ -551,7 +565,7 @@ impl<'a> Page<'a> {
             }
         }
         if self.terms.is_some() {
-            self.read_vectors(&mut s, out, only)?;
+            self.read_vectors(&mut s, out, index)?;
         }
         if !s.0.is_empty() {
             return Err(Error::Invalid);
