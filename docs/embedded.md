@@ -178,6 +178,9 @@ See [capacity limits](capacity.md) and the [routing format](storage-contracts.md
 
 ## Search across partitions
 
+To spread a retained generation across several file stores, see
+[host-managed placement and failover](placement.md).
+
 Use `indicis::search_partitions(&store, &request, allow, cancel)` in Rust
 or `indicis.SearchPartitions(ctx, path, request)` in Go. Both use a
 `PartitionRequest` and return a `PartitionPage`. The CLI and Go bindings

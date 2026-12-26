@@ -13,31 +13,43 @@ type PartitionStats struct {
 	DecodedBytes                                                uint64 `json:"decoded_bytes"`
 }
 
-func SearchPartitions[R any](ctx context.Context, path string, request any) (R, string, PartitionStats, error) {
-	var zero R
+type Placement struct {
+	Digest     string              `json:"digest"`
+	Roots      []string            `json:"roots"`
+	Partitions map[uint64][]string `json:"partitions"`
+}
+
+type PartitionReply[R any] struct {
+	Failure                   string
+	Result                    R
+	Next                      string
+	Stats                     PartitionStats
+	Attempts, Bytes, Failures uint64
+}
+
+func SearchPartitions[R any](ctx context.Context, path string, placement *Placement, request any) (PartitionReply[R], error) {
+	var zero, reply PartitionReply[R]
 	req := struct {
-		Op      string `json:"op"`
-		Action  string `json:"action"`
-		Path    string `json:"path"`
-		Request any    `json:"request"`
-	}{"database_v1", "search_partitions", path, request}
-	var reply struct {
-		Failure string
-		Result  R
-		Next    string
-		Stats   PartitionStats
+		Op        string     `json:"op"`
+		Action    string     `json:"action"`
+		Path      string     `json:"path,omitempty"`
+		Placement *Placement `json:"placement,omitempty"`
+		Request   any        `json:"request"`
+	}{"database_v1", "search_partitions", path, placement, request}
+	if placement != nil {
+		req.Action = "search_placed"
 	}
 	if _, err := DatabaseCall(ctx, req, &reply); err != nil {
-		return zero, "", PartitionStats{}, err
+		return zero, err
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, "", PartitionStats{}, err
+		return zero, err
 	}
 	if reply.Failure == "expired" {
-		return zero, "", PartitionStats{}, ErrExpiredCursor
+		return zero, ErrExpiredCursor
 	}
 	if reply.Failure != "" {
-		return zero, "", PartitionStats{}, ErrInvalid
+		return zero, ErrInvalid
 	}
-	return reply.Result, reply.Next, reply.Stats, nil
+	return reply, nil
 }

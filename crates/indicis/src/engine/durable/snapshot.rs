@@ -142,6 +142,7 @@ struct Transfer<'a> {
     source: FileStore,
     destination: Option<FileStore>,
     report: SnapshotReport,
+    budget: u64,
     link: bool,
     cancel: &'a dyn Fn() -> bool,
 }
@@ -179,6 +180,7 @@ impl<'a> Transfer<'a> {
             return Err(Error::Invalid);
         }
         let mut transfer = Self {
+            budget: u64::MAX,
             link: expected.is_some(),
             source,
             destination,
@@ -201,6 +203,10 @@ impl<'a> Transfer<'a> {
             .checked_add(data.len() as u64)
             .ok_or(Error::Limit)?;
         if !existing && let Some(dst) = &mut self.destination {
+            self.budget = self
+                .budget
+                .checked_sub(data.len() as u64)
+                .ok_or(Error::Limit)?;
             dst.create(name, data)?;
             r.copied_objects += 1;
             r.copied_bytes += data.len() as u64;
@@ -342,4 +348,85 @@ fn export_multi_leaf_directory() {
             .total,
         count
     );
+}
+
+/// Host-selected primary partitions to stage on a single replica.
+#[derive(super::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaTransfer {
+    /// Positive source generation.
+    pub generation: u64,
+    /// Authenticated digest of the resolved commit.
+    pub digest: String,
+    /// Populated leaf IDs. An empty list stages only the root.
+    pub partitions: Vec<u64>,
+    /// Maximum newly persisted bytes, including the root.
+    pub budget: u64,
+}
+
+/// Stage search dependencies in a dedicated plaintext replica directory.
+///
+/// Publish the host placement only after every transfer succeeds. Retries
+/// reuse verified objects. A partial replica cannot open as a database.
+///
+/// # Errors
+/// Rejects invalid pins, unknown leaves, exhausted budgets, cancellation,
+/// conflicting objects or unavailable storage.
+pub fn stage_replica(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    plan: &ReplicaTransfer,
+    cancel: impl Fn() -> bool,
+) -> Result<SnapshotReport, Error> {
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    if plan.generation == 0 {
+        return Err(Error::Invalid);
+    }
+    let source = FileStore::open_readonly(source)?;
+    let _lease = source.acquire_lease(plan.generation)?;
+    let bytes = source.get(&generation(plan.generation))?;
+    let digest = crate::digest_path("", &Sha256::digest(&bytes), "");
+    if digest != plan.digest {
+        return Err(Error::Invalid);
+    }
+    let mut root = decode_root(&bytes, plan.generation)?;
+    let ids: super::Set<_> = plan.partitions.iter().copied().collect();
+    root.directory.retain(|id, _| ids.contains(id));
+    root.blocks.retain(|id, _| ids.contains(id));
+    if root.directory.len() + root.blocks.len() != plan.partitions.len() {
+        return Err(Error::Invalid);
+    }
+    // The partition reader needs only primary data. Never publish a partial
+    // commit under the database namespace.
+    root.catalogue = None;
+    root.postings.clear();
+    let dst = FileStore::open(destination)?;
+    if dst.base.is_some() || dst.root == source.root {
+        return Err(Error::Invalid);
+    }
+    let name = format!("replica-{digest}");
+    let existing = dst.contains(&name)?;
+    if existing && dst.get(&name)? != bytes {
+        return Err(Error::Invalid);
+    }
+    let mut transfer = Transfer {
+        source,
+        destination: Some(dst),
+        link: false,
+        cancel: &cancel,
+        budget: plan.budget,
+        report: SnapshotReport {
+            generation: plan.generation,
+            root_digest: digest,
+            ..SnapshotReport::default()
+        },
+    };
+    transfer.visit(root)?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    transfer.record(&name, &bytes, existing)?;
+    Ok(transfer.report)
 }

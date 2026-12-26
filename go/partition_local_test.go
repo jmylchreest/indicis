@@ -80,3 +80,44 @@ func TestPartitionPages(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPlacedSearch(t *testing.T) {
+	ctx := context.Background()
+	path, a, b := t.TempDir(), t.TempDir(), t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	records := []Record{{Namespace: "n", ID: "a", Text: "needle"}}
+	if _, err = db.Commit(ctx, 1, Changes{Records: records}); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := db.Locate(ctx, Key{Namespace: "n", ID: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := VerifySnapshot(ctx, path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := ReplicaTransfer{Generation: 2, Digest: report.RootDigest, Partitions: []uint64{loc.Partition}}
+	if _, err = StageReplica(ctx, path, b, plan); !errors.Is(err, ErrLimit) {
+		t.Fatal(err)
+	}
+	plan.Budget = 1 << 20
+	if _, err = StageReplica(ctx, path, b, plan); err != nil {
+		t.Fatal(err)
+	}
+	hosts := []string{a, b}
+	placement := Placement{Digest: plan.Digest, Roots: hosts, Partitions: map[uint64][]string{loc.Partition: hosts}}
+	req := PartitionRequest{Generation: 2, Scope: "trusted", Workers: 2, Workspace: 1 << 20, DecodedBytes: 1 << 20, Query: Query{Text: "needle", Limit: 10}}
+	page, err := SearchPlaced(ctx, placement, req)
+	if err != nil || page.Result.Total != 1 || page.Failures < 2 || page.Bytes == 0 || page.Attempts != 2*page.Failures {
+		t.Fatal(page, err)
+	}
+	req.Cursor = "bad"
+	if _, err = SearchPlaced(ctx, placement, req); !errors.Is(err, ErrExpiredCursor) {
+		t.Fatal(err)
+	}
+}

@@ -10,6 +10,16 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    StageReplica {
+        path: String,
+        destination: String,
+        plan: indicis::ReplicaTransfer,
+    },
+    SearchPlaced {
+        // Decode numeric JSON map keys after the tagged action has been resolved.
+        placement: serde_json::Value,
+        request: Box<indicis::PartitionRequest>,
+    },
     SearchPartitions {
         path: String,
         request: Box<indicis::PartitionRequest>,
@@ -506,6 +516,27 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::StageReplica {
+            path,
+            destination,
+            plan,
+        } => match indicis::stage_replica(path, destination, &plan, || cancelled(host)) {
+            Ok(report) => host.reply(&report),
+            Err(Error::Cancelled) => failure(host, "busy"),
+            Err(e) => Err(e),
+        },
+        Action::SearchPlaced { placement, request } => {
+            match indicis::search_placed(
+                &serde_json::from_value(placement).map_err(|_| Error::Invalid)?,
+                &request,
+                |_, _| true,
+                || cancelled(host),
+            ) {
+                Ok(page) => send_search(host, &page),
+                Err(Error::Expired) => failure(host, "expired"),
+                Err(e) => Err(e),
+            }
+        }
         Action::SearchPartitions { path, request } => {
             let store = FileStore::open_readonly(path)?;
             match indicis::search_partitions(&store, &request, |_, _| true, || cancelled(host)) {
@@ -575,7 +606,9 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::SearchPartitions { .. }
+        Action::StageReplica { .. }
+        | Action::SearchPlaced { .. }
+        | Action::SearchPartitions { .. }
         | Action::CreateOverlay { .. }
         | Action::ExportSnapshot { .. }
         | Action::VerifySnapshot { .. }
