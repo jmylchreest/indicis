@@ -59,6 +59,7 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   snapshots DIR               List committed generations
   verify DIR                  Check the current generation
   export DIR                  Write the live records to stdout
+  create-overlay DIR N DIGEST DEST  Fork a trusted snapshot into an empty private directory
   export-snapshot DIR N DEST  Copy generation N into an existing private directory
   verify-snapshot DIR N       Check the stored objects and report the root digest
   commit DIR EXPECTED         Apply a batch of changes
@@ -85,15 +86,8 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     let path = Path::new(&dir);
     let op = op.to_str().ok_or(Error::Invalid)?;
     let args = args.collect::<Vec<_>>();
-    match (op, args.as_slice()) {
-        ("export-snapshot", [n, dest]) => {
-            return emit(&indicis::export_snapshot(path, dest, number(n)?, || false)?);
-        }
-        ("verify-snapshot", [n]) => {
-            return emit(&indicis::verify_snapshot(path, number(n)?, || false)?);
-        }
-        ("export-snapshot" | "verify-snapshot", _) => return Err(Error::Invalid),
-        _ => (),
+    if matches!(op, "create-overlay" | "export-snapshot" | "verify-snapshot") {
+        return snapshot(op, path, &args);
     }
     let options = std::env::var_os("INDICIS_OPTIONS")
         .map(|s| decode(s.to_str().ok_or(Error::Invalid)?.as_bytes()))
@@ -208,4 +202,21 @@ fn compression(level: u32) -> Result<(), Error> {
         _ => "gzip",
     };
     emit(&serde_json::json!({"codec":codec,"compression":level}))
+}
+
+fn snapshot(op: &str, path: &Path, args: &[OsString]) -> Result<(), Error> {
+    match (op, args) {
+        ("create-overlay", [n, digest, dest]) => emit(&indicis::create_overlay(
+            path,
+            dest,
+            number(n)?,
+            digest.to_str().ok_or(Error::Invalid)?,
+            || false,
+        )?),
+        ("export-snapshot", [n, dest]) => {
+            emit(&indicis::export_snapshot(path, dest, number(n)?, || false)?)
+        }
+        ("verify-snapshot", [n]) => emit(&indicis::verify_snapshot(path, number(n)?, || false)?),
+        _ => Err(Error::Invalid),
+    }
 }

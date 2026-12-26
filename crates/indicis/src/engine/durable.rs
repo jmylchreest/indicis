@@ -21,6 +21,7 @@ pub use direct::*;
 mod directory;
 mod fragments;
 mod maintenance;
+mod overlay;
 pub mod postings;
 mod resident;
 mod routing;
@@ -234,12 +235,19 @@ fn manifest_root(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
 }
 
 fn decode_root(bytes: &[u8], n: u64) -> Result<Manifest, Error> {
+    let m = parse_root(bytes)?;
+    if m.generation != n {
+        return Err(Error::Invalid);
+    }
+    Ok(m)
+}
+fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
     let (hash, data) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
     if Sha256::digest(data)[..] != *hash {
         return Err(Error::Invalid);
     }
     let m: Manifest = serde_json::from_slice(data).map_err(|_| Error::Invalid)?;
-    if m.generation != n {
+    if m.generation == 0 {
         return Err(Error::Invalid);
     }
     m.validate_routing()?;
@@ -326,6 +334,9 @@ fn publish_paged(
     Ok(root.directory)
 }
 fn publish(store: &mut impl Storage, m: &Manifest) -> Result<(), Error> {
+    store.create(&generation(m.generation), &encode_root(m)?)
+}
+fn encode_root(m: &Manifest) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut bytes = Zeroizing::new(vec![0; 32]);
     serde_json::to_writer(&mut *bytes, m).map_err(|_| Error::Invalid)?;
     if bytes.len() as u64 > LIMIT {
@@ -333,7 +344,7 @@ fn publish(store: &mut impl Storage, m: &Manifest) -> Result<(), Error> {
     }
     let hash = Sha256::digest(&bytes[32..]);
     bytes[..32].copy_from_slice(&hash);
-    store.create(&generation(m.generation), &bytes)
+    Ok(bytes)
 }
 
 fn read_block(store: &impl Storage, block: &Block) -> Result<Zeroizing<Vec<u8>>, Error> {

@@ -61,6 +61,65 @@ no reader access filter. Incremental destinations retain earlier generations
 and interrupted copies can leave unpublished objects. Use a fresh directory
 for a single publication and share it only with authorised recipients.
 
+## Private overlays
+
+Use a private overlay when several writers need independent edits to one
+immutable plaintext snapshot. Each writer gets a separate directory and
+generation sequence. All participants must be trusted to read **every
+base record**, including records later hidden by private edits. Use a
+filesystem that supports hard links within one volume. Keep shared objects
+immutable. Editing a linked file in place can damage every copy.
+
+Start with a retained source generation and an empty private destination.
+Obtain `DIGEST` from the publisher through a trusted channel. It is the
+lowercase SHA-256 reported by snapshot verification for that generation.
+
+```sh
+mkdir -m 700 private
+indicis db create-overlay source 3 "$DIGEST" private
+echo '{"delete":[{"namespace":"ns","id":"1"}]}' | indicis db commit private 1
+indicis db verify private
+mkdir -m 700 standalone
+indicis db export-snapshot private 2 standalone
+```
+
+Rust callers use `indicis::create_overlay(source, destination, 3, digest, || false)`.
+Go callers use `indicis.CreateOverlay(ctx, source, destination, 3, digest)`.
+Both return a report for the **source**. The overlay starts at generation
+**one**. Open its directory with the usual database, writer or reader APIs.
+Use overlay-aware tools and a matching Go native library. The operation
+accepts a read-only source. Keep it stable until creation finishes.
+
+Creation checks the expected root, links the reachable objects into
+`.indicis-base`, verifies each link and writes a private copy of the
+source manifest. Only the manifest counts as copied data in the report.
+Each overlay adds one directory entry per distinct object. Filesystem
+link counts and directory capacity limit the number of overlays.
+After creation the source can be collected or removed. The private
+directory must retain its hidden base directory for its entire lifetime.
+After uncertain I/O check for a valid generation one. If creation stopped
+before publication and left staged files, retry in a fresh directory.
+
+Private commits use copy-on-write blocks. A changed partition replaces
+the complete base partition. A tombstone hides an emptied partition.
+The reader resolves these changes before access checks, filtering, scoring,
+counts or grouping. Each commit refers directly to the same base, so
+readers do not replay a chain of changes. Restoring a retained generation
+also restores its visibility rules and can bring back deleted records.
+
+Use [bounded compaction](mutable.md#online-maintenance) to limit the
+number of partitions and primary bytes rewritten per pass. Unchanged
+objects stay shared. Collection respects pins and leases and can retire
+older private generations. It never deletes the retained base. Protect
+rollback generations explicitly through retention or leases.
+
+**To share only the visible snapshot**, export into a fresh empty
+directory. Export writes an ordinary self-contained snapshot with the
+resolved manifest. Its digest matches verification of the private
+generation. The private `IOV1` file has a different physical digest.
+Deleting a record from the overlay does not erase the underlying data.
+Do not distribute the overlay directory as a filtered copy.
+
 ## Adaptive partitions
 
 A durable writer can split a busy hash range or merge two cold siblings.

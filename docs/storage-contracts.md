@@ -77,6 +77,26 @@ An object shared across stores needs collection coordinated across the
 entire sharing domain. A private store cannot infer that an external
 reference has expired from its own local listing.
 
+## Local private roots
+
+[File overlays](embedded.md#private-overlays) pin a plaintext base through
+hard links. Creation walks only the selected root. The private writer
+publishes an immutable `commit-N` after installing the retained objects.
+An `IOV1` commit contains four magic bytes, a 32-byte SHA-256 checksum of
+the following JSON and the JSON body. The body binds the exact base
+commit digest, sorted partition tombstones and a cumulative private
+manifest. Per-key deletions within a changed leaf are reflected in its
+replacement blocks. Only unchanged descriptors are inherited. A layout
+transition between inline and paged manifests supplies all descriptors.
+The private root supplies its own routing, catalogue and posting references.
+
+The file adapter resolves a single private root and its base into a
+regular manifest. Both the stored delta and resolved root must fit the
+object limit. Readers and maintenance operate on that one logical
+generation. The hidden base stays outside private object collection.
+A standalone export traverses the resolved manifest and requires no
+overlay support on the receiving side beyond support for its ranked format.
+
 ## Routing and movement
 
 [Local ranked writers](embedded.md#adaptive-partitions) use the low five

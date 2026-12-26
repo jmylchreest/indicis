@@ -1,5 +1,5 @@
 //! Immutable object contract and single-process local writer lease.
-use super::{Error, LIMIT};
+use super::{Arc, Error, LIMIT, overlay::Base};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -93,7 +93,8 @@ impl Drop for ReaderLease {
 
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
-    root: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) base: Option<Arc<Base>>,
     lease: Option<File>,
     read_only: bool,
 }
@@ -110,12 +111,22 @@ impl FileStore {
         };
         Ok(Self {
             root: self.root.clone(),
+            base: self.base.clone(),
             lease,
             read_only: self.read_only,
         })
     }
+    pub(super) fn read_path(&self, name: &str) -> Result<PathBuf, Error> {
+        if let Some(base) = &self.base
+            && super::overlay::shared(name)
+            && !self.contains(name)?
+        {
+            return base.files.path(name);
+        }
+        self.path(name)
+    }
     pub(super) fn size(&self, name: &str) -> Result<u64, Error> {
-        let m = fs::symlink_metadata(self.path(name)?).map_err(io)?;
+        let m = fs::symlink_metadata(self.read_path(name)?).map_err(io)?;
         if !m.is_file() {
             return Err(Error::Invalid);
         }
@@ -135,6 +146,7 @@ impl FileStore {
             .map_err(io)?;
         lease.try_lock().map_err(|_| Error::Cancelled)?;
         Ok(Self {
+            base: Base::load(&root)?,
             root,
             lease: Some(lease),
             read_only: false,
@@ -152,11 +164,19 @@ impl FileStore {
         if !root.is_dir() {
             return Err(Error::Invalid);
         }
+        let base = Base::load(&root)?;
         Ok(Self {
+            base,
+            ..Self::plain(root)
+        })
+    }
+    pub(super) const fn plain(root: PathBuf) -> Self {
+        Self {
+            base: None,
             root,
             lease: None,
             read_only: true,
-        })
+        }
     }
     /// Register a lightweight advisory-locked lease pinning `generation`
     /// against garbage collection by a concurrent writer process.
@@ -194,7 +214,7 @@ impl FileStore {
         }
     }
 
-    fn path(&self, name: &str) -> Result<PathBuf, Error> {
+    pub(super) fn path(&self, name: &str) -> Result<PathBuf, Error> {
         if name.is_empty()
             || name.len() > 100
             || !name
@@ -205,7 +225,7 @@ impl FileStore {
         }
         Ok(self.root.join(name))
     }
-    fn sync(&self) -> Result<(), Error> {
+    pub(super) fn sync(&self) -> Result<(), Error> {
         #[cfg(unix)]
         File::open(&self.root)
             .and_then(|dir| dir.sync_all())
@@ -221,7 +241,7 @@ impl Storage for FileStore {
             .collect()
     }
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let path = self.path(name)?;
+        let path = self.read_path(name)?;
         if !fs::symlink_metadata(&path).map_err(io)?.is_file() {
             return Err(Error::Invalid);
         }
@@ -234,12 +254,35 @@ impl Storage for FileStore {
         if data.len() as u64 > LIMIT {
             return Err(Error::Limit);
         }
+        if let Some(base) = &self.base
+            && name.starts_with("commit-")
+        {
+            return base.expand(&data);
+        }
         Ok(data)
     }
     fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
         if self.read_only {
             return Err(Error::Unavailable);
         }
+        let encoded;
+        let bytes = if let Some(base) = &self.base {
+            if name.starts_with("commit-") {
+                encoded = base.delta(bytes)?;
+                encoded.as_slice()
+            } else {
+                if super::overlay::shared(name) && base.files.contains(name)? {
+                    return if base.files.get(name)?.as_slice() == bytes {
+                        Err(Error::AlreadyExists)
+                    } else {
+                        Err(Error::Invalid)
+                    };
+                }
+                bytes
+            }
+        } else {
+            bytes
+        };
         let path = self.path(name)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;

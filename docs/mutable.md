@@ -25,6 +25,10 @@ Use `indicis.OpenDatabase(ctx, dir)` to reopen with the stored weights. `Stats` 
 
 After `ErrAmbiguous`, a manifest may already be durable. The affected handle refuses further operations. Close it, reopen and inspect the generation and records before deciding which changes remain. If opening fails, investigate the store before retrying. Creation can also report this error. Do not blindly replay durable writes.
 
+For independent writes over a shared immutable snapshot, use
+[`indicis.CreateOverlay`](embedded.md#private-overlays), then open the
+private directory with `OpenWriter` or `OpenDatabase`.
+
 ## Host-managed records
 
 If Bolt or another host already owns the records, use `view, err := client.OpenHost(ctx, sourceRevision, rows)`. The view is disposable and has no files. Its local generation starts at one. `Revision` is a separate monotonic source counter. Keep authorisation and configuration changes outside that counter. Rebuild the view when either changes.
