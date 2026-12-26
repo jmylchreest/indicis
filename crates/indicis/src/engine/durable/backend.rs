@@ -4,11 +4,8 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 use zeroize::Zeroizing;
-
-static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
@@ -61,15 +58,14 @@ impl ReaderLease {
     /// # Errors
     /// Fail on I/O errors.
     pub fn update(&self, generation: u64) -> Result<(), Error> {
-        let mut file = File::options()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&self.gen_path)
-            .map_err(io)?;
+        // A collector must see a complete old or new number, never a
+        // truncated prefix that pins an unrelated generation.
+        let dir = self.gen_path.parent().ok_or(Error::Invalid)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
         file.write_all(generation.to_string().as_bytes())
             .map_err(io)?;
-        file.sync_all().map_err(io)?;
+        file.as_file().sync_all().map_err(io)?;
+        file.persist(&self.gen_path).map_err(io)?;
         Ok(())
     }
 }
@@ -155,18 +151,18 @@ impl FileStore {
     pub fn acquire_lease(&self, generation: u64) -> Result<ReaderLease, Error> {
         let dir = self.root.join("leases");
         fs::create_dir_all(&dir).map_err(io)?;
-        let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stem = format!("lease-{}-{seq}", std::process::id());
-        let lock_path = dir.join(format!("{stem}.lock"));
-        let gen_path = dir.join(format!("{stem}.gen"));
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(io)?;
-        lock.try_lock().map_err(|_| Error::Cancelled)?;
+        // Publish the lock only after acquiring it. A concurrent scan
+        // must never reap a new reader as an unlocked stale lease.
+        let file = tempfile::NamedTempFile::new_in(&dir).map_err(io)?;
+        file.as_file().try_lock().map_err(|_| Error::Cancelled)?;
+        let id = file
+            .path()
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(Error::Invalid)?;
+        let lock_path = dir.join(format!("lease-{id}.lock"));
+        let gen_path = dir.join(format!("lease-{id}.gen"));
+        let lock = file.persist_noclobber(&lock_path).map_err(io)?;
         let lease = ReaderLease {
             _lock: lock,
             lock_path,
@@ -243,8 +239,10 @@ impl Storage for FileStore {
     }
     fn leased_generations(&self) -> Result<Vec<u64>, Error> {
         let dir = self.root.join("leases");
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Ok(Vec::new());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(e)),
         };
         let mut pinned = Vec::new();
         for entry in entries {
@@ -261,9 +259,11 @@ impl Storage for FileStore {
             };
             let lock_path = entry.path();
             let gen_path = dir.join(format!("lease-{stem}.gen"));
-            let Ok(file) = File::options().read(true).write(true).open(&lock_path) else {
-                continue;
-            };
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(io)?;
             match file.try_lock() {
                 Ok(()) => {
                     // Owning process is gone; safe to reap stale lease files.
@@ -272,13 +272,14 @@ impl Storage for FileStore {
                     let _ = fs::remove_file(&lock_path);
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    let mut buf = String::new();
-                    if let Ok(mut reader) = File::open(&gen_path)
-                        && reader.read_to_string(&mut buf).is_ok()
-                        && let Ok(generation) = buf.trim().parse::<u64>()
-                    {
-                        pinned.push(generation);
+                    // A concurrent open/close can leave the sidecar briefly
+                    // unavailable. Abort this collection and retry later.
+                    let buf = fs::read_to_string(&gen_path).map_err(io)?;
+                    let generation = buf.trim().parse::<u64>().map_err(io)?;
+                    if generation == 0 {
+                        return Err(Error::Unavailable);
                     }
+                    pinned.push(generation);
                 }
                 Err(std::fs::TryLockError::Error(_)) => return Err(Error::Unavailable),
             }
@@ -290,6 +291,23 @@ impl Storage for FileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_lease_state_blocks_reclamation() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = FileStore::open(dir.path()).expect("writer");
+        let leases = dir.path().join("leases");
+        fs::write(&leases, b"not a directory").expect("bad directory");
+        assert!(store.leased_generations().is_err());
+        fs::remove_file(leases).expect("remove");
+        let lease = store.acquire_lease(42).expect("pin");
+        fs::write(&lease.gen_path, b"invalid").expect("corrupt");
+        assert!(store.leased_generations().is_err());
+        fs::remove_file(&lease.gen_path).expect("remove");
+        assert!(store.leased_generations().is_err());
+        lease.update(43).expect("repair");
+        assert_eq!(store.leased_generations().expect("read"), vec![43]);
+    }
 
     #[test]
     fn readonly_open_and_mvcc_leases_allow_concurrent_reader() {
