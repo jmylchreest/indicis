@@ -1,4 +1,5 @@
 //! Read a committed generation without constructing a resident view.
+use super::super::postings::{PostingSegment, weighted};
 use super::super::{Block, Bytes, Options, read_block};
 use super::{
     Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
@@ -12,6 +13,23 @@ use std::{
     sync::Arc,
 };
 use zeroize::{Zeroize, Zeroizing};
+
+enum CachedPosting {
+    Primary(PostingSegment),
+    Weighted(weighted::Segment),
+}
+impl CachedPosting {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Primary(p) => p.approx_bytes(),
+            Self::Weighted(p) => p.approx_bytes(),
+        }
+    }
+}
+struct RetainedPosting {
+    segment: Arc<CachedPosting>,
+    _charge: Option<Charge>,
+}
 
 /// Primary page retention and ranking scratch limits, in bytes.
 #[derive(Clone, Debug)]
@@ -199,7 +217,7 @@ pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, CachedDir>,
-    posting_cache: Map<String, Arc<super::super::postings::PostingSegment>>,
+    posting_cache: Map<String, RetainedPosting>,
     spill: Option<Arc<crate::OffloadPool>>,
     lease: Option<super::super::backend::ReaderLease>,
 }
@@ -317,7 +335,7 @@ impl<S: Storage> PagedReader<S> {
             .saturating_add(
                 self.posting_cache
                     .values()
-                    .map(|p| p.approx_bytes())
+                    .map(|p| p.segment.approx_bytes())
                     .sum::<usize>(),
             );
         if let Some(lease) = &self.lease {
@@ -370,7 +388,13 @@ impl<S: Storage> PagedReader<S> {
         let terms: Vec<_> = q.text.split_whitespace().collect();
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
-        let use_postings = is_direct
+        let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
+        let use_postings = (is_direct
+            || (weighted
+                && terms.iter().any(|s| s.len() >= 3)
+                && w.policy
+                    .as_ref()
+                    .is_none_or(|p| p.values().all(|f| f.analyser.is_none()))))
             && !q.subsequence
             && !q.syntax
             && q.vector.is_none()
@@ -391,6 +415,7 @@ impl<S: Storage> PagedReader<S> {
                         &mut self.posting_cache,
                         &self.db.head.postings,
                         slot,
+                        weighted,
                         &terms,
                     )?
                 } else {
@@ -461,6 +486,7 @@ impl<S: Storage> PagedReader<S> {
                         &mut self.posting_cache,
                         &self.db.head.postings,
                         slot,
+                        weighted,
                         &terms,
                     )?
                 } else {
@@ -536,25 +562,50 @@ impl<S: Storage> PagedReader<S> {
 fn bucket_candidates(
     store: &impl Storage,
     pages: &mut Pages,
-    cache: &mut Map<String, Arc<super::super::postings::PostingSegment>>,
+    cache: &mut Map<String, RetainedPosting>,
     postings: &Map<u8, super::super::postings::PostingEntry>,
     slot: u8,
+    weighted: bool,
     terms: &[&str],
 ) -> Result<Option<Vec<u32>>, Error> {
     let Some(entry) = postings.get(&slot) else {
         return Ok(None);
     };
     let seg = if let Some(cached) = cache.get(&entry.name) {
-        Arc::clone(cached)
+        Arc::clone(&cached.segment)
     } else {
-        let loaded = Arc::new(super::super::postings::read(store, entry)?);
+        let loaded = Arc::new(if weighted {
+            let Some(segment) = weighted::Segment::read(store, entry)? else {
+                return Ok(None);
+            };
+            CachedPosting::Weighted(segment)
+        } else {
+            CachedPosting::Primary(super::super::postings::read(store, entry)?)
+        });
         let est = loaded.approx_bytes();
         let used = pages.stats.used.saturating_add(pages.dir_bytes);
         if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
-            pages.dir_bytes = pages.dir_bytes.saturating_add(est);
-            cache.insert(entry.name.clone(), Arc::clone(&loaded));
+            let charge = pages
+                .options
+                .shared
+                .as_ref()
+                .and_then(|pool| pool.claim_primary(est));
+            if pages.options.shared.is_none() || charge.is_some() {
+                pages.dir_bytes = pages.dir_bytes.saturating_add(est);
+                cache.insert(
+                    entry.name.clone(),
+                    RetainedPosting {
+                        segment: Arc::clone(&loaded),
+                        _charge: charge,
+                    },
+                );
+            }
         }
         loaded
+    };
+    let seg = match seg.as_ref() {
+        CachedPosting::Weighted(s) => return s.intersect(terms, pages.options.workspace),
+        CachedPosting::Primary(s) => s,
     };
     let mut stats = super::super::postings::PostingStats::default();
     if let Some(docs) = seg.intersect_trigram_and(terms, &mut stats)? {

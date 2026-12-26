@@ -202,7 +202,7 @@ func (d *Database) PublishDirectory(ctx context.Context, expected uint64) (Datab
 	return s, err
 }
 
-// PublishPostings incrementally builds disk-backed IPST v1 posting segments
+// PublishPostings incrementally builds disk-backed primary or weighted posting segments
 // (including trigram keys) for any unindexed or mutated buckets in the current
 // generation, reusing unchanged posting segments verbatim.
 func (d *Database) PublishPostings(ctx context.Context, expected uint64) (DatabaseStats, error) {

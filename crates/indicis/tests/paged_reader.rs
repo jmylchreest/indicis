@@ -1298,3 +1298,69 @@ fn paged_reader_with_lease_pins_generation_and_advances_on_refresh() {
     assert_eq!(reader.refresh().expect("refresh"), g3);
     assert!(db.collect(g3, 1, true).expect("collect after refresh") > 0);
 }
+
+#[test]
+fn weighted_postings_verify_cross_field_literals_and_refresh() {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 3.);
+    let row = |id: &str, value: &str| {
+        let mut r = Record::new("ns", id, "alpha");
+        r.fields.insert("title".into(), value.into());
+        r
+    };
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options::default(),
+        vec![
+            row("hidden", "βeta"),
+            row("ok", "βeta"),
+            row("split", "βet eta"),
+            Record::new("ns", "missing", "alpha"),
+        ],
+    )
+    .expect("import");
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 1 << 20,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )
+    .expect("open");
+    let run = |reader: &mut PagedReader<_>, text: &str| {
+        reader
+            .search_until(&Request::literal(text), |_, id| id != "hidden", || false)
+            .expect("search")
+    };
+    let terms = ["βeta", "lpha βeta", "a βeta", "ta", "absent", "alpha"];
+    let expected = terms.map(|t| run(&mut reader, t));
+    assert_eq!(expected[0].total, 1);
+    let g = db.publish_postings().expect("publish");
+    reader.refresh().expect("refresh");
+    for (term, want) in terms.iter().zip(expected) {
+        let got = run(&mut reader, term);
+        assert_eq!(got.total, want.total);
+        assert_eq!(
+            serde_json::to_value(got.hits).expect("hits"),
+            serde_json::to_value(want.hits).expect("hits")
+        );
+    }
+    let gen2 = db
+        .commit(
+            g,
+            indicis::Changes {
+                records: vec![row("ok", "updated")],
+                delete: vec![],
+            },
+        )
+        .expect("update");
+    reader.refresh().expect("refresh");
+    assert_eq!(run(&mut reader, "updated").total, 1);
+    db.publish_postings_checked(gen2).expect("republish");
+    reader.refresh().expect("refresh");
+    assert_eq!(run(&mut reader, "βeta").total, 0);
+    assert_eq!(run(&mut reader, "updated").total, 1);
+}

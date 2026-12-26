@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use zeroize::Zeroizing;
 
+pub(super) mod weighted;
 const MAGIC: &[u8; 4] = b"IPST";
 const VERSION: u8 = 1;
 const VERSION_V2: u8 = 2;
