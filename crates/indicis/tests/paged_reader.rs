@@ -1419,6 +1419,64 @@ fn literal_prefilter_keeps_sparse_field_and_cross_field_matches() {
 }
 
 #[test]
+fn query_diagnostics_follow_the_pinned_generation() {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let store = CountingStore::new();
+    let mut db = Database::import(
+        store.clone(),
+        Weights::default(),
+        Options::default(),
+        vec![
+            Record::new("ns", "1", "forbidden"),
+            Record::new("ns", "2", "needle"),
+        ],
+    )
+    .expect("import");
+    let query = Request::literal("needle");
+    for residency in [Residency::Budgeted, Residency::Full] {
+        let mut reader = CollectionReader::open(
+            store.clone(),
+            OpenOptions {
+                residency,
+                budget: 1 << 20,
+                ..Default::default()
+            },
+            |_, id| id == "2",
+        )
+        .expect("open");
+        let (result, d) = reader.search_with_diagnostics(&query).expect("diagnostics");
+        assert_eq!(d.residency, residency);
+        assert_eq!(result.total, 1);
+        assert_eq!(reader.search(&query).expect("search").total, result.total);
+        assert!(matches!(
+            reader.search_with_diagnostics_until(&query, || true),
+            Err(Error::Cancelled)
+        ));
+        if residency == Residency::Full {
+            assert!(d.paged.is_none());
+            assert!(d.resident.is_some());
+            continue;
+        }
+        assert_eq!(d.paged.expect("paged").fallback, Some("unpublished"));
+        db.publish_postings().expect("publish");
+        reader.refresh().expect("refresh");
+        let (_, c) = reader
+            .search_with_diagnostics(&Request::literal("no-such-value"))
+            .expect("absent");
+        let counts = c.paged.expect("paged");
+        assert!(counts.used > 0);
+        assert_eq!(counts.published, counts.used);
+        assert_eq!(counts.used, counts.rejected);
+        assert_eq!(counts.blocks_visited, 0);
+        assert_eq!(counts.decoded, 0);
+        let (_, c) = reader.search_with_diagnostics(&query).expect("present");
+        let counts = c.paged.expect("paged");
+        assert_eq!(counts.candidates, 1);
+        assert_eq!(counts.blocks_visited, 1);
+    }
+}
+
+#[test]
 fn weighted_postings_verify_cross_field_literals_and_refresh() {
     let store = CountingStore::new();
     let mut weights = Weights::default();
@@ -1520,4 +1578,54 @@ fn reject_damaged_posting_on_republication() {
         .expect("commit");
     assert_eq!(db.publish_postings(), Err(Error::Invalid));
     assert_eq!(db.generation(), next);
+}
+
+#[test]
+fn weighted_diagnostics_use_the_published_dictionary() {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let mut row = Record::new("ns", "1", "xyz");
+    row.fields.insert("title".into(), "abc".into());
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options {
+            compression: 0,
+            ..Default::default()
+        },
+        vec![row],
+    )
+    .expect("import");
+    db.publish_postings().expect("publish");
+    // IMFP v1 lists follow the 13-byte header and two sorted seven-byte entries.
+    let expected = b"IMFP\x01\x01\0\0\0\x02\0\0\0abc\x1c\0\0\0xyz\x1d\0\0\0\x01\x01";
+    assert!(
+        store
+            .inner
+            .lock()
+            .expect("lock")
+            .values()
+            .any(|v| v == expected)
+    );
+    let mut reader = CollectionReader::open(
+        store,
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 1 << 20,
+            ..Default::default()
+        },
+        |_, _| true,
+    )
+    .expect("open");
+    let (hits, diagnostics) = reader
+        .search_with_diagnostics(&Request::literal("abc"))
+        .expect("search");
+    let counters = diagnostics.paged.expect("paged");
+    assert_eq!((hits.total, counters.used, counters.candidates), (1, 1, 1));
+    let (_, short) = reader
+        .search_with_diagnostics(&Request::literal("ab"))
+        .expect("short");
+    assert_eq!(short.paged.expect("paged").fallback, Some("short_terms"));
 }
