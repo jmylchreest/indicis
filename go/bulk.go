@@ -19,6 +19,7 @@ type BulkWriter struct {
 	pending    bulkChanges
 	bytes      int
 	failed     error
+	pipeline   *bulkPipeline
 }
 
 // BulkWriter buffers edits against expected. PublishDirectory once before a
@@ -37,6 +38,7 @@ func (d *Database) BulkWriter(expected uint64, opts BulkOptions) (*BulkWriter, e
 }
 
 // Generation returns the starting generation or last confirmed commit.
+// With pipelining it can lag the store until Flush or Discard returns.
 func (w *BulkWriter) Generation() uint64 { return w.generation }
 
 // Each Marshal result is an owned snapshot. Keep the exact bytes used for
@@ -53,6 +55,20 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if p := w.pipeline; p != nil {
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		if p.done != nil {
+			select {
+			case result := <-p.done:
+				if err := w.confirm(result); err != nil {
+					return err
+				}
+			default:
+			}
+		}
+	}
 	data, err := json.Marshal(item)
 	if err != nil {
 		return ErrInvalid
@@ -63,7 +79,7 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) erro
 	}
 	// Native commits apply deletes last. Preserve a later upsert.
 	if (insert && len(w.pending.Delete) > 0) || n > w.options.Bytes-w.bytes {
-		if err = w.Flush(ctx); err != nil {
+		if err = w.submit(ctx); err != nil {
 			return err
 		}
 	}
@@ -78,7 +94,7 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) erro
 
 func (w *BulkWriter) checkLimit(ctx context.Context) error {
 	if len(w.pending.Records)+len(w.pending.Delete) >= w.options.Records || w.bytes == w.options.Bytes {
-		return w.Flush(ctx)
+		return w.submit(ctx)
 	}
 	return nil
 }
@@ -93,10 +109,17 @@ func (w *BulkWriter) Delete(ctx context.Context, k Key) error {
 	return w.appendItem(ctx, k, false)
 }
 
-// Flush commits any pending edits. An empty flush leaves the generation unchanged.
+// Flush waits for the previous commit and synchronously commits the tail.
+// A cancelled caller still waits for the previous commit outcome. Failure
+// of a commit is sticky. Reopen and reconcile before retrying.
 func (w *BulkWriter) Flush(ctx context.Context) error {
-	if w.failed != nil || w.bytes == 0 {
-		return w.failed
+	if err := w.wait(); err != nil || w.bytes == 0 {
+		return err
+	}
+	if w.pipeline != nil {
+		if err := w.pipeline.ctx.Err(); err != nil {
+			return err
+		}
 	}
 	st, err := w.db.commit(ctx, w.generation, &w.pending)
 	if err != nil {
