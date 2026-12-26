@@ -244,7 +244,10 @@ fn manifest_root(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     Ok(m)
 }
 fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
-    let mut m = manifest_root(store, n)?;
+    hydrate(store, manifest_root(store, n)?)
+}
+
+fn hydrate(store: &impl Storage, mut m: Manifest) -> Result<Manifest, Error> {
     if m.version == 2 {
         for (&slot, entry) in &m.directory {
             m.blocks.insert(slot, directory::read_all(store, entry)?);
@@ -400,12 +403,8 @@ impl<S: Storage> Database<S> {
         })?;
         Ok(db)
     }
-    /// Open only the generation root without loading directory pages or data blocks.
-    pub(super) fn open_root(store: S, options: Options) -> Result<Self, Error> {
-        options.validate()?;
-        let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
-        let head = manifest_root(&store, latest)?;
-        Ok(Self {
+    fn from_manifest(store: S, head: Manifest, options: Options) -> Self {
+        Self {
             store,
             head,
             options,
@@ -413,7 +412,7 @@ impl<S: Storage> Database<S> {
             write_keys: WriteKeys::default(),
             lease: Arc::new(()),
             owner: Arc::new(()),
-        })
+        }
     }
     /// Reload the latest root manifest without hydrating directory pages.
     /// Returns `Ok(None)` when already at the latest generation.
@@ -468,15 +467,7 @@ impl<S: Storage> Database<S> {
         options.validate()?;
         let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
         let head = manifest(&store, latest)?;
-        Ok(Self {
-            store,
-            head,
-            options,
-            cache: Cache::default(),
-            write_keys: WriteKeys::default(),
-            lease: Arc::new(()),
-            owner: Arc::new(()),
-        })
+        Ok(Self::from_manifest(store, head, options))
     }
     /// Republish a verified retained snapshot even if the latest manifest is
     /// damaged. The caller must authorise both generation numbers.

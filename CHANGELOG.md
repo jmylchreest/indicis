@@ -4,6 +4,7 @@
 
 ### Added
 
+- Rust and Go readers can open a fixed, caller-retained generation without listing the store or writing a lease.
 - Go writers can defer resident construction until search, pin or refresh to reduce memory during ingestion.
 - Rust and Go bulk writers buffer ordered changes and return the generation after each flush.
 - Rust and Go collection readers can return planner diagnostics alongside results. Weighted literal searches can use disk-backed trigram postings to reduce record decoding.
