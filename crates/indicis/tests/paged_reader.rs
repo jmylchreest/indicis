@@ -1307,7 +1307,7 @@ fn literal_prefilter_keeps_sparse_field_and_cross_field_matches() {
     let mut row = Record::new("a", "one", "schedule");
     row.fields.insert("signature".into(), "Résumé 执行".into());
     // All trigrams occur, but the literal does not.
-    let other = Record::new("a", "two", "sch che hed edu dul ule");
+    let other = Record::new("a", "two", "scheduling module");
     let mut db = Database::import(store.clone(), weights, Options::default(), vec![row, other])
         .expect("import");
     db.publish_directory(1).expect("publish");
