@@ -1038,6 +1038,7 @@ impl<S: Storage> Database<S> {
 
     fn publish_segments(&mut self, budget: Option<usize>) -> Result<u64, Error> {
         let mut built = 0;
+        let mut removed = false;
         let mut next = self.head.clone();
         let compression = self.compression();
         for (&slot, blocks) in &next.blocks {
@@ -1045,7 +1046,7 @@ impl<S: Storage> Database<S> {
                 break;
             }
             if blocks.is_empty() {
-                next.postings.remove(&slot);
+                removed |= next.postings.remove(&slot).is_some();
                 continue;
             }
             if self.head.weights.fields.len() != 1 || !self.head.weights.fields.contains_key("text")
@@ -1116,7 +1117,7 @@ impl<S: Storage> Database<S> {
             next.postings.insert(slot, entry);
             built += 1;
         }
-        if budget.is_some() && built == 0 {
+        if budget.is_some() && built == 0 && !removed {
             return Ok(self.generation());
         }
         self.advance(next)
