@@ -476,34 +476,44 @@ impl<S: Storage> PagedReader<S> {
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let mut matches = Matches::new(q, self.pages.options.workspace);
         let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
-        let fallback = if q.subsequence {
-            Some("subsequence")
-        } else if q.syntax {
-            Some("syntax")
-        } else if q.vector.is_some() {
-            Some("vector")
-        } else if q.analyser.is_some() {
-            Some("analyser")
-        } else if terms.is_empty() {
-            Some("empty")
-        } else if weighted && !terms.iter().any(|s| s.len() >= 3) {
-            Some("short_terms")
-        } else if weighted
-            && w.policy
-                .as_ref()
-                .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
-        {
-            Some("field_analyser")
-        } else if !is_direct && !weighted {
-            Some("unsupported_fields")
-        } else if self.db.head.postings.is_empty() {
-            Some("unpublished")
-        } else {
-            None
-        };
-        let use_postings = fallback.is_none();
+        let use_postings = (is_direct
+            || (weighted
+                && terms.iter().any(|s| s.len() >= 3)
+                && w.policy
+                    .as_ref()
+                    .is_none_or(|p| p.values().all(|f| f.analyser.is_none()))))
+            && !q.subsequence
+            && !q.syntax
+            && q.vector.is_none()
+            && q.analyser.is_none()
+            && !terms.is_empty()
+            && !self.db.head.postings.is_empty();
         if let Some(d) = &mut diagnostics {
-            d.fallback = fallback;
+            d.fallback = if use_postings {
+                None
+            } else if q.subsequence {
+                Some("subsequence")
+            } else if q.syntax {
+                Some("syntax")
+            } else if q.vector.is_some() {
+                Some("vector")
+            } else if q.analyser.is_some() {
+                Some("analyser")
+            } else if terms.is_empty() {
+                Some("empty")
+            } else if weighted && !terms.iter().any(|s| s.len() >= 3) {
+                Some("short_terms")
+            } else if weighted
+                && w.policy
+                    .as_ref()
+                    .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
+            {
+                Some("field_analyser")
+            } else if !is_direct && !weighted {
+                Some("unsupported_fields")
+            } else {
+                Some("unpublished")
+            };
         }
         if self.db.head.version == 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
