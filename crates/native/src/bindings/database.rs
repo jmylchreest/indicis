@@ -58,6 +58,10 @@ pub(super) enum Action {
         #[serde(default)]
         records: Vec<Record>,
     },
+    ReadDiagnostics {
+        id: u64,
+        query: Box<Request>,
+    },
     Read {
         id: u64,
         query: Box<Request>,
@@ -493,6 +497,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
             return register(host, None, Some(view), 1, revision);
         }
         Action::PageCache { id, .. }
+        | Action::ReadDiagnostics { id, .. }
         | Action::Read { id, .. }
         | Action::ConfigureHost { id, .. }
         | Action::HostMemory { id }
@@ -567,13 +572,17 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
 }
 
 fn reply(host: &Host, result: indicis::Results, snapshot: Stats) -> Result<(), Error> {
-    let bytes = Zeroizing::new(
-        serde_json::to_vec(&Reply {
+    send_search(
+        host,
+        &Reply {
             result,
             stats: snapshot,
-        })
-        .map_err(|_| Error::Invalid)?,
-    );
+        },
+    )
+}
+
+fn send_search(host: &Host, report: &impl Serialize) -> Result<(), Error> {
+    let bytes = Zeroizing::new(serde_json::to_vec(report).map_err(|_| Error::Invalid)?);
     if bytes.len() > 64 << 20 {
         return Err(Error::Limit);
     }
@@ -617,6 +626,12 @@ impl Drop for RestoreUnified<'_> {
             *slot = Some(reader);
         }
     }
+}
+
+#[derive(Serialize)]
+struct Report {
+    result: indicis::Results,
+    diagnostics: indicis::SearchDiagnostics,
 }
 
 fn unified(
@@ -665,6 +680,18 @@ fn unified(
             let stats = reader.page_stats().unwrap_or_default();
             drop(guard);
             host.reply(&stats)
+        }
+        Action::ReadDiagnostics { query, .. } => {
+            let (result, diagnostics) =
+                reader.search_with_diagnostics_until(&query, || cancelled(host))?;
+            drop(guard);
+            send_search(
+                host,
+                &Report {
+                    result,
+                    diagnostics,
+                },
+            )
         }
         Action::Read { query, .. } => {
             let result = reader.search_until(&query, || cancelled(host))?;
