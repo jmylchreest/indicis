@@ -88,7 +88,7 @@
 
 ### Changed
 
-- Budgeted ranked readers can [retain sparse records](docs/embedded.md#sparse-ranked-reads) from large blocks and reuse verified routing nodes across filtered searches.
+- Budgeted ranked readers can [retain sparse records](docs/embedded.md#sparse-ranked-reads) from small and large pages, reclaim directory space for selected records and reuse verified routing nodes across filtered searches.
 
 - Segmented checkpoints [share a directory sync](docs/benchmarks/modular-storage.md#individual-sync-latency) when retiring journal segments and their descriptor after publication.
 

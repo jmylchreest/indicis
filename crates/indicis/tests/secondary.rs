@@ -909,3 +909,69 @@ fn sparse_cache_preserves_positions_permissions_and_projection() -> Result<(), E
     assert_eq!(pool.used(), 0);
     Ok(())
 }
+
+#[test]
+fn sparse_subpages_share_a_tight_directory_budget() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::configure_pages(
+        dir.path(),
+        &indicis::PageLayout {
+            bytes: 16384,
+            cluster: "label".into(),
+            number: String::new(),
+        },
+    )?;
+    let rows = (0..4096).map(|n| {
+        let mut row = Record::new(
+            "events",
+            n.to_string(),
+            format!("needle {n} {}", "x".repeat(240)),
+        );
+        row.fields.insert("label".into(), format!("{}", n % 128));
+        Ok(row)
+    });
+    indicis::import_stream(dir.path(), Weights::default(), rows, tmp.path(), || false)?;
+    let path = tmp.path().join("by-label");
+    let spec = SecondaryFields {
+        keyword: "label".into(),
+        numeric: String::new(),
+    };
+    let digest = build_secondary(dir.path(), &path, 1, &spec, || false)?;
+    let budget = 64 << 10;
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new((16 << 20) + budget));
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(dir.path())?,
+        OpenOptions {
+            residency: indicis::Residency::Budgeted,
+            budget,
+            workspace: 16 << 20,
+            shared: Some(pool.clone()),
+            ..OpenOptions::default()
+        },
+        |_, id| id != "0",
+    )?;
+    let mut query = Request::literal("needle");
+    query.filter = Filter::Eq("label".into(), "0".into());
+    let expected = reader.search(&query)?;
+    assert_eq!(expected.total, 31);
+    reader.trim();
+    reader.attach_secondary(&path, spec, &digest, || false)?;
+    for cold in [true, false] {
+        let (result, diagnostics) = reader.search_with_diagnostics(&query)?;
+        let d = diagnostics.paged.expect("paged");
+        assert_eq!(
+            serde_json::to_value(result).expect("result"),
+            serde_json::to_value(&expected).expect("scan")
+        );
+        assert_eq!(d.decoded > 0, cold, "{d:?}");
+        assert!(d.primary_bytes + d.auxiliary_bytes <= budget);
+        assert_eq!(pool.used(), d.primary_bytes + d.auxiliary_bytes);
+    }
+    reader.limit_pages(0, budget)?;
+    let (_, diagnostics) = reader.search_with_diagnostics(&query)?;
+    assert_eq!(diagnostics.paged.expect("paged").primary_bytes, 0);
+    reader.trim();
+    assert_eq!(pool.used(), 0);
+    Ok(())
+}

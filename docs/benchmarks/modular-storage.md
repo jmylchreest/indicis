@@ -1073,3 +1073,42 @@ Local sorting left the matches spread across 15 blocks in every case.
 Smaller pages cut the first decode cost but added directory work. Many
 small pages fall below the 64 KiB threshold for retaining sparse rows.
 Benchmark both new and repeated terms before choosing a page target.
+
+### Small pages and cross-leaf placement
+
+With the same field_probe settings and a 1 MiB reader budget, sparse
+retention on small pages reduced final misses for the sorted 64 KiB
+target from 14 to zero. The 16 KiB and row-limited layouts also had zero
+final misses. All three retained the original lazy decode counts. This
+change affects retention after a read, with no conversion of stored pages.
+
+Run the following from go with a matching ranked-codecs native build.
+
+```sh
+CGO_ENABLED=0 GOMAXPROCS=3 go test -tags indicis_local -run '^$' \
+  -bench '^BenchmarkRankedLocality$' -benchtime=50x -benchmem .
+```
+
+The benchmark distributes 32,768 events across routing leaves, sorts
+locally by text with a 64 KiB target and selects 512 equal labels.
+It checks all 20 ranked hits and totals against a full scan after each
+timed query. The secondary reader uses 2 MiB for retained pages and
+32 MiB for workspace. The trimmed run drops reader pages between calls.
+The compact cover orders projected data by text and sequence across
+leaves. Its time includes decoding into Go, constructing records and
+ranking all candidates through the native client. Build, attachment,
+trimming and verification are outside timing.
+
+| Path | Previous mean ms | Revised mean ms |
+|---|---:|---:|
+| Secondary after trim | 3.61–3.96 | 3.28–3.62 |
+| Secondary warm | 1.46–1.67 | 0.76–1.17 |
+| Compact cover and rerank | 1.32–1.51 | 1.49–1.62 |
+
+Two Linux amd64 passes in opposite order with ee17a1e as the baseline.
+A concurrent import contributed to timing variation. The cover path
+allocated roughly 455 KB per operation in Go versus 143 KB for the
+secondary. This comparison relies on complete sort keys, unrestricted
+access and literal scoring with all required fields projected. Missing
+keys, filtered access or collection-wide statistics require separate
+parity checks. Keep the ordinary ranked reader as the general path.

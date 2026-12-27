@@ -1032,12 +1032,14 @@ digest and restart pagination. Keep earlier files until readers release them.
 
 ### Sparse ranked reads
 
-When an indexed literal filter selects at most one row in sixteen from
-a decoded block of at least 64 KiB, a paged reader can cache the selected
-records together. The reader only uses the smaller representation if it
-saves at least half the space. The original row positions are retained
-and charged to the primary page budget. The first read still fetches and
-decodes the original block. No on-disk change or index rebuild is required.
+A paged reader can cache the records selected by an indexed literal
+filter together. For decoded blocks smaller than 64 KiB the selection
+can include up to one quarter of the rows. Larger blocks allow up to
+one row in sixteen. In both cases the encoded selection and its row
+positions must take less than half the original space. The original row
+positions are retained and charged to the primary page budget. The
+first read still fetches and decodes the original block.
+No on-disk change or index rebuild is required.
 
 A cache entry contains full records so later searches can choose different
 fields. Every search still checks permissions and filters, computes scores
@@ -1048,6 +1050,10 @@ pages when the first read is the main cost.
 When filters alternate, the reader can keep rows from both selections in
 one entry if the combined selection still meets the size and row limits.
 Selective searches also reuse verified range nodes under the auxiliary
-page limit. If routing and directories consume most of a small cache,
-use `limit_pages` to cap auxiliary bytes and leave room for records.
-Check decoded bytes and misses after several different queries.
+page limit. When metadata crowds out selected rows, the reader can
+evict directory or routing entries to make room for primary data up
+to half the total budget. This is a limit on reclaiming space. Either
+class can still use spare capacity within its configured ceiling.
+Posting segments stay in place. Use `limit_pages` to set explicit
+ceilings and check decoded bytes and misses after several different
+queries.

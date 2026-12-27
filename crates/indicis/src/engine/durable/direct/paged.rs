@@ -154,6 +154,7 @@ struct Cached {
 }
 
 struct Pages {
+    dirs: Map<String, (CachedDir, Option<Charge>)>,
     options: PageOptions,
     stats: PageStats,
     blocks: Map<String, Cached>,
@@ -200,11 +201,6 @@ impl Pages {
         let bytes = Arc::new(read_block(store, block)?);
         let page = Page::open(&bytes, block.count)?;
         self.stats.decoded = self.stats.decoded.saturating_add(bytes.len() as u64);
-        let budget = self
-            .options
-            .cache
-            .saturating_sub(self.dir_bytes)
-            .min(self.primary_limit);
         let mut data = Loaded {
             source_count: block.count,
             bytes: bytes.clone(),
@@ -212,11 +208,14 @@ impl Pages {
         };
         // A loop over widely scattered matches can evict its own working set.
         // Keep complete records independent of query, projection and permissions.
-        if budget != 0
-            && bytes.len() >= 64 << 10
+        // A handful of selected rows can exceed one sixteenth of a small
+        // subpage. Still require a measured twofold byte saving below.
+        let sparse_limit = block.count / if bytes.len() < 64 << 10 { 4 } else { 16 };
+        if self.options.cache != 0
+            && self.primary_limit != 0
             && let Some(ids) = rows
             && !ids.is_empty()
-            && ids.len() <= block.count / 16
+            && ids.len() <= sparse_limit
             && ids.is_sorted_by(|a, b| a < b)
         {
             // Different filters often touch different ordinals in the same
@@ -231,7 +230,7 @@ impl Pages {
                 combined.sort_unstable();
                 combined.dedup();
             }
-            let ids = if combined.is_empty() || combined.len() > block.count / 16 {
+            let ids = if combined.is_empty() || combined.len() > sparse_limit {
                 ids
             } else {
                 &combined
@@ -249,16 +248,31 @@ impl Pages {
                 };
             }
         }
-        self.retain(block, data, budget, stamp)
+        self.retain(block, data, stamp)
     }
-    fn retain(
-        &mut self,
-        block: &Block,
-        data: Loaded,
-        budget: usize,
-        stamp: u64,
-    ) -> Result<Loaded, Error> {
+    fn retain(&mut self, block: &Block, data: Loaded, stamp: u64) -> Result<Loaded, Error> {
         let size = data.size();
+        // A stream of directories can otherwise displace every sparse row.
+        // Reclaim only what the new selection needs, keeping at least half
+        // the reader budget available to metadata under contention.
+        if data.positions.is_some() && size <= self.primary_limit {
+            let old = self.blocks.get(&block.name).map_or(0, |v| v.data.size());
+            let demand = (self.stats.used - old)
+                .saturating_add(size)
+                .min(self.primary_limit)
+                .min(self.options.cache / 2);
+            while self.dir_bytes > self.options.cache - demand {
+                let Some((key, (dir, _))) = self.dirs.pop_first() else {
+                    break;
+                };
+                self.dir_bytes -= dir.charge(&key);
+            }
+        }
+        let budget = self
+            .options
+            .cache
+            .saturating_sub(self.dir_bytes)
+            .min(self.primary_limit);
         if size > budget {
             self.stats.bypasses += 1;
             return Ok(data);
@@ -320,6 +334,14 @@ enum CachedDir {
 }
 
 impl CachedDir {
+    fn charge(&self, key: &str) -> usize {
+        self.est_bytes()
+            .saturating_add(if matches!(self, Self::Route { .. }) {
+                key.len()
+            } else {
+                0
+            })
+    }
     fn est_bytes(&self) -> usize {
         match self {
             Self::Route { node, .. } => {
@@ -366,19 +388,8 @@ fn dir_size(blocks: &[Block]) -> usize {
         .sum()
 }
 
-fn cache_dir(
-    pages: &mut Pages,
-    dirs: &mut Map<String, (CachedDir, Option<Charge>)>,
-    key: &str,
-    value: CachedDir,
-) {
-    let est = value
-        .est_bytes()
-        .saturating_add(if matches!(value, CachedDir::Route { .. }) {
-            key.len()
-        } else {
-            0
-        });
+fn cache_dir(pages: &mut Pages, key: &str, value: CachedDir) {
+    let est = value.charge(key);
     let used = pages.stats.used.saturating_add(pages.dir_bytes);
     if pages.options.cache > 0
         && pages.dir_bytes.saturating_add(est) <= pages.auxiliary_limit
@@ -393,14 +404,13 @@ fn cache_dir(
             None
         };
         pages.dir_bytes += est;
-        dirs.insert(key.to_owned(), (value, charge));
+        pages.dirs.insert(key.to_owned(), (value, charge));
     }
 }
 
 fn load_route(
     db: &Database<impl Storage>,
     pages: &mut Pages,
-    dirs: &mut Map<String, (CachedDir, Option<Charge>)>,
     id: u64,
     name: &str,
     selective: bool,
@@ -413,7 +423,7 @@ fn load_route(
             node,
         },
         _,
-    )) = dirs.get(name)
+    )) = pages.dirs.get(name)
     {
         if id != *stored {
             return Err(Error::Invalid);
@@ -428,7 +438,6 @@ fn load_route(
     if selective && pages.options.cache != 0 && pages.auxiliary_limit != 0 {
         cache_dir(
             pages,
-            dirs,
             name,
             CachedDir::Route {
                 id,
@@ -443,32 +452,30 @@ fn load_route(
 fn load_dir(
     store: &impl Storage,
     pages: &mut Pages,
-    dirs: &mut Map<String, (CachedDir, Option<Charge>)>,
     entry: &super::super::directory::DirEntry,
 ) -> Result<Vec<Block>, Error> {
-    if let Some((CachedDir::Leaf(cached), _)) = dirs.get(&entry.name) {
+    if let Some((CachedDir::Leaf(cached), _)) = pages.dirs.get(&entry.name) {
         pages.directory_hits = pages.directory_hits.saturating_add(1);
         return Ok(cached.clone());
     }
     pages.directory_reads = pages.directory_reads.saturating_add(1);
     let loaded = super::super::directory::read(store, entry)?;
-    cache_dir(pages, dirs, &entry.name, CachedDir::Leaf(loaded.clone()));
+    cache_dir(pages, &entry.name, CachedDir::Leaf(loaded.clone()));
     Ok(loaded)
 }
 
 fn load_dir_node(
     store: &impl Storage,
     pages: &mut Pages,
-    dirs: &mut Map<String, (CachedDir, Option<Charge>)>,
     entry: &super::super::directory::DirEntry,
 ) -> Result<Vec<super::super::directory::DirChild>, Error> {
-    if let Some((CachedDir::Node(cached), _)) = dirs.get(&entry.name) {
+    if let Some((CachedDir::Node(cached), _)) = pages.dirs.get(&entry.name) {
         pages.directory_hits = pages.directory_hits.saturating_add(1);
         return Ok(cached.clone());
     }
     pages.directory_reads = pages.directory_reads.saturating_add(1);
     let loaded = super::super::directory::read_node(store, entry)?;
-    cache_dir(pages, dirs, &entry.name, CachedDir::Node(loaded.clone()));
+    cache_dir(pages, &entry.name, CachedDir::Node(loaded.clone()));
     Ok(loaded)
 }
 
@@ -479,7 +486,6 @@ pub struct PagedReader<S: Storage> {
     secondary: Vec<super::super::secondary::Attached>,
     pub(in crate::engine::durable) db: Database<S>,
     pages: Pages,
-    dirs: Map<String, (CachedDir, Option<Charge>)>,
     posting_cache: Map<String, RetainedPosting>,
     spill: Option<Arc<crate::OffloadPool>>,
     pub(in crate::engine::durable) frequency_scratch: Option<std::path::PathBuf>,
@@ -509,6 +515,7 @@ impl<S: Storage> PagedReader<S> {
                 stats: PageStats::default(),
                 blocks: Map::new(),
                 order: Map::new(),
+                dirs: Map::new(),
                 dir_bytes: 0,
                 primary_limit: usize::MAX,
                 auxiliary_limit: usize::MAX,
@@ -516,7 +523,6 @@ impl<S: Storage> PagedReader<S> {
                 directory_hits: 0,
                 rows_examined: 0,
             },
-            dirs: Map::new(),
             posting_cache: Map::new(),
             spill: None,
             frequency_scratch: None,
@@ -579,12 +585,18 @@ impl<S: Storage> PagedReader<S> {
                     .values()
                     .map(|d| d.name.as_str())
                     .collect();
-                self.dirs
+                self.pages
+                    .dirs
                     .retain(|name, _| live_dirs.contains(name.as_str()));
-                self.pages.dir_bytes = self.dirs.values().map(|(dir, _)| dir.est_bytes()).sum();
+                self.pages.dir_bytes = self
+                    .pages
+                    .dirs
+                    .iter()
+                    .map(|(key, (dir, _))| dir.charge(key))
+                    .sum();
             }
         } else {
-            self.dirs.clear();
+            self.pages.dirs.clear();
             self.pages.dir_bytes = 0;
             let live_blocks: std::collections::BTreeSet<&str> = self
                 .db
@@ -618,9 +630,10 @@ impl<S: Storage> PagedReader<S> {
         self.posting_cache
             .retain(|name, _| live_posts.contains(name.as_str()));
         self.pages.dir_bytes = self
+            .pages
             .dirs
-            .values()
-            .map(|(dir, _)| dir.est_bytes())
+            .iter()
+            .map(|(key, (dir, _))| dir.charge(key))
             .sum::<usize>()
             .saturating_add(
                 self.posting_cache
@@ -643,7 +656,7 @@ impl<S: Storage> PagedReader<S> {
     /// Drop retained pages without closing the lease.
     pub fn trim(&mut self) {
         self.db.store.clear_cache();
-        self.dirs.clear();
+        self.pages.dirs.clear();
         self.posting_cache.clear();
         let pages = &mut self.pages;
         pages.dir_bytes = 0;
@@ -810,14 +823,7 @@ impl<S: Storage> PagedReader<S> {
             let mut walk =
                 ranges::LeafWalk::new(&self.db.head, None, selection.as_ref().map(|s| &s.paths));
             while let Some(leaf) = walk.next(&cancel, |id, name| {
-                load_route(
-                    &self.db,
-                    &mut self.pages,
-                    &mut self.dirs,
-                    id,
-                    name,
-                    selection.is_some(),
-                )
+                load_route(&self.db, &mut self.pages, id, name, selection.is_some())
             })? {
                 let root = leaf.directory;
                 if !root.all_binary {
@@ -874,8 +880,7 @@ impl<S: Storage> PagedReader<S> {
                                 .saturating_add(u32::try_from(entry.rows).unwrap_or(u32::MAX));
                             continue;
                         }
-                        let children =
-                            load_dir_node(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
+                        let children = load_dir_node(&self.db.store, &mut self.pages, &entry)?;
                         for child in children.into_iter().rev() {
                             if candidates.is_some() || child.possible(q, w) {
                                 stack.push(child.entry);
@@ -883,7 +888,7 @@ impl<S: Storage> PagedReader<S> {
                         }
                         continue;
                     }
-                    let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
+                    let blocks = load_dir(&self.db.store, &mut self.pages, &entry)?;
                     for block in blocks {
                         let end = doc_offset
                             .saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
@@ -1720,14 +1725,14 @@ impl<S: Storage> PagedReader<S> {
                 }
                 if node.tree {
                     stack.extend(
-                        load_dir_node(store, &mut self.pages, &mut self.dirs, &node)?
+                        load_dir_node(store, &mut self.pages, &node)?
                             .into_iter()
                             .rev()
                             .map(|c| c.entry),
                     );
                     continue;
                 }
-                for block in load_dir(store, &mut self.pages, &mut self.dirs, &node)? {
+                for block in load_dir(store, &mut self.pages, &node)? {
                     if cancel() {
                         return Err(Error::Cancelled);
                     }
