@@ -4,7 +4,7 @@ Use `Segment` for a batch of already authorised records and `Segments` for a new
 
 ## Reopen independent blocks
 
-Use `Segments::from_disjoint(blocks)?` for up to 256 segments whose `(namespace, id)` pairs never overlap. Supply blocks in publication order. A temporary hash set checks keys once, including tombstones. It borrows the strings and uses memory proportional to the number of keys. Repeated command text and equal timestamps are fine. A duplicate key across layers fails with `Error::Invalid`.
+Use `Segments::from_disjoint(blocks)?` for segments whose `(namespace, id)` pairs never overlap. Supply blocks in publication order. A temporary hash set checks keys once, including tombstones. It borrows the strings and uses memory proportional to the number of keys. Repeated command text and equal timestamps are fine. A duplicate key across layers fails with `Error::Invalid`.
 
 For updates, deletions or overlapping journals use `append` in order. You can also append to a disjoint view after opening it. To compare both paths, run `cargo run --release -p indicis --example disjoint`. The timer excludes segment construction.
 
@@ -110,7 +110,7 @@ Reuse the view for subsequent queries. Use `indicis.Subsequence("gst")` for the 
 
 Closing a segment releases all copies of its handle. Views already built from it retain their references. Closing a view invalidates its scans with `indicis.ErrClosed`, including when called from a callback.
 
-Use `view.Append(delta)` for overlapping writes and deletions. Pass deleted keys as the second argument to `BuildSegment`. Call `view.Compact()` to combine layers before exceeding 256. Updates invalidate active scans. Discard partial results on context errors or `indicis.ErrStaleGeneration`. Before publishing asynchronous results, check `view.Current(generation)` with the token from `view.Generation()` captured before the scan.
+Use `view.Append(delta)` for overlapping writes and deletions. Pass deleted keys as the second argument to `BuildSegment`. Go refreshes the key table when an append repacks 255 layers. Use `BuildSegments` to split a large input, append each batch in order and close each batch after use. Updates invalidate active scans. Discard partial results on context errors or `indicis.ErrStaleGeneration`. Before publishing asynchronous results, check `view.Current(generation)` with the token from `view.Generation()` captured before the scan.
 
 Rust and Go exercise the [same candidate cases](../go/testdata/candidates.json). For the Go benchmark, run `CGO_ENABLED=0 go test -bench '^BenchmarkCandidates$' -benchtime=21x -benchmem .` from `go/`. Go reports the mean time per complete scan.
 
@@ -167,9 +167,9 @@ echo '{"text":"logs","order":"recent","distinct":true,"limit":20}' | indicis rec
 
 Pass authorised paged store directories, most recent first when convenient. Time ranges can overlap. Keep each (namespace, ID) and all replacements and tombstones for it in one store. The caller owns this partitioning invariant. Independent stores cannot hide one another's stale keys. Use a single base with deltas for a replicated update stream.
 
-The CLI opens all supplied stores and checks their generations again before emitting results. Missing, duplicate or changed directories fail the request. There is no cross-store transaction. The CLI keeps all deltas resident, so compact large delta chains first. In Rust, pass pairs of borrowed delta views and seekable base readers to `Segments::recent_many`, with the same request, access predicate and cancellation callback as `recent_seekable`. Keep inputs immutable and check permissions before opening readers.
+The CLI scans one store at a time and checks their generations again before emitting results. Missing, duplicate or changed directories fail the request. There is no cross-store transaction. Only the current store needs open files and resident deltas. In Rust, pass pairs of borrowed delta views and seekable base readers to `Segments::recent_many`, with the same request, access predicate and cancellation callback as `recent_seekable`. Keep inputs immutable and check permissions before opening readers.
 
-The merge orders eligible hits by descending time, then ascending namespace and ID. It retains at most offset + limit winners (10,000 maximum) across up to 256 partitions and accounts for distinct text copies against a 32 MiB budget. Pagination follows global deduplication. Once the page is full, a strictly older base can be skipped. Equal timestamps still require comparing keys. Deltas are searched even when the base is excluded.
+The merge orders eligible hits by descending time, then ascending namespace and ID. For windows through 10,000 it keeps at most offset + limit winners across all partitions and accounts for distinct text copies against a 32 MiB budget. For deeper pages it merges sorted runs, selecting the newest row for each text before sorting the survivors. A single page still returns at most 10,000 hits. Rust callers can use `RecentMerge` to supply a private scratch directory and release each partition immediately. The convenience functions use the system temporary directory. Runs may contain plaintext keys and distinct texts. Keep scratch private and budget for the full match set. Pagination follows global deduplication. Once the page is full, a strictly older base can be skipped. Equal timestamps still require comparing keys. Deltas are searched even when the base is excluded.
 
 ## Embedded operation
 
@@ -226,7 +226,7 @@ A CLI directory contains immutable segment objects and numbered manifests. A man
 
 Preview pruning and stop other readers and writers before applying it. A concurrent reader using an old manifest could lose its files. The CLI checks the generation again before deletion. It leaves unrelated files and unreferenced objects from interrupted writes alone. A malformed manifest can block cleanup. Recover a known good generation to a fresh directory in that situation. No operation guarantees secure erasure. Do not sync the directory as a private shell-history archive.
 
-Each segment allows up to four million input operations and 128 MiB per encoded or decoded frame. The CLI accepts up to 64 MiB of JSON per input and 256 active segments. Compact before reaching the layer limit. A merged batch must fit the same limits. Cold queries stream the base and keep newer deltas in memory. Page buffers are released as the reader advances. Paged deduplication has a 32 MiB accounting budget for strings and estimated per-entry overhead. This is not a process memory limit. Large offsets, deltas and full checks or compactions require additional memory. No background worker or persistent cache runs.
+Each segment allows up to four million input operations and 128 MiB per encoded or decoded frame. The CLI accepts up to 64 MiB of JSON per input and 256 active segments. Rust `Segment::rotate` and CLI publication split batches conservatively using the worst case posting size. Apply all parts in order. In-memory appends automatically repack at 255 layers and retain tombstones. The CLI packs the delta suffix before a publication would reach 256 files, without rewriting the paged base. A single INDM v1 head still fits 256 fully packed files. Route additional keys to independent partitions before that boundary. Retire old generations with prune only after readers finish. Cold queries stream the base and keep newer deltas in memory. Page buffers are released as the reader advances. Paged deduplication has a 32 MiB accounting budget for strings and estimated per-entry overhead. This is not a process memory limit. Large offsets, deltas and full checks or compactions require additional memory. No background worker or persistent cache runs.
 
 ## Fresh-process measurements
 
@@ -348,3 +348,9 @@ A Linux sample measured 101 warm requests per case after a binary round trip. Bo
 | Absent p50 / p95 | 230 / 281 ns | 200 / 240 ns |
 
 The initial mutable timeline run on the repeated fixture measured 2.7 µs, 78 ms and 60 ms at the median respectively. Common pages have some extra lookup overhead. A compressed directory probe read 1,846 bytes in each case. These results exclude disk, process launch, scanner and decryption costs. The records have no optional metadata or embeddings. Peak RSS is sampled before serialisation. Results vary with hardware, load and data distribution.
+
+## Capacity checks
+
+Run `python3 scripts/timeline-capacity.py target/release/indicis` after a release build. On Linux with a 32-descriptor limit, 260 single-record replacements with a repeated deletion took 1.13 seconds including process startup and sync. Generation 261 held eight files and 39 live keys. Across 257 stores of 40 rows each with overlapping text and tied times, distinct pages at offsets 0 and 10,000 returned the expected keys in 25.47 ms and 18.55 ms. These single samples check scale boundaries. Cache warmth affects their timings.
+
+Run `python3 scripts/shard-capacity.py target/release/indicis` to compare 80 commits against a 100,000-row ranked import. Two Linux runs with immutable file reuse measured median commits of 14.6 to 15.6 ms for one hot key and 15.2 to 26.7 ms for uniformly distributed keys. Retained growth including old generations was 389,924 and 3,450,003 bytes respectively. Baseline medians ranged from 17.1 to 22.7 ms and 14.0 to 28.6 ms. Timing varied too much to establish a general speedup. An experimental extra split on repeated edits grew the hot case to 888,636 bytes. Repeated writes to one key must still reach one owner. Distribute unrelated keys by hash, monitor write rates per range and move whole key histories when rebalancing.

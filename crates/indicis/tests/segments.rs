@@ -660,10 +660,12 @@ fn disjoint_checks_tombstones_namespaces_and_limit() {
             .expect("count"),
         1
     );
-    assert!(matches!(
-        Segments::from_disjoint((0..257).map(|_| Segment::build([], []).expect("empty"))),
-        Err(Error::Limit)
-    ));
+    assert_eq!(
+        Segments::from_disjoint((0..257).map(|_| Segment::build([], []).expect("empty")))
+            .expect("repack")
+            .generation(),
+        257
+    );
 }
 
 #[test]
@@ -756,5 +758,85 @@ fn history_candidates_stop_once_on_cancellation_or_update() -> Result<(), Error>
     let mut cancelled = db.candidates(Prefix("miss"), |_, _| true, || true);
     assert!(matches!(cancelled.next(), Some(Err(Error::Cancelled))));
     assert!(cancelled.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn rotated_tombstones_survive_repacking() -> Result<(), Error> {
+    let mut db = Segments::default();
+    let text = "a".repeat(1 << 20);
+    let parts = Segment::rotate(
+        (0..8).map(|i| Record::new("n", i.to_string(), &text)),
+        [Key {
+            namespace: "n".into(),
+            id: "7".into(),
+        }],
+    )?;
+    assert!(parts.len() > 1);
+    for part in parts {
+        let mut bytes = Vec::new();
+        part.write_to(&mut bytes)?;
+        db.append(part)?;
+    }
+    for _ in 0..260 {
+        db.append(Segment::build([Record::new("n", "0", "new")], [])?)?;
+    }
+    assert_eq!(db.count()?, 7);
+    let mut base = Vec::new();
+    Segment::build([Record::new("n", "7", "hidden")], [])?.write_paged(&mut base)?;
+    let mut q = Request::literal("hidden");
+    q.order = Order::Recent;
+    assert!(
+        db.recent_paged(base.as_slice(), &q, |_, _| true, || false)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn wide_merge_and_deep_distinct_page() -> Result<(), Error> {
+    use std::io::Cursor;
+    let mut dbs = Vec::new();
+    let mut bases = Vec::new();
+    for i in 0..257 {
+        let mut db = Index::default();
+        db.upsert(Record::new(format!("ns{i:03}"), "a", "hit"))?;
+        dbs.push(db);
+        let mut base = Vec::new();
+        Segment::build(
+            (0..40).map(|j| {
+                Record::new(
+                    format!("ns{i:03}"),
+                    format!("{j:02}"),
+                    format!("hit {}", i * 39 + j),
+                )
+            }),
+            [],
+        )?
+        .write_paged(&mut base)?;
+        bases.push(base);
+    }
+    let mut q = Request::literal("hit");
+    q.offset = 256;
+    q.limit = 1;
+    let result = Index::search_many(&dbs.iter().collect::<Vec<_>>(), &q, |_, _| true)?;
+    assert_eq!(result.hits[0].namespace, "ns256");
+    assert_eq!(result.generations.len(), 257);
+    q.order = Order::Recent;
+    q.distinct = true;
+    q.offset = 10000;
+    let mut db = Segments::default();
+    let page = Segments::recent_many(
+        bases.iter().map(|b| (&db, Cursor::new(b))),
+        &q,
+        |_, _| true,
+        || false,
+    )?;
+    assert_eq!(keys(page), vec![("ns256".into(), "16".into())]);
+    let dir = std::env::temp_dir();
+    let mut merge = indicis::RecentMerge::new(&q, &dir)?;
+    merge.add(&db, Cursor::new(&bases[0]), |_, _| true, || false)?;
+    db.append(Segment::build([], [])?)?;
+    assert!(matches!(merge.finish(|| false), Err(Error::Cancelled)));
     Ok(())
 }

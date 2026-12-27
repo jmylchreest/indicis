@@ -10,6 +10,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 mod format;
+pub use format::RecentMerge;
+mod rotate;
 
 const DELETED: u32 = u32::MAX;
 const MAX_ROWS: usize = 4_000_000;
@@ -521,7 +523,7 @@ impl Segments {
     /// The temporary set borrows identifiers and is discarded before returning.
     /// # Errors
     /// Returns [`Error::Invalid`] for a repeated namespace and ID across layers,
-    /// or [`Error::Limit`] for more than 256 layers or a failed key reservation.
+    /// or [`Error::Limit`] for a failed key reservation.
     pub fn from_disjoint(segments: impl IntoIterator<Item = Segment>) -> Result<Self, Error> {
         Self::from_disjoint_shared(segments.into_iter().map(Arc::new))
     }
@@ -533,9 +535,6 @@ impl Segments {
     ) -> Result<Self, Error> {
         let mut layers = Vec::new();
         for segment in segments {
-            if layers.len() == MAX_LAYERS {
-                return Err(Error::Limit);
-            }
             layers.push(Layer::new(segment));
         }
         let size = layers.iter().try_fold(0usize, |n, layer| {
@@ -552,16 +551,20 @@ impl Segments {
         }
         drop(seen);
         let generation = layers.len() as u64;
-        Ok(Self {
+        let mut view = Self {
             layers,
             epoch: Arc::new(AtomicU64::new(generation)),
             generation,
-        })
+        };
+        if view.layers.len() >= MAX_LAYERS {
+            view.layers = view.repack()?;
+        }
+        Ok(view)
     }
 
     /// Add a delta, hiding any replaced keys regardless of event timestamp.
     /// # Errors
-    /// Stale writers or more than 256 layers require a fresh view or compaction.
+    /// Rejects stale writers and failed compaction before updating the lineage.
     pub fn append(&mut self, segment: Segment) -> Result<(), Error> {
         self.append_shared(Arc::new(segment))
     }
@@ -587,10 +590,20 @@ impl Segments {
         segment: Arc<Segment>,
         mut hidden: Option<&mut Vec<usize>>,
     ) -> Result<(), Error> {
-        if self.layers.len() >= MAX_LAYERS {
-            return Err(Error::Limit);
-        }
+        let rebuilt = if self.layers.len() >= MAX_LAYERS - 1 {
+            // Incremental host projections require a full key export when
+            // compaction renumbers slots. Signal that boundary before mutation.
+            if hidden.is_some() {
+                return Err(Error::Limit);
+            }
+            Some(self.repack()?)
+        } else {
+            None
+        };
         self.advance()?;
+        if let Some(layers) = rebuilt {
+            self.layers = layers;
+        }
         let mut base = 0;
         for layer in &mut self.layers {
             let seg = Arc::clone(&layer.seg);
@@ -818,6 +831,28 @@ impl Segments {
         mut skip: usize,
         limit: usize,
     ) -> Result<Vec<Selected<'_>>, Error> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        self.visit_selected(q, allow, cancel, |hit| {
+            if q.distinct && !seen.insert(hit.text) {
+                return Ok(false);
+            }
+            if skip > 0 {
+                skip -= 1;
+                return Ok(false);
+            }
+            out.push(hit);
+            Ok(out.len() >= limit)
+        })?;
+        Ok(out)
+    }
+    fn visit_selected<'a>(
+        &'a self,
+        q: &Request,
+        allow: &impl Fn(&str, &str) -> bool,
+        cancel: &impl Fn() -> bool,
+        mut visit: impl FnMut(Selected<'a>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
         validate(q)?;
         let stop = || cancel() || !self.current(self.generation);
         if stop() {
@@ -839,12 +874,10 @@ impl Segments {
             }
             cursors.push(iter);
         }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        while out.len() < limit {
-            let Some(Reverse((_, ns, id, i, n))) = heap.pop() else {
-                break;
-            };
+        if q.limit == 0 {
+            return Ok(());
+        }
+        while let Some(Reverse((_, ns, id, i, n))) = heap.pop() {
             if stop() {
                 return Err(Error::Cancelled);
             }
@@ -873,24 +906,22 @@ impl Segments {
                 continue;
             }
 
-            if !terms.iter().all(|t| text.contains(t)) || q.distinct && !seen.insert(text) {
+            if !terms.iter().all(|t| text.contains(t)) {
                 continue;
             }
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
-            out.push(Selected {
+            if visit(Selected {
                 ns,
                 id,
                 time: r.time,
                 text,
-            });
+            })? {
+                break;
+            }
         }
         if stop() {
             return Err(Error::Cancelled);
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -938,33 +969,39 @@ impl Segments {
         if !self.current(self.generation) {
             return Err(Error::Cancelled);
         }
-        let deletes = self.layers.iter().enumerate().flat_map(|(index, layer)| {
-            layer
-                .seg
-                .rows
-                .iter()
-                .filter(|r| r.text == DELETED)
-                .filter_map(move |row| {
-                    let ns = layer.seg.names.get(row.ns);
-                    let id = row.id.get(&layer.seg.ids);
-                    if self.layers[index + 1..].iter().any(|l| {
-                        l.seg
-                            .keys
-                            .binary_search_by(|&n| l.seg.identity(n).cmp(&(ns, id)))
-                            .is_ok()
-                    }) {
-                        return None;
-                    }
-                    Some(Key {
-                        namespace: ns.into(),
-                        id: id.into(),
-                    })
-                })
-        });
+        let deletes = self.deletions();
         let merged = Segment::build(self.layers.iter().flat_map(Layer::records), deletes)?;
         if !self.current(self.generation) {
             return Err(Error::Cancelled);
         }
         Ok(merged)
+    }
+    fn deletions(&self) -> impl Iterator<Item = Key> + '_ {
+        self.layers
+            .iter()
+            .enumerate()
+            .flat_map(move |(index, layer)| {
+                layer
+                    .seg
+                    .rows
+                    .iter()
+                    .filter(|r| r.text == DELETED)
+                    .filter_map(move |row| {
+                        let ns = layer.seg.names.get(row.ns);
+                        let id = row.id.get(&layer.seg.ids);
+                        if self.layers[index + 1..].iter().any(|l| {
+                            l.seg
+                                .keys
+                                .binary_search_by(|&n| l.seg.identity(n).cmp(&(ns, id)))
+                                .is_ok()
+                        }) {
+                            return None;
+                        }
+                        Some(Key {
+                            namespace: ns.into(),
+                            id: id.into(),
+                        })
+                    })
+            })
     }
 }

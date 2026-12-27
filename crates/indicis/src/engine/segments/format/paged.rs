@@ -4,6 +4,8 @@ use super::{
     Buffer, DELETED, Error, MAX_ROWS, Read, Record, Segment, Write, Zeroizing, blob, decode_block,
     directory_body, number, put, read_block, slot, take, write_block,
 };
+mod merge;
+pub use merge::RecentMerge;
 use std::io::{Seek, SeekFrom};
 use std::{
     cmp::Reverse,
@@ -432,6 +434,9 @@ impl Drop for Page {
     }
 }
 trait Collector {
+    fn unordered(&self) -> bool {
+        false
+    }
     fn cutoff(&self, _q: &Request) -> Option<i64> {
         None
     }
@@ -575,35 +580,19 @@ impl Segments {
     /// Merge independent, authorised partitions. Each key and all its updates
     /// must belong to one partition. Event times can overlap. Order is global.
     /// # Errors
-    /// Rejects invalid or unavailable inputs, excessive offsets, more than 256
-    /// partitions, cancellation and stale views without returning partial results.
+    /// Rejects invalid or unavailable inputs, scratch failures, cancellation and stale views without returning partial results.
     pub fn recent_many<'a, R: Read + Seek>(
         inputs: impl IntoIterator<Item = (&'a Self, R)>,
         q: &Request,
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<Key>, Error> {
-        validate(q)?;
-        if q.offset.saturating_add(q.limit) > 10000 {
-            return Err(Error::Limit);
-        }
-        let mut winners = Winners::default();
-        let mut views = Vec::new();
+        let scratch = std::env::temp_dir();
+        let mut merge = RecentMerge::new(q, &scratch)?;
         for (view, reader) in inputs {
-            if views.len() == 256 {
-                return Err(Error::Limit);
-            }
-            views.push(view);
-            view.scan_pages(reader, q, &allow, &cancel, jump, &mut winners)?;
+            merge.add(view, reader, &allow, &cancel)?;
         }
-        if cancel() || views.iter().any(|v| !v.current(v.generation)) {
-            return Err(Error::Cancelled);
-        }
-        Ok(std::mem::take(&mut winners.rows)
-            .into_keys()
-            .skip(q.offset)
-            .map(|(_, namespace, id)| Key { namespace, id })
-            .collect())
+        merge.finish(cancel)
     }
 
     fn search_pages<R: Read>(
@@ -614,6 +603,12 @@ impl Segments {
         cancel: impl Fn() -> bool,
         seek: impl Fn(&mut R, u32) -> Result<bool, Error>,
     ) -> Result<Vec<Key>, Error> {
+        if q.distinct && q.offset.saturating_add(q.limit) > 10000 {
+            let scratch = std::env::temp_dir();
+            let mut deep = merge::Deep::new(&scratch);
+            self.scan_pages(input, q, allow, &cancel, seek, &mut deep)?;
+            return deep.finish(q, &|| cancel() || !self.current(self.generation));
+        }
         let mut page = Page::default();
         page.skip = q.offset;
         self.scan_pages(input, q, allow, cancel, seek, &mut page)?;
@@ -643,7 +638,8 @@ impl Segments {
             return Ok(());
         }
 
-        let mut delta = if self.layers.is_empty() {
+        let mut delta = if output.unordered() {
+            self.visit_selected(q, &allow, &cancel, |hit| output.push(q, &hit))?;
             Vec::new()
         } else {
             self.selected(q, &allow, &cancel, 0, q.limit.saturating_add(q.offset))?

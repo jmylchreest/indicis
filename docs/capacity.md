@@ -61,9 +61,9 @@ The on-disk encoding is unchanged.
 ## Other engines
 
 - [Timeline segments](segments.md) accept four million operations per
-  segment and 128 MiB per encoded or decoded frame. A view accepts 256
-  layers. The multi-store recent merge accepts 256 partitions and a
-  10,000-hit window. Hosts must colocate updates and tombstones with
+  segment and 128 MiB per encoded or decoded frame. Views repack on append at 255
+  layers. One CLI head can reference 256 packed files. Multi-store recent
+  reads release each partition and spill beyond the first 10,000 hits. Hosts must colocate updates and tombstones with
   their keys. This API provides no cross-store transaction.
 - [Legacy static publishing](static-v3.md) uses a 64 MiB indexed-input and
   dictionary accounting budget, four million tokens per postings build

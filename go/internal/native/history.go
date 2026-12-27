@@ -85,7 +85,18 @@ func (h *History) Update(old *KeyTable, delta *Segment) (uint64, *KeyTable, erro
 		Hidden     []int
 	}
 	if err := call(req, callbacks, &result); err != nil {
-		return 0, nil, err
+		if err != ErrLimit {
+			return 0, nil, err
+		}
+		// Slot renumbering requires a complete projection. The native
+		// incremental append rejects this boundary before advancing.
+		req.Op = "update"
+		block = new(KeyBlock)
+		var generation uint64
+		if err = call(req, &host{Keys: block.add}, &generation); err != nil {
+			return 0, nil, err
+		}
+		return generation, newTable(block), nil
 	}
 	return result.Generation, old.appendBlock(block, result.Hidden), nil
 }

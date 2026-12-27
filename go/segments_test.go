@@ -146,9 +146,6 @@ func TestCandidateDisjointAndCompaction(t *testing.T) {
 	if _, err = FromDisjoint(a, a); err == nil {
 		t.Fatal("overlapping records")
 	}
-	if _, err = FromDisjoint(make([]Segment, 257)...); err == nil {
-		t.Fatal("too many layers")
-	}
 	view, err := FromDisjoint(a, b)
 	if err != nil {
 		t.Fatal(err)

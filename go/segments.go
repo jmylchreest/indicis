@@ -247,3 +247,44 @@ func (s *Segments) Candidates(ctx context.Context, q CandidateQuery, allow, yiel
 	}
 	return err
 }
+
+// BuildSegments splits history operations into ordered batches before native
+// input or posting frames fill. Append in order and close every returned batch.
+func BuildSegments(records []Record, deleted []Key) ([]Segment, error) {
+	var out []Segment
+	first, del, bytes := 0, 0, 0
+	flush := func(i, j int) error {
+		part, err := BuildSegment(records[first:i], deleted[del:j])
+		if err != nil {
+			for _, p := range out {
+				p.Close()
+			}
+			return err
+		}
+		out = append(out, part)
+		first, del, bytes = i, j, 0
+		return nil
+	}
+	for i, r := range records {
+		cost := 6*(len(r.Namespace)+len(r.ID)) + 21*len(r.Text) + 64
+		if i > first && bytes+cost > 56<<20 {
+			if err := flush(i, 0); err != nil {
+				return nil, err
+			}
+		}
+		bytes += cost
+	}
+	for i, k := range deleted {
+		cost := 6*(len(k.Namespace)+len(k.ID)) + 64
+		if bytes > 0 && bytes+cost > 56<<20 {
+			if err := flush(len(records), i); err != nil {
+				return nil, err
+			}
+		}
+		bytes += cost
+	}
+	if err := flush(len(records), len(deleted)); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
