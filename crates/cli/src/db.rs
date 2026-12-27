@@ -190,9 +190,15 @@ pub fn publish(
     options: indicis::PublicationOptions<'_>,
     analyser: indicis::Analyser,
     passages: bool,
+    paged: bool,
 ) -> Result<(), Error> {
     options.validate()?;
-    let docs: Vec<indicis::Document> = decode(input)?;
+    let mut input = input;
+    let docs: Vec<indicis::Document> = if paged {
+        Vec::new()
+    } else {
+        decode(&mut input)?
+    };
     fresh(path)?;
     for name in ["index", "fragment", "trigram"] {
         fresh(&path.join(name))?;
@@ -203,12 +209,44 @@ pub fn publish(
     let put = |name: &str, data: &[u8]| {
         use std::io::Write;
         let target = path.join(name);
+        if paged && name != options.manifest && target.exists() {
+            return if std::fs::read(target).map_err(|_| Error::Unavailable)? == data {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            };
+        }
         let mut file = tempfile::NamedTempFile::new_in(path).map_err(|_| Error::Unavailable)?;
         file.write_all(data).map_err(|_| Error::Unavailable)?;
         file.persist_noclobber(target)
             .map_err(|_| Error::Unavailable)?;
         Ok(())
     };
+    if paged {
+        let mut reader = std::io::BufReader::new(input);
+        let docs = std::iter::from_fn(|| {
+            let mut bytes = Vec::new();
+            match (&mut reader)
+                .take((16 << 20) + 1)
+                .read_until(b'\n', &mut bytes)
+            {
+                Ok(0) => None,
+                Ok(n) if n > 16 << 20 => Some(Err(Error::Limit)),
+                Ok(_) => Some(serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)),
+                Err(_) => Some(Err(Error::Unavailable)),
+            }
+        });
+        let scratch = tempfile::tempdir().map_err(|_| Error::Unavailable)?;
+        return indicis::publish_paged(
+            docs,
+            options,
+            analyser,
+            passages,
+            &indicis::StaticSettings::default(),
+            scratch.path(),
+            put,
+        );
+    }
     indicis::publish_static(&docs, options, analyser, passages, put)
 }
 

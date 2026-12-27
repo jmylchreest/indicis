@@ -46,7 +46,7 @@ pub fn from_manifests(manifests: &[Value]) -> Result<Bundle, &'static str> {
             _ => return Err("unsupported analyzer"),
         }
         match m["v"].as_u64() {
-            Some(1) if m.get("engine").is_none() || m["engine"] == "bm25-v1" => add("bm25.js")?,
+            Some(1 | 4) if m.get("engine").is_none() || m["engine"] == "bm25-v1" => add("bm25.js")?,
             Some(2 | 3) => {
                 let engines = m["engines"]
                     .as_object()
@@ -78,6 +78,11 @@ mod tests {
         let unicode = json!({"v":1,"analyzer":"simple-2"});
         for (m, linked, file) in [
             (v1.clone(), cfg!(feature = "bm25"), "bm25.js"),
+            (
+                json!({"v":4,"analyzer":"simple-1"}),
+                cfg!(feature = "bm25"),
+                "bm25.js",
+            ),
             (fields.clone(), cfg!(feature = "fields"), "fields.js"),
             (
                 unicode.clone(),

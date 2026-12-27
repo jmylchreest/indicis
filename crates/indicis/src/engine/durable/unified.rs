@@ -1,7 +1,7 @@
 //! Policy-configured reader unifying paged and resident execution behind one surface.
 use super::{
     Arc, Database, Engine, Error, MemoryBudget, Options, PageOptions, PageStats, PagedReader,
-    Request, Resident, ResidentOptions, Results, Storage, manifest_root, versions,
+    Request, Resident, ResidentOptions, Results, Storage, paged_root,
 };
 use serde::{Deserialize, Serialize};
 
@@ -92,7 +92,7 @@ impl<S: Storage> CollectionReader<S> {
         options: OpenOptions,
         allow: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let latest = versions(&store)?.pop().ok_or(Error::Unavailable)?;
+        let latest = store.latest_generation()?;
         Self::open_generation(store, latest, options, Arc::new(allow), false)
     }
 
@@ -123,7 +123,7 @@ impl<S: Storage> CollectionReader<S> {
         allow: Allow,
         immutable: bool,
     ) -> Result<Self, Error> {
-        let root = manifest_root(&store, generation)?;
+        let root = paged_root(&store, generation)?;
         let effective = match options.residency {
             Residency::Automatic if options.budget == 0 => Residency::Lazy,
             Residency::Automatic => {
@@ -163,6 +163,7 @@ impl<S: Storage> CollectionReader<S> {
                 Inner::Paged(Box::new(reader))
             }
             Residency::Full => {
+                let root = super::ranges::expand(root, |name| store.get(name))?;
                 let head = super::hydrate(&store, root)?;
                 let db = Database::from_manifest(store, head, Options::default());
                 let resident_opts = ResidentOptions {

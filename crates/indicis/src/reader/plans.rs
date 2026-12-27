@@ -8,6 +8,7 @@ use serde_json::Value;
 
 pub(super) struct Publication {
     pub indexes: Vec<Manifest>,
+    pub pages: Option<super::pages::Pages>,
     pub equality: Map<String, Map<String, String>>,
     pub layout: Option<super::compact::Layout>,
     pub engines: Vec<Stage>,
@@ -233,10 +234,20 @@ impl Publication {
         let analyser = Analyser::from_static_id(&profile).ok_or(Error::Invalid)?;
         let mut equality = Map::<String, Map<String, String>>::new();
         let mut indexes = Vec::new();
+        let mut pages = None;
         let mut engines = Vec::new();
         let mut layout = None;
         let mut plans = Map::new();
         match data["v"].as_u64() {
+            Some(4) => {
+                let root: super::pages::Root =
+                    serde_json::from_value(data).map_err(|_| Error::Invalid)?;
+                let (index, trees) = root.unpack()?;
+                indexes.push(index);
+                pages = Some(trees);
+                engines.push(Stage::Single(0));
+                plans.insert("default".into(), Stage::Single(0));
+            }
             Some(1) => {
                 engines.push(Stage::Single(projection(data, &profile, &mut indexes)?));
                 plans.insert("default".into(), Stage::Single(0));
@@ -304,6 +315,7 @@ impl Publication {
         Ok((
             Self {
                 indexes,
+                pages,
                 equality,
                 layout,
                 engines,

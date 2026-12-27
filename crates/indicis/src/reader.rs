@@ -1,3 +1,4 @@
+mod pages;
 mod residency;
 mod streaming;
 use residency::{Objects, Payload};
@@ -75,7 +76,7 @@ pub struct Match {
     /// Display metadata.
     pub card: Card,
 }
-/// Lazy v1, v2 and v3 static reader over caller-owned, confined object access.
+/// Lazy v1 through v4 static reader over caller-owned, confined object access.
 pub struct Reader<F> {
     get: F,
     publication: Arc<Publication>,
@@ -321,6 +322,9 @@ where
         struct Entry {
             file: String,
         }
+        if self.publication.pages.is_some() {
+            return Err(Error::Unavailable);
+        }
         let mut index = Loaded::default();
         let mut budget = 256 << 20;
         for (slot, m) in self.publication.indexes.iter().enumerate() {
@@ -436,7 +440,16 @@ where
     pub fn posting_files_for_plan(&self, q: &str, plan: &str) -> Result<Vec<&str>, Error> {
         let mut paths = Vec::new();
         let indexes = self.publication.routes(plan)?;
-        for token in self.query_tokens(q)? {
+        let tokens = self.query_tokens(q)?;
+        if let Some(p) = &self.publication.pages {
+            return Ok(p
+                .terms
+                .iter()
+                .filter(|_| !tokens.is_empty())
+                .map(|t| t.file.as_str())
+                .collect());
+        }
+        for token in tokens {
             for index in &indexes {
                 if let Some(path) = token
                     .term
@@ -574,11 +587,23 @@ where
             return Ok(Vec::new());
         }
         let fragments = self.fragments(&mut cache.budget)?;
+        let paths = self
+            .publication
+            .pages
+            .as_ref()
+            .map(|p| self.page_cards(p, &rows, &mut cache.budget))
+            .transpose()?;
         rows.into_iter()
             .map(|Candidate { id, score }| {
                 let path = match (&self.publication.layout, &fragments) {
                     (Some(layout), Some(paths)) => &paths[layout.ordinal(&id)?],
-                    _ => &docs[&id].frag,
+                    _ => {
+                        if let Some(paths) = &paths {
+                            paths.get(&id).ok_or(Error::Invalid)?
+                        } else {
+                            &docs[&id].frag
+                        }
+                    }
                 };
                 let card = if let Some(index) = &self.eager {
                     index.cards.get(path).ok_or(Error::Invalid)?.clone()
@@ -616,6 +641,9 @@ where
             eligible: bool,
         }
         let reader = cache.reader;
+        if let Some(p) = &reader.publication.pages {
+            return reader.page_rank(p, terms, typos, top, &mut cache.budget);
+        }
         let m = &reader.publication.indexes[slot];
         let mut matched = Set::new();
         for term in terms {

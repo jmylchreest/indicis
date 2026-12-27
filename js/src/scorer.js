@@ -1,3 +1,5 @@
+import {walk,matchPages,checkedBody} from './pages.js';
+export {paged} from './pages.js';
 export {compact} from './compact.js';
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
 import {profile, snippetStrategy, httpURL, withDeadline, readRemoteJSON} from './common.js';
@@ -323,7 +325,9 @@ export function maxEditDist(term) {
 export function open(manifest, context) {
   const {opts, base, remote, site, request, strategy, once, shardCache, fragCache, vocabularies} = context;
   const getManifest = () => manifest;
-  const layout = context.layouts.get(manifest);
+  const info = context.layouts.get(manifest);
+  const pages = info?.pages;
+  const layout = pages ? null : info;
   // A shard may serve several projections with different document lengths.
   // Only reuse validation within this projection and reader generation.
   const checked = new WeakSet();
@@ -408,8 +412,11 @@ export function open(manifest, context) {
   async function readShard(file, signal) {
     const res = await request(remote ? resourceURL(base, file) : base + file, signal);
     // Shards are gzipped at rest; decompress in-browser so no server Content-Encoding is needed.
-    const stream = res.body.pipeThrough(new DecompressionStream('gzip'));
-    const data = remote ? await readRemoteJSON(stream) : await new Response(stream).json();
+    const body = pages ? await checkedBody(res,file) : res.body;
+    const stream = body.pipeThrough(new DecompressionStream('gzip'));
+    const data = pages ? await readRemoteJSON(stream,16*1024*1024)
+      : remote ? await readRemoteJSON(stream) : await new Response(stream).json();
+    if (pages && shardCache.size >= 16) shardCache.delete(shardCache.keys().next().value);
     shardCache.set(file, data);
     context.notify('onLoad', {kind:'shard'});
     return data;
@@ -436,6 +443,7 @@ export function open(manifest, context) {
 
   async function prefetch(q, signal, analysis = new Map()) {
     const m = await getManifest(signal);
+    if (pages) return walk(pages.terms,new Set(termsFor(q,analysis)),true,file=>loadShard(file,signal),()=>{});
     await loadPostings(m, termsFor(q, analysis), signal);
   }
 
@@ -486,8 +494,12 @@ export function open(manifest, context) {
     // each, in sorted order — identical to the Go engine.
     let fuzzy;
     const matched = new Map(); // index term → postings
-    await loadPostings(m, terms, signal);
-    for (const term of terms) {
+    let pagedLengths;
+    if (pages) {
+      ({lengths:pagedLengths,fuzzy} = await matchPages(m,terms,matched,file=>loadShard(file,signal),trigrams,
+        (q,t)=>prefixLevenshtein(q,t)<=maxEditDist(q)));
+    } else await loadPostings(m, terms, signal);
+    for (const term of pages ? [] : terms) {
       const s = shardFor(m.shards, term);
       let hit = false;
       if (s) {
@@ -540,7 +552,7 @@ export function open(manifest, context) {
       const idf = Math.log((N + 1) / (df + 0.5));
       for (const [docId, tf] of postings) {
         if (accepts && !accepts(docId)) continue;
-        const dl = lengths ? lengths[layout.ordinals.get(docId)] : m.docs[docId].len;
+        const dl = pages ? pagedLengths.get(docId) : lengths ? lengths[layout.ordinals.get(docId)] : m.docs[docId].len;
         const denom = tf + k1 * (1 - b + (b * dl) / avgdl);
         // Match Rust's multiplication order. Multiplying tf by k1 first can overflow.
         const score = (scores.get(docId) ?? 0) + idf * tf * (k1 + 1) / denom;
@@ -623,8 +635,14 @@ export function open(manifest, context) {
       if (remaining <= 0) break;
       const group = ranked.slice(i, i + remaining);
       i += group.length;
+      const paths = new Map();
+      if (pages) await walk(pages.documents,new Set(group.map(([id])=>id)),false,file=>loadShard(file,signal),(id,path)=>{
+        if (paths.has(id) || !/^fragment\/[a-f0-9]{64}\.json$/u.test(path)) throw Error('Invalid fragment');
+        paths.set(id,path);
+      });
       const selected = await Promise.all(group.map(async ([docId, score]) => {
-        const frag = await loadFragment(fragments ? fragments[layout.ordinals.get(docId)] : m.docs[docId].frag, signal);
+        if (pages && !paths.has(docId)) throw Error('Missing fragment');
+        const frag = await loadFragment(pages ? paths.get(docId) : fragments ? fragments[layout.ordinals.get(docId)] : m.docs[docId].frag, signal);
         const url = remote ? resultURL(frag.url, site) : frag.url;
         if (remote && !url) return null;
         const match = resolveMatches(plan.byID?.get(docId) ?? plan, docId);

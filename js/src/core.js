@@ -252,7 +252,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     if (!manifest) {
       const res = await request(manifestURL, signal);
       const data = remote ? await readRemoteJSON(res.body) : await res.json();
-      const config = negotiate(data.v === 3 ? (await scorer()).compact(data,layouts,capabilities) : data, registry);
+      const config = negotiate(data.v === 4 ? (await scorer()).paged(data,layouts) : data.v === 3 ? (await scorer()).compact(data,layouts,capabilities) : data, registry);
       if (data.v !== 1 && 'equality' in data) config.predicate = (await scorer()).compileEquality(data, config.docs);
       if (!manifest) {
         configuration = config;
