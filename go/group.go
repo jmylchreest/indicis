@@ -15,6 +15,9 @@ type GroupOptions struct {
 	Delay      time.Duration // up to one minute once the worker is free
 	Journalled bool          // acknowledge synced journal before publication
 	Pipelined  bool          // requires Journalled and overlaps one more group with verification
+	// Incremental verifies the base once and then checks changed paths and leaves.
+	// Requires Journalled and immutable files protected throughout the lease.
+	Incremental bool
 }
 
 // GroupWriter holds an exclusive lease until Close. Share it between producers.
@@ -31,11 +34,16 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 	if o.Delay < 0 || o.Delay > time.Minute || o.Requests < 1 || o.Requests > 65536 || o.Bytes < 1 || o.Bytes > 63<<20 {
 		return nil, ErrInvalid
 	}
+	if (o.Pipelined || o.Incremental) && !o.Journalled {
+		return nil, ErrInvalid
+	}
 	action := "group_open"
-	if o.Pipelined {
-		if !o.Journalled {
-			return nil, ErrInvalid
-		}
+	switch {
+	case o.Pipelined && o.Incremental:
+		action = "group_pipeline_incremental"
+	case o.Incremental:
+		action = "group_incremental"
+	case o.Pipelined:
 		action = "group_pipeline"
 	}
 	w := new(GroupWriter)

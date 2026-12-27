@@ -318,3 +318,44 @@ and 24.86 ms for grouped publication. Repeated-key p95 was 3218.05,
 stall. The pipeline still waits for staging and verifies every successor.
 Choose it when early receipts matter and remeasure sustained writes on the
 target storage before enabling it.
+
+## Incremental checkpoint verification
+
+Run `cargo run --locked --release -p indicis --example update_probe -- verify`.
+Use `verify-pipeline` for pipelined writes. The corresponding
+`verify-split` and `verify-split-pipeline` modes reduce the initial leaf
+target from 4,096 to 256 rows. The paired workload above keeps the journal
+policy fixed and alternates full and incremental verification in blocks of
+eight pairs. Each mode has 32 pairs and four writer opens per run. Timing
+excludes the final full snapshot verification and comparison of every record
+with the expected state.
+
+The table reports milliseconds on shared Linux Btrfs storage. Open is the
+median across writer opens. Second measures acknowledgement of the second
+edit. Pair covers both edits through publication. Max is the worst pair
+time. Each row reports the median of each percentile over
+three runs. Compare within each policy and layout because device load differed
+between probes.
+
+| Leaf target | Journal | Verification | Open | Second p95 | Pair p50 | Pair p95 | Pair max |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 4,096 | Serial | Full | 0.19 | 16.67 | 20.00 | 30.54 | 67.34 |
+| 4,096 | Serial | Incremental | 2.65 | 15.47 | 18.23 | 25.13 | 56.02 |
+| 4,096 | Pipelined | Full | 0.40 | 45.86 | 57.28 | 219.19 | 2833.08 |
+| 4,096 | Pipelined | Incremental | 3.42 | 45.22 | 61.24 | 120.49 | 728.77 |
+| 256 | Serial | Full | 1.32 | 196.32 | 97.80 | 395.77 | 1030.24 |
+| 256 | Serial | Incremental | 16.50 | 113.76 | 66.95 | 190.79 | 659.54 |
+| 256 | Pipelined | Full | 1.20 | 23.39 | 77.23 | 102.58 | 312.32 |
+| 256 | Pipelined | Incremental | 27.11 | 28.83 | 43.12 | 61.40 | 152.84 |
+
+The split layout's final snapshot had 3,009 object references. Pipelined
+pair p95 fell in all three runs, while the second acknowledgement p95 rose
+in all three. Verification happens after staging, so early receipts can
+already overlap that work. Serial pair p95 improved in two split runs and
+regressed from 106.44 to 414.48 ms in the other. Device stalls and small
+samples make the tail estimates sensitive to individual writes.
+
+Incremental verification adds a full scan at open. Consider it for long-lived
+writers on protected stores when publication is the bottleneck. The test
+for two sibling leaves checks that only the changed leaf is expanded and that
+a damaged unchanged directory is detected at open and during full recovery.

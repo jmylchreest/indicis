@@ -279,7 +279,12 @@ impl<'a> Transfer<'a> {
     }
 
     fn visit(&mut self, root: Manifest) -> Result<(), Error> {
-        let root = super::ranges::expand(root, |name| self.object(name, Kind::Range, false))?;
+        self.visit_since(root, None)
+    }
+
+    fn visit_since(&mut self, root: Manifest, prior: Option<&Manifest>) -> Result<(), Error> {
+        let root =
+            super::ranges::expand_since(root, prior, |name| self.object(name, Kind::Range, false))?;
         for blocks in root.blocks.into_values() {
             self.blocks(blocks)?;
         }
@@ -475,6 +480,7 @@ pub fn stage_replica(
 pub(super) fn verify_pending(
     source: FileStore,
     root: Manifest,
+    prior: Option<&Manifest>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
     Transfer {
@@ -487,5 +493,5 @@ pub(super) fn verify_pending(
         link: false,
         cancel,
     }
-    .visit(root)
+    .visit_since(root, prior)
 }

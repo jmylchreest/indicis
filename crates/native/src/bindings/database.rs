@@ -31,6 +31,8 @@ pub(super) struct GroupConfig {
 pub(super) enum Action {
     GroupOpen(GroupConfig),
     GroupPipeline(GroupConfig),
+    GroupIncremental(GroupConfig),
+    GroupPipelineIncremental(GroupConfig),
     GroupSubmit {
         id: u64,
         changes: Changes,
@@ -1028,6 +1030,8 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         }
         Action::GroupOpen(_)
         | Action::GroupPipeline(_)
+        | Action::GroupIncremental(_)
+        | Action::GroupPipelineIncremental(_)
         | Action::GroupSubmit { .. }
         | Action::GroupWait { .. }
         | Action::GroupFlush { .. } => return run_group(host, action),
@@ -1609,9 +1613,19 @@ fn search_packed(
 }
 
 fn run_group(host: &Host, action: Action) -> Result<(), Error> {
-    let pipeline = matches!(action, Action::GroupPipeline(_));
+    let pipeline = matches!(
+        action,
+        Action::GroupPipeline(_) | Action::GroupPipelineIncremental(_)
+    );
+    let incremental = matches!(
+        action,
+        Action::GroupIncremental(_) | Action::GroupPipelineIncremental(_)
+    );
     match action {
-        Action::GroupOpen(config) | Action::GroupPipeline(config) => {
+        Action::GroupOpen(config)
+        | Action::GroupPipeline(config)
+        | Action::GroupIncremental(config)
+        | Action::GroupPipelineIncremental(config) => {
             let GroupConfig {
                 path,
                 expected,
@@ -1620,7 +1634,7 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
                 delay_ns,
                 journalled,
             } = config;
-            if pipeline && !journalled {
+            if (pipeline || incremental) && !journalled {
                 return Err(Error::Invalid);
             }
             let options = indicis::GroupOptions {
@@ -1635,12 +1649,12 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
                     indicis::GroupPolicy::Published
                 },
             };
-            store(
-                host,
-                Object::Group(Box::new(indicis::GroupWriter::open(
-                    path, expected, options,
-                )?)),
-            )
+            let writer = if incremental {
+                indicis::GroupWriter::open_incremental(path, expected, options)?
+            } else {
+                indicis::GroupWriter::open(path, expected, options)?
+            };
+            store(host, Object::Group(Box::new(writer)))
         }
         Action::GroupSubmit { id, changes } => {
             let obj = object(id)?;

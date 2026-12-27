@@ -1,5 +1,8 @@
 //! One exclusive lease, a bounded waiting queue and one publishing batch.
-use super::{Arc, Changes, Error, FileStore, Map, Path, Publication, Storage, binary, generation};
+use super::{
+    Arc, Changes, Error, FileStore, Map, Path, Publication, Storage, Verification, binary,
+    generation,
+};
 use std::{
     sync::{Condvar, Mutex, mpsc},
     thread,
@@ -59,6 +62,7 @@ struct Queue {
 }
 #[derive(Default)]
 struct Shared {
+    verification: Verification,
     #[cfg(test)]
     pause: Mutex<Option<mpsc::Receiver<Error>>>,
     queue: Mutex<Queue>,
@@ -82,6 +86,32 @@ impl GroupWriter {
         expected: u64,
         options: GroupOptions,
     ) -> Result<Self, Error> {
+        Self::start(path.as_ref(), expected, options, Verification::Full)
+    }
+
+    /// Verify the entire base under the lease, then verify changed paths and
+    /// all objects referenced by changed leaves. Requires immutable files
+    /// protected from external modification for the lifetime of the writer.
+    /// Restart recovery still verifies full successors.
+    /// # Errors
+    /// Rejects non-journal policies, damaged bases and all errors of [`Self::open`].
+    pub fn open_incremental(
+        path: impl AsRef<Path>,
+        expected: u64,
+        options: GroupOptions,
+    ) -> Result<Self, Error> {
+        if options.policy == GroupPolicy::Published {
+            return Err(Error::Invalid);
+        }
+        Self::start(path.as_ref(), expected, options, Verification::Incremental)
+    }
+
+    fn start(
+        path: &Path,
+        expected: u64,
+        options: GroupOptions,
+        verification: Verification,
+    ) -> Result<Self, Error> {
         if expected == 0
             || !(1..=65536).contains(&options.requests)
             || !(1..=63 << 20).contains(&options.bytes)
@@ -97,7 +127,11 @@ impl GroupWriter {
         if head.version != 4 || store.base.is_some() {
             return Err(Error::Unavailable);
         }
+        if verification == Verification::Incremental {
+            super::super::snapshot::verify_pending(store.share()?, head.clone(), None, &|| false)?;
+        }
         let shared = Arc::new(Shared {
+            verification,
             queue: Mutex::new(Queue {
                 generation: expected,
                 ..Queue::default()
@@ -233,7 +267,14 @@ impl Shared {
                     let _ = reply.send(result);
                 }
             };
-            let result = publish(&mut store, current, changes, options.policy, &mut respond);
+            let result = publish(
+                &mut store,
+                current,
+                changes,
+                options.policy,
+                self.verification,
+                &mut respond,
+            );
             respond(result);
             let next = result?;
             self.published(next, target)?;
@@ -305,6 +346,7 @@ fn publish(
     current: u64,
     changes: Changes,
     policy: GroupPolicy,
+    verification: Verification,
     respond: &mut dyn FnMut(Receipt),
 ) -> Receipt {
     let next = current.checked_add(1).ok_or(Error::Limit)?;
@@ -319,7 +361,7 @@ fn publish(
             &|| false,
         )?;
         respond(Ok(next));
-        super::recover_locked(store.share()?, current, false, &|| false)
+        super::recover_locked(store.share()?, current, verification, &|| false)
     } else {
         super::apply_locked(
             store.share()?,
@@ -330,5 +372,102 @@ fn publish(
             &|| false,
             |_, _| Ok(()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{paged_root, parse_root, snapshot::verify_pending};
+    use super::super::{PENDING, expand_since, hash};
+    use super::*;
+    use crate::{Record, Weights, import_stream_with_leaf_rows, journal_ranges, recover_ranges};
+
+    #[test]
+    fn only_skip_verified_siblings() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let p = dir.path();
+        let key = |bits| {
+            (0..10000)
+                .map(|i| i.to_string())
+                .find(|id| hash("n", id) & 63 == bits)
+                .expect("key")
+        };
+        let a = key(0);
+        let b = key(32);
+        import_stream_with_leaf_rows(
+            p,
+            Weights::default(),
+            [
+                Ok(Record::new("n", &a, "one")),
+                Ok(Record::new("n", &b, "two")),
+            ],
+            scratch.path(),
+            1,
+            || false,
+        )?;
+        let store = FileStore::open_readonly(p)?;
+        let prior = paged_root(&store, 1)?;
+        assert_eq!(prior.ranges.len(), 1);
+        let options = GroupOptions {
+            policy: GroupPolicy::Journalled,
+            requests: 1,
+            bytes: 4096,
+            delay: Duration::ZERO,
+        };
+        let edits = || Changes {
+            records: vec![Record::new("n", &a, "replacement")],
+            delete: vec![],
+        };
+        let writer = GroupWriter::open_incremental(p, 1, options)?;
+        assert_eq!(writer.commit(edits())?, 2);
+        assert_eq!(writer.flush()?, 2);
+        drop(writer);
+        let root = paged_root(&store, 2)?;
+        let all = expand_since(root.clone(), None, |name| store.get(name))?;
+        let changed = expand_since(root.clone(), Some(&prior), |name| store.get(name))?;
+        assert_eq!(all.directory.len(), 2);
+        assert_eq!(changed.directory.len(), 1);
+        let mut same = root.clone();
+        same.generation += 1;
+        assert!(
+            expand_since(same, Some(&root), |_| Err(Error::Invalid))?
+                .directory
+                .is_empty()
+        );
+        let sibling = all
+            .directory
+            .iter()
+            .find(|(id, _)| !changed.directory.contains_key(id))
+            .expect("sibling")
+            .1;
+        let damage = |name: &str| {
+            let bytes = store.get(name).expect("directory");
+            std::fs::write(p.join(name), b"broken").expect("damage");
+            bytes
+        };
+        let name = &changed.directory.values().next().expect("changed").name;
+        let saved = damage(name);
+        assert_eq!(
+            verify_pending(store.share()?, root.clone(), Some(&prior), &|| false),
+            Err(Error::Invalid)
+        );
+        std::fs::write(p.join(name), saved.as_slice()).expect("restore");
+        let saved = damage(&sibling.name);
+        assert!(matches!(
+            GroupWriter::open_incremental(p, 2, options),
+            Err(Error::Invalid)
+        ));
+        verify_pending(store.share()?, root, Some(&prior), &|| false)?;
+        std::fs::write(p.join(&sibling.name), saved.as_slice()).expect("restore");
+        journal_ranges(p, 2, edits(), || false)?;
+        let staged = parse_root(&store.get(PENDING)?)?;
+        assert_eq!(staged.generation, 3);
+        let saved = damage(&sibling.name);
+        assert_eq!(recover_ranges(p, || false), Err(Error::Invalid));
+        assert_eq!(store.latest_generation()?, 2);
+        std::fs::write(p.join(&sibling.name), saved.as_slice()).expect("restore");
+        assert_eq!(recover_ranges(p, || false), Ok(3));
+        Ok(())
     }
 }

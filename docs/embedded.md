@@ -489,7 +489,7 @@ The delay does not bound disk time or the wait behind a preceding publication.
   Go checks cancellation before admission. Accepted edits run to completion.
 - Rust `GroupPolicy::Published` (Go `Journalled: false`) acknowledges the
   published generation. `Journalled` acknowledges the synced edit log first.
-  The same worker then replays, verifies the full successor and publishes it
+  By default the same worker replays, verifies the full successor and publishes it
   before processing the next group. Readers can still see the previous head.
 - Rust `GroupPolicy::Pipelined` (Go `Journalled: true, Pipelined: true`)
   adds a checkpoint thread. Once the first root is staged and synced, the
@@ -519,6 +519,28 @@ and verifies each full successor. Recovery can publish the first generation
 before reporting a damaged second log. Keep the directory intact and repair
 the failure before retrying. Pending-edit views and manual journal extension
 are unavailable during pipeline recovery.
+
+#### Incremental checkpoint verification
+
+For a long-lived journalled writer on protected immutable storage, use
+Rust `GroupWriter::open_incremental` or Go `GroupOptions{Journalled: true,
+Incremental: true, Requests: 8, Bytes: 1048576}`. Both serial and pipelined
+journalling support this option. A published-only writer rejects it.
+
+Opening the writer verifies the entire current generation under the exclusive
+lease. For each subsequent checkpoint the verifier compares the staged tree
+with its direct predecessor. It skips a subtree only when the content address
+matches at the same routing position. Changed branches are checked down to
+the leaves, including the full directories, blocks and postings referenced by
+each changed leaf. A split or a newly created branch gets checked in full.
+
+Keep the files immutable for the lifetime of the lease. A writer lease excludes
+other cooperating writers. It cannot detect external changes or latent damage
+in skipped files. Run independent full snapshot checks and use the default
+writer when every checkpoint must check all stored data. Reopening pays the
+full scan again. Ordinary restart recovery verifies full pending successors
+even when the writer used incremental verification. No extra on-disk state
+or persisted trust flag is required.
 
 For a previously verified and protected v4 base, Rust `recover_changed_ranges` can skip unchanged top-level range trees before publication. It still verifies whole changed trees and fully verifies an already published successor. Use ordinary recovery when the base could have changed or been damaged. Keep independent full integrity checks.
 

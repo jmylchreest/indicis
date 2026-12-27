@@ -442,10 +442,12 @@ func TestFrequencyScratch(t *testing.T) {
 
 func TestGroupWriter(t *testing.T) {
 	for _, pipeline := range []bool{false, true} {
-		t.Run(strconv.FormatBool(pipeline), func(t *testing.T) { testGroupWriter(t, pipeline) })
+		for _, incremental := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pipeline=%t/incremental=%t", pipeline, incremental), func(t *testing.T) { testGroupWriter(t, pipeline, incremental) })
+		}
 	}
 }
-func testGroupWriter(t *testing.T, pipeline bool) {
+func testGroupWriter(t *testing.T, pipeline, incremental bool) {
 	ctx := context.Background()
 	client := NativeClient{}
 	dir := t.TempDir()
@@ -460,7 +462,7 @@ func testGroupWriter(t *testing.T, pipeline bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := client.OpenGroupWriter(ctx, dir, 1, GroupOptions{Requests: 8, Bytes: 4096, Delay: time.Minute, Journalled: true, Pipelined: pipeline})
+	w, err := client.OpenGroupWriter(ctx, dir, 1, GroupOptions{Requests: 8, Bytes: 4096, Delay: time.Minute, Journalled: true, Pipelined: pipeline, Incremental: incremental})
 	if err != nil {
 		t.Fatal(err)
 	}

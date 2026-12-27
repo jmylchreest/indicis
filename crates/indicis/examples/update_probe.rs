@@ -5,8 +5,13 @@ use indicis::{
 };
 use std::time::Instant;
 fn main() -> Result<(), indicis::Error> {
-    if std::env::args().nth(1).as_deref() == Some("pairs") {
-        return pairs();
+    match std::env::args().nth(1).as_deref() {
+        Some("pairs") => return pairs(None, 4096),
+        Some("verify") => return pairs(Some(indicis::GroupPolicy::Journalled), 4096),
+        Some("verify-pipeline") => return pairs(Some(indicis::GroupPolicy::Pipelined), 4096),
+        Some("verify-split") => return pairs(Some(indicis::GroupPolicy::Journalled), 256),
+        Some("verify-split-pipeline") => return pairs(Some(indicis::GroupPolicy::Pipelined), 256),
+        _ => (),
     }
     if std::env::args().nth(1).as_deref() == Some("groups") {
         return groups();
@@ -286,7 +291,7 @@ fn verify_group(path: &std::path::Path, head: u64, hot: bool) -> Result<(), indi
 
 // Alternate order on one store. Draining each pair isolates the latency of a
 // follower from the steady-state throughput limit of full verification.
-fn pairs() -> Result<(), indicis::Error> {
+fn pairs(compare: Option<indicis::GroupPolicy>, leaf_rows: usize) -> Result<(), indicis::Error> {
     use indicis::{
         GroupOptions,
         GroupPolicy::{Journalled, Pipelined},
@@ -295,31 +300,36 @@ fn pairs() -> Result<(), indicis::Error> {
     let dir = tempfile::tempdir().expect("store");
     let scratch = tempfile::tempdir().expect("scratch");
     let path = dir.path();
-    import_stream(
+    indicis::import_stream_with_leaf_rows(
         path,
         Weights::default(),
         (0..131_072).map(|i| Ok(Record::new("n", i.to_string(), "original"))),
         scratch.path(),
+        leaf_rows,
         || false,
     )?;
     let mut head = 1;
     let mut expected = std::collections::BTreeMap::new();
     let mut samples = [Vec::new(), Vec::new()];
-    for policy in [Journalled, Pipelined, Pipelined, Journalled]
-        .into_iter()
-        .cycle()
-        .take(8)
-    {
-        let w = GroupWriter::open(
-            path,
-            head,
-            GroupOptions {
-                requests: 1,
-                bytes: 1 << 20,
-                delay: std::time::Duration::ZERO,
-                policy,
-            },
-        )?;
+    let mut opens = [Vec::new(), Vec::new()];
+    let modes = compare.map_or([(Journalled, false), (Pipelined, false)], |p| {
+        [(p, false), (p, true)]
+    });
+    for index in [0, 1, 1, 0].into_iter().cycle().take(8) {
+        let (policy, incremental) = modes[index];
+        let options = GroupOptions {
+            requests: 1,
+            bytes: 1 << 20,
+            delay: std::time::Duration::ZERO,
+            policy,
+        };
+        let opening = Instant::now();
+        let w = if incremental {
+            GroupWriter::open_incremental(path, head, options)?
+        } else {
+            GroupWriter::open(path, head, options)?
+        };
+        opens[index].push(opening.elapsed());
         for _ in 0..8 {
             let mut edit = |n: u64| {
                 let id = (n * 797 % 131_072).to_string();
@@ -340,10 +350,14 @@ fn pairs() -> Result<(), indicis::Error> {
             let latency = follower.elapsed();
             let both = start.elapsed();
             assert_eq!(w.flush()?, head);
-            samples[usize::from(policy == Pipelined)].push([latency, both, start.elapsed()]);
+            samples[index].push([latency, both, start.elapsed()]);
         }
     }
-    verify_snapshot(path, head, || false)?;
+    let report = verify_snapshot(path, head, || false)?;
+    println!(
+        "objects {} verified bytes {}",
+        report.verified_objects, report.verified_bytes
+    );
     let mut db =
         indicis::Database::open(indicis::FileStore::open(path)?, indicis::Options::default())?;
     assert_eq!(
@@ -361,7 +375,12 @@ fn pairs() -> Result<(), indicis::Error> {
         131_072
     );
     assert!(expected.is_empty());
-    for (policy, rows) in [Journalled, Pipelined].into_iter().zip(samples) {
+    for (index, rows) in samples.into_iter().enumerate() {
+        let (policy, incremental) = modes[index];
+        println!(
+            "{policy:?} incremental {incremental} opens {:?}",
+            opens[index]
+        );
         for (i, label) in ["follower", "both", "published"].iter().enumerate() {
             let mut times: Vec<_> = rows.iter().map(|row| row[i]).collect();
             times.sort_unstable();

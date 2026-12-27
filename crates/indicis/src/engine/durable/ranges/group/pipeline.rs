@@ -1,6 +1,6 @@
 //! LOG fences older writers. Each slot is bound to the exact synced root of
 //! its predecessor. Only the publisher retires a slot, after durable visibility.
-use super::super::{LOG, PENDING, log_base, recover_one, write_log};
+use super::super::{LOG, PENDING, Verification, log_base, recover_one, write_log};
 use super::{Error, FileStore, GroupOptions, Shared, Storage, generation, mpsc, thread};
 
 pub(in super::super) const FENCE: &[u8] = b"IGROUP01";
@@ -36,7 +36,7 @@ pub(in super::super) fn recover_pipeline(
         current = recover_one(
             store.share()?,
             current,
-            false,
+            Verification::Full,
             cancel,
             slot(n),
             STAGED,
@@ -49,7 +49,7 @@ pub(in super::super) fn recover_pipeline(
         current = recover_one(
             store.share()?,
             current,
-            false,
+            Verification::Full,
             cancel,
             slot(next),
             STAGED,
@@ -76,7 +76,7 @@ impl Shared {
             let published = recover_one(
                 checkpoint.share()?,
                 base,
-                false,
+                self.verification,
                 &|| false,
                 slot(next),
                 STAGED,

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Rust and Go journalled group writers can [verify changed range paths](docs/embedded.md#incremental-checkpoint-verification) after checking the full base once under the writer lease.
 - Rust and Go v4 writers can [group concurrent edits](docs/embedded.md#group-commit) with a bounded queue and wait for journal sync or publication. Optional pipelining lets the next group sync during verification of its predecessor.
 - Rust and Go can [size and cluster v4 pages](docs/embedded.md#byte-targets-and-online-repacking), refresh ordered covers from unchanged roots and share a workspace limit across readers. Full readers accept an explicit decoded input limit.
 - Ordered covering reads buffer offsets and data. Go requests framed field values and accepts older JSON replies.

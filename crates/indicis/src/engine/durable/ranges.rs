@@ -132,21 +132,53 @@ fn put(store: &mut impl Storage, id: u64, node: Node) -> Result<String, Error> {
 }
 
 pub(super) fn expand(
+    root: Manifest,
+    read: impl FnMut(&str) -> Result<Zeroizing<Vec<u8>>, Error>,
+) -> Result<Manifest, Error> {
+    expand_since(root, None, read)
+}
+
+// A hash authenticates the entire subtree at this position. Only compare
+// siblings reached through a checked parent at the same routing prefix.
+pub(super) fn expand_since(
     mut root: Manifest,
+    prior: Option<&Manifest>,
     mut read: impl FnMut(&str) -> Result<Zeroizing<Vec<u8>>, Error>,
 ) -> Result<Manifest, Error> {
     if root.version != 4 || root.ranges.is_empty() {
         return Ok(root);
     }
-    let mut todo: Vec<_> = std::mem::take(&mut root.ranges).into_iter().collect();
+    let prior = prior.filter(|p| {
+        p.version == 4
+            && p.generation.checked_add(1) == Some(root.generation)
+            && p.summaries.is_some() == root.summaries.is_some()
+    });
+    let mut todo: Vec<_> = std::mem::take(&mut root.ranges)
+        .into_iter()
+        .map(|(id, name)| {
+            let old = prior.and_then(|p| p.ranges.get(&id)).cloned();
+            (id, name, old)
+        })
+        .collect();
     let mut total = 0usize;
-    while let Some((id, name)) = todo.pop() {
+    while let Some((id, name, old)) = todo.pop() {
+        if old.as_ref() == Some(&name) {
+            continue;
+        }
         match parse(id, &name, &read(&name)?, root.summaries.is_some())? {
             Node::Branch(pair) => {
                 root.splits.push(id);
-                for (child, n) in children(id).into_iter().zip(pair) {
+                let previous = if let Some(key) = old
+                    && let Node::Branch(nodes) =
+                        parse(id, &key, &read(&key)?, root.summaries.is_some())?
+                {
+                    nodes
+                } else {
+                    [None, None]
+                };
+                for ((child, n), before) in children(id).into_iter().zip(pair).zip(previous) {
                     if let Some(key) = n {
-                        todo.push((child, key));
+                        todo.push((child, key, before));
                     }
                 }
             }
@@ -811,22 +843,37 @@ fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64,
     {
         return group::recover_pipeline(store, current, cancel);
     }
-    recover_locked(store, current, trusted, cancel)
+    let verification = if trusted {
+        Verification::ChangedRanges
+    } else {
+        Verification::Full
+    };
+    recover_locked(store, current, verification, cancel)
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Verification {
+    #[default]
+    Full,
+    ChangedRanges,
+    Incremental,
 }
 
 fn recover_locked(
     store: FileStore,
     current: u64,
-    trusted: bool,
+    verification: Verification,
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, Error> {
-    recover_one(store, current, trusted, cancel, LOG, PENDING, |_| Ok(()))
+    recover_one(store, current, verification, cancel, LOG, PENDING, |_| {
+        Ok(())
+    })
 }
 
 fn recover_one(
     mut store: FileStore,
     current: u64,
-    trusted: bool,
+    verification: Verification,
     cancel: &dyn Fn() -> bool,
     log: &str,
     marker: &'static str,
@@ -867,15 +914,18 @@ fn recover_one(
     if current == next && store.get(&name)? != bytes {
         return Err(Error::Expired);
     }
-    if trusted && current != next {
+    let prior = if current != next && verification != Verification::Full {
         let prior = super::paged_root(&store, current)?;
-        if prior.version == 4 {
+        if verification == Verification::ChangedRanges && prior.version == 4 {
             root.ranges
                 .retain(|id, name| prior.ranges.get(id) != Some(name));
         }
-    }
+        (verification == Verification::Incremental).then_some(prior)
+    } else {
+        None
+    };
     staged(&bytes)?;
-    super::snapshot::verify_pending(store.share()?, root, cancel)?;
+    super::snapshot::verify_pending(store.share()?, root, prior.as_ref(), cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
