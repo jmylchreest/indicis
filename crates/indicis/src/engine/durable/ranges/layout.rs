@@ -19,7 +19,7 @@ pub(super) fn rows(store: &FileStore) -> Result<usize, Error> {
 
 const PAGES: &str = "range-pages-v1";
 /// Local packing hints. Routing and record identities stay independent of clustering.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageLayout {
     /// Estimated uncompressed bytes per independent block. Zero uses the existing limit.
@@ -37,6 +37,7 @@ impl PageLayout {
         Ok(())
     }
 }
+#[derive(Clone)]
 pub(super) struct Packing {
     rows: usize,
     pages: PageLayout,

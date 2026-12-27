@@ -962,13 +962,18 @@ impl<S: Storage> Database<S> {
     }
     // Estimated row sizes omit dictionary growth, JSON escaping and codec
     // overhead. Retry only sizing errors before any backend operation.
-    fn pack_chunk(&mut self, chunks: &mut Vec<Block>, rows: &[&Record]) -> Result<(), Error> {
-        match Self::encode_chunk(rows, self.compression()) {
+    fn pack_chunk(
+        &mut self,
+        chunks: &mut Vec<Block>,
+        rows: &[&Record],
+        monitor: Option<&ranges::Monitor>,
+    ) -> Result<(), Error> {
+        match Self::encode_chunk(rows, self.compression(), monitor) {
             Ok(data) => chunks.push(self.put_chunk(rows, &data)?),
             Err(Error::Limit) if rows.len() > 1 => {
                 let (a, b) = rows.split_at(rows.len() / 2);
-                self.pack_chunk(chunks, a)?;
-                self.pack_chunk(chunks, b)?;
+                self.pack_chunk(chunks, a, monitor)?;
+                self.pack_chunk(chunks, b, monitor)?;
             }
             Err(error) => return Err(error),
         }
@@ -976,11 +981,23 @@ impl<S: Storage> Database<S> {
     }
     #[cfg(test)]
     fn write_chunk(&mut self, rows: &[&Record]) -> Result<Block, Error> {
-        self.put_chunk(rows, &Self::encode_chunk(rows, self.compression())?)
+        self.put_chunk(rows, &Self::encode_chunk(rows, self.compression(), None)?)
     }
-    fn encode_chunk(rows: &[&Record], level: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
+    fn encode_chunk(
+        rows: &[&Record],
+        level: u32,
+        monitor: Option<&ranges::Monitor>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let Some(m) = monitor else {
+            return codec::encode(binary::encode(rows)?, level);
+        };
+        let start = std::time::Instant::now();
         let raw = binary::encode(rows)?;
-        codec::encode(raw, level)
+        m.add(start, |s| &mut s.encode_ns);
+        let start = std::time::Instant::now();
+        let result = codec::encode(raw, level);
+        m.add(start, |s| &mut s.codec_ns);
+        result
     }
     fn put_chunk(&mut self, rows: &[&Record], data: &[u8]) -> Result<Block, Error> {
         let level = self.compression();
@@ -1070,7 +1087,7 @@ impl<S: Storage> Database<S> {
         // The newest page is an independent authenticated object. Older pages
         // stay large to preserve compression and bound directory growth.
         let sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
-        self.pack_rows(&mut chunks, sorted, compact || blocks.is_empty())?;
+        self.pack_rows(&mut chunks, sorted, compact || blocks.is_empty(), None)?;
         Ok(chunks)
     }
     fn pack_rows(
@@ -1078,6 +1095,7 @@ impl<S: Storage> Database<S> {
         chunks: &mut Vec<Block>,
         mut sorted: Vec<&Record>,
         compact: bool,
+        monitor: Option<&ranges::Monitor>,
     ) -> Result<(), Error> {
         sorted.sort_unstable_by(|a, b| {
             b.time
@@ -1095,7 +1113,7 @@ impl<S: Storage> Database<S> {
         for row in sorted {
             let length = binary::estimated_size(row);
             if !part.is_empty() && (size + length >= CHUNK || part.len() >= capacity) {
-                self.pack_chunk(chunks, &part)?;
+                self.pack_chunk(chunks, &part, monitor)?;
                 capacity = binary::ROWS;
                 part.clear();
                 size = 2;
@@ -1104,7 +1122,7 @@ impl<S: Storage> Database<S> {
             size += length;
         }
         if !part.is_empty() {
-            self.pack_chunk(chunks, &part)?;
+            self.pack_chunk(chunks, &part, monitor)?;
         }
         Ok(())
     }
@@ -1561,7 +1579,7 @@ mod legacy {
             .collect();
         for n in [binary::ROWS - 1, binary::ROWS, binary::ROWS + 1] {
             let mut blocks = Vec::new();
-            db.pack_chunk(&mut blocks, &rows[..n].iter().collect::<Vec<_>>())
+            db.pack_chunk(&mut blocks, &rows[..n].iter().collect::<Vec<_>>(), None)
                 .expect("pack");
             assert_eq!(blocks.len(), n.div_ceil(binary::ROWS));
             let mut count = 0;

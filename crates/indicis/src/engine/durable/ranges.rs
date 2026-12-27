@@ -296,6 +296,56 @@ impl Writer<'_> {
             Ok(())
         }
     }
+    fn roots(&mut self, touched: Map<u64, Edits>) -> Result<bool, Error> {
+        let mut changed = false;
+        for (id, edits) in touched {
+            let old = self.db.head.ranges.remove(&id);
+            let updated = self.edit(id, old.clone(), edits, false)?;
+            changed |= updated != old;
+            if let Some(name) = updated {
+                self.db.head.ranges.insert(id, name);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn construct(&mut self, mut touched: Map<u64, Edits>) -> Result<bool, Error> {
+        if touched.len() < 2 || !self.db.store.monitor.as_ref().is_some_and(|m| m.parallel()) {
+            return self.roots(touched);
+        }
+        // Only live checkpoint writers opt in. Recovery and cancellable callers
+        // stay serial. Both sets of names share the parent's directory barrier.
+        let split = *touched
+            .keys()
+            .nth(touched.len() / 2)
+            .ok_or(Error::Invalid)?;
+        let other = touched.split_off(&split);
+        let mut store = self.db.store.share()?;
+        store.begin_objects();
+        let mut head = self.db.head.clone();
+        head.ranges = self.db.head.ranges.split_off(&split);
+        let block_rows = self.block_rows.clone();
+        let leaf_rows = self.leaf_rows;
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let mut writer = Writer {
+                        db: Database::from_manifest(store, head, Options::default()),
+                        block_rows,
+                        leaf_rows,
+                        cancel: &|| false,
+                    };
+                    let changed = writer.roots(other)?;
+                    Ok::<_, Error>((changed, writer.db.head.ranges))
+                })
+                .map_err(|_| Error::Unavailable)?;
+            let local = self.roots(touched);
+            let (changed, ranges) = worker.join().map_err(|_| Error::Unavailable)??;
+            self.db.head.ranges.extend(ranges);
+            Ok(local? || changed)
+        })
+    }
+
     fn build(&mut self, id: u64, rows: Edits) -> Result<Option<String>, Error> {
         self.check()?;
         if rows.is_empty() {
@@ -309,6 +359,8 @@ impl Writer<'_> {
             let [left, right] = divide(id, rows);
             Node::Branch([self.build(a, left)?, self.build(b, right)?])
         } else {
+            let packing = self.db.store.clock();
+            let monitor = self.db.store.monitor.clone();
             let mut blocks = Vec::new();
             let mut records: Vec<_> = rows.values().flatten().map(AsRef::as_ref).collect();
             if self.block_rows.groups(&mut records) {
@@ -316,11 +368,16 @@ impl Writer<'_> {
                 while !rest.is_empty() {
                     self.check()?;
                     let (part, next) = rest.split_at(self.block_rows.end(rest));
-                    self.db.pack_rows(&mut blocks, part.to_vec(), false)?;
+                    self.db
+                        .pack_rows(&mut blocks, part.to_vec(), false, monitor.as_deref())?;
                     rest = next;
                 }
             } else {
-                self.db.pack_rows(&mut blocks, records, true)?;
+                self.db
+                    .pack_rows(&mut blocks, records, true, monitor.as_deref())?;
+            }
+            if let Some((m, start)) = packing {
+                m.add(start, |s| &mut s.pack_ns);
             }
             self.db.write_keys = WriteKeys::default();
             let compression = self.db.compression();
@@ -354,8 +411,13 @@ impl Writer<'_> {
             return Ok(old);
         }
         if let Some(name) = old {
+            let routing = self.db.store.clock();
             let data = self.db.store.get(&name)?;
-            match parse(id, &name, &data, self.db.head.summaries.is_some())? {
+            let node = parse(id, &name, &data, self.db.head.summaries.is_some())?;
+            if let Some((m, start)) = routing {
+                m.add(start, |s| &mut s.routing_ns);
+            }
+            match node {
                 Node::Branch([l, r]) => {
                     let [a, b] = children(id);
                     let [left, right] = divide(id, edits);
@@ -383,6 +445,7 @@ impl Writer<'_> {
         edits: Edits,
         insert_only: bool,
     ) -> Result<Option<String>, Error> {
+        let reading = self.db.store.clock();
         let mut rows = Edits::new();
         let mut staged = None;
         let mut count = 0usize;
@@ -436,6 +499,9 @@ impl Writer<'_> {
         }
         if count != expected || summary.is_some_and(|s| s != mask) {
             return Err(Error::Invalid);
+        }
+        if let Some((m, start)) = reading {
+            m.add(start, |s| &mut s.leaf_read_ns);
         }
         if staged.is_some() {
             staged = self.edit(id, staged, rows, true)?;
@@ -663,15 +729,7 @@ pub(super) fn apply_locked(
         cancel,
     };
     writer.db.store.begin_objects();
-    let mut roots_changed = false;
-    for (id, edits) in touched {
-        let old = writer.db.head.ranges.remove(&id);
-        let updated = writer.edit(id, old.clone(), edits, false)?;
-        roots_changed |= updated != old;
-        if let Some(name) = updated {
-            writer.db.head.ranges.insert(id, name);
-        }
-    }
+    let roots_changed = writer.construct(touched)?;
     writer.db.head.generation = next;
     writer.db.head.compression = Some(writer.db.compression());
     writer.check()?;

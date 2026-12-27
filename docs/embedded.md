@@ -585,6 +585,21 @@ supporting this format for recovery, including after an idle crash.
 Recovery verifies and publishes in order. A damaged second slot can
 leave the first published and the writer blocked pending repair.
 
+For a checkpoint spanning at least two top-level ranges, Rust
+`GroupWriter::open_parallel(path, expected, options, incremental)` or
+Go `CheckpointOptions{Parallel: true, ...}` lets one helper thread build
+half the touched ranges. This works with either checkpoint policy.
+The final Rust argument enables the same verification contract as
+`open_incremental`. Leave it false for full verification.
+
+Parallel construction can use two leaf workspaces and an extra thread
+per active checkpoint. The writer joins both halves before the directory
+sync and publishes one generation. A failure on either side prevents
+publication. Recovery builds serially. One touched range always uses
+one worker. Keep the default single worker for scattered writes unless
+[measurements on your volume](benchmarks/modular-storage.md#checkpoint-workers)
+show a benefit.
+
 For any group policy, `submit_wait` (Go `SubmitWait`) accepts a capacity
 timeout from zero to one minute. A blocked producer asks the worker to take
 the partial group and waits until there is room. Admission order determines
@@ -608,6 +623,13 @@ journal sync per generation through durable publication. Unix directory
 sync time overlaps these phases. Backlog counts accepted submissions
 through completion of publication and cleanup. Queue bytes measure
 encoded admission cost. These counters exclude caller-side retries.
+
+Construction statistics sum time across workers. Routing covers old
+range nodes. Leaf reads include decoding and validation. Packing includes
+binary encoding, codec work, record block installation and fingerprints.
+Object counts and bytes cover newly installed immutable files, excluding
+journals and publication markers. Object time includes file sync. These
+measurements overlap and can exceed elapsed stage time.
 
 #### Incremental checkpoint verification
 

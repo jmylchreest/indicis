@@ -474,5 +474,62 @@ separate leaf reconstruction, encoding and file persistence.
 The second pair sampled Linux process VmHWM every 50 ms, including
 import and parity checks. Peaks were 20,356 KiB loaded and 21,508 KiB
 idle. The first pair reported 20,700 KiB idle and 1,003,432 KiB loaded
-via child resource usage. The high outlier remains unexplained. These
-are whole runs across policies and cannot establish a memory bound.
+via child resource usage. The high sample is unreliable.
+The shell can pass peak child usage from the preceding build to the
+last benchmark wrapper. See [checkpoint workers](#checkpoint-workers)
+for per-process measurements. Whole runs across policies cannot
+establish a memory bound.
+
+## Checkpoint workers
+
+Build with `cargo build --locked --release -p indicis --example update_probe`.
+Run `python3 scripts/checkpoint-capacity.py target/release/examples/update_probe workers`
+on Linux. Add `--load` for the competing 4 KiB writer described above.
+Set TMPDIR on the volume being tested. Both the competing file and
+the disposable store use that location.
+
+The fixture, full verification and parity checks match the construction
+probe above. Each 128-edit pass publishes eight checkpoints. The probe
+uses the serial checkpoint policy so only construction concurrency
+varies. It runs one, two, two, one, two, one, one and two workers for
+each key distribution. Two workers share one publication barrier.
+They split by touched top-level range count, so an uneven workload
+can leave one worker idle.
+
+The timed runs used idle, load, load and idle order. Each row combines
+eight passes. Edits/s includes flush. Receipt is the mean of per-pass
+receipt p95s in ms. Files and KiB are mean newly installed immutable
+objects and their combined size per pass. Other columns show mean ms
+per pass. Stage is elapsed construction time. Sync counts immutable
+file sync time across workers and can exceed Stage. Read includes
+decoding and validating existing leaves. Encode and Codec use only
+the second pair of runs because those timers were added after the
+first pair.
+
+| Run | Keys | Workers | Edits/s | Receipt | Files | KiB | Stage | Sync | Routing | Read | Encode | Codec |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle | scattered | 1 | 71 | 260 | 776 | 442 | 1422.3 | 1185.3 | 6.8 | 50.2 | 15.2 | 3.2 |
+| idle | scattered | 2 | 74 | 257 | 776 | 443 | 1316.9 | 2158.2 | 7.5 | 53.7 | 15.4 | 3.2 |
+| idle | hot | 1 | 84 | 234 | 384 | 244 | 963.4 | 808.2 | 3.1 | 25.9 | 5.6 | 1.2 |
+| idle | hot | 2 | 113 | 143 | 384 | 244 | 731.0 | 1165.5 | 3.2 | 25.5 | 5.9 | 1.3 |
+| load | scattered | 1 | 63 | 276 | 776 | 442 | 1613.5 | 1353.3 | 7.4 | 54.7 | 16.2 | 3.4 |
+| load | scattered | 2 | 54 | 359 | 776 | 443 | 1886.8 | 3181.3 | 7.4 | 51.7 | 16.0 | 3.6 |
+| load | hot | 1 | 69 | 257 | 384 | 244 | 1315.8 | 1160.8 | 2.9 | 24.3 | 6.6 | 1.5 |
+| load | hot | 2 | 106 | 172 | 384 | 244 | 715.3 | 1125.3 | 3.8 | 29.3 | 7.9 | 1.6 |
+
+Serial file sync accounted for 83–88% of construction. Scattered updates
+installed 776 immutable objects for only 128 edits. Under contention two
+workers improved hot-key throughput from 69 to 106 edits/s while scattered
+throughput fell from 63 to 54. Idle hot-key results changed direction
+between runs. Test on the intended filesystem before enabling this option.
+The next opportunity is to reduce how many files each checkpoint installs
+while preserving independent reads and durable publication.
+
+Separate memory runs measured the probe PID with Linux wait4. Whole
+process peaks were 20,160 KiB without the competing writer and 19,240
+KiB with it, including import and parity checks across both worker
+counts. These runs overlapped other verification and are excluded
+from the timing table. The old cumulative child measurement followed
+the build when run order reversed. A control wrapper started with
+58,320 KiB already recorded after a preceding allocation, while wait4
+reported only 9,636 KiB for its child. Use the PID-specific value.

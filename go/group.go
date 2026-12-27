@@ -11,6 +11,7 @@ import (
 
 // CheckpointOptions groups separately synced batches into one visible generation.
 type CheckpointOptions struct {
+	Parallel bool          // allow two independent ranges to be constructed concurrently
 	Batches  int           // 1..65536 durable groups
 	Bytes    int           // at least GroupOptions.Bytes and at most 63 MiB
 	Interval time.Duration // positive, up to one minute after the first sync
@@ -77,7 +78,7 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 		"journalled": o.Journalled,
 	}
 	if c := o.Checkpoint; c != nil {
-		req["checkpoint"] = map[string]any{"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval, "incremental": o.Incremental}
+		req["checkpoint"] = map[string]any{"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval, "incremental": o.Incremental, "parallel": c.Parallel}
 	}
 	_, err := native.DatabaseCall(context.Background(), req, &w.id)
 	if err != nil {
@@ -228,6 +229,15 @@ type GroupStats struct {
 	JournalGroups   uint64 `json:"journal_groups"`
 	JournalNS       uint64 `json:"journal_ns"`
 	StageNS         uint64 `json:"stage_ns"`
+	RoutingNS       uint64 `json:"routing_ns"`
+	LeafReadNS      uint64 `json:"leaf_read_ns"`
+	PackNS          uint64 `json:"pack_ns"`
+	EncodeNS        uint64 `json:"encode_ns"`
+	CodecNS         uint64 `json:"codec_ns"`
+	ObjectNS        uint64 `json:"object_ns"`
+	ObjectSyncNS    uint64 `json:"object_sync_ns"`
+	Objects         uint64 `json:"objects"`
+	ObjectBytes     uint64 `json:"object_bytes"`
 	VerifyNS        uint64 `json:"verify_ns"`
 	DirectorySyncNS uint64 `json:"directory_sync_ns"`
 	PublicationNS   uint64 `json:"publication_ns"`

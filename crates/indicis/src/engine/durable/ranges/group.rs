@@ -117,7 +117,7 @@ impl GroupWriter {
         expected: u64,
         options: GroupOptions,
     ) -> Result<Self, Error> {
-        Self::start(path.as_ref(), expected, options, Verification::Full)
+        Self::start(path.as_ref(), expected, options, Verification::Full, false)
     }
 
     /// Verify the entire base under the lease, then verify changed paths and
@@ -134,7 +134,37 @@ impl GroupWriter {
         if options.policy == GroupPolicy::Published {
             return Err(Error::Invalid);
         }
-        Self::start(path.as_ref(), expected, options, Verification::Incremental)
+        Self::start(
+            path.as_ref(),
+            expected,
+            options,
+            Verification::Incremental,
+            false,
+        )
+    }
+
+    /// Build up to two independent ranges concurrently under one lease.
+    /// The incremental option has the same requirements as [`Self::open_incremental`].
+    /// # Errors
+    /// Rejects policies without checkpoint limits and all errors of [`Self::open`].
+    pub fn open_parallel(
+        path: impl AsRef<Path>,
+        expected: u64,
+        options: GroupOptions,
+        incremental: bool,
+    ) -> Result<Self, Error> {
+        if !matches!(
+            options.policy,
+            GroupPolicy::Checkpointed { .. } | GroupPolicy::AsyncCheckpointed { .. }
+        ) {
+            return Err(Error::Invalid);
+        }
+        let verification = if incremental {
+            Verification::Incremental
+        } else {
+            Verification::Full
+        };
+        Self::start(path.as_ref(), expected, options, verification, true)
     }
 
     fn start(
@@ -142,6 +172,7 @@ impl GroupWriter {
         expected: u64,
         options: GroupOptions,
         verification: Verification,
+        parallel: bool,
     ) -> Result<Self, Error> {
         if expected == 0
             || !(1..=65536).contains(&options.requests)
@@ -179,6 +210,7 @@ impl GroupWriter {
             super::super::snapshot::verify_pending(store.share()?, head.clone(), None, &|| false)?;
         }
         let shared = Arc::new(Shared {
+            monitor: Arc::new(Monitor::new(parallel)),
             verification,
             queue: Mutex::new(Queue {
                 generation: expected,
@@ -516,6 +548,87 @@ mod tests {
     use super::super::{PENDING, expand_since, hash};
     use super::*;
     use crate::{Record, Weights, import_stream_with_leaf_rows, journal_ranges, recover_ranges};
+
+    #[test]
+    fn parallel_roots_match_serial_and_failed_half_recovers() -> Result<(), Error> {
+        let keys: Vec<_> = (0..4u64)
+            .map(|bits| {
+                (0..10000)
+                    .map(|i| i.to_string())
+                    .find(|id| hash("n", id) & 31 == bits)
+                    .expect("key")
+            })
+            .collect();
+        let options = GroupOptions {
+            requests: 1,
+            bytes: 4096,
+            delay: Duration::ZERO,
+            policy: GroupPolicy::Checkpointed {
+                batches: 1,
+                bytes: 4096,
+                interval: Duration::from_secs(1),
+            },
+        };
+        let mut expected = None;
+        for fail in [None, Some(0), Some(3), None] {
+            let dir = tempfile::tempdir().expect("store");
+            let scratch = tempfile::tempdir().expect("scratch");
+            let p = dir.path();
+            import_stream_with_leaf_rows(
+                p,
+                Weights::default(),
+                keys.iter().map(|id| Ok(Record::new("n", id, "old"))),
+                scratch.path(),
+                16,
+                || false,
+            )?;
+            let broken = if let Some(id) = fail {
+                let store = FileStore::open_readonly(p)?;
+                let root = paged_root(&store, 1)?;
+                let name = &root.ranges[&id];
+                let data = store.get(name)?;
+                std::fs::write(p.join(name), b"bad").expect("damage");
+                Some((name.clone(), data))
+            } else {
+                None
+            };
+            let writer = if expected.is_none() {
+                GroupWriter::open(p, 1, options)?
+            } else {
+                GroupWriter::open_parallel(p, 1, options, fail.is_none())?
+            };
+            assert_eq!(
+                writer.commit(Changes {
+                    records: vec![Record::new("n", &keys[0], "changed")],
+                    delete: vec![crate::Key {
+                        namespace: "n".into(),
+                        id: keys[3].clone()
+                    }],
+                })?,
+                2
+            );
+            if let Some((name, data)) = broken {
+                assert!(writer.flush().is_err());
+                drop(writer);
+                assert_eq!(FileStore::open_readonly(p)?.latest_generation()?, 1);
+                std::fs::write(p.join(name), data.as_slice()).expect("restore");
+                assert_eq!(recover_ranges(p, || false)?, 2);
+            } else {
+                assert_eq!(writer.flush()?, 2);
+                let stats = writer.stats();
+                assert!(stats.objects > 0 && stats.object_bytes > 0);
+                assert!(stats.object_ns >= stats.object_sync_ns);
+                drop(writer);
+            }
+            let root = FileStore::open_readonly(p)?.get(&generation(2))?;
+            if let Some(reference) = &expected {
+                assert_eq!(&root, reference);
+            } else {
+                expected = Some(root);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_skip_verified_siblings() -> Result<(), Error> {

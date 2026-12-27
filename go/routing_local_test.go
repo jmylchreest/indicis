@@ -543,6 +543,7 @@ func TestCheckpointGroups(t *testing.T) {
 		t.Fatal(e)
 	}
 	opts.Pipelined = true
+	opts.Checkpoint.Parallel = true
 	opts.Bytes = 512
 	opts.Requests = 8
 	opts.Delay = time.Minute
@@ -577,7 +578,7 @@ func TestCheckpointGroups(t *testing.T) {
 		t.Fatal(e)
 	}
 	stats, e := async.Stats()
-	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 {
+	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.Objects == 0 || stats.ObjectBytes == 0 || stats.ObjectNS < stats.ObjectSyncNS || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 {
 		t.Fatal(stats, e)
 	}
 	for _, ticket := range []*GroupTicket{a, b} {

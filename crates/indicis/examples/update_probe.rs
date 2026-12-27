@@ -10,7 +10,7 @@ fn main() -> Result<(), indicis::Error> {
     }
     match std::env::args().nth(1).as_deref() {
         Some("sustained-wait") => return sustained(true, false),
-        Some("construction") => return sustained(true, true),
+        Some("construction" | "workers") => return sustained(true, true),
         Some("pairs") => return pairs(None, 4096),
         Some("verify") => return pairs(Some(indicis::GroupPolicy::Journalled), 4096),
         Some("verify-pipeline") => return pairs(Some(indicis::GroupPolicy::Pipelined), 4096),
@@ -419,6 +419,7 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
     let mut head = 1;
     let mut expected = std::collections::BTreeMap::new();
     let mut revision = 0;
+    let workers = std::env::args().nth(1).as_deref() == Some("workers");
     for hot in [false, true] {
         let modes = if construction {
             [
@@ -435,7 +436,12 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
         } else {
             [Journalled, Pipelined, batched(2), batched(4), batched(8)]
         };
-        for policy in modes.into_iter().chain(modes.into_iter().rev()) {
+        for (index, policy) in modes.into_iter().chain(modes.into_iter().rev()).enumerate() {
+            if workers && index >= 8 {
+                break;
+            }
+            let parallel = workers && matches!(index, 1 | 2 | 4 | 7);
+            let policy = if workers { batched(4) } else { policy };
             let mut edits = Vec::new();
             for i in 0..128 {
                 revision += 1;
@@ -444,7 +450,7 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
                 expected.insert(id.clone(), text.clone());
                 edits.push(Record::new("n", id, text));
             }
-            head = stream_writes(path, head, policy, hot, &edits, wait)?;
+            head = stream_writes(path, head, policy, hot, &edits, wait, parallel)?;
             verify_snapshot(path, head, || false)?;
             let mut db = indicis::Database::open(
                 indicis::FileStore::open(path)?,
@@ -478,18 +484,21 @@ fn stream_writes(
     hot: bool,
     edits: &[Record],
     wait: bool,
+    parallel: bool,
 ) -> Result<u64, indicis::Error> {
     use indicis::{Error, GroupOptions, GroupTicket, GroupWriter};
-    let writer = GroupWriter::open(
-        path,
-        head,
-        GroupOptions {
-            requests: 4,
-            bytes: 1 << 20,
-            delay: std::time::Duration::from_millis(1),
-            policy,
-        },
-    )?;
+    let options = GroupOptions {
+        requests: 4,
+        bytes: 1 << 20,
+        delay: std::time::Duration::from_millis(1),
+        policy,
+    };
+    let writer = if parallel {
+        print!("parallel ");
+        GroupWriter::open_parallel(path, head, options, false)?
+    } else {
+        GroupWriter::open(path, head, options)?
+    };
     if wait {
         let next = waiting_writes(&writer, head, policy, hot, edits)?;
         let stats = writer.stats();

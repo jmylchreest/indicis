@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go [checkpoint writers](docs/embedded.md#checkpoint-limits) can build two independent ranges concurrently. Writer statistics now report routing, leaf reads, encoding, compression and immutable file sync costs.
+
 - Rust and Go group writers can [journal the next checkpoint during construction](docs/embedded.md#checkpoint-limits), distinguish queue pressure from oversized requests and report write timings and backlog.
 
 - Rust and Go group writers can [publish multiple durable groups together](docs/embedded.md#checkpoint-limits) with batch, byte and time limits. Producers can wait for queue capacity with a timeout.

@@ -29,6 +29,8 @@ pub(super) struct GroupConfig {
 
 #[derive(Deserialize)]
 struct CheckpointConfig {
+    #[serde(default)]
+    parallel: bool,
     batches: usize,
     bytes: usize,
     interval_ns: u64,
@@ -1641,6 +1643,31 @@ fn search_packed(
     send_search(host, &reader.search_until(query, || cancelled(host))?)
 }
 
+impl CheckpointConfig {
+    const fn policy(self, background: bool) -> indicis::GroupPolicy {
+        let Self {
+            batches,
+            bytes,
+            interval_ns,
+            ..
+        } = self;
+        let interval = std::time::Duration::from_nanos(interval_ns);
+        if background {
+            indicis::GroupPolicy::AsyncCheckpointed {
+                batches,
+                bytes,
+                interval,
+            }
+        } else {
+            indicis::GroupPolicy::Checkpointed {
+                batches,
+                bytes,
+                interval,
+            }
+        }
+    }
+}
+
 fn run_group(host: &Host, action: Action) -> Result<(), Error> {
     let background = matches!(action, Action::GroupBackground(_));
     let checkpointed = background || matches!(action, Action::GroupCheckpoint(_));
@@ -1671,6 +1698,7 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
             if checkpointed != checkpoint.is_some() || (checkpointed && !journalled) {
                 return Err(Error::Invalid);
             }
+            let parallel = checkpoint.as_ref().is_some_and(|c| c.parallel);
             let incremental = incremental || checkpoint.as_ref().is_some_and(|c| c.incremental);
             if (pipeline || incremental) && !journalled {
                 return Err(Error::Invalid);
@@ -1680,22 +1708,15 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
                 bytes,
                 delay: std::time::Duration::from_nanos(delay_ns),
                 policy: match checkpoint {
-                    Some(c) if background => indicis::GroupPolicy::AsyncCheckpointed {
-                        batches: c.batches,
-                        bytes: c.bytes,
-                        interval: std::time::Duration::from_nanos(c.interval_ns),
-                    },
-                    Some(c) => indicis::GroupPolicy::Checkpointed {
-                        batches: c.batches,
-                        bytes: c.bytes,
-                        interval: std::time::Duration::from_nanos(c.interval_ns),
-                    },
+                    Some(c) => c.policy(background),
                     None if pipeline => indicis::GroupPolicy::Pipelined,
                     None if journalled => indicis::GroupPolicy::Journalled,
                     None => indicis::GroupPolicy::Published,
                 },
             };
-            let writer = if incremental {
+            let writer = if parallel {
+                indicis::GroupWriter::open_parallel(path, expected, options, incremental)?
+            } else if incremental {
                 indicis::GroupWriter::open_incremental(path, expected, options)?
             } else {
                 indicis::GroupWriter::open(path, expected, options)?

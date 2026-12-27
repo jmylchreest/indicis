@@ -365,9 +365,12 @@ impl Storage for FileStore {
                 .checked_sub(bytes.len() as u64)
                 .ok_or(Error::Limit)?;
         }
+        let installing = self.staging_objects.then(|| self.clock()).flatten();
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;
+        let sync = installing.as_ref().map(|_| std::time::Instant::now());
         file.as_file().sync_all().map_err(io)?;
+        let duration = sync.map(|at| at.elapsed());
         file.persist_noclobber(path).map_err(|e| {
             if e.error.kind() == std::io::ErrorKind::AlreadyExists {
                 Error::AlreadyExists
@@ -375,6 +378,9 @@ impl Storage for FileStore {
                 io(e)
             }
         })?;
+        if let (Some((m, start)), Some(sync)) = (installing, duration) {
+            m.installed(start, sync, bytes.len());
+        }
         if self.staging_objects {
             Ok(())
         } else {

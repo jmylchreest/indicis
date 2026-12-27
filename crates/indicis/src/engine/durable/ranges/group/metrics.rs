@@ -21,6 +21,24 @@ pub struct GroupStats {
     pub journal_ns: u64,
     /// Constructing immutable objects and staging the successor.
     pub stage_ns: u64,
+    /// Reading and parsing routing nodes.
+    pub routing_ns: u64,
+    /// Reading, decoding and validating old leaves.
+    pub leaf_read_ns: u64,
+    /// Packing records including block creation, compression and indexing.
+    pub pack_ns: u64,
+    /// Binary record encoding before compression.
+    pub encode_ns: u64,
+    /// Applying the selected codec to binary record blocks.
+    pub codec_ns: u64,
+    /// Immutable object installation, including file sync.
+    pub object_ns: u64,
+    /// File sync within immutable object installation.
+    pub object_sync_ns: u64,
+    /// Newly installed immutable files.
+    pub objects: u64,
+    /// Bytes in newly installed immutable files.
+    pub object_bytes: u64,
     /// Verifying successors, excluding initial verification at open.
     pub verify_ns: u64,
     /// Directory sync time, also included in enclosing operations.
@@ -36,7 +54,7 @@ pub struct GroupStats {
 }
 
 #[derive(Default)]
-pub(in super::super::super) struct Monitor(Mutex<State>);
+pub(in super::super::super) struct Monitor(Mutex<State>, bool);
 #[derive(Default)]
 struct State {
     stats: GroupStats,
@@ -47,6 +65,31 @@ fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 impl Monitor {
+    pub(super) fn new(parallel: bool) -> Self {
+        Self(Mutex::default(), parallel)
+    }
+    pub(in super::super) const fn parallel(&self) -> bool {
+        self.1
+    }
+    pub(in super::super::super) fn installed(
+        &self,
+        start: Instant,
+        sync: std::time::Duration,
+        bytes: usize,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = &mut state.stats;
+        s.object_ns = s.object_ns.saturating_add(elapsed(start));
+        s.object_sync_ns = s
+            .object_sync_ns
+            .saturating_add(u64::try_from(sync.as_nanos()).unwrap_or(u64::MAX));
+        s.objects = s.objects.saturating_add(1);
+        s.object_bytes = s.object_bytes.saturating_add(bytes as u64);
+        drop(state);
+    }
     pub(in super::super::super) fn add(
         &self,
         start: Instant,
