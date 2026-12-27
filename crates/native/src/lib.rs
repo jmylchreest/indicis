@@ -148,3 +148,20 @@ fn register(index: indicis::Resident) -> Result<u64, Error> {
         .insert(key, Arc::new(index));
     Ok(key)
 }
+
+#[cfg(all(test, feature = "ranked-codecs"))]
+#[test]
+fn ranked_codec_profile_reads_legacy_and_prefers_lz4() {
+    use indicis::Options;
+    assert_eq!(Options::DEFAULT_COMPRESSION, Options::LZ4);
+    for compression in [0, 1, 9, Options::LZ4] {
+        assert!(
+            Options {
+                compression,
+                ..Options::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+}
