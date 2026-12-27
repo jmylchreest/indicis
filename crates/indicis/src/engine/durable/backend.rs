@@ -109,6 +109,7 @@ pub struct FileStore {
     lease: Option<File>,
     pub(super) remaining: Option<u64>,
     read_only: bool,
+    staging_objects: bool,
 }
 
 fn io<T>(_: T) -> Error {
@@ -127,6 +128,7 @@ impl FileStore {
             base: self.base.clone(),
             lease,
             remaining: None,
+            staging_objects: false,
             read_only: self.read_only,
         })
     }
@@ -172,6 +174,7 @@ impl FileStore {
             root,
             lease: Some(lease),
             remaining: None,
+            staging_objects: false,
             read_only: false,
         })
     }
@@ -200,6 +203,7 @@ impl FileStore {
             root,
             lease: None,
             remaining: None,
+            staging_objects: false,
             read_only: true,
         }
     }
@@ -250,6 +254,21 @@ impl FileStore {
         }
         Ok(self.root.join(name))
     }
+    // Only the private range writer can enter this state. Each file is
+    // synced before installation. Group the names under one directory
+    // barrier before a root or recovery descriptor can reference them.
+    pub(super) const fn begin_objects(&mut self) {
+        self.staging_objects = true;
+    }
+    pub(super) fn finish_objects(&mut self, changed: bool) -> Result<(), Error> {
+        // A retry may reuse every object left by an interrupted writer.
+        // Compare roots, not the number of newly created files.
+        if changed {
+            self.sync()?;
+        }
+        self.staging_objects = false;
+        Ok(())
+    }
     pub(super) fn sync(&self) -> Result<(), Error> {
         #[cfg(unix)]
         File::open(&self.root)
@@ -299,6 +318,9 @@ impl Storage for FileStore {
         if self.read_only {
             return Err(Error::Unavailable);
         }
+        if self.staging_objects && !super::overlay::shared(name) {
+            return Err(Error::Invalid);
+        }
         let encoded;
         let bytes = if let Some(base) = &self.base {
             if name.starts_with("commit-") {
@@ -338,7 +360,11 @@ impl Storage for FileStore {
                 io(e)
             }
         })?;
-        self.sync()
+        if self.staging_objects {
+            Ok(())
+        } else {
+            self.sync()
+        }
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
         if self.read_only {
@@ -408,6 +434,28 @@ impl Storage for FileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_objects_cannot_publish_before_directory_barrier() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut store = FileStore::open(dir.path()).expect("writer");
+        store.begin_objects();
+        store.create("block-test", b"payload").expect("object");
+        for name in ["commit-1", super::super::ranges::PENDING] {
+            assert_eq!(store.create(name, b"early"), Err(Error::Invalid));
+            assert!(!dir.path().join(name).exists());
+        }
+        #[cfg(unix)]
+        {
+            let path = store.root.clone();
+            store.root = path.join("missing");
+            assert_eq!(store.finish_objects(true), Err(Error::Unavailable));
+            store.root = path;
+            assert_eq!(store.create("commit-1", b"early"), Err(Error::Invalid));
+        }
+        store.finish_objects(true).expect("sync");
+        store.create("commit-1", b"published").expect("publish");
+    }
 
     #[test]
     fn uncertain_lease_state_blocks_reclamation() {

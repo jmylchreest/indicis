@@ -456,3 +456,49 @@ fn collection_respects_wal_fences() -> Result<(), Error> {
     assert!(!segment.exists() && other.exists());
     Ok(())
 }
+
+#[test]
+fn retry_can_publish_immutable_objects_left_before_the_directory_barrier() {
+    let dir = tempfile::tempdir().expect("store");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    import_stream(
+        path,
+        Weights::default(),
+        [Ok(Record::new("n", "1", "before"))],
+        scratch.path(),
+        || false,
+    )
+    .expect("import");
+    let ranges = || {
+        std::fs::read_dir(path)
+            .expect("list")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("range-")
+            })
+            .count()
+    };
+    let before = ranges();
+    let change = || Changes {
+        records: vec![Record::new("n", "1", "after")],
+        delete: Vec::new(),
+    };
+    assert_eq!(
+        journal_ranges(path, 1, change(), || ranges() > before),
+        Err(Error::Cancelled)
+    );
+    assert!(!path.join("pending-ranges-v1").exists());
+    assert!(!path.join("commit-2").exists());
+    let interrupted = ranges();
+    assert!(interrupted > before);
+    assert_eq!(journal_ranges(path, 1, change(), || false), Ok(2));
+    assert_eq!(ranges(), interrupted);
+    assert_eq!(recover_ranges(path, || false), Ok(2));
+    indicis::verify_snapshot(path, 1, || false).expect("original");
+    indicis::verify_snapshot(path, 2, || false).expect("recovered");
+}

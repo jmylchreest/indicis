@@ -24,10 +24,7 @@ fn report(kind: &str, mut times: Vec<Duration>) {
     );
 }
 fn main() -> Result<(), Error> {
-    let steps: usize = std::env::args()
-        .nth(1)
-        .map_or(128, |s| s.parse().expect("steps"));
-    assert!((32..=100_000).contains(&steps));
+    let (steps, revisions) = arguments();
     let store = tempfile::tempdir().expect("store");
     let scratch = tempfile::tempdir().expect("scratch");
     let path = store.path();
@@ -80,7 +77,7 @@ fn main() -> Result<(), Error> {
                     path,
                     generation,
                     Changes {
-                        records: vec![row(key, "updated")],
+                        records: vec![replacement(key, i, revisions)],
                         delete: Vec::new(),
                     },
                     || false,
@@ -111,6 +108,11 @@ fn main() -> Result<(), Error> {
         report("pinned", reads.join().expect("reader")?);
         result
     })?;
+    report("hot", writes.iter().step_by(2).copied().collect());
+    report(
+        "scattered",
+        writes.iter().skip(1).step_by(2).copied().collect(),
+    );
     report("commit", writes);
     report("repack", repacks);
     verify_snapshot(path, generation, || false)?;
@@ -156,4 +158,30 @@ fn migrate(path: &std::path::Path) -> Result<(), Error> {
             number: String::new(),
         },
     )
+}
+
+fn arguments() -> (usize, bool) {
+    let steps: usize = std::env::args()
+        .nth(1)
+        .map_or(128, |s| s.parse().expect("steps"));
+    assert!((32..=100_000).contains(&steps));
+    let revisions = match std::env::args().nth(2).as_deref() {
+        None => false,
+        Some("revisions") => true,
+        _ => panic!("expected mixed_probe [steps [revisions]]"),
+    };
+    (steps, revisions)
+}
+
+fn replacement(key: usize, step: usize, revisions: bool) -> Record {
+    let mut r = row(key, "updated");
+    // The original workload writes the identical hot value after step zero.
+    // Vary a stored field to exercise actual rewrites without changing hit counts.
+    if revisions {
+        r.numbers.insert(
+            "revision".into(),
+            i64::try_from(step).expect("bounded steps"),
+        );
+    }
+    r
 }

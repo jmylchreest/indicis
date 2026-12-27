@@ -61,6 +61,8 @@
 
 ### Changed
 
+- Range commits [share a directory sync](docs/benchmarks/modular-storage.md#write-latency-under-storage-contention) across immutable objects before publication. File syncs and the final publication sync remain in place.
+
 - External sorting reuses encoded records between runs and streams the final merge. Truncated runs fail verification.
 
 - Ranked imports [reuse common text prefixes](docs/benchmarks/skew.md#shared-prefix-optimisation) when indexing records with varying suffixes. Existing indexes and readers remain compatible.

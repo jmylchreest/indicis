@@ -223,3 +223,24 @@ The original unbuffered path measured 35.32 ms p50 and 48.74 ms p95. Buffering a
 | Framed | 21.46 | 23.56 |
 
 Under concurrent load, framed p95 also reached 35.73 ms. This synthetic fixture does not qualify a production corpus or guarantee tail latency. Count-only requests read keys without fetching projection values. Regression coverage includes an 80,000-byte projection, offset window crossings, permission exclusions, cancellation, cursor continuation, incomplete frames and output ownership after the native response buffer is cleared.
+
+## Write latency under storage contention
+
+Run `cargo run --locked --release -p indicis --example mixed_probe -- 1024 revisions` with private disk-backed scratch. The original mode repeatedly assigns the same value to key zero, allowing the writer to reuse its existing immutable objects after the first edit. The optional mode stores a changing revision on **every** write. Both modes print separate hot and scattered percentiles. The probe keeps every generation, refreshes a live reader, repacks one root per step and checks a pinned reader concurrently.
+
+On Linux x86-64 with Btrfs on an encrypted volume, temporary release-build timers measured elapsed time around the writer open, latest-generation listing, individual file syncs and directory syncs. In the original workload before the change, the listing averaged 0.40 ms. Syncs took 89% of aggregate commit time and 93% of time in the ten slowest commits. The directory scan still grows with retained objects. This test does not establish its cost on larger stores.
+
+The range writer now syncs every new immutable file before installing its name, then syncs the directory once for changed roots before staging indexes or publishing a commit or pending descriptor. It still syncs the publication file and the directory after installation. A retry can encounter previously installed objects, so the barrier depends on changed roots even if no new files were created. The existing platform-specific directory sync behaviour is unchanged.
+
+The following comparison used one instrumented run of 1,024 actual replacements. A temporary switch alternated the original and grouped paths in A/B/B/A order per pair of hot and scattered edits. Each path handled 256 hot and 256 scattered writes. Compilation and other tests overlapped parts of the run. The first 32 repack attempts also migrate the layout, so the exact file counts differ slightly.
+
+| Path | File syncs | Directory syncs | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|
+| Original | 2,068 | 2,068 | 23.10 | 169.86 | 1,204.54 |
+| Grouped | 2,080 | 1,024 | 16.79 | 115.87 | 262.69 |
+
+Both the original and final generations verified. The pinned reader completed 108,070 searches. Syncs still accounted for 93% of grouped commit time. One original commit spent 12.09 seconds syncing a single directory-index file. In separate 1,024-step runs of the original repeated-value workload, directory syncs fell from 2,615 to 1,537 with identical file sync counts, while p99 moved from 161 to 200 ms. The observed p99 improvement in the interleaved workload is sensitive to individual stalls.
+
+A separate control on the same filesystem wrote 256 new 4 KiB files, syncing each before rename and syncing the parent afterwards. The combined sync times alone reached 2.64 ms p50, 99.70 ms p95 and 192.83 ms p99. These numbers describe this host under load. They do not distinguish filesystem, device and competing workload effects. Measure the target volume directly before setting a durability latency objective. Where several edits can share a visibility boundary, submit them together to amortise publication.
+
+A final uninstrumented 128-step release run with revisions verified both generations and completed 19,026 pinned queries. Commit p50/p95/p99 were 13.55/64.27/167.71 ms. The slowest single hot write still took 8.74 seconds. Report maximum latency alongside percentiles for small samples.

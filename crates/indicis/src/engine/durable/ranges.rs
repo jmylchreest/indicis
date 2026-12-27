@@ -618,15 +618,20 @@ pub(super) fn apply_locked(
         db: Database::from_manifest(store, head, Options::default()),
         cancel,
     };
+    writer.db.store.begin_objects();
+    let mut roots_changed = false;
     for (id, edits) in touched {
         let old = writer.db.head.ranges.remove(&id);
-        if let Some(name) = writer.edit(id, old, edits, false)? {
+        let updated = writer.edit(id, old.clone(), edits, false)?;
+        roots_changed |= updated != old;
+        if let Some(name) = updated {
             writer.db.head.ranges.insert(id, name);
         }
     }
     writer.db.head.generation = next;
     writer.db.head.compression = Some(writer.db.compression());
     writer.check()?;
+    writer.db.store.finish_objects(roots_changed)?;
     stage(&writer.db.store, &writer.db.head)?;
     writer.check()?;
     if matches!(publication, Publication::Preview) {
