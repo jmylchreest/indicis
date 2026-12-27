@@ -378,6 +378,27 @@ func TestCoverPages(t *testing.T) {
 	if e != nil || next != fresh {
 		t.Fatal(e, next, fresh)
 	}
+	current, err := OpenSnapshot(ctx, path, 3, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	if err = current.AttachCover(ctx, dst+".next", spec, next); err != nil {
+		t.Fatal(err)
+	}
+	q.Scope = "v1"
+	_, oldErr := current.ReadCover(ctx, q)
+	_, typedErr := current.ReadCoverColumns(ctx, q, nil)
+	if oldErr == nil || !errors.Is(typedErr, oldErr) {
+		t.Fatal(oldErr, typedErr)
+	}
+	q.Cursor = nil
+	q.Limit = 0
+	count, err := current.ReadCoverColumns(ctx, q, nil)
+	if err != nil || count.Count != 2 || len(count.Keys) != 0 {
+		t.Fatal(count, err)
+	}
+
 }
 
 func TestCollectionAdmission(t *testing.T) {
