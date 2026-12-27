@@ -100,6 +100,8 @@
 
 ### Fixed
 
+- Gate crate publication on verified native archives and packaged runtime tests for the release commit. Pin the GitHub SSH host key for native module publication.
+
 - Preserve authorised full snapshots across failed refreshes and reuse immutable v4 directory and posting caches. Reject zero-generation leases and malformed UTF-8 in Go edits before admission.
 
 - Encrypted stores now honour external reader leases during collection.

@@ -100,8 +100,8 @@ jobs:
           trap 'rm -rf "$key_dir"' EXIT
           printf '%s\n' "$INDICIS_GO_DEPLOY_KEY" > "$key_dir/id_ed25519"
           chmod 600 "$key_dir/id_ed25519"
-          ssh-keyscan -t ed25519 github.com > "$key_dir/known_hosts" 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i $key_dir/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$key_dir/known_hosts -o StrictHostKeyChecking=yes"
+          ./scripts/github-known-hosts > "$key_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key_dir/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$key_dir/known_hosts -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes"
           work="$RUNNER_TEMP/indicis-go"
           git clone "git@github.com:${ORIGIN_REPO}.git" "$work"
           git -C "$work" config user.name "github-actions[bot]"

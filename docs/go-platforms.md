@@ -68,3 +68,20 @@ func search(ctx context.Context, rows []indicis.Record, q indicis.Query,
 
 Pass the same authorised records and query to either implementation. The host
 chooses the fallback. Indicis never switches engines automatically.
+
+## Native release verification
+
+Tag and manual crate publication both depend on the reusable verification
+workflow checked out at the resolved release commit. All five module pins
+must match the platform set and version in native-release.json. Their
+actual lib.gz files and the five fresh builds must match the recorded
+digests. Linux amd64 and arm64 and Windows amd64 run the feature suite
+with GOWORK off. A failed job blocks both publication paths. Keep the
+development pins separate from local test builds.
+
+The destination deploy key uses a temporary known_hosts file populated
+by scripts/github-known-hosts. To rotate the key, independently check
+GitHub's [published SSH keys](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints),
+review the Ed25519 key and fingerprint together, update the script and
+run python3 scripts/test-native-verification.py before merging. Never
+bootstrap trust from the network connection being authenticated.
