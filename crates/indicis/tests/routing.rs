@@ -678,3 +678,73 @@ fn range_refresh_keeps_verified_directory_and_posting_pages() -> Result<(), Erro
     assert_eq!(d.directory_reads, dc.directory_reads);
     Ok(())
 }
+
+struct RouteCounter(FileStore, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Storage for RouteCounter {
+    fn list(&self) -> Result<Vec<String>, Error> {
+        self.0.list()
+    }
+    fn get(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+        if name.starts_with("range-") {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.get(name)
+    }
+    fn create(&mut self, _: &str, _: &[u8]) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+    fn remove(&mut self, _: &str) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+}
+
+#[test]
+fn selective_routing_reuses_only_verified_paths_within_auxiliary_limits() -> Result<(), Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    indicis::import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        records().into_iter().map(Ok),
+        tmp.path(),
+        16,
+        || false,
+    )?;
+    let spec = indicis::SecondaryFields {
+        keyword: "text".into(),
+        numeric: String::new(),
+    };
+    let file = tmp.path().join("text");
+    let digest = indicis::build_secondary(path, &file, 1, &spec, || false)?;
+    let reads = Arc::new(AtomicUsize::default());
+    let mut reader = CollectionReader::open(
+        RouteCounter(FileStore::open_readonly(path)?, reads.clone()),
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 4 << 20,
+            ..OpenOptions::default()
+        },
+        |_, _| true,
+    )?;
+    reader.attach_secondary(&file, spec, &digest, || false)?;
+    let mut q = Request::literal("needle");
+    q.filter = indicis::Filter::Eq("text".into(), "needle 1".into());
+    let expected = oracle(&q);
+    assert_eq!(result(reader.search(&q)?), expected);
+    let first = reads.swap(0, Ordering::Relaxed);
+    assert!(first > 0);
+    assert_eq!(result(reader.search(&q)?), expected);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    reader.limit_pages(4 << 20, 0)?;
+    for _ in 0..2 {
+        assert_eq!(result(reader.search(&q)?), expected);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), first);
+    }
+    Ok(())
+}

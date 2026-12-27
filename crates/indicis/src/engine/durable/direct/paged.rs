@@ -1,6 +1,6 @@
 //! Read a committed generation without constructing a resident view.
 use super::super::postings::{PostingSegment, weighted};
-use super::super::{Block, Bytes, Options, read_block};
+use super::super::{Block, Bytes, Options, ranges, read_block};
 use super::{
     Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
 };
@@ -219,6 +219,23 @@ impl Pages {
             && ids.len() <= block.count / 16
             && ids.is_sorted_by(|a, b| a < b)
         {
+            // Different filters often touch different ordinals in the same
+            // block. Rebuild their union from the verified source on a miss.
+            let mut combined = Vec::new();
+            if let Some(previous) = self.blocks.get(&block.name)
+                && previous.data.source_count == block.count
+                && let Some(old) = &previous.data.positions
+            {
+                combined.extend_from_slice(old);
+                combined.extend_from_slice(ids);
+                combined.sort_unstable();
+                combined.dedup();
+            }
+            let ids = if combined.is_empty() || combined.len() > block.count / 16 {
+                ids
+            } else {
+                &combined
+            };
             let records = page.materialise_selected(ids)?;
             let refs = records.iter().collect::<Vec<_>>();
             if let Ok(mut small) = super::super::binary::encode(&refs)
@@ -232,6 +249,15 @@ impl Pages {
                 };
             }
         }
+        self.retain(block, data, budget, stamp)
+    }
+    fn retain(
+        &mut self,
+        block: &Block,
+        data: Loaded,
+        budget: usize,
+        stamp: u64,
+    ) -> Result<Loaded, Error> {
         let size = data.size();
         if size > budget {
             self.stats.bypasses += 1;
@@ -284,6 +310,11 @@ impl Pages {
 }
 
 enum CachedDir {
+    Route {
+        id: u64,
+        summaries: bool,
+        node: Box<ranges::Node>,
+    },
     Leaf(Vec<Block>),
     Node(Vec<super::super::directory::DirChild>),
 }
@@ -291,6 +322,26 @@ enum CachedDir {
 impl CachedDir {
     fn est_bytes(&self) -> usize {
         match self {
+            Self::Route { node, .. } => {
+                size_of::<ranges::Node>()
+                    + size_of::<Self>()
+                    + match node.as_ref() {
+                        ranges::Node::Branch(pair) => {
+                            pair.iter().flatten().map(String::capacity).sum::<usize>()
+                        }
+                        ranges::Node::Leaf {
+                            directory,
+                            summary,
+                            posting,
+                        } => {
+                            directory.name.capacity()
+                                + summary
+                                    .as_ref()
+                                    .map_or(0, |v| v.capacity() * size_of::<u64>())
+                                + posting.as_ref().map_or(0, |p| p.name.capacity())
+                        }
+                    }
+            }
             Self::Leaf(blocks) => dir_size(blocks),
             Self::Node(children) => children
                 .iter()
@@ -321,7 +372,13 @@ fn cache_dir(
     key: &str,
     value: CachedDir,
 ) {
-    let est = value.est_bytes();
+    let est = value
+        .est_bytes()
+        .saturating_add(if matches!(value, CachedDir::Route { .. }) {
+            key.len()
+        } else {
+            0
+        });
     let used = pages.stats.used.saturating_add(pages.dir_bytes);
     if pages.options.cache > 0
         && pages.dir_bytes.saturating_add(est) <= pages.auxiliary_limit
@@ -338,6 +395,49 @@ fn cache_dir(
         pages.dir_bytes += est;
         dirs.insert(key.to_owned(), (value, charge));
     }
+}
+
+fn load_route(
+    db: &Database<impl Storage>,
+    pages: &mut Pages,
+    dirs: &mut Map<String, (CachedDir, Option<Charge>)>,
+    id: u64,
+    name: &str,
+    selective: bool,
+) -> Result<ranges::Node, Error> {
+    let summaries = db.head.summaries.is_some();
+    if let Some((
+        CachedDir::Route {
+            id: stored,
+            summaries: expected,
+            node,
+        },
+        _,
+    )) = dirs.get(name)
+    {
+        if id != *stored {
+            return Err(Error::Invalid);
+        }
+        if summaries == *expected {
+            return Ok(node.as_ref().clone());
+        }
+        // A branch can be shared by manifests with different summary policies.
+        return ranges::read_node(&db.head, &db.store, id, name);
+    }
+    let node = ranges::read_node(&db.head, &db.store, id, name)?;
+    if selective && pages.options.cache != 0 && pages.auxiliary_limit != 0 {
+        cache_dir(
+            pages,
+            dirs,
+            name,
+            CachedDir::Route {
+                id,
+                summaries,
+                node: Box::new(node.clone()),
+            },
+        );
+    }
+    Ok(node)
 }
 
 fn load_dir(
@@ -707,14 +807,18 @@ impl<S: Storage> PagedReader<S> {
         if self.db.head.version >= 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
             // IPST v1 posting segments first and pruning subtrees via trigram blooms.
-            for leaf in super::super::ranges::selected_leaves(
-                &self.db.head,
-                &self.db.store,
-                &cancel,
-                None,
-                selection.as_ref().map(|s| &s.paths),
-            ) {
-                let leaf = leaf?;
+            let mut walk =
+                ranges::LeafWalk::new(&self.db.head, None, selection.as_ref().map(|s| &s.paths));
+            while let Some(leaf) = walk.next(&cancel, |id, name| {
+                load_route(
+                    &self.db,
+                    &mut self.pages,
+                    &mut self.dirs,
+                    id,
+                    name,
+                    selection.is_some(),
+                )
+            })? {
                 let root = leaf.directory;
                 if !root.all_binary {
                     return Err(Error::Unavailable);

@@ -887,10 +887,10 @@ fn sparse_cache_preserves_positions_permissions_and_projection() -> Result<(), E
         );
         stats.paged.expect("paged")
     };
-    for label in ["0", "1", "0"] {
+    for (label, cold) in [("0", true), ("1", true), ("0", false)] {
         query.filter = Filter::Eq("label".into(), label.into());
         query.select.clear();
-        assert!(check(&mut reader, &query, &mut scan).decoded > 0);
+        assert_eq!(check(&mut reader, &query, &mut scan).decoded > 0, cold);
         query.select = ["text".into(), "line".into(), "label".into()].into();
         let warm = check(&mut reader, &query, &mut scan);
         assert_eq!(warm.decoded, 0);

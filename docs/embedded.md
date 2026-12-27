@@ -1044,3 +1044,10 @@ fields. Every search still checks permissions and filters, computes scores
 and selects winners. A request for other rows or a full scan fetches the
 original block. Lazy readers stream the original pages. Use smaller physical
 pages when the first read is the main cost.
+
+When filters alternate, the reader can keep rows from both selections in
+one entry if the combined selection still meets the size and row limits.
+Selective searches also reuse verified range nodes under the auxiliary
+page limit. If routing and directories consume most of a small cache,
+use `limit_pages` to cap auxiliary bytes and leave room for records.
+Check decoded bytes and misses after several different queries.

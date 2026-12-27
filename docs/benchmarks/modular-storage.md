@@ -1046,3 +1046,30 @@ These Linux amd64 runs used a local release build with ranked codecs,
 fell by 19 to 20 percent. Build time increased in both cases. Projection
 encoding currently parses the sorted JSON once more to produce each
 compact row. Prefer the original format when build cost dominates.
+
+### Sparse ranked reads and physical layout
+
+Run the release field_probe example with INDICIS_PAYLOAD=1 and
+INDICIS_BUDGET=1048576. Leave INDICIS_PAGE_BYTES unset for the default
+layout. For the other runs set INDICIS_CLUSTER=name and the indicated
+byte target. Zero retains the 512-row target with local sorting by name
+and line. The probe checks all results against a scan over 32,768 rows
+with 1 KiB payloads. One of 16 matching records is denied.
+
+| Layout | Lazy first indexed ms | Decoded bytes, lazy | Budgeted median µs | Final primary misses |
+|---|---:|---:|---:|---:|
+| Default | 3.92 | 6,047,544 | 23 | 0 |
+| Sorted, 0 | 3.40 | 6,047,544 | 21 | 0 |
+| Sorted, 65536 | 0.68 | 509,399 | 399 | 14 |
+| Sorted, 16384 | 0.92 | 80,589 | 596 | 0 |
+
+Linux amd64, nine indexed searches including the first, after a scan.
+Filesystem caches were uncontrolled. Decoded bytes measure processor
+work and do not establish physical device traffic. The sorted zero-byte
+target previously took 4.35 ms at the median with 15 final misses on
+c94e31a. Timings vary on this shared host.
+
+Local sorting left the matches spread across 15 blocks in every case.
+Smaller pages cut the first decode cost but added directory work. Many
+small pages fall below the 64 KiB threshold for retaining sparse rows.
+Benchmark both new and repeated terms before choosing a page target.

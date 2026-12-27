@@ -30,9 +30,9 @@ struct Page {
     node: Node,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Node {
+pub(super) enum Node {
     Branch([Option<String>; 2]),
     Leaf {
         directory: directory::DirEntry,
@@ -778,56 +778,84 @@ pub(super) fn leaves_for<'a>(
     cancel: &'a dyn Fn() -> bool,
     prefix: Option<u64>,
 ) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
-    selected_leaves(root, store, cancel, prefix, None)
+    let mut walk = LeafWalk::new(root, prefix, None);
+    std::iter::from_fn(move || {
+        walk.next(cancel, |id, name| read_node(root, store, id, name))
+            .transpose()
+    })
 }
-pub(super) fn selected_leaves<'a>(
+
+pub(super) fn read_node(
+    root: &Manifest,
+    store: &impl Storage,
+    id: u64,
+    name: &str,
+) -> Result<Node, Error> {
+    parse(id, name, &store.get(name)?, root.summaries.is_some())
+}
+
+// Yield one verified leaf at a time. The caller can borrow the reader cache
+// for routing, then use that same budget for directories and primary data.
+pub(super) struct LeafWalk<'a> {
     root: &'a Manifest,
-    store: &'a impl Storage,
-    cancel: &'a dyn Fn() -> bool,
-    prefix: Option<u64>,
+    flat: std::collections::btree_map::Iter<'a, u64, directory::DirEntry>,
+    stack: Vec<(u64, String)>,
     paths: Option<&'a super::Set<u64>>,
-) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
-    let flat = root.directory.iter().map(|(id, entry)| {
-        Ok(Leaf {
-            id: *id,
-            directory: entry.clone(),
-            posting: root.postings.get(id).cloned(),
-            summary: root.summaries.as_ref().map(|m| m[id].clone()),
-        })
-    });
-    let mut stack: Vec<_> = root
-        .ranges
-        .iter()
-        .rev()
-        .filter(|&(id, _)| prefix.is_none_or(|p| p == *id))
-        .map(|(&id, name)| (id, name.clone()))
-        .collect();
-    flat.chain(std::iter::from_fn(move || {
-        while let Some((id, name)) = stack.pop() {
-            if paths.is_some_and(|p| !p.contains(&id)) {
+}
+impl<'a> LeafWalk<'a> {
+    pub(super) fn new(
+        root: &'a Manifest,
+        prefix: Option<u64>,
+        paths: Option<&'a super::Set<u64>>,
+    ) -> Self {
+        let stack = root
+            .ranges
+            .iter()
+            .rev()
+            .filter(|&(id, _)| prefix.is_none_or(|p| p == *id))
+            .map(|(&id, name)| (id, name.clone()))
+            .collect();
+        Self {
+            root,
+            flat: root.directory.iter(),
+            stack,
+            paths,
+        }
+    }
+    pub(super) fn next(
+        &mut self,
+        cancel: &dyn Fn() -> bool,
+        mut load: impl FnMut(u64, &str) -> Result<Node, Error>,
+    ) -> Result<Option<Leaf>, Error> {
+        if let Some((&id, entry)) = self.flat.next() {
+            return Ok(Some(Leaf {
+                id,
+                directory: entry.clone(),
+                posting: self.root.postings.get(&id).cloned(),
+                summary: self.root.summaries.as_ref().map(|m| m[&id].clone()),
+            }));
+        }
+        while let Some((id, name)) = self.stack.pop() {
+            if self.paths.is_some_and(|p| !p.contains(&id)) {
                 continue;
             }
             if cancel() {
-                return Some(Err(Error::Cancelled));
+                return Err(Error::Cancelled);
             }
-            match store
-                .get(&name)
-                .and_then(|data| parse(id, &name, &data, root.summaries.is_some()))
-            {
-                Err(e) => return Some(Err(e)),
-                Ok(Node::Branch(pair)) => {
+            match load(id, &name)? {
+                Node::Branch(pair) => {
                     for (child, path) in children(id).into_iter().zip(pair).rev() {
                         if let Some(key) = path {
-                            stack.push((child, key));
+                            self.stack.push((child, key));
                         }
                     }
                 }
-                Ok(Node::Leaf {
+                Node::Leaf {
                     directory,
                     summary,
                     posting,
-                }) => {
-                    return Some(Ok(Leaf {
+                } => {
+                    return Ok(Some(Leaf {
                         id,
                         directory,
                         summary,
@@ -836,8 +864,8 @@ pub(super) fn selected_leaves<'a>(
                 }
             }
         }
-        None
-    }))
+        Ok(None)
+    }
 }
 
 // Partition the request at each authenticated fork. A shared path is read once.
