@@ -37,7 +37,7 @@ struct RetainedPosting {
 pub struct PagedDiagnostics {
     /// A generation-bound field index restricted this search.
     pub secondary: bool,
-    /// The selected candidate source joined an ordered cover with a primary locator.
+    /// A cover served the search directly or supplied candidates via a locator.
     pub covering: bool,
     /// Directory objects fetched during execution.
     pub directory_reads: u64,
@@ -833,6 +833,20 @@ impl<S: Storage> PagedReader<S> {
             return Ok(empty_results(q, self.db.generation()));
         }
         let terms: Vec<_> = q.text.split_whitespace().collect();
+        if is_direct
+            && let Some(cover) = self.cover.as_deref()
+            && let Some((mut result, examined)) =
+                cover.ranked_text(q, w, &terms, self.pages.options.workspace, &allow, &cancel)?
+        {
+            self.pages.rows_examined = self.pages.rows_examined.saturating_add(examined);
+            if let Some(d) = diagnostics {
+                d.covering = true;
+                d.candidates = usize::try_from(examined).unwrap_or(usize::MAX);
+                d.used = 1;
+            }
+            result.generation = self.db.generation();
+            return Ok(result);
+        }
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let scratch = std::env::temp_dir();
         let workspace = self.pages.options.workspace;

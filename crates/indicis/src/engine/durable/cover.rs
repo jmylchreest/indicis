@@ -10,6 +10,7 @@ use std::{
 use zeroize::Zeroizing;
 
 mod compact;
+mod ranked;
 const MAGIC: &[u8] = b"ICOV0001";
 
 /// A scalar label followed by a signed scalar sort key and namespace/ID.
@@ -355,6 +356,7 @@ impl Window {
 }
 #[derive(Default)]
 struct Scan {
+    key_limit: Option<u64>,
     labels: compact::Labels,
     offsets: Window,
     data: Window,
@@ -487,6 +489,9 @@ impl CoverReader {
         if start > mid || mid > end || end > self.table || end - start > 64 << 20 {
             return Err(Error::Invalid);
         }
+        if scan.key_limit.is_some_and(|limit| mid - start > limit) {
+            return Err(Error::Limit);
+        }
         let bytes = scan.data.read(
             &self.file,
             start,
@@ -495,7 +500,8 @@ impl CoverReader {
         )?;
         Ok((
             if self.names.is_some() {
-                scan.labels.decode(start, bytes, &self.file)?
+                scan.labels
+                    .decode(start, bytes, &self.file, scan.key_limit)?
             } else {
                 serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?
             },

@@ -12,13 +12,13 @@ import (
 )
 
 // Compare physical placement for one complete, single-valued projection.
-// Every row has a sequence number. Real collections with missing sort keys
+// Every row has a timestamp. Real collections with missing sort keys
 // or corpus-dependent scoring cannot generally rank a cover in isolation.
 func BenchmarkRankedLocality(b *testing.B) {
 	ctx := context.Background()
 	client := NativeClient{Weights: map[string]any{"policy": map[string]any{
 		"text":   map[string]any{"kind": "text", "filter": true, "project": true},
-		"seq":    map[string]any{"kind": "integer", "filter": true, "sort": true},
+		"time":   map[string]any{"kind": "timestamp", "filter": true, "sort": true},
 		"detail": map[string]any{"kind": "keyword", "project": true},
 	}}}
 	root, tmp := b.TempDir(), b.TempDir()
@@ -40,7 +40,7 @@ func BenchmarkRankedLocality(b *testing.B) {
 		if n%64 == 0 {
 			label = "example"
 		}
-		return Record{Namespace: "events", ID: id, Text: label, Fields: map[string]string{"detail": "a sample event " + id}, Numbers: map[string]int64{"seq": int64(n)}}, nil
+		return Record{Namespace: "events", ID: id, Text: label, Fields: map[string]string{"detail": "a sample event " + id}}, nil
 	})
 	check(b, err)
 	fields := []string{"text", "detail"}
@@ -60,17 +60,24 @@ func BenchmarkRankedLocality(b *testing.B) {
 	idx := SecondaryFields{Keyword: "text"}
 	digest, err := BuildSecondary(ctx, root, tmp+"/index", gen, idx)
 	check(b, err)
-	spec := CoverFields{Label: "text", Number: "seq", Select: fields}
+	spec := CoverFields{Label: "text", Number: "time", Select: fields}
 	cover, err := BuildCompactCover(ctx, root, tmp+"/cover", gen, spec)
 	check(b, err)
-	for _, method := range []string{"secondary/trimmed", "secondary/warm", "cover/rerank"} {
+	for _, method := range []string{"secondary/trimmed", "secondary/warm", "cover/native", "cover/rerank"} {
 		b.Run(method, func(b *testing.B) {
 			r := open(b)
 			defer r.Close()
-			if method != "cover/rerank" {
+			if method == "secondary/trimmed" || method == "secondary/warm" {
 				check(b, r.AttachSecondary(ctx, tmp+"/index", idx, digest))
 			} else {
 				check(b, r.AttachCover(ctx, tmp+"/cover", spec, cover))
+			}
+			if method == "cover/native" {
+				_, d, e := r.SearchWithDiagnostics(ctx, q)
+				check(b, e)
+				if d.Paged == nil || !d.Paged.Covering || d.Paged.BlocksVisited != 0 {
+					b.Fatalf("expected covered search, got %+v", d.Paged)
+				}
 			}
 			cq := CoverQuery{Label: q.Text, From: math.MinInt64, Through: math.MaxInt64, Limit: 1024, Scope: "all"}
 			b.StopTimer()

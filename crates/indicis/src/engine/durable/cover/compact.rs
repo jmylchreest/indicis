@@ -55,6 +55,7 @@ impl Labels {
         pos: u64,
         mut data: &[u8],
         file: &std::fs::File,
+        limit: Option<u64>,
     ) -> Result<Key, Error> {
         let label = if data.starts_with(&u32::MAX.to_le_bytes()) {
             data = &data[4..];
@@ -68,6 +69,9 @@ impl Labels {
                 let n = u32::from_le_bytes(size);
                 if n > 64 << 20 || u64::from(n) + 4 > pos - start {
                     return Err(Error::Invalid);
+                }
+                if limit.is_some_and(|max| u64::from(n) > max) {
+                    return Err(Error::Limit);
                 }
                 let mut label = vec![0; n as usize];
                 super::pack::read(file, start + 4, &mut label)?;

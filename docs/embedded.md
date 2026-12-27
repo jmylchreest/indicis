@@ -1007,6 +1007,22 @@ The calculation gives a byte of rewriting the same weight as a byte of reading o
 
 ### Compact ordered covers
 
+For ranked literal searches with an exact equality filter on the primary
+text, use a compact cover with label `text`, number `time` and every
+field you intend to select. Each record has a timestamp, including the
+default value of zero. An optional numeric field could omit matching
+rows. With the default literal scorer every equal text has the same
+lexical score. The paged reader orders ties by timestamp and identity,
+checks scope and permissions on every request, and loads projected
+values for the winning page. It still visits the matching keys to count
+authorised rows. Check the covering flag and blocks visited in paged
+diagnostics. Cover file reads are separate from record block reads.
+
+The reader falls back to ordinary planning for unsupported query shapes,
+missing projections or insufficient workspace. Attaching a cover verifies
+the whole file, so reuse the reader across searches. Refresh requires a
+cover for the new generation.
+
 Use `indicis::update_compact_cover(path, generation, destination, &spec, None, cancel)`
 in Rust or `BuildCompactCover(ctx, path, destination, generation, spec)` in Go.
 A compact view is a standalone immutable file. Keep the returned digest with

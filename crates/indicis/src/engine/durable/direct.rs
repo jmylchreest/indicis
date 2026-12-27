@@ -306,7 +306,7 @@ impl<S: Storage> Database<S> {
     }
 }
 type Buffer = (super::Bytes, usize);
-fn literal_score(text: &str, terms: &[&str], w: &super::Weights) -> f64 {
+pub(super) fn literal_score(text: &str, terms: &[&str], w: &super::Weights) -> f64 {
     terms
         .iter()
         .map(|t| {

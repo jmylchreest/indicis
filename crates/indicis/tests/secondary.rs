@@ -1003,3 +1003,96 @@ fn sparse_subpages_share_a_tight_directory_budget() -> Result<(), Error> {
     assert_eq!(indexed.search(&query)?.total, 4095);
     Ok(())
 }
+
+#[test]
+fn ranked_cover_rechecks_permissions_and_preserves_order() -> Result<(), Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let mut schema = projected_schema();
+    let policy = schema.policy.as_mut().expect("policy");
+    let mut time = policy["line"].clone();
+    time.kind = indicis::Kind::Timestamp;
+    policy.insert("time".into(), time);
+    let rows = (0..600).map(|i| {
+        let mut row = Record::new(
+            if i % 2 == 0 { "a" } else { "b" },
+            i.to_string(),
+            if i % 7 == 0 { "other" } else { "word" },
+        );
+        row.time = i % 5 - 2;
+        row.fields.insert("label".into(), format!("value-{i}"));
+        Ok(row)
+    });
+    indicis::import_stream(dir.path(), schema, rows, tmp.path(), || false)?;
+    let spec = indicis::CoverFields {
+        label: "text".into(),
+        number: "time".into(),
+        select: ["text".into(), "label".into()].into(),
+    };
+    let file = tmp.path().join("compact");
+    let digest = indicis::update_compact_cover(dir.path(), 1, &file, &spec, None, || false)?;
+    let revoked = Arc::new(AtomicBool::new(false));
+    let open = || {
+        let flag = revoked.clone();
+        CollectionReader::open(
+            FileStore::open_readonly(dir.path())?,
+            OpenOptions::default(),
+            move |_, id| !flag.load(Ordering::Relaxed) || id != "104",
+        )
+    };
+    let mut baseline = open()?;
+    let mut reader = open()?;
+    reader.attach_cover(&file, &spec, &digest, || false)?;
+    for deny in [false, true] {
+        revoked.store(deny, Ordering::Relaxed);
+        for (offset, limit) in [(0, 20), (3, 5), (0, 0), (800, 10)] {
+            for order in [indicis::Order::Recent, indicis::Order::Relevance] {
+                let mut q = Request::literal("wor");
+                q.filter = Filter::Eq("text".into(), "word".into());
+                q.select = ["label".into()].into();
+                q.order = order;
+                q.limit = limit;
+                q.offset = offset;
+                if offset > 0 {
+                    q.namespaces = Some(["a".into()].into());
+                }
+                let (expected, _) = baseline.search_with_diagnostics(&q)?;
+                let (actual, d) = reader.search_with_diagnostics(&q)?;
+                assert!(d.paged.expect("paged").covering);
+                assert_eq!(
+                    serde_json::to_value(actual).expect("actual"),
+                    serde_json::to_value(expected).expect("expected")
+                );
+            }
+        }
+    }
+    let mut q = Request::literal("word");
+    q.filter = Filter::Eq("text".into(), "word".into());
+    q.select = ["line".into()].into();
+    let (_, d) = reader.search_with_diagnostics(&q)?;
+    assert!(!d.paged.expect("paged").covering);
+    q.select.clear();
+    let before = reader.search(&q)?.total;
+    indicis::commit_ranges(
+        dir.path(),
+        1,
+        Changes {
+            records: vec![Record::new("a", "2", "changed")],
+            delete: vec![indicis::Key {
+                namespace: "a".into(),
+                id: "4".into(),
+            }],
+        },
+        || false,
+    )?;
+    assert_eq!(reader.search(&q)?.total, before);
+    reader.refresh()?;
+    let (new, d) = reader.search_with_diagnostics(&q)?;
+    assert!(!d.paged.expect("paged").covering);
+    assert_eq!(new.total, before - 2);
+    Ok(())
+}
