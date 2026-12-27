@@ -534,7 +534,7 @@ where
 
     /// Search with terms supplied by an in-memory host analyser.
     /// # Errors
-    /// Rejects malformed postings and unavailable objects.
+    /// Rejects malformed postings, unavailable objects and excessive analysed input.
     pub fn search_terms<'a>(
         &self,
         terms: impl IntoIterator<Item = &'a str>,
@@ -560,7 +560,10 @@ where
             .transpose()?
             .flatten();
         let mut results = reservation.as_ref().map(|r| r.limits.results);
-        let terms: Vec<_> = terms.into_iter().collect();
+        let terms: Vec<_> = terms.into_iter().take(65).collect();
+        if terms.len() > 64 || terms.iter().any(|t| t.chars().nth(128).is_some()) {
+            return Err(Error::Limit);
+        }
         let mut cache = Cache {
             reader: self,
             lengths: Map::new(),

@@ -29,7 +29,8 @@ pub trait Storage {
     {
         super::versions(self)?.pop().ok_or(Error::Unavailable)
     }
-    /// Fetch a bounded immutable object.
+    /// Fetch a bounded immutable object. Stop at 64 MiB of payload before
+    /// returning it to the engine, including for uncompressed objects.
     /// # Errors
     /// Fail on missing objects or I/O errors.
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error>;

@@ -507,6 +507,7 @@ pub(super) fn read_node(store: &impl Storage, entry: &DirEntry) -> Result<Vec<Di
         return Err(Error::Invalid);
     }
     let data = store.get(&entry.name)?;
+    codec::check_size(data.len())?;
     if dir_id(&data) != entry.name {
         return Err(Error::Invalid);
     }
@@ -653,6 +654,7 @@ pub(super) fn decode(raw: &[u8], entry: &DirEntry) -> Result<Vec<Block>, Error> 
 pub(super) fn read(store: &impl Storage, entry: &DirEntry) -> Result<Vec<Block>, Error> {
     entry.validate()?;
     let data = store.get(&entry.name)?;
+    codec::check_size(data.len())?;
     if dir_id(&data) != entry.name {
         return Err(Error::Invalid);
     }

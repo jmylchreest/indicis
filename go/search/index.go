@@ -215,7 +215,8 @@ func (ix *Index) Emit(dst Writer) (*Manifest, error) {
 }
 
 // Search returns the highest-ranked hits, or nil on failure. Non-positive
-// limits return all hits. Use SearchChecked to distinguish errors from misses.
+// limits return all hits. A successful miss returns a non-nil empty slice.
+// Use SearchChecked to identify the error, including ErrLimit.
 func (ix *Index) Search(query string, limit int) []Result {
 	hits, _ := ix.SearchChecked(query, limit)
 	return hits

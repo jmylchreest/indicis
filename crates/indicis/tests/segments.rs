@@ -840,3 +840,29 @@ fn wide_merge_and_deep_distinct_page() -> Result<(), Error> {
     assert!(matches!(merge.finish(|| false), Err(Error::Cancelled)));
     Ok(())
 }
+
+#[test]
+#[ignore = "release capacity probe for four million timeline records"]
+fn rotate_large_timeline() -> Result<(), Error> {
+    let rows = (0..4_000_001).map(|i| Record::new("n", format!("{i:07}"), "history"));
+    let parts = Segment::rotate(rows, [])?;
+    assert!(parts.len() > 1);
+    let mut view = Segments::default();
+    for part in parts {
+        let mut bytes = Vec::new();
+        part.write_to(&mut bytes)?;
+        drop(part);
+        view.append(Segment::read_from(bytes.as_slice())?)?;
+    }
+    assert_eq!(view.count()?, 4_000_001);
+    let mut q = Request::literal("history");
+    q.order = Order::Recent;
+    q.limit = 3;
+    q.offset = 3_999_998;
+    let hits = view.recent(&q, |_, _| true, || false)?;
+    assert_eq!(
+        hits.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(),
+        ["3999998", "3999999", "4000000"]
+    );
+    Ok(())
+}

@@ -49,6 +49,13 @@ export async function walk(tree, keys, prefix, load, consume) {
   await visit(tree.file, tree.height);
 }
 
+export function newCandidate(seen,t) {
+  if (seen.has(t)) return false;
+  if (seen.size >= 10000) throw new RangeError('Fuzzy candidate limit exceeded');
+  seen.add(t);
+  return true;
+}
+
 export async function matchPages(m, terms, matched, load, grams, fuzzy) {
   const lengths = new Map();
   function append(term,id,tf,length) {
@@ -66,14 +73,11 @@ export async function matchPages(m, terms, matched, load, grams, fuzzy) {
     if ([...matched.keys()].some(t => t.startsWith(q))) continue;
     const candidates = new Set();
     await walk(m.pages.grams,new Set(grams(q)),false,load,(_,t)=>{
-      candidates.add(t);
-      check(candidates.size<=10000);
-    });
-    for (const t of candidates) if (fuzzy(q,t)) {
+      if (!newCandidate(candidates,t) || !fuzzy(q,t)) return;
       if (!alternatives.has(q)) alternatives.set(q,new Map());
       alternatives.get(q).set(t,null);
       if (!matched.has(t)) extra.add(t);
-    }
+    });
   }
   await walk(m.pages.terms,extra,false,load,append);
   for (const values of alternatives.values()) for (const t of values.keys()) {

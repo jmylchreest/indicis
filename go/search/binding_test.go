@@ -70,6 +70,9 @@ func TestCheckedSearch(t *testing.T) {
 	if err != nil || len(hits) != 0 {
 		t.Fatal(hits, err)
 	}
+	if miss := ix.Search("missingterm", 1); miss == nil || len(miss) != 0 {
+		t.Fatal(miss)
+	}
 	query := strings.Repeat("a", 4097)
 	if hits, err = ix.SearchChecked(query, 1); !errors.Is(err, ErrLimit) || hits != nil {
 		t.Fatal(hits, err)
@@ -185,5 +188,31 @@ func TestRejectInvalidPublication(t *testing.T) {
 		if _, err := NewIndex([]Doc{{ID: id}}, BuildOptions{}); !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCustomQueryLimits(t *testing.T) {
+	ix, err := NewIndex(fixtureDocs(), BuildOptions{Analyser: func(s string) []string {
+		switch s {
+		case "many":
+			return strings.Fields(strings.Repeat("word ", 65))
+		case "long":
+			return []string{strings.Repeat("λ", 129)}
+		case "boundary":
+			return strings.Fields(strings.Repeat(strings.Repeat("λ", 128)+" ", 64))
+		}
+		return []string{"word"}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	for _, query := range []string{"many", "long", strings.Repeat("λ", 2049)} {
+		if hits, err := ix.SearchChecked(query, 1); hits != nil || !errors.Is(err, ErrLimit) {
+			t.Fatal(hits, err)
+		}
+	}
+	if _, err := ix.SearchChecked("boundary", 1); err != nil {
+		t.Fatal(err)
 	}
 }

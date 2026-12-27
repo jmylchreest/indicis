@@ -56,11 +56,17 @@ pub(super) fn setting<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> 
     }
 }
 
-pub(super) fn encode(raw: Zeroizing<Vec<u8>>, level: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if raw.len() as u64 > LIMIT {
-        return Err(Error::Limit);
+pub(super) const fn check_size(len: usize) -> Result<(), Error> {
+    if len as u64 > LIMIT {
+        Err(Error::Limit)
+    } else {
+        Ok(())
     }
-    match level {
+}
+
+pub(super) fn encode(raw: Zeroizing<Vec<u8>>, level: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
+    check_size(raw.len())?;
+    let encoded = match level {
         0 => Ok(raw),
         #[cfg(feature = "gzip")]
         1..=9 => {
@@ -98,7 +104,9 @@ pub(super) fn encode(raw: Zeroizing<Vec<u8>>, level: u32) -> Result<Zeroizing<Ve
             Ok(data)
         }
         _ => Err(Error::Invalid),
-    }
+    }?;
+    check_size(encoded.len())?;
+    Ok(encoded)
 }
 
 pub(super) fn decode(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
@@ -106,6 +114,8 @@ pub(super) fn decode(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
 }
 
 pub(super) fn decode_limited(data: &[u8], limit: u64) -> Result<Zeroizing<Vec<u8>>, Error> {
+    check_size(data.len())?;
+    let limit = limit.min(LIMIT);
     if data.starts_with(b"LZ4B") || data.starts_with(b"ZSTB") {
         let (header, body) = data.split_at_checked(8).ok_or(Error::Invalid)?;
         let len = u32::from_le_bytes(header[4..].try_into().map_err(|_| Error::Invalid)?) as usize;
@@ -173,4 +183,11 @@ fn reject_bad_frame_sizes() {
         data[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&data).is_err());
     }
+}
+
+#[test]
+fn object_boundary() {
+    assert!(check_size((64 << 20) - 1).is_ok());
+    assert!(check_size(64 << 20).is_ok());
+    assert_eq!(check_size((64 << 20) + 1), Err(Error::Limit));
 }

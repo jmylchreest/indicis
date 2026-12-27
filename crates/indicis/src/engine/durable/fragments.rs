@@ -91,17 +91,30 @@ impl Fragments {
             }
             table[pos] = Some((*k, i));
         }
-        for (i, text) in texts.iter().enumerate() {
-            windows(text, |k| {
-                let mut pos = hash(k);
-                while let Some((candidate, j)) = table[pos] {
-                    if k == candidate {
-                        lists[j].1[i / 64] |= 1 << (i % 64);
-                        break;
+        for (i, group) in texts.chunks(64).enumerate() {
+            // A repeated page has identical membership for every fragment.
+            // Populate its word in one pass, masking the unused tail bits.
+            let uniform = group[1..].iter().all(|text| *text == group[0]);
+            for (bit, text) in group.iter().enumerate() {
+                let mask = if uniform {
+                    u64::MAX >> (64 - group.len())
+                } else {
+                    1 << bit
+                };
+                windows(text, |k| {
+                    let mut pos = hash(k);
+                    while let Some((candidate, j)) = table[pos] {
+                        if k == candidate {
+                            lists[j].1[i] |= mask;
+                            break;
+                        }
+                        pos = (pos + 1) % 128;
                     }
-                    pos = (pos + 1) % 128;
+                });
+                if uniform {
+                    break;
                 }
-            });
+            }
         }
         // High-entropy lists cost nearly a bit per row even after compression.
         // Keep clustered lists on disk. Omitted fragments use exact matching.
@@ -201,5 +214,22 @@ fn sample_across_pages_and_keep_infix_matches() {
         .expect("prefix");
     for (i, text) in rows.iter().enumerate() {
         assert_eq!(bits[i / 64] >> (i % 64) & 1 == 1, text.contains("rare"));
+    }
+}
+
+#[test]
+fn repeated_words_keep_exact_tail_bits() {
+    for n in [64, 65, 127, 128, 129, 4095, 4096] {
+        let mut texts = vec!["repeat"; n];
+        texts[0] = "other";
+        let encoded = Fragments::build(&texts).encode();
+        let decoded = Fragments::decode(&encoded, n).expect("valid tail");
+        let (bits, exact) = decoded.restrict(&["repe"], n);
+        assert!(exact);
+        assert_eq!(bits[0], u64::MAX - 1);
+        assert_eq!(
+            bits.iter().map(|v| v.count_ones() as usize).sum::<usize>(),
+            n - 1
+        );
     }
 }

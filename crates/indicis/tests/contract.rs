@@ -357,6 +357,16 @@ fn hostile_static_inputs() {
     .expect("manifest");
     assert!(reader.search("rust", 1, false).is_err());
     assert!(reader.search(&"a".repeat(4097), 1, false).is_err());
+    for term in ["a".repeat(129), "λ".repeat(129)] {
+        assert!(matches!(
+            reader.search_terms([term.as_str()], 1, true),
+            Err(indicis::Error::Limit)
+        ));
+    }
+    assert!(matches!(
+        reader.search_terms(std::iter::repeat("rust"), 1, true),
+        Err(indicis::Error::Limit)
+    ));
     assert!(reader.search("   ", 1, false).expect("empty").is_empty());
 }
 
@@ -498,5 +508,36 @@ fn original_unicode17_offsets() {
         let result = db.search(&q, |_, _| true).expect("search");
         let span = &result.hits[0].spans[0];
         assert_eq!(&source[span.start..span.end], matched);
+    }
+}
+
+#[test]
+fn record_widths_do_not_truncate_or_advance_on_failure() {
+    for delta in [-1, 0, 1] {
+        let size = |n: usize| n.saturating_add_signed(delta);
+        for kind in 0..6 {
+            let mut row = Record::new("ns", "1", "x");
+            match kind {
+                0 => row.id = "i".repeat(size(1024)),
+                1 => row.namespace = "n".repeat(size(256)),
+                2 => row.text = "x".repeat(size(1 << 20)),
+                3 => {
+                    row.fields = (0..size(256))
+                        .map(|i| (format!("f{i}"), String::new()))
+                        .collect();
+                }
+                4 => {
+                    row.metrics.insert("m".into(), vec![0; size(4096)]);
+                }
+                _ => {
+                    row.vectors.insert("v".into(), vec![1.; size(16384)]);
+                }
+            }
+            let mut index = Index::default();
+            assert!(index.current(0));
+            let result = index.upsert(row);
+            assert_eq!(result.is_ok(), delta <= 0, "kind {kind} delta {delta}");
+            assert!(index.current(u64::from(delta <= 0)));
+        }
     }
 }

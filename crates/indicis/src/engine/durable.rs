@@ -256,6 +256,7 @@ fn decode_root(bytes: &[u8], n: u64) -> Result<Manifest, Error> {
     Ok(m)
 }
 fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
+    codec::check_size(bytes.len())?;
     let (hash, data) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
     if Sha256::digest(data)[..] != *hash {
         return Err(Error::Invalid);
@@ -387,6 +388,7 @@ fn encode_root(m: &Manifest) -> Result<Zeroizing<Vec<u8>>, Error> {
 
 fn read_block(store: &impl Storage, block: &Block) -> Result<Zeroizing<Vec<u8>>, Error> {
     let data = store.get(&block.name)?;
+    codec::check_size(data.len())?;
     if store.block_id(&data) != block.name {
         return Err(Error::Invalid);
     }
@@ -858,19 +860,33 @@ impl<S: Storage> Database<S> {
                 .collect(),
         ))
     }
+    // Estimated row sizes omit dictionary growth, JSON escaping and codec
+    // overhead. Retry only sizing errors before any backend operation.
+    fn pack_chunk(&mut self, chunks: &mut Vec<Block>, rows: &[&Record]) -> Result<(), Error> {
+        match Self::encode_chunk(rows, self.compression()) {
+            Ok(data) => chunks.push(self.put_chunk(rows, &data)?),
+            Err(Error::Limit) if rows.len() > 1 => {
+                let (a, b) = rows.split_at(rows.len() / 2);
+                self.pack_chunk(chunks, a)?;
+                self.pack_chunk(chunks, b)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+    #[cfg(test)]
     fn write_chunk(&mut self, rows: &[&Record]) -> Result<Block, Error> {
+        self.put_chunk(rows, &Self::encode_chunk(rows, self.compression())?)
+    }
+    fn encode_chunk(rows: &[&Record], level: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
         let raw = binary::encode(rows)?;
-        if raw.len() as u64 > LIMIT {
-            return Err(Error::Limit);
-        }
+        codec::encode(raw, level)
+    }
+    fn put_chunk(&mut self, rows: &[&Record], data: &[u8]) -> Result<Block, Error> {
         let level = self.compression();
-        let data = codec::encode(raw, level)?;
-        if data.len() as u64 > LIMIT {
-            return Err(Error::Limit);
-        }
-        let name = self.store.block_id(&data);
-        if let Err(err) = self.store.create(&name, &data)
-            && (err != Error::AlreadyExists || self.store.get(&name)?.as_slice() != data.as_slice())
+        let name = self.store.block_id(data);
+        if let Err(err) = self.store.create(&name, data)
+            && (err != Error::AlreadyExists || self.store.get(&name)?.as_slice() != data)
         {
             return Err(err);
         }
@@ -979,7 +995,7 @@ impl<S: Storage> Database<S> {
         for row in sorted {
             let length = binary::estimated_size(row);
             if !part.is_empty() && (size + length >= CHUNK || part.len() >= capacity) {
-                chunks.push(self.write_chunk(&part)?);
+                self.pack_chunk(chunks, &part)?;
                 capacity = binary::ROWS;
                 part.clear();
                 size = 2;
@@ -988,7 +1004,7 @@ impl<S: Storage> Database<S> {
             size += length;
         }
         if !part.is_empty() {
-            chunks.push(self.write_chunk(&part)?);
+            self.pack_chunk(chunks, &part)?;
         }
         Ok(())
     }
@@ -1408,6 +1424,35 @@ impl Cache {
 #[cfg(test)]
 mod legacy {
     use super::*;
+    #[test]
+    fn split_chunk_at_row_boundary() {
+        let dir = tempfile::tempdir().expect("directory");
+        let mut db = Database::create(
+            FileStore::open(dir.path()).expect("open"),
+            Weights::default(),
+            Options::default(),
+        )
+        .expect("create");
+        let rows: Vec<_> = (0..=binary::ROWS)
+            .map(|i| Record::new("n", format!("{i:05}"), "repeated"))
+            .collect();
+        for n in [binary::ROWS - 1, binary::ROWS, binary::ROWS + 1] {
+            let mut blocks = Vec::new();
+            db.pack_chunk(&mut blocks, &rows[..n].iter().collect::<Vec<_>>())
+                .expect("pack");
+            assert_eq!(blocks.len(), n.div_ceil(binary::ROWS));
+            let mut count = 0;
+            for block in blocks {
+                let decoded = decode(&read_block(&db.store, &block).expect("stored"), &block)
+                    .expect("decode");
+                for row in decoded {
+                    assert_eq!(row.id, rows[count].id);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, n);
+        }
+    }
     #[test]
     fn writer_skips_only_disjoint_blocks() {
         let mut cache = WriteKeys::default();
