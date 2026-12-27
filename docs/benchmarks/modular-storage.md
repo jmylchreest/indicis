@@ -872,3 +872,150 @@ in that same round took 28 ms. The combined runs also saw stalls during
 segment installation and log replacement. These are separate operations
 from retirement. The measured p99 gains varied widely and cannot be
 attributed solely to the reduced barrier count.
+
+## Issue qualification, 196 through 213
+
+Linux amd64, AMD Ryzen AI 5 340, local release library. These are synthetic
+workloads on a shared host. The private 9.4 million row integration corpus
+was unavailable. Use these measurements to choose experiments, not service
+level guarantees. The 32,768 row and 7,799 row workloads are independent.
+
+### Ranked equality and locality (196, 199, 203, 211)
+
+Run the release field_probe with INDICIS_PAYLOAD=1, then repeat with
+INDICIS_PAGE_BYTES=65536 and INDICIS_CLUSTER=name. All 15 permitted hits
+matched the full scan. Each secondary occupied 917,504 bytes.
+
+| Layout | Import s | Lazy scan ms | Lazy indexed ms | Indexed decoded bytes | Budgeted indexed ms | Commit with reuse ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Ordinary | 0.66 | 35.15 | 4.40 | 6,047,544 | 0.497 | 23.44 |
+| Clustered 64 KiB | 1.30 | 42.57 | 0.81 | 509,399 | 0.145 | 31.62 |
+
+Full scans visited 99 and 639 blocks respectively. Both indexed queries
+visited 15. Clustering improved selective searches at a cost to imports
+and scans. See [layout advice](../embedded.md#comparing-layouts) for mixed
+workloads. Separately, the range refresh regression measured one directory
+read and 31 posting hits after editing one range, against 32 directory reads
+on cold open. The test checks result parity and trims the cache.
+
+### Ordered reads (200, 201)
+
+In the Go module with the matching native library, run
+`CGO_ENABLED=0 go test -tags indicis_local -run '^$' -bench '^BenchmarkOrderedProjection$' -benchmem -benchtime=50x`.
+Use INDICIS_NARROW=1 for the line number alone and INDICIS_COLUMNS=1
+for typed columns. The wide projection has five strings and two numbers.
+Each call returns 7,799 rows. Timing includes native execution, transfer
+and decoding. Validation runs outside timing.
+
+| Fields | API | p50 ms | p95 ms | Bytes/op | Allocations/op |
+|---|---|---:|---:|---:|---:|
+| One | ReadCover | 6.89 | 10.82 | 3,980,211 | 47,736 |
+| One | ReadCoverColumns | 4.37 | 6.11 | 918,629 | 24,330 |
+| Seven | ReadCover | 16.31 | 23.58 | 7,048,198 | 141,325 |
+| Seven | ReadCoverColumns | 16.48 | 23.87 | 4,557,058 | 63,347 |
+
+The narrow projection benefits most. Wide projections allocated less
+with similar wall time. Both use the same framed transport.
+
+### Cover encoding experiment (202)
+
+Run `python3 scripts/cover-codec-probe.py` with no flags, --compact or
+--anchors. Repeat each with --unique. This Linux Python model starts with
+65,536 sorted rows, 32 or 65,536 distinct labels, and four required string
+fields. It models the ICOV0001 key, projection and offset encoding and a
+candidate using 128-row dictionaries, signed order deltas and scalar IDs.
+Anchors add the first key of each page to an in-memory search directory.
+Build includes generation of the sorted input, encoding, sync and hashing.
+The probe averages 256 random key seeks and times one 7,799-row listing.
+Peak RSS includes the interpreter, mappings and result verification.
+
+| Labels | Encoding | File bytes | Build s | Seek ms | List ms | Peak KiB |
+|---|---|---:|---:|---:|---:|---:|
+| Repeated | Current model | 11,719,632 | 0.540 | 0.022 | 23.04 | 44,232 |
+| Repeated | Compact | 1,155,504 | 0.144 | 1.613 | 14.24 | 29,936 |
+| Repeated | Compact with anchors | 1,185,689 | 0.146 | 0.170 | 14.78 | 30,280 |
+| Unique | Current model | 11,719,632 | 0.342 | 0.026 | 26.40 | 44,600 |
+| Unique | Compact | 4,060,592 | 0.181 | 2.369 | 19.31 | 33,900 |
+| Unique | Compact with anchors | 4,090,777 | 0.172 | 0.227 | 18.67 | 33,748 |
+
+The original model spends 3,789,760 bytes on keys, 6,356,992 on projections
+and 1,572,880 on offsets and trailer. Repeated compact pages spend 624,128
+on dictionaries, 265,120 on keys and 262,144 on projections. Unique pages
+spend 3,355,136, 350,624 and 350,720 respectively. Directory and trailer
+cost 4,112 bytes or 34,297 with anchors.
+
+The model checks every row in 97-row slices crossing ties and rejects
+changes to data, directory and trailer against a trusted whole-file digest.
+It does not implement the native cursor, optional fields, external sorting
+or generation verification. Keep ICOV0001. Even with anchors the model
+requires decoding an entire page for a single hit. Test independently
+addressable keys and projections in Rust before proposing a format change.
+
+### Receipts, visibility and admission (204, 205)
+
+Run `python3 scripts/checkpoint-capacity.py target/release/examples/update_probe construction`
+then repeat with --load. The second run adds a competing 4 KiB write and
+sync every 20 ms plus IO time. Idle means no deliberate competing sync.
+The shared machine also ran other work, including builds. Each process
+imported 131,072 records, tested each policy in forward and reverse order
+and verified the snapshots and changed records. All 40 rounds accepted
+and published 128 edits each. Peak process RSS was 20,428 KiB without
+deliberate load and 20,120 KiB with load.
+
+Times are milliseconds. Pairs give the two runs in order. Receipt p95
+includes admission and observation by a separate thread. Flush measures
+elapsed time for the entire round through durable publication. Backlog
+and journal-to-visibility lag are maxima across both rounds. Published
+has no journal. The final six columns sum both rounds. Times overlap,
+including directory sync within other operations.
+
+| Load | Keys | Policy | Receipt p95 | Flush | Backlog | Lag | Queue | Journal | Stage | Verify | Dir sync | Publish |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle | scattered | Published | 228.3 / 282.5 | 1781.7 / 8127.0 | 8 | 0.0 | 4051 | 0 | 9633 | 0 | 322 | 273 |
+| idle | scattered | Journalled | 234.9 / 209.7 | 2557.0 / 2159.7 | 8 | 168.9 | 4593 | 228 | 3318 | 820 | 693 | 106 |
+| idle | scattered | Pipelined | 75.5 / 69.9 | 1102.8 / 1063.4 | 12 | 54.5 | 2076 | 102 | 1322 | 636 | 295 | 90 |
+| idle | scattered | Checkpointed | 88.1 / 855.1 | 701.0 / 3835.1 | 20 | 1092.6 | 4325 | 596 | 3615 | 224 | 503 | 43 |
+| idle | scattered | AsyncCheckpointed | 263.3 / 741.3 | 2500.0 / 4347.0 | 36 | 2246.8 | 5015 | 853 | 6227 | 213 | 818 | 68 |
+| idle | repeated | Published | 738.4 / 1537.8 | 1664.7 / 3670.7 | 8 | 0.0 | 4907 | 0 | 5116 | 0 | 224 | 216 |
+| idle | repeated | Journalled | 72.7 / 118.4 | 1049.8 / 1659.8 | 8 | 112.8 | 2629 | 112 | 1643 | 722 | 357 | 105 |
+| idle | repeated | Pipelined | 66.8 / 218.7 | 1074.1 / 2985.6 | 12 | 213.6 | 3841 | 188 | 2785 | 842 | 639 | 143 |
+| idle | repeated | Checkpointed | 197.5 / 244.2 | 1455.0 / 1832.1 | 20 | 265.8 | 2979 | 680 | 2255 | 192 | 630 | 35 |
+| idle | repeated | AsyncCheckpointed | 141.3 / 133.1 | 1353.4 / 1040.8 | 36 | 418.7 | 1817 | 724 | 1981 | 175 | 615 | 30 |
+| loaded | scattered | Published | 3414.0 / 467.9 | 5696.9 / 3389.7 | 8 | 0.0 | 9002 | 0 | 8670 | 0 | 397 | 413 |
+| loaded | scattered | Journalled | 2573.2 / 218.7 | 8860.6 / 3602.5 | 8 | 4101.6 | 12312 | 443 | 7670 | 793 | 1451 | 2576 |
+| loaded | scattered | Pipelined | 69.3 / 144.2 | 1001.3 / 2185.9 | 12 | 164.7 | 2975 | 168 | 2128 | 772 | 471 | 132 |
+| loaded | scattered | Checkpointed | 213.5 / 291.9 | 1197.9 / 1667.1 | 20 | 295.1 | 2471 | 314 | 2258 | 164 | 321 | 52 |
+| loaded | scattered | AsyncCheckpointed | 266.6 / 146.2 | 2086.3 / 1103.5 | 36 | 556.9 | 2566 | 679 | 2786 | 157 | 500 | 35 |
+| loaded | repeated | Published | 86.4 / 333.0 | 872.5 / 2815.0 | 8 | 0.0 | 3613 | 0 | 3446 | 0 | 323 | 238 |
+| loaded | repeated | Journalled | 113.1 / 584.8 | 1265.2 / 5514.2 | 8 | 333.6 | 6636 | 391 | 5040 | 732 | 1093 | 261 |
+| loaded | repeated | Pipelined | 209.0 / 67.3 | 2538.7 / 1062.1 | 12 | 129.4 | 3393 | 185 | 2656 | 537 | 646 | 188 |
+| loaded | repeated | Checkpointed | 244.5 / 55.2 | 3875.4 / 453.4 | 20 | 2655.0 | 4150 | 385 | 3683 | 149 | 2691 | 45 |
+| loaded | repeated | AsyncCheckpointed | 160.1 / 170.3 | 1407.8 / 946.5 | 36 | 473.1 | 1909 | 768 | 1891 | 146 | 598 | 49 |
+
+In the first loaded scattered journalled round, the longest file sync
+took 3,729 ms during immutable object installation. The longest directory
+sync took 11 ms. The longest visibility lag reached 4,102 ms. A fast
+journal receipt alone does not bound visibility. Pipelining helped the
+scattered workload here. Results for repeated keys varied with run order.
+Keep the scheduling choice explicit and repeat on dedicated storage.
+
+For admission, the Rust paused worker and Go TrySubmit tests cover queue
+saturation, permanent limits, cancellation before calling native code,
+retry and worker failure. Retry only a rejected admission. A failure
+after receipt requires checking the published generation.
+
+### Correctness and release checks (197, 198, 206 through 210, 212, 213)
+
+The configurable full-reader allowance from PR 198 covers issue 197.
+Refresh tests now exercise failure, retry, revocation and recovery.
+Go tests preserve pending edits and reject malformed keys before flushing.
+Lease tests reject generation zero and preserve valid pins. The Rust
+resident oracle and three restricted Go searches use the same access
+fixture. Transport tests check status identity, malformed generations
+and cancellation.
+
+The local native build passed Go tests and the race detector. With
+GOWORK=off, the pinned linux_amd64 v0.2.0 module failed TestKeyAccessPages.
+Keep publication blocked until the pinned modules match the release build
+and the [platform checks](../go-platforms.md) pass. The local negative
+checks cover archive drift and host key replacement. No release was made.
