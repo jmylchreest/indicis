@@ -43,6 +43,13 @@ pub(super) enum Action {
         #[serde(default)]
         cancellable: bool,
     },
+    StreamRanges {
+        #[serde(default)]
+        weights: Box<Weights>,
+        scratch: String,
+        path: String,
+        leaf_rows: usize,
+    },
     Stream {
         #[serde(default)]
         weights: Box<Weights>,
@@ -184,7 +191,13 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             weights,
             scratch,
             path,
-        } => stream(host, *weights, &scratch, path.as_deref()),
+        } => stream(host, *weights, &scratch, path.as_deref(), None),
+        Action::StreamRanges {
+            weights,
+            scratch,
+            path,
+            leaf_rows,
+        } => stream(host, *weights, &scratch, Some(&path), Some(leaf_rows)),
         Action::Load {
             weights,
             count,
@@ -261,7 +274,13 @@ fn load(host: &Host, weights: Weights, count: usize, binary: bool) -> Result<(),
     register(host, index, stats)
 }
 
-fn stream(host: &Host, weights: Weights, scratch: &str, path: Option<&str>) -> Result<(), Error> {
+fn stream(
+    host: &Host,
+    weights: Weights,
+    scratch: &str,
+    path: Option<&str>,
+    target: Option<usize>,
+) -> Result<(), Error> {
     let mut stats = Load::default();
     let start = Instant::now();
     let mut pending = Vec::new().into_iter();
@@ -298,7 +317,17 @@ fn stream(host: &Host, weights: Weights, scratch: &str, path: Option<&str>) -> R
     });
     let cancel = || host.send(7, "", &[]) != 0;
     if let Some(dir) = path {
-        let generation = indicis::import_stream(dir, weights, rows, scratch.as_ref(), cancel)?;
+        let generation = match target {
+            Some(n) => indicis::import_stream_with_leaf_rows(
+                dir,
+                weights,
+                rows,
+                scratch.as_ref(),
+                n,
+                cancel,
+            ),
+            None => indicis::import_stream(dir, weights, rows, scratch.as_ref(), cancel),
+        }?;
         return host.reply(&generation);
     }
     let index = Resident::from_stream(weights, rows, scratch.as_ref(), cancel)?;
