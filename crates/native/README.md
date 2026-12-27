@@ -56,6 +56,18 @@ The ranked action `stream_ranges` uses the same frames and callback protocol. It
 
 Use a dedicated release toolchain with the same installed components as the verification job. Installing Rust sources can change embedded standard library paths and consequently the compiled bytes. On a mismatch, CI retains the rebuilt libraries for one day. Verify the workflow revision and artifact digest before inspecting them. Only use artifacts produced from reviewed source and require a fresh successful comparison before merging.
 
+## Local engine selection
+
+`scripts/build-purego` builds the default resident accelerators unless
+`INDICIS_ENGINES` is set to `scan` or a comma-separated subset of
+`trigram,equality,terms`. Use `INDICIS_DEVICE_HINTS=1` to include advisory
+device detection. For example, run
+`INDICIS_LIB_DIR=target/terms-lib INDICIS_ENGINES=terms scripts/build-purego`.
+Use separate output directories for each profile. Check Go
+`BuildCapabilities()` before enabling an engine. All profiles preserve the
+storage, static and history entry points required by the native ABI.
+Published modules keep the default configuration.
+
 ## Ranked storage codecs
 
 For a standalone build matching the standard ranked Rust and CLI codecs, run

@@ -23,6 +23,27 @@ case "$platform" in
   windows_*) export SOURCE_DATE_EPOCH=0 ;;
 esac
 set -- --release --locked --target-dir target --target "$target" -p indicis-native
+case "${INDICIS_ENGINES:-default}" in
+  default) ;;
+  scan) set -- "$@" --no-default-features ;;
+  *)
+    engines=$INDICIS_ENGINES
+    set -- "$@" --no-default-features
+    while :; do
+      engine=${engines%%,*}
+      case "$engine" in
+        trigram|terms|equality) set -- "$@" --features "$engine" ;;
+        *) echo "invalid INDICIS_ENGINES selection" >&2; exit 1 ;;
+      esac
+      [ "$engines" != "$engine" ] || break
+      engines=${engines#*,}
+    done ;;
+esac
+case "${INDICIS_DEVICE_HINTS:-0}" in
+  0) ;;
+  1) set -- "$@" --features device-hints ;;
+  *) echo "INDICIS_DEVICE_HINTS must be 0 or 1" >&2; exit 1 ;;
+esac
 case "${INDICIS_RANKED_CODECS:-0}" in
   0) ;;
   1) set -- "$@" --features ranked-codecs ;;
