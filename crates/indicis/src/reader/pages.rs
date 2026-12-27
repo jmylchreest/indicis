@@ -230,7 +230,10 @@ where
                     false,
                     budget,
                     |(_, t, _, _)| {
-                        if seen.insert(t.clone()) && seen.len() > 10000 {
+                        if !seen.insert(t.clone()) {
+                            return Ok(());
+                        }
+                        if seen.len() > 10000 {
                             return Err(Error::Limit);
                         }
                         if fuzzy(q, &t) {

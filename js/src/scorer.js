@@ -1,4 +1,4 @@
-import {walk,matchPages,checkedBody} from './pages.js';
+import {walk,matchPages,checkedBody,newCandidate} from './pages.js';
 export {paged} from './pages.js';
 export {compact} from './compact.js';
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
@@ -351,7 +351,12 @@ export function open(manifest, context) {
 
   function termsFor(q, analysis) {
     const id = manifest.analyzer;
-    if (!analysis.has(id)) analysis.set(id,queryTerms(q,id));
+    if (!analysis.has(id)) {
+      if (q.length > 4096 || new TextEncoder().encode(q).length > 4096) throw new RangeError('Query byte limit exceeded');
+      const tokens = analyse(q,id);
+      if (tokens.length > 64 || tokens.some(t=>Array.from(t).length > 128)) throw new RangeError('Query token limit exceeded');
+      analysis.set(id,[...new Set(tokens)]);
+    }
     return analysis.get(id);
   }
   function shardFor(shards, term) {
@@ -376,16 +381,16 @@ export function open(manifest, context) {
       if (!groups.has(sh.file)) groups.set(sh.file, []);
       groups.get(sh.file).push(g);
     }
-    const files = [...groups.keys()];
-    const data = await Promise.all(files.map(file => loadShard(file, signal)));
-    for (const [j, file] of files.entries()) {
-      for (const g of groups.get(file)) {
-        for (const t of data[j][g] || []) cand.add(t);
-      }
-    }
     const budget = maxEditDist(qt);
     const out = [];
-    for (const t of cand) if (prefixLevenshtein(qt, t) <= budget) out.push(t);
+    for (const [file, grams] of groups) {
+      const data = await loadShard(file, signal);
+      for (const g of grams) {
+        for (const t of data[g] || []) {
+          if (newCandidate(cand,t) && prefixLevenshtein(qt,t) <= budget) out.push(t);
+        }
+      }
+    }
     return out;
   }
 

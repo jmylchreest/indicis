@@ -445,6 +445,7 @@ pub fn read(store: &impl Storage, entry: &PostingEntry) -> Result<PostingSegment
         return Err(Error::Invalid);
     }
     let data = store.get(&entry.name)?;
+    codec::check_size(data.len())?;
     if posting_id(&data) != entry.name {
         return Err(Error::Invalid);
     }

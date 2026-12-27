@@ -41,7 +41,8 @@ impl Catalogue {
     }
     fn build(texts: &[&str]) -> Result<(Self, Zeroizing<Vec<u8>>), Error> {
         let mut ids = Zeroizing::new(Vec::<u32>::with_capacity(texts.len()));
-        let mut seen = HashMap::with_capacity(texts.len());
+        // Repeated histories may have millions of rows but only a handful of texts.
+        let mut seen = HashMap::with_capacity(texts.len().min(4096));
         let mut first = vec![0u64; texts.len().div_ceil(64)];
         for (i, &text) in texts.iter().enumerate() {
             let origin = *seen.entry(text).or_insert(i);
@@ -85,16 +86,18 @@ impl Catalogue {
             return Ok(Zeroizing::default());
         };
         let data = store.get(name)?;
+        codec::check_size(data.len())?;
         if store.block_id(&data) != *name {
             return Err(Error::Invalid);
         }
         // Historical catalogues always wrote gzip. New ones follow the manifest.
+        let expected = self.totals[&0][0].checked_mul(4).ok_or(Error::Limit)?;
         let raw = if compression == Some(0) {
             data
         } else {
-            codec::decode(&data)?
+            codec::decode_limited(&data, expected as u64)?
         };
-        if raw.len() != self.totals[&0][0] * 4 {
+        if raw.len() != expected {
             return Err(Error::Invalid);
         }
         Ok(raw)
@@ -162,7 +165,12 @@ impl<S: Storage> Database<S> {
         m.catalogue = None;
         if let Some((mut catalogue, ids)) = self.build_catalogue(m)? {
             if !ids.is_empty() {
-                let bytes = codec::encode(ids, self.compression())?;
+                let bytes = match codec::encode(ids, self.compression()) {
+                    Ok(data) => data,
+                    // A complete optional summary must also fit after compression.
+                    Err(Error::Limit) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
                 let name = self.store.block_id(&bytes);
                 if let Err(e) = self.store.create(&name, &bytes)
                     && (e != Error::AlreadyExists || self.store.get(&name)? != bytes)

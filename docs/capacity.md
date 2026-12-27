@@ -71,8 +71,8 @@ The on-disk encoding is unchanged.
   is limited to 16 MiB. [Paged static publishing](static-pages.md)
   removes those aggregate build budgets through external sorting and
   paged directories while keeping the individual object limit.
-- [Static search](static.md) has its own limits. For example, the Rust
-  reader checks 4,096 query bytes, 64 tokens, 128 Unicode scalars per
+- [Static search](static.md) has its own limits. Rust, Go and browser
+  readers check 4,096 query bytes, 64 tokens, 128 Unicode scalars per
   token and 10,000 fuzzy candidates per expansion. Use error-returning
   Go APIs. The original Index.Search reports errors as nil. Browser
   passage previews can fall back to the short excerpt independently of
@@ -83,3 +83,22 @@ rules. Test upgrades with representative text sizes, skew, matches and
 update patterns. The release-only regression test in
 [large_generation.rs](../crates/indicis/tests/large_generation.rs)
 exercises a real boundary crossing and compares results across readers.
+
+## Ranked record and frame boundaries
+
+These limits apply independently. Strings use UTF-8 byte counts unless a row specifies another unit.
+
+| Item | Width or budget | Behaviour |
+| --- | --- | --- |
+| Namespace and ID | 1 to 256 and 1 to 1,024 bytes | Both form the routing key. Keep all versions on the same owner. |
+| Attributes | 256 distinct names up to 256 bytes each | Names cannot overlap across types. The policy can also describe the two built-ins. |
+| Text, string fields and tags | 1 MiB combined per record | Metric and tag arrays share a 4,096-element limit. |
+| Numbers and vectors | i64 numbers and times, 1 to 16,384 finite f32 components per vector | A typed field can require a specific dimension. |
+| Output | 64 selected fields, 16 facets, four grouping dimensions | A page has at most 16 MiB of projected values including estimated overhead. Reduce the page or selection on failure. |
+| IRB5 | 4,096 rows, u32 lengths and offsets, u16 dictionary row deltas | A u64 mask covers 64 rows. Stored and expanded ranked objects each fit 64 MiB. |
+| Directory | Up to 64 descriptors per new leaf, 32 children per internal page | Block counts use u32 and internal row totals use u64. Validate lengths before reserving space. |
+| Frequency summary | u32 per row, high bit marks a count | Omit this optional catalogue when its 64 MiB column, stored encoding or 512 MiB input budget would overflow. A corrupt referenced summary still fails integrity checks. |
+
+Rows are validated before advancing the generation. Writers target 1 MiB of estimated data per primary block. During migration they reuse intact blocks and repack changed groups. When the actual encoded size exceeds the frame boundary, the writer bisects the ordered batch and retries each half. An unrepresentable single row or failed backend write aborts publication. Reopen the previous generation on failure and verify the active head before retrying an ambiguous commit. There is no conversion of historical objects.
+
+See [skew benchmarks](benchmarks/skew.md) for import and read measurements and [timeline capacity checks](segments.md#capacity-checks) for updates and partition fan-out.

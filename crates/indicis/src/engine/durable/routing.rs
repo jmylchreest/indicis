@@ -1,8 +1,6 @@
 //! Low hash bits preserve the original bucket assignment at depth five.
 //! Encode a prefix as `(marker | low_bits) - 32` so legacy IDs stay unchanged.
-use super::{
-    Database, Digest, Error, Manifest, Serialize, Sha256, Storage, binary, decode, read_block,
-};
+use super::{Database, Digest, Error, Manifest, Serialize, Sha256, Storage, decode, read_block};
 
 const BASE: u64 = 32;
 pub(super) const MAX_DEPTH: u32 = 62;
@@ -215,9 +213,7 @@ impl<S: Storage> Database<S> {
                     if group.len() == block.count {
                         blocks.push(block.clone());
                     } else {
-                        for chunk in group.chunks(binary::ROWS) {
-                            blocks.push(self.write_chunk(chunk)?);
-                        }
+                        self.pack_rows(blocks, group, false)?;
                     }
                 }
             }

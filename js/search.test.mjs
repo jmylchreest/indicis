@@ -816,3 +816,21 @@ test('large fuzzy groups preserve whole words and count each occurrence once', (
   assert.equal(countMatches('Greyscale0 greyscale19 greyscale190',fuzzy),2);
   assert.deepEqual(highlight('Greyscale19',fuzzy),[{text:'Greyscale19',mark:true}]);
 });
+
+test('query budgets apply before deduplication and leave previews independent',async () => {
+  const reader = createReader({base:join(here,'fixture')+'/',fetch:async url=>new Response(readFileSync(url))});
+  for (const q of [' '.repeat(4095)+'λ','rust '.repeat(65),'a'.repeat(129)]) {
+    await assert.rejects(reader.query(q), RangeError);
+    await assert.rejects(reader.prefetch(q), RangeError);
+  }
+  assert.equal(countMatches('rust '.repeat(5000),'rust'),5000);
+  assert.deepEqual(await reader.query(' '.repeat(4096)),[]);
+});
+
+test('fuzzy expansion counts unique candidates across pages',async () => {
+  const {newCandidate} = await import('./src/pages.js');
+  const seen = new Set();
+  for(let i=0;i<10000;i++) assert.equal(newCandidate(seen,String(i)),true);
+  assert.equal(newCandidate(seen,'0'),false);
+  assert.throws(()=>newCandidate(seen,'extra'),RangeError);
+});

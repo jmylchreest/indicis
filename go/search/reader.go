@@ -133,9 +133,27 @@ func (r *Reader) query(query string, limit int, plan string, equality map[string
 	if ix.reader.Closed() {
 		return nil, ErrClosed
 	}
+	if len(query) > 4096 {
+		return nil, ErrLimit
+	}
+	if !utf8.ValidString(query) {
+		return nil, ErrInvalid
+	}
 	var terms []string
 	if ix.custom != nil {
-		terms = append([]string{}, ix.custom(query)...)
+		tokens := ix.custom(query)
+		if len(tokens) > 64 {
+			return nil, ErrLimit
+		}
+		for _, term := range tokens {
+			if len(term) > 512 || utf8.RuneCountInString(term) > 128 {
+				return nil, ErrLimit
+			}
+			if !utf8.ValidString(term) {
+				return nil, ErrInvalid
+			}
+		}
+		terms = append([]string{}, tokens...)
 	}
 	hits, err := native.Search[Result](ix.reader, query, limit, terms, plan, equality)
 	if err != nil {

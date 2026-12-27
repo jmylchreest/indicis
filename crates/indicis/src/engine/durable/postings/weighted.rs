@@ -179,6 +179,7 @@ impl Segment {
     ) -> Result<Option<Self>, Error> {
         entry.validate()?;
         let data = store.get(&entry.name)?;
+        codec::check_size(data.len())?;
         if posting_id(&data) != entry.name {
             return Err(Error::Invalid);
         }
