@@ -4,6 +4,8 @@
 
 ### Added
 
+- Go callers can [compare measured block and page layouts](docs/embedded.md#comparing-layouts) under a memory budget.
+
 - Go readers can [decode ordered scalar columns](docs/embedded.md#ordered-scalar-columns) without constructing a field map per hit.
 
 - Go partition, placed and ranked batch searches accept [per-key permissions](docs/embedded.md#per-key-permissions).

@@ -998,3 +998,9 @@ The allow list is copied and serialised on every call. Account for that memory s
 After attaching a cover, call `page, err := reader.ReadCoverColumns(ctx, query, []string{"line"})`. Match `page.Columns["line"][i]` to `page.Keys[i]`. The page owns its memory. Each requested column allocates one cell per returned row, so select only the columns needed. MissingScalar and NullScalar are distinct. StringScalar contains decoded text. NumberScalar and BoolScalar preserve their JSON tokens in Text. Parse integer tokens with strconv.ParseInt to avoid floating point rounding.
 
 The reader still transfers the entire attached projection. Use a narrow cover to reduce transfer costs. Structured fields require ReadCover. Both methods share scope, cursor and generation checks.
+
+### Comparing layouts
+
+Replay the same queries and edits against copies of the same generation with different block row limits and page settings. Check result parity before passing the totals to Go's RecommendLayout. Use the number of qualifying candidates and the number of rows examined across the entire replay, counting repeated visits. Record decoder bytes, locator reads in bytes, rewritten bytes and measured peak memory in the same units. A sample with no locator has zero locator bytes.
+
+The calculation gives a byte of rewriting the same weight as a byte of reading or decoding. Replay operations in representative proportions. The result reports candidates per examined row and favours fewer examined rows when byte costs tie. It cannot predict sync delays, caching or tail latency. Check those separately before applying ConfigureBlockRows and ConfigurePages. Existing layouts and explicit overrides stay unchanged.
