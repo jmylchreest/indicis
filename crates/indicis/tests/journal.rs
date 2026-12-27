@@ -101,64 +101,6 @@ fn logged_edits_replay_after_reopen() {
 }
 
 #[test]
-fn restart_during_log_replay() {
-    const CHILD: &str = "INDICIS_CRASH_TEST_ROOT";
-    if let Some(root) = std::env::var_os(CHILD) {
-        let path = std::path::Path::new(&root);
-        let changes = Changes {
-            records: vec![Record::new("n", "1", "replacement")],
-            delete: vec![],
-        };
-        indicis::log_ranges(path, 1, &changes, || false).expect("logged");
-        let _ = recover_ranges(path, || {
-            if path.join("pending-ranges-v1").exists() {
-                // Leave both durable markers and release the writer lease by process exit.
-                std::process::exit(71);
-            }
-            false
-        });
-        panic!("expected to interrupt verification");
-    }
-    let store = tempfile::tempdir().expect("store");
-    let path = store.path();
-    let tmp = tempfile::tempdir().expect("scratch");
-    import_stream(
-        path,
-        Weights::default(),
-        [Ok(Record::new("n", "1", "old"))],
-        tmp.path(),
-        || false,
-    )
-    .expect("import");
-    let status = std::process::Command::new(std::env::current_exe().expect("binary"))
-        .args(["--exact", "restart_during_log_replay"])
-        .env(CHILD, path)
-        .status()
-        .expect("child");
-    assert_eq!(status.code(), Some(71));
-    assert!(path.join("pending-edits-v1").is_file());
-    assert!(path.join("pending-ranges-v1").is_file());
-    assert_eq!(recover_ranges(path, || false), Ok(2));
-    assert_eq!(recover_ranges(path, || false), Ok(2));
-    let mut db = indicis::Database::open(
-        FileStore::open(path).expect("writer"),
-        indicis::Options::default(),
-    )
-    .expect("db");
-    assert_eq!(
-        db.walk_records(
-            2,
-            || false,
-            |row| {
-                assert_eq!(row.text, "replacement");
-                Ok(())
-            }
-        ),
-        Ok(1)
-    );
-}
-
-#[test]
 fn coalesced_log_preserves_last_edits() -> Result<(), Error> {
     use indicis::{Key, extend_ranges, recover_changed_ranges};
     let dir = tempfile::tempdir().expect("store");
@@ -274,5 +216,123 @@ fn change_leaf_target_without_reimport() -> Result<(), Error> {
         )?,
         1024
     );
+    Ok(())
+}
+
+#[test]
+fn replay_at_each_cancellation_boundary() -> Result<(), Error> {
+    use indicis::extend_ranges;
+    let tmp = tempfile::tempdir().expect("scratch");
+    let mut stop = 1;
+    loop {
+        let dir = tempfile::tempdir().expect("store");
+        let path = dir.path();
+        import_stream(
+            path,
+            Weights::default(),
+            [Ok(Record::new("n", "1", "old"))],
+            tmp.path(),
+            || false,
+        )?;
+        for value in ["first", "last"] {
+            extend_ranges(
+                path,
+                1,
+                &Changes {
+                    records: vec![Record::new("n", "1", value)],
+                    delete: vec![],
+                },
+                || false,
+            )?;
+        }
+        let calls = std::cell::Cell::new(0);
+        let result = recover_ranges(path, || {
+            calls.set(calls.get() + 1);
+            calls.get() >= stop
+        });
+        if result == Err(Error::Cancelled) {
+            assert_eq!(FileStore::open_readonly(path)?.latest_generation()?, 1);
+            assert!(FileStore::open(path).is_err());
+        } else {
+            assert_eq!(result?, 2);
+        }
+        assert_eq!(recover_ranges(path, || false)?, 2);
+        assert_eq!(recover_ranges(path, || false)?, 2);
+        let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
+        assert_eq!(
+            db.walk_records(
+                2,
+                || false,
+                |r| {
+                    assert_eq!(r.text, "last");
+                    Ok(())
+                }
+            )?,
+            1
+        );
+        if calls.get() < stop {
+            break;
+        }
+        stop += 1;
+        assert!(stop < 512);
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_batches_match_reference_map() -> Result<(), Error> {
+    use indicis::{Key, extend_ranges};
+    let tmp = tempfile::tempdir().expect("scratch");
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    import_stream(
+        path,
+        Weights::default(),
+        [Ok(Record::new("n", "0", "initial"))],
+        tmp.path(),
+        || false,
+    )?;
+    let mut expected = std::collections::BTreeMap::from([("0".to_string(), "initial".to_string())]);
+    let mut seed = 2026u64;
+    for n in 1..=12 {
+        for batch in 0..4 {
+            let mut changes = Changes::default();
+            for i in 0..12 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let id = ((seed >> 32) % 37).to_string();
+                if seed.is_multiple_of(4) {
+                    changes.delete.push(Key {
+                        namespace: "n".into(),
+                        id,
+                    });
+                } else {
+                    let text = format!("revision {n} {batch} {i}");
+                    expected.insert(id.clone(), text.clone());
+                    changes.records.push(Record::new("n", id, text));
+                }
+            }
+            for k in &changes.delete {
+                expected.remove(&k.id);
+            }
+            assert_eq!(extend_ranges(path, n, &changes, || false)?, n + 1);
+        }
+        let generation = if n % 2 == 0 {
+            indicis::recover_changed_ranges(path, || false)?
+        } else {
+            recover_ranges(path, || false)?
+        };
+        assert_eq!(generation, n + 1);
+        let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
+        let mut actual = std::collections::BTreeMap::new();
+        db.walk_records(
+            generation,
+            || false,
+            |r| {
+                assert!(actual.insert(r.id.clone(), r.text.clone()).is_none());
+                Ok(())
+            },
+        )?;
+        assert_eq!(expected, actual);
+    }
     Ok(())
 }

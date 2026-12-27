@@ -227,3 +227,30 @@ fn coordinated_indexes_match_rebuild_and_preserve_old_head_on_failure() {
             .secondary
     );
 }
+
+#[test]
+fn secondary_output_cannot_impersonate_a_commit() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        [Ok(make(0, 1))],
+        tmp.path(),
+        64,
+        || false,
+    )?;
+    let fields = SecondaryFields {
+        keyword: "text".into(),
+        numeric: String::new(),
+    };
+    let dest = path.join("commit-2");
+    assert_eq!(
+        build_secondary(path, &dest, 1, &fields, || false),
+        Err(Error::Invalid)
+    );
+    assert!(!dest.exists());
+    assert_eq!(commit_ranges(path, 1, Changes::default(), || false)?, 2);
+    Ok(())
+}

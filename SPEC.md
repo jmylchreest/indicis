@@ -177,11 +177,23 @@ Identifiers 0–11 use the encodings in §3.1. Reserve 12–2147483647 for futur
 
 The block name hashes the bytes **before** applying IPK1. Verify it after removing the envelope. With encrypted storage the write order is ranked page, native codec, IPK1, ISE1. Use the keyed block identifier from §3.4 on the native codec output. Authenticate ISE1 before reading IPK1. A test-only codec with ID 0x80000001 that reverses its input encodes ASCII `abc` as `49504b310100008003000000636261`. The Rust [provider tests](crates/indicis/tests/extensions.rs) exercise this example.
 
+### 3.6 Experimental immutable pack and field file profiles
+
+`IPACK001` stores the exact object payloads followed by a strictly increasing table sorted by the 32-byte SHA-256 of each UTF-8 object name. Each 80-byte entry contains that name digest, an absolute u64 offset, a u64 stored length and the 32-byte SHA-256 of the payload. Integers are little-endian. The final 16 bytes are the little-endian u64 table offset followed by ASCII `IPACK001`. Require a nonempty table of whole entries and each selected payload wholly before it, at most 64 MiB. Verify selected payloads. Authenticate the file externally.
+
+`ISEC001` is an external digest domain. The file itself is a sequence of unique 28-byte postings sorted by numeric tuple (u64 keyword, i64 measurement, u64 leaf, u32 leaf-local row ordinal). All fields are little-endian. Ordinals start at zero in directory order. The keyword is the first eight SHA-256 bytes of eight zero bytes followed by the UTF-8 value, interpreted as little-endian. Use zero for an omitted dimension. Multiple values produce all combinations. Check original values and authorisation before returning results. The trusted digest is SHA-256 of ASCII `ISEC001`, the raw SHA-256 of the resolved checksummed commit, compact UTF-8 JSON in the form `{"keyword":"text","numeric":"line"}` and all posting bytes, concatenated in that order. Use JSON string escaping as emitted by serde_json with no ASCII conversion of Unicode.
+
+### 3.7 Experimental plaintext edit log
+
+`pending-edits-v1` is a 32-byte SHA-256 checksum of the remaining bytes followed by the UTF-8 JSON pair `[base,changes]`. The base is the resolved checksummed commit's SHA-256 as an array of 32 byte values. Changes contain replacement records and deleted keys. Last replacement wins, then deletions take precedence. Each coalescing operation applies the next batch over that state and replaces the entire log. The file is limited to 64 MiB including the checksum. A prepared `pending-ranges-v1` is the exact checksummed successor manifest. Recovery finishes a prepared successor before removing the edit log and then the pending manifest. Only the published commit is visible to readers.
+
 ## 4. Diagnostic snapshot
 
 The CLI build command emits a single gzip member containing a JSON object with version 1, optional weights, records array and absent or empty queries. Last upsert wins per identity. Both compressed and decoded sizes are limited to 64 MiB. This file is independent of both directory formats.
 
 ## 5. Interoperability vectors
+
+For the experimental profiles, run `cargo build --locked -p indicis --example storage_vectors` and `python3 spec/storage.py target/debug/examples/storage_vectors`. The Python reader independently checks the emitted offsets, digests, signed posting, identity routing and coalesced log.
 
 Run `cargo build --locked -p indicis-cli` then `python3 spec/check.py target/debug/indicis` with the standard features. The [independent Python example](spec/check.py) constructs frames, checks decoded bytes, rewrites test objects and requires rejection of damaged checksums. It uses synthetic data and disposable directories. Never rewrite published immutable objects in place.
 

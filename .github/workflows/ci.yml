@@ -137,6 +137,8 @@ jobs:
           cargo build --locked -p indicis-cli
           export INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis"
           python3 spec/check.py "$INDICIS_BIN"
+          cargo build --locked -p indicis --example storage_vectors
+          python3 spec/storage.py target/debug/examples/storage_vectors
           bun install --frozen-lockfile --ignore-scripts
           bun run test
           bun examples/composition/reader.mjs

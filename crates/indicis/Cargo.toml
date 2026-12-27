@@ -218,3 +218,11 @@ required-features = ["engines"]
 [[example]]
 name = "hot_probe"
 required-features = ["durable"]
+
+[[example]]
+name = "storage_vectors"
+required-features = ["durable"]
+
+[[test]]
+name = "journal_restart"
+required-features = ["durable"]

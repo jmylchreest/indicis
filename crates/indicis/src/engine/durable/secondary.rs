@@ -129,6 +129,11 @@ fn build(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // A sidecar named commit-N or pending-edits-v1 in the store could
+    // otherwise become visible as storage metadata before publication.
+    if parent.canonicalize().map_err(io)? == store.root {
+        return Err(Error::Invalid);
+    }
     let mut sort = Sort::<Entry>::new(parent);
 
     // A posting ordinal is local to its authenticated leaf. Never expand
