@@ -49,6 +49,8 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
 
   create DIR                  Read a batch of records
   import DIR [FILE]           Read a snapshot file or a batch from stdin
+  import-stream DIR SCRATCH   Read weights, rows and null as separate JSON lines
+  query-paged DIR WORKSPACE   Read queries by line with a workspace in bytes
   query DIR [GENERATION]      Rank records and return hits
   recent DIR                  Return the newest matching keys
   batch DIR                   Read an array of queries
@@ -85,6 +87,80 @@ EXPECTED is the current generation number. See docs/embedded.md for examples."
     );
 }
 
+fn stream(path: &Path, scratch: &Path, mut input: impl BufRead) -> Result<(), Error> {
+    let mut line = Zeroizing::new(Vec::new());
+    let mut read = || {
+        line.zeroize();
+        let n = (&mut input)
+            .take((16 << 20) + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| Error::Unavailable)?;
+        if n > 16 << 20 {
+            return Err(Error::Limit);
+        }
+        Ok(std::mem::take(&mut line))
+    };
+    let weights = decode(&read()?[..])?;
+    let rows = std::iter::from_fn(move || {
+        match read().and_then(|data| decode::<Option<indicis::Record>>(&data[..])) {
+            Ok(None) => match read() {
+                Ok(v) if v.is_empty() => None,
+                Err(e) => Some(Err(e)),
+                _ => Some(Err(Error::Invalid)),
+            },
+            Ok(Some(r)) => Some(Ok(r)),
+            Err(e) => Some(Err(e)),
+        }
+    });
+    fresh(path)?;
+    emit(&indicis::import_stream(
+        path,
+        weights,
+        rows,
+        scratch,
+        || false,
+    )?)
+}
+
+fn paged(path: &Path, workspace: &OsString, input: impl BufRead) -> Result<(), Error> {
+    let mut reader = indicis::PagedReader::open(
+        FileStore::open_readonly(path)?,
+        indicis::PageOptions {
+            cache: 0,
+            workspace: number(workspace)?,
+            shared: None,
+        },
+    )?;
+    shell(|q| reader.search_until(q, |_, _| true, || false), input)
+}
+
+fn initialise(
+    op: &str,
+    path: &Path,
+    args: &[OsString],
+    options: Options,
+    input: impl BufRead,
+) -> Result<(), Error> {
+    let batch: Batch = match (op, args) {
+        ("import", [file]) => open(Path::new(file))?,
+        (_, []) => decode(input)?,
+        _ => return Err(Error::Invalid),
+    };
+    if batch.version != 1 || !batch.queries.is_empty() {
+        return Err(Error::Invalid);
+    }
+    fresh(path)?;
+    emit(
+        &Database::import(
+            FileStore::open(path)?,
+            batch.weights,
+            options,
+            batch.records,
+        )?
+        .generation(),
+    )
+}
+
 pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) -> Result<(), Error> {
     let op = args.next().unwrap_or_default();
     if op.is_empty() || op == "--help" || op == "-h" {
@@ -107,26 +183,14 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     if snapshot_command(op) {
         return snapshot(op, path, &args, input);
     }
+    match (op, args.as_slice()) {
+        ("import-stream", [scratch]) => return stream(path, Path::new(scratch), input),
+        ("query-paged", [workspace]) => return paged(path, workspace, input),
+        _ => (),
+    }
     let options = storage_options()?;
     if op == "import" || op == "create" {
-        let batch: Batch = match (op, args.as_slice()) {
-            ("import", [file]) => open(Path::new(file))?,
-            (_, []) => decode(input)?,
-            _ => return Err(Error::Invalid),
-        };
-        if batch.version != 1 || !batch.queries.is_empty() {
-            return Err(Error::Invalid);
-        }
-        fresh(path)?;
-        return emit(
-            &Database::import(
-                FileStore::open(path)?,
-                batch.weights,
-                options,
-                batch.records,
-            )?
-            .generation(),
-        );
+        return initialise(op, path, &args, options, input);
     }
     if let ("recover", [head, target]) = (op, args.as_slice()) {
         return emit(

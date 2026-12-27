@@ -1,0 +1,108 @@
+# Stream a ranked collection
+
+Choose the destination before reading the first record. Use a private,
+writable scratch directory with enough disk space for plaintext sort runs.
+The input must be pre-authorised. Every record is validated, including
+superseded rows. The last occurrence of each namespace and ID wins.
+
+| Destination | Rust | Go NativeClient | Memory needed |
+| --- | --- | --- | --- |
+| Resident | `Resident::from_stream` | `OpenStream` | All live rows and snapshot statistics |
+| Durable v4 | `import_stream` | `ImportStream` | Sort buffers, active ranges and block encoding |
+
+For durable imports, create an empty private directory first. Rust takes
+an iterator of fallible records, scratch path and cancellation predicate.
+Go pulls one record per callback. Return `io.EOF` only after clean input.
+A producer error aborts staging. Blocking producers and individual merges
+can delay cancellation. Go requires a matching native library with the
+[stream action](../crates/native/README.md#resident-frames).
+
+```go
+generation, err := client.ImportStream(ctx, dir, scratch, next)
+if err != nil {
+    return err
+}
+reader, err := indicis.OpenSnapshot(ctx, dir, generation, indicis.OpenOptions{
+    Residency: indicis.ResidencyLazy, Workspace: 64 << 20,
+})
+if err != nil {
+    return err
+}
+defer reader.Close()
+```
+
+The CLI creates its own destination. Supply weights, one record per line
+and a final JSON null followed by EOF. A truncated stream fails. Each
+line can occupy up to 16 MiB including the newline. Query workspace is
+in bytes. Each query line receives one JSON result or error.
+
+```sh
+mkdir -m 700 scratch
+indicis db import-stream collection scratch <<'JSON'
+{}
+{"namespace":"n","id":"a","text":"first"}
+{"namespace":"n","id":"a","text":"replacement"}
+null
+JSON
+echo '{"text":"replacement"}' | indicis db query-paged collection 67108864
+```
+
+## Residency and limits
+
+The unified ranked reader now resolves automatic residency to lazy with
+zero budget and budgeted otherwise, including for version 1. Select full
+explicitly for resident-only features. The 512 MiB decoded block limit
+on durable full loads and direct queries remains. Use a paged reader
+to process more candidate bytes. It traverses v4 routing pages without
+hydrating the entire directory. Exact distinct counts and top hits
+still need workspace. Unsupported grouping or statistics can return
+Unavailable. Propagate errors to callers. See [capacity](capacity.md).
+
+Resident generation counts input records. The existing Rust batch and
+native chunked loaders use anonymous files in the system temporary
+directory above 65,536 input records. Set TMPDIR to a private filesystem
+on Unix or use the explicit streaming APIs to control scratch placement.
+The original chunked call remains limited to 512 MiB. Streaming pulls
+successive windows of at most 32 frames of up to 16 MiB each. Both
+resident paths still require room for the complete snapshot.
+
+## Publication and rollback
+
+Upgrade readers, native libraries and maintenance tools before switching
+writers. Keep the previous store and publish into a new directory.
+Sort runs use an estimated 8 MiB buffer and binary merges. The durable
+writer sorts by low hash bits, splitting dense ranges at 4,096 rows or
+an estimated 4 MiB. Large single records remain subject to format limits.
+Generation one becomes visible only when the commit is published. A
+failed write can leave unreferenced objects. Reopen after an uncertain
+commit before retrying. Verify the new store before switching readers.
+To roll back, switch to the retained directory and replay later changes.
+Retain pinned generations until readers finish. Use [range commits](range-commits.md)
+for subsequent edits.
+
+## Reproduce the capacity probes
+
+Build the release CLI and run
+`python3 scripts/import-capacity.py target/release/indicis` on Linux.
+The fixture uses one hot text and distinct IDs. Primary text alone
+exceeds 512 MiB before compression. The probe samples process high-water
+RSS, anonymous scratch files and logical writes. It checks the exact
+total on a fresh process and a repeated query with zero page retention.
+The OS file cache stays enabled. Builds ran concurrently on this host.
+
+| Live keys | Import seconds | Peak RSS KiB | Peak scratch GB | First / repeat seconds |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,999,999 | 79.03 | 18,900 | 2.33 | 1.59 / 0.82 |
+| 4,000,000 | 158.01 | 17,684 | 2.33 | 2.32 / 0.60 |
+| 4,000,001 | 69.35 | 18,668 | 2.33 | 0.70 / 0.60 |
+
+Each run read about 715 MB of JSON, wrote 10.13 GB including merge
+passes (14.2 times input) and retained about 29.8 MB across 6,118 files.
+High repetition favours compression. Scratch scales with input and each
+additional merge level rewrites runs. RSS sampling excludes the generator,
+OS cache and caller allocations.
+
+Run `cargo test --release -p indicis --test stream resident_capacity -- --ignored`
+for the same key counts in memory. With the local release library, run
+`INDICIS_STREAM_CAPACITY=1 go test -tags indicis_local -run TestStreamTransferBoundary .`
+from the Go module for 512 MiB minus one byte, exactly 512 MiB and one byte over.

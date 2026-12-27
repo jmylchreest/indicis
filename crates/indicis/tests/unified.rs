@@ -33,7 +33,7 @@ fn unified_collection_preserves_exact_parity_across_residency_modes() {
         (Residency::Full, 4 << 20, Residency::Full),
         (Residency::Automatic, 0, Residency::Lazy),
         (Residency::Automatic, 1, Residency::Budgeted),
-        (Residency::Automatic, 4 << 20, Residency::Full),
+        (Residency::Automatic, 4 << 20, Residency::Budgeted),
     ];
     for (requested, budget, expected) in modes {
         let store = FileStore::open(dir.path()).expect("reopen");

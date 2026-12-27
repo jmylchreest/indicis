@@ -118,3 +118,27 @@ func (r *Resident) Explain(ctx context.Context, q Query, s Selection) (Diagnosti
 	}
 	return native.Explain(r.state, q.wire(), s)
 }
+
+// OpenStream stages pre-authorised records in private scratch space until next
+// returns io.EOF. The completed snapshot lives in memory. Close when finished.
+func (c NativeClient) OpenStream(ctx context.Context, scratch string, next func() (Record, error)) (*Resident, LoadStats, error) {
+	if next == nil {
+		return nil, LoadStats{}, ErrInvalid
+	}
+	state, stats, _, err := native.Stream(ctx, c.Weights, "", scratch, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
+	if err != nil {
+		return nil, LoadStats{}, err
+	}
+	return &Resident{state: state}, stats, nil
+}
+
+// ImportStream publishes generation one in a fresh private directory using v4
+// routing. Supply a private scratch directory. End the input with io.EOF.
+// Upgrade readers first. Reopen after uncertain publication.
+func (c NativeClient) ImportStream(ctx context.Context, path, scratch string, next func() (Record, error)) (uint64, error) {
+	if path == "" || next == nil {
+		return 0, ErrInvalid
+	}
+	_, _, generation, err := native.Stream(ctx, c.Weights, path, scratch, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
+	return generation, err
+}

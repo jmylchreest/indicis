@@ -63,6 +63,13 @@ func openCollection(ctx context.Context, path string, opts OpenOptions, generati
 		return nil, ErrInvalid
 	}
 	residency := opts.Residency
+	// Resolve locally so older libraries cannot silently choose full residency.
+	if residency == ResidencyAutomatic {
+		residency = ResidencyBudgeted
+		if opts.Budget == 0 {
+			residency = ResidencyLazy
+		}
+	}
 	if residency == "" {
 		residency = ResidencyBudgeted
 	}

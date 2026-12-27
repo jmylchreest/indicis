@@ -1,5 +1,6 @@
 //! Version four keeps only the first five routing bits in the commit.
 //! The incremental writer never expands the complete tree.
+mod stream;
 mod upgrade;
 use super::{
     Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
@@ -8,6 +9,8 @@ use super::{
     routing::{MAX_DEPTH, children, hash, marker},
 };
 use std::path::Path;
+pub use stream::import_stream;
+pub(super) use stream::stage;
 
 const BASE: u64 = 32;
 const PAGE_LIMIT: usize = 16 << 10;

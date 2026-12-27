@@ -69,7 +69,7 @@ impl Resident {
                 0,
             )?));
         }
-        let mut next = Self::assemble(
+        let mut next = Self::assemble::<false>(
             &chunks,
             self.weights.clone(),
             self.generation.checked_add(1).ok_or(Error::Limit)?,

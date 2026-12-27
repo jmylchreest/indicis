@@ -1,0 +1,107 @@
+//go:build indicis_local
+
+package indicis
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestStreamWindows(t *testing.T) {
+	c := NativeClient{}
+	ctx := context.Background()
+	scratch := t.TempDir()
+	payload := strings.Repeat("x", 512<<10)
+	source := func() func() (Record, error) {
+		i := 0
+		return func() (Record, error) {
+			i++
+			row := Record{Namespace: "n", ID: "a", Text: payload}
+			if i == 67 {
+				row.Text = "replacement"
+			}
+			if i > 67 {
+				return Record{}, io.EOF
+			}
+			return row, nil
+		}
+	}
+	view, stats, err := c.OpenStream(ctx, scratch, source())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if stats.Frames != 34 {
+		t.Fatal(stats)
+	}
+	dir := t.TempDir()
+	if gen, err := c.ImportStream(ctx, dir, scratch, source()); err != nil || gen != 1 {
+		t.Fatal(gen, err)
+	}
+	reader, err := OpenPagedDatabase(ctx, dir, PageOptions{Workspace: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	got, _, err := reader.Search(ctx, Query{Text: "replacement"})
+	if err != nil || got.Total != 1 || got.Hits[0].ID != "a" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestStreamAbort(t *testing.T) {
+	c := NativeClient{}
+	scratch := t.TempDir()
+	dir := t.TempDir()
+	ctx := context.Background()
+	stop := errors.New("interrupted")
+	if _, err := c.ImportStream(ctx, dir, scratch, func() (Record, error) { return Record{}, stop }); !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	if gen, err := c.ImportStream(ctx, dir, scratch, func() (Record, error) { return Record{}, io.EOF }); err != nil || gen != 1 {
+		t.Fatal(gen, err)
+	}
+	if r, _, err := c.OpenStream(ctx, scratch, func() (Record, error) { return Record{Text: strings.Repeat("a", 16<<20)}, nil }); r != nil || !errors.Is(err, ErrLimit) {
+		t.Fatal(r, err)
+	}
+}
+
+func TestStreamTransferBoundary(t *testing.T) {
+	if os.Getenv("INDICIS_STREAM_CAPACITY") != "1" {
+		t.Skip("set INDICIS_STREAM_CAPACITY=1 for the release capacity probe")
+	}
+	row := Record{Namespace: "n", ID: "a"}
+	data, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Account for the 12-byte header and JSON array brackets. Each
+	// non-final frame clears the one MiB target before the closing bracket.
+	row.Text = strings.Repeat("x", (1<<20)+1-14-len(data))
+	for _, delta := range []int{-1, 0, 1} {
+		n := 0
+		view, stats, err := (NativeClient{}).OpenStream(context.Background(), t.TempDir(), func() (Record, error) {
+			n++
+			if n > 512 {
+				return Record{}, io.EOF
+			}
+			r := row
+			if n == 512 {
+				r.Text = r.Text[:len(r.Text)-512+delta]
+			}
+			return r, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		view.Close()
+		if stats.Bytes != uint64((512<<20)+delta) || stats.Frames != 512 {
+			t.Fatal(stats)
+		}
+	}
+}
