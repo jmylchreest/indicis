@@ -336,3 +336,91 @@ fn mixed_batches_match_reference_map() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn segmented_checkpoint_and_private_ranked_view() -> Result<(), Error> {
+    use indicis::{Key, PageOptions, Request, WalBudget, append_ranges, search_pending_ranges};
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    let tmp = tempfile::tempdir().expect("scratch");
+    import_stream(
+        path,
+        Weights::default(),
+        (0..4).map(|i| Ok(Record::new("n", i.to_string(), "old"))),
+        tmp.path(),
+        || false,
+    )?;
+    let budget = WalBudget {
+        bytes: 4096,
+        batches: 3,
+    };
+    let push = |i: &str| {
+        append_ranges(
+            path,
+            1,
+            &Changes {
+                records: vec![Record::new("n", i, "new")],
+                delete: vec![Key {
+                    namespace: "n".into(),
+                    id: "3".into(),
+                }],
+            },
+            budget,
+            || false,
+        )
+    };
+    assert_eq!(push("1")?.batches, 1);
+    assert_eq!(push("1")?.batches, 2);
+    assert_eq!(push("2")?.batches, 3);
+    assert!(matches!(push("0"), Err(Error::Limit)));
+    assert_eq!(
+        indicis::extend_ranges(path, 1, &Changes::default(), || false),
+        Err(Error::Cancelled)
+    );
+    let read = |word: &str| {
+        search_pending_ranges(
+            path,
+            1,
+            &Request::literal(word),
+            PageOptions {
+                workspace: 1 << 20,
+                cache: 0,
+                shared: None,
+            },
+            |_, id| id != "2",
+            || false,
+        )
+    };
+    let before = read("new")?;
+    assert_eq!(before.total, 1);
+    assert_eq!(read("old")?.total, 1);
+    assert_eq!(FileStore::open_readonly(path)?.latest_generation()?, 1);
+    let segment = || {
+        std::fs::read_dir(path)
+            .expect("dir")
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+    };
+    let file = segment().expect("segment").path();
+    let bytes = std::fs::read(&file).expect("bytes");
+    std::fs::write(&file, b"incomplete").expect("tear");
+    assert_eq!(recover_ranges(path, || false), Err(Error::Invalid));
+    std::fs::write(&file, bytes).expect("restore");
+    assert_eq!(recover_ranges(path, || false)?, 2);
+    assert!(segment().is_none());
+    assert_eq!(recover_ranges(path, || false)?, 2);
+    let mut reader = indicis::PagedReader::open(
+        FileStore::open_readonly(path)?,
+        PageOptions {
+            workspace: 1 << 20,
+            cache: 0,
+            shared: None,
+        },
+    )?;
+    let after = reader.search_until(&Request::literal("new"), |_, id| id != "2", || false)?;
+    assert_eq!(
+        serde_json::to_value(before).expect("before"),
+        serde_json::to_value(after).expect("after")
+    );
+    Ok(())
+}

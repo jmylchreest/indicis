@@ -487,3 +487,41 @@ A paged reader keeps one attachment per distinct field specification. Attaching 
 Use Rust `commit_indexed` or Go `CommitIndexed` with an array of `IndexOutput` specifications. Assign fresh immutable destinations per attempt. The writer syncs every requested index before publishing the data head. A failed build leaves the old head visible and may leave orphan outputs. The returned digests follow request order. Keep these digests and paths with trusted publication metadata. Store readers can still scan the committed data if that metadata is missing. After an uncertain commit, check the visible generation and rebuild missing attachments.
 
 For each output, optionally supply the previous-generation file and its trusted digest. The writer checks the binding and reuses postings for unchanged top-level range trees. It processes the whole prior file and sorts and writes a complete successor. This saves decoding unchanged records while retaining the existing file format. Attaching indexes remains explicit and refresh drops every attachment when the generation changes.
+
+## Physical layout and ordered reads
+
+For a v4 stream import or subsequent range edits, call Rust `configure_block_rows` or Go `ConfigureBlockRows` on the private store directory with no writer open. The value persists locally. A cap of 128 keeps independently compressed records in smaller groups. The default 4096 restores ordinary packing. Leaf targets still govern routing splits. Smaller blocks can increase directory size, object count, sync traffic and broad scan cost. Measure both mixed updates and queries before changing the default for a collection. Old generations stay readable.
+
+Choose a retrieval method by the required result.
+
+- For ranked queries with exact totals use a field index. The engine still verifies candidates, applies permissions and scores records.
+- For known keys build and attach a secondary index with Rust `SecondaryFields::keys()` or Go `SecondaryFields{}`. The optional locator narrows blocks. Reads still verify full keys and preserve duplicates, missing keys and input order.
+- For ordered enumeration use `build_cover` or `BuildCover` with a scalar label, a sortable integer and an explicit projection. Missing sort values are skipped. Multivalued sort fields are unsupported. A schema must permit filtering, sorting and any selected fields. Without a projection the view returns identities only. Keep the digest in trusted generation metadata and keep the file immutable. Attach with `attach_cover` or `AttachCover`. After refresh, reattach a matching file. The host owns the permission epoch and must change it whenever permissions change. Go readers require a pre-authorised collection.
+
+For example, after attaching a view ordered by path and line, read a page in Go with
+
+```go
+q := indicis.CoverQuery{
+    Label: "src/", Prefix: true, From: 1, Through: math.MaxInt64,
+    Scope: permissionEpoch, Limit: 100,
+}
+page, err := reader.ReadCover(ctx, q)
+```
+
+Pass a non-null `page.Next` as `q.Cursor` for the next page. Stop at JSON null. Keep cursors private to the reader. A zero limit counts remaining authorised matches without loading projected fields. The page limit is 10,000 and the logical payload allowance is 16 MiB. This path orders by label, number, namespace and ID. It does not produce relevance scores. The extra file duplicates the selected fields and requires rebuilding on generation changes.
+
+For incremental field maintenance, call `build_shards` or `BuildShards` in a trusted, dedicated directory outside the store on a filesystem supporting hard links. Attach with `attach_shards` or `AttachShards`. Rust `commit_sharded` verifies reused files and builds changed roots before publication. Refresh retains verified handles for unchanged roots, validates replacement files and drops an incomplete attachment. Plain range commits remain safe with scan fallback. A reader which dropped its attachment requires explicit reattachment. Retain files needed by old generations and remove unreferenced files through the host retention policy. Protect the entire directory because adjacent checksums cannot authenticate a malicious replacement.
+
+## Segmented logs
+
+For one ordered producer, Rust `append_ranges` and Go `AppendRanges` sync each new batch and replace a small descriptor. Set cumulative byte and batch ceilings to bound replay. A receipt identifies the proposed successor. Checkpoint with `recover_ranges` or `RecoverRanges` before exceeding either ceiling. Replay holds the coalesced edits in memory, so allow for decoded expansion. After uncertain I/O inspect pending state and the published generation before retrying. Recovery is repeatable. Avoid mixing log modes or editing an overlay. Keep scratch and log files private.
+
+Normal readers see committed data. Rust `search_pending_ranges` holds the writer lease, constructs a provisional root and runs paged scoring and authorisation. It may write unreferenced immutable objects. Reserve it for occasional read-your-writes queries. Its provisional generation must never identify cached results. Orphan WAL segments from interrupted appends require offline reclamation with no pending edits or active writer.
+
+## Host scheduling and admission
+
+- `repack_range` rewrites at most one of 32 top-level v4 slots. Set row, primary input byte, newly written object byte, external sort run and leaf size limits. Directory reads, sort scratch, decoded objects and filesystem overhead need separate headroom. A rejected step leaves the committed head intact. Retrying can reuse completed immutable objects. An oversized slot needs a larger allowance.
+- Share a `RangeHeat` per collection. Record measured key costs and call `step` once per interval. Scores halve each successful interval. Hot roots split first and merge only after cooling. The tracker is process-local. Splits reduce update work for distinct keys but cannot distribute a single popular key. To move read traffic for supported partition snapshots, `Placement::promote_replica` stages and verifies selected leaves, changes their local preference and retains fallback locations. The host must publish placement changes, retain pins and retire old locations.
+- `MemoryBudget::with_workspace_limit` optionally caps concurrent logical reservations for collection searches and key lookups, ordered pages and configured static queries. Keep the same pool across readers. Retention has a separate limit. The reservation is an admission estimate. It excludes result copies in the host, operating system caches and allocator overhead.
+- `snapshot_with_read_ahead` accepts a byte-range provider, a table allowance and a forward window of up to 16 MiB. Large reads bypass the window. Set it to zero for exact requests. A host can provide a stable immutable mapping through the same interface. No device-specific setting is required.
+- Use `INDICIS_PROFILE=compact scripts/build-purego` for a size-optimised native library. The default remains release. Rebuild the Go assets when using new operations and test latency on the target platform.

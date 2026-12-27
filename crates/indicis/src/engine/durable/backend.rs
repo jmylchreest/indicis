@@ -107,6 +107,7 @@ pub struct FileStore {
     pub(super) root: PathBuf,
     pub(super) base: Option<Arc<Base>>,
     lease: Option<File>,
+    pub(super) remaining: Option<u64>,
     read_only: bool,
 }
 
@@ -125,6 +126,7 @@ impl FileStore {
             pack: self.pack.clone(),
             base: self.base.clone(),
             lease,
+            remaining: None,
             read_only: self.read_only,
         })
     }
@@ -169,6 +171,7 @@ impl FileStore {
             pack: None,
             root,
             lease: Some(lease),
+            remaining: None,
             read_only: false,
         })
     }
@@ -196,6 +199,7 @@ impl FileStore {
             pack: None,
             root,
             lease: None,
+            remaining: None,
             read_only: true,
         }
     }
@@ -318,6 +322,11 @@ impl Storage for FileStore {
         // existing content. Keep persist_noclobber for races after this check.
         if path.try_exists().map_err(io)? {
             return Err(Error::AlreadyExists);
+        }
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or(Error::Limit)?;
         }
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;

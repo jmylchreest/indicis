@@ -79,6 +79,8 @@ pub struct CollectionReader<S: Storage> {
     residency: Residency,
     allow: Allow,
     immutable: bool,
+    cover: Option<(u64, super::CoverReader)>,
+    shared: Option<Arc<MemoryBudget>>,
     workspace: usize,
 }
 
@@ -125,6 +127,7 @@ impl<S: Storage> CollectionReader<S> {
         immutable: bool,
     ) -> Result<Self, Error> {
         let root = paged_root(&store, generation)?;
+        let shared = options.shared.clone();
         let effective = match options.residency {
             Residency::Automatic if options.budget == 0 => Residency::Lazy,
             Residency::Automatic => Residency::Budgeted,
@@ -170,6 +173,8 @@ impl<S: Storage> CollectionReader<S> {
         };
         Ok(Self {
             inner,
+            cover: None,
+            shared,
             workspace: options.workspace,
             residency: effective,
             immutable,
@@ -209,6 +214,11 @@ impl<S: Storage> CollectionReader<S> {
         request: &Request,
         cancel: impl Fn() -> bool,
     ) -> Result<Results, Error> {
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(self.workspace))
+            .transpose()?;
         match &mut self.inner {
             Inner::Paged(reader) => {
                 let allow = Arc::clone(&self.allow);
@@ -236,6 +246,11 @@ impl<S: Storage> CollectionReader<S> {
         q: &Request,
         cancel: impl Fn() -> bool,
     ) -> Result<(Results, SearchDiagnostics), Error> {
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(self.workspace))
+            .transpose()?;
         let mut d = SearchDiagnostics {
             residency: self.residency,
             paged: None,
@@ -349,6 +364,11 @@ impl<S: Storage> CollectionReader<S> {
         fields: &[String],
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<Option<Projection>>, Error> {
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(self.workspace))
+            .transpose()?;
         if cancel() {
             return Err(Error::Cancelled);
         }
@@ -424,6 +444,22 @@ impl Lookup<'_> {
 }
 
 impl<S: Storage> CollectionReader<S> {
+    /// Attach a complete set of immutable shards from a trusted directory.
+    /// Refresh automatically reopens matching shards or detaches an incomplete set.
+    /// # Errors
+    /// Rejects unverified, incomplete, cancelled or unsupported attachments.
+    pub fn attach_shards(
+        &mut self,
+        dir: &std::path::Path,
+        fields: crate::SecondaryFields,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        reader.attach_shards(dir, fields, cancel)
+    }
+
     /// Verify one trusted immutable field index and enable it until generation refresh.
     /// Keep the file unchanged for the entire reader lifetime.
     /// # Errors
@@ -453,5 +489,48 @@ impl<S: Storage> CollectionReader<S> {
         };
         reader.limit_pages(primary, auxiliary);
         Ok(())
+    }
+}
+
+impl CollectionReader<super::FileStore> {
+    /// Verify and retain one ordered index for the current generation.
+    /// # Errors
+    /// Fails on invalid binding, cancellation, or unavailable files.
+    pub fn attach_cover(
+        &mut self,
+        path: &std::path::Path,
+        spec: &super::CoverFields,
+        digest: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let store = match &self.inner {
+            Inner::Full { db, .. } => &db.store,
+            Inner::Paged(reader) => &reader.db.store,
+        };
+        let n = self.generation();
+        let cover = super::CoverReader::open(store, n, path, spec, digest, cancel)?;
+        self.cover = Some((n, cover));
+        Ok(())
+    }
+    /// Page through the attached ordered index under this reader's permissions.
+    /// # Errors
+    /// Rejects absent or stale indexes, mismatched cursors and invalid queries.
+    pub fn cover_page(
+        &self,
+        query: &super::CoverQuery<'_>,
+        cursor: Option<&super::CoverCursor>,
+        limit: usize,
+        cancel: impl Fn() -> bool,
+    ) -> Result<super::CoverPage, Error> {
+        let (n, reader) = self.cover.as_ref().ok_or(Error::Unavailable)?;
+        if *n != self.generation() {
+            return Err(Error::Expired);
+        }
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(16 << 20))
+            .transpose()?;
+        reader.page(query, cursor, limit, |ns, id| (self.allow)(ns, id), cancel)
     }
 }

@@ -41,6 +41,28 @@ def check(root):
     assert entries == term + pack("<qQI", -2, leaf, 0)
     assert digest(b"ISEC001" + digest(commit) + fields + entries).hex() == (
         root / "digest").read_text()
+    key = digest(pack("<Q", 1) + b"a1")[:8]
+    assert (root / "keys").read_bytes() == key + pack("<qQI", 0, leaf, 0)
+    cover = (root / "cover").read_bytes()
+    payload = b'["abcd",-2,"a","1"]{}'
+    assert cover == payload + pack("<QQQQ8s", 0, len(payload) - 2, len(payload),
+                                   len(payload), b"ICOV0001")
+    fields = b'{"label":"text","number":"line","select":[]}'
+    assert digest(b"ICOV0001" + digest(commit) + fields + cover).hex() == (
+        root / "cover.sha").read_text()
+    wal = root / "wal"
+    header = (wal / "pending-edits-v1").read_bytes()
+    assert header[:8] == b"IWAL0001" and len(header) == 144
+    assert header[8:40] == digest(header[40:])
+    assert header[40:72] == digest((wal / "commit-1").read_bytes())
+    total = 0
+    for i, text in enumerate(["first", "latest"]):
+        key = header[80 + i * 32:112 + i * 32]
+        batch = (wal / ("wal-" + key.hex())).read_bytes()
+        assert digest(batch) == key
+        assert json.loads(batch)["records"][0]["text"] == text
+        total += len(batch)
+    assert header[72:80] == pack("<Q", total)
     log = (store / "pending-edits-v1").read_bytes()
     assert digest(log[32:]) == log[:32]
     base, changes = json.loads(log[32:])

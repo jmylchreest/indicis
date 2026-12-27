@@ -254,3 +254,381 @@ fn secondary_output_cannot_impersonate_a_commit() -> Result<(), Error> {
     assert_eq!(commit_ranges(path, 1, Changes::default(), || false)?, 2);
     Ok(())
 }
+
+#[test]
+fn ordered_pages_and_locators() {
+    use indicis::{CoverFields, CoverQuery, CoverReader, Key};
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    let weights = projected_schema();
+    indicis::configure_block_rows(path, 2).expect("policy");
+    let rows = (0..300).map(|n| {
+        let mut row = Record::new("n", n.to_string(), "word");
+        row.fields.insert("label".into(), "abc".into());
+        row.numbers.insert("line".into(), n - 5);
+        Ok(row)
+    });
+    import_stream_with_leaf_rows(path, weights, rows, tmp.path(), 64, || false).expect("import");
+    let file = tmp.path().join("cover");
+    let spec = CoverFields {
+        label: "label".into(),
+        number: "line".into(),
+        select: ["text".into()].into(),
+    };
+    let digest = indicis::build_cover(path, 1, &file, &spec, || false).expect("cover");
+    let store = FileStore::open_readonly(path).expect("store");
+    let cover = CoverReader::open(&store, 1, &file, &spec, &digest, || false).expect("open");
+    let mut query = CoverQuery {
+        label: "ab",
+        prefix: true,
+        from: -5,
+        through: 0,
+        scope: "v1",
+    };
+    let allow = |_: &str, id: &str| id != "1";
+    assert_eq!(
+        cover
+            .page(&query, None, 0, allow, || false)
+            .expect("count")
+            .count,
+        5
+    );
+    let first = cover.page(&query, None, 2, allow, || false).expect("first");
+    assert_eq!(first.hits[1].id, "2");
+    assert!(first.hits[0].fields.contains_key("text"));
+    let cursor = first.next.as_ref();
+    let last = cover
+        .page(&query, cursor, 3, allow, || false)
+        .expect("last");
+    assert_eq!(last.hits[2].id, "5");
+    assert!(last.next.is_none());
+    query.scope = "v2";
+    assert!(cover.page(&query, cursor, 3, allow, || false).is_err());
+    let mut reader = CollectionReader::open(store, OpenOptions::default(), allow).expect("reader");
+    let keys = ["299", "1", "missing", "299"].map(|id| Key {
+        namespace: "n".into(),
+        id: id.into(),
+    });
+    let lookup = |reader: &mut CollectionReader<FileStore>| {
+        reader
+            .lookup_many_until(&keys, &["line".into()], || false)
+            .expect("lookup")
+    };
+    let oracle = lookup(&mut reader);
+    assert!(
+        oracle[0].is_some() && oracle[1].is_none() && oracle[2].is_none() && oracle[3].is_some()
+    );
+    let loc = SecondaryFields::keys();
+    let dest = tmp.path().join("keys");
+    let hash = build_secondary(path, &dest, 1, &loc, || false).expect("build");
+    reader
+        .attach_secondary(&dest, loc, &hash, || false)
+        .expect("attach");
+    assert_eq!(
+        serde_json::to_vec(&lookup(&mut reader)).expect("actual"),
+        serde_json::to_vec(&oracle).expect("expected")
+    );
+}
+
+#[test]
+fn shard_lifecycle_and_repack() {
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        (0..1024).map(|n| Ok(labelled(n))),
+        tmp.path(),
+        64,
+        || false,
+    )
+    .expect("import");
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(path).expect("store"),
+        OpenOptions::default(),
+        |_, _| true,
+    )
+    .expect("reader");
+    let specs = [
+        SecondaryFields::keys(),
+        SecondaryFields {
+            keyword: "label".into(),
+            numeric: String::new(),
+        },
+    ];
+    for spec in &specs {
+        assert_eq!(
+            indicis::build_shards(path, 1, tmp.path(), spec, || false).expect("build"),
+            32
+        );
+        reader
+            .attach_shards(tmp.path(), spec.clone(), || false)
+            .expect("attach");
+    }
+    let mut q = Request::literal("word");
+    q.filter = Filter::Eq("label".into(), "abc".into());
+    let check = |reader: &mut CollectionReader<FileStore>, indexed, total| {
+        let (result, d) = reader.search_with_diagnostics(&q).expect("query");
+        assert_eq!(result.total, total);
+        assert_eq!(d.paged.expect("paged").secondary, indexed);
+        assert!(
+            reader
+                .lookup_until(
+                    &indicis::Key {
+                        namespace: "n".into(),
+                        id: "5".into()
+                    },
+                    &[],
+                    || false
+                )
+                .expect("lookup")
+                .is_some()
+        );
+    };
+    check(&mut reader, true, 1024);
+    assert_eq!(
+        indicis::commit_sharded(
+            path,
+            1,
+            Changes {
+                records: vec![labelled(1024)],
+                delete: vec![]
+            },
+            tmp.path(),
+            &specs,
+            || false
+        )
+        .expect("edit"),
+        (2, 2)
+    );
+    reader.refresh().expect("refresh");
+    check(&mut reader, true, 1025);
+    let mut budget = indicis::RepackBudget {
+        rows: 1025,
+        write_bytes: 0,
+        workspace: 1 << 20,
+        bytes: 0,
+        leaf_rows: 4,
+    };
+    assert!(matches!(
+        indicis::repack_range(path, 2, 0, budget, tmp.path(), || false),
+        Err(Error::Limit)
+    ));
+    budget.bytes = 1 << 22;
+    assert!(matches!(
+        indicis::repack_range(path, 2, 0, budget, tmp.path(), || false),
+        Err(Error::Limit)
+    ));
+    budget.write_bytes = 1 << 22;
+    let split = indicis::repack_range(path, 2, 0, budget, tmp.path(), || false).expect("split");
+    assert!(split.after > split.before);
+    reader.refresh().expect("refresh");
+    check(&mut reader, false, 1025);
+    budget.leaf_rows = 128;
+    let merge = indicis::repack_range(path, 3, 0, budget, tmp.path(), || false).expect("merge");
+    assert_eq!(merge.after, 1);
+    reader.refresh().expect("refresh");
+    check(&mut reader, false, 1025);
+}
+
+fn labelled(n: usize) -> Record {
+    let mut r = Record::new("n", n.to_string(), "word");
+    r.fields.insert("label".into(), "abc".into());
+    r
+}
+
+#[test]
+fn aggregate_workspace() {
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::import_stream(
+        dir.path(),
+        Weights::default(),
+        [Ok(labelled(1))],
+        tmp.path(),
+        || false,
+    )
+    .expect("import");
+    let pool =
+        std::sync::Arc::new(indicis::MemoryBudget::new(16 << 20).with_workspace_limit(4 << 20));
+    let open = |residency| {
+        CollectionReader::open(
+            FileStore::open_readonly(dir.path()).expect("store"),
+            OpenOptions {
+                shared: Some(pool.clone()),
+                residency,
+                budget: 8 << 20,
+                ..OpenOptions::default()
+            },
+            |_, _| true,
+        )
+        .expect("reader")
+    };
+    let mut a = open(indicis::Residency::Full);
+    let b = std::cell::RefCell::new(open(indicis::Residency::Lazy));
+    let q = Request::literal("word");
+    let result = a.search_until(&q, || {
+        assert_eq!(pool.usage().collections, 4 << 20);
+        assert!(matches!(b.borrow_mut().search(&q), Err(Error::Limit)));
+        true
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(pool.usage().collections, 0);
+    assert_eq!(b.borrow_mut().search(&q).expect("released").total, 1);
+}
+
+#[test]
+fn heat_hysteresis() {
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::import_stream(
+        dir.path(),
+        Weights::default(),
+        (0..1024).map(|n| Ok(labelled(n))),
+        tmp.path(),
+        || false,
+    )
+    .expect("import");
+    let mut tracker = indicis::RangeHeat::default();
+    let slot = tracker.record("n", "1", 8);
+    let mut step = |generation, stop| {
+        tracker.step(
+            dir.path(),
+            generation,
+            indicis::HeatThresholds { hot: 8, cold: 2 },
+            indicis::RepackBudget {
+                rows: 1024,
+                bytes: 1 << 22,
+                write_bytes: 1 << 22,
+                workspace: 1 << 20,
+                leaf_rows: 4,
+            },
+            tmp.path(),
+            || stop,
+        )
+    };
+    assert!(matches!(step(1, true), Err(Error::Cancelled)));
+    let (hot, report) = step(1, false).expect("step").expect("split");
+    assert_eq!(slot, hot);
+    assert!(report.after > 1 && report.written_bytes > 0);
+    assert!(step(2, false).expect("wait").is_none());
+    let (cold, report) = step(2, false).expect("step").expect("merge");
+    assert_eq!(slot, cold);
+    assert_eq!(report.after, 1);
+}
+
+fn projected_schema() -> Weights {
+    use indicis::{FieldPolicy, Kind};
+    let field = |kind| FieldPolicy {
+        kind,
+        analyser: None,
+        filter: true,
+        sort: false,
+        aggregate: false,
+        project: true,
+        highlight: false,
+        similarity: false,
+    };
+    Weights {
+        policy: Some(
+            [
+                ("text".into(), field(Kind::Text)),
+                ("label".into(), field(Kind::Keyword)),
+                (
+                    "line".into(),
+                    FieldPolicy {
+                        sort: true,
+                        ..field(Kind::Integer)
+                    },
+                ),
+            ]
+            .into(),
+        ),
+        ..Weights::default()
+    }
+}
+
+#[test]
+fn scattered_ranked_projection_survives_replay() {
+    let tmp = tempfile::tempdir().expect("scratch");
+    let mut oracle = None;
+    for cap in [4096, 8] {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path();
+        indicis::configure_block_rows(path, cap).expect("configure");
+        let make = |n: usize| {
+            let mut row = labelled(n);
+            row.time = i64::try_from(n % 7).expect("time");
+            row.numbers
+                .insert("line".into(), i64::try_from(n).expect("line"));
+            row
+        };
+        indicis::import_stream(
+            path,
+            projected_schema(),
+            (0..2048).map(|n| Ok(make(n))),
+            tmp.path(),
+            || false,
+        )
+        .expect("import");
+        let mut reader = CollectionReader::open(
+            FileStore::open_readonly(path).expect("store"),
+            OpenOptions::default(),
+            |_, id| id != "19",
+        )
+        .expect("reader");
+        let spec = SecondaryFields {
+            keyword: "label".into(),
+            numeric: "line".into(),
+        };
+        let file = tmp.path().join(cap.to_string());
+        let digest = build_secondary(path, &file, 1, &spec, || false).expect("build");
+        let mut q = Request::literal("word");
+        q.limit = 50;
+        q.select = ["text", "line"].map(String::from).into();
+        q.filter = Filter::All(vec![
+            Filter::Eq("label".into(), "abc".into()),
+            Filter::Range("line".into(), 10, 3000),
+        ]);
+        let results = |r: &mut CollectionReader<FileStore>, indexed| {
+            let (out, d) = r.search_with_diagnostics(&q).expect("search");
+            assert_eq!(d.paged.expect("paged").secondary, indexed);
+            assert!(out.hits.iter().all(|hit| hit.id != "19"));
+            serde_json::to_vec(&out).expect("serialize")
+        };
+        let before = results(&mut reader, false);
+        reader
+            .attach_secondary(&file, spec, &digest, || false)
+            .expect("attach");
+        assert_eq!(results(&mut reader, true), before);
+        let changes = Changes {
+            records: vec![make(2048)],
+            delete: vec![indicis::Key {
+                namespace: "n".into(),
+                id: "100".into(),
+            }],
+        };
+        indicis::append_ranges(
+            path,
+            1,
+            &changes,
+            indicis::WalBudget {
+                bytes: 8192,
+                batches: 2,
+            },
+            || false,
+        )
+        .expect("append");
+        assert_eq!(results(&mut reader, true), before);
+        assert_eq!(indicis::recover_ranges(path, || false), Ok(2));
+        reader.refresh().expect("refresh");
+        let pair = (before, results(&mut reader, false));
+        if let Some(expected) = &oracle {
+            assert_eq!(&pair, expected);
+        } else {
+            oracle = Some(pair);
+        }
+    }
+}

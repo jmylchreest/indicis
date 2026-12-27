@@ -64,6 +64,50 @@ pub(super) enum Action {
         changes: Changes,
         rows: usize,
     },
+    ConfigureBlockRows {
+        path: String,
+        rows: usize,
+    },
+    BuildCover {
+        path: String,
+        expected: u64,
+        destination: String,
+        cover: indicis::CoverFields,
+    },
+    AttachCover {
+        id: u64,
+        path: String,
+        cover: indicis::CoverFields,
+        digest: String,
+    },
+    CoverPage {
+        id: u64,
+        label: String,
+        prefix: bool,
+        from: i64,
+        through: i64,
+        scope: String,
+        cursor: Option<indicis::CoverCursor>,
+        limit: usize,
+    },
+    BuildShards {
+        path: String,
+        destination: String,
+        expected: u64,
+        spec: indicis::SecondaryFields,
+    },
+    AttachShards {
+        id: u64,
+        path: String,
+        spec: indicis::SecondaryFields,
+    },
+    AppendRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+        bytes: u64,
+        batches: usize,
+    },
     BuildSecondary {
         path: String,
         destination: String,
@@ -718,18 +762,6 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             changes,
             outputs,
         } => commit_indexed(host, &path, expected, changes, &outputs),
-        Action::BuildSecondary {
-            path,
-            destination,
-            expected,
-            spec,
-        } => host.reply(&indicis::build_secondary(
-            path.as_ref(),
-            destination.as_ref(),
-            expected,
-            &spec,
-            || cancelled(host),
-        )?),
         Action::StorageHints { path } => host.reply(&indicis::storage_hints(path)),
         Action::SnapshotCapabilities => host.reply(&indicis::snapshot_capabilities()),
         Action::DescribeSnapshot {
@@ -752,6 +784,65 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             indicis::verify_contract(path, &contract, || cancelled(host))?;
             host.reply(&contract)
         }
+        other => run_indexes(host, other),
+    }
+}
+
+fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
+        Action::ConfigureBlockRows { path, rows } => {
+            indicis::configure_block_rows(path, rows)?;
+            host.reply(&true)
+        }
+        Action::AppendRanges {
+            path,
+            expected,
+            changes,
+            bytes,
+            batches,
+        } => host.reply(&indicis::append_ranges(
+            path,
+            expected,
+            &changes,
+            indicis::WalBudget { bytes, batches },
+            || cancelled(host),
+        )?),
+        Action::BuildCover {
+            path,
+            expected,
+            destination,
+            cover,
+        } => host.reply(&indicis::build_cover(
+            path.as_ref(),
+            expected,
+            destination.as_ref(),
+            &cover,
+            || cancelled(host),
+        )?),
+        Action::BuildShards {
+            path,
+            destination,
+            expected,
+            spec,
+        } => host.reply(&indicis::build_shards(
+            path.as_ref(),
+            expected,
+            destination.as_ref(),
+            &spec,
+            || cancelled(host),
+        )?),
+        Action::BuildSecondary {
+            path,
+            destination,
+            expected,
+            spec,
+        } => host.reply(&indicis::build_secondary(
+            path.as_ref(),
+            destination.as_ref(),
+            expected,
+            &spec,
+            || cancelled(host),
+        )?),
         other => run_storage(host, other),
     }
 }
@@ -863,6 +954,10 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CommitRanges { .. }
         | Action::CommitIndexed { .. }
         | Action::CommitSplit { .. }
+        | Action::ConfigureBlockRows { .. }
+        | Action::BuildCover { .. }
+        | Action::BuildShards { .. }
+        | Action::AppendRanges { .. }
         | Action::BuildSecondary { .. }
         | Action::StorageHints { .. }
         | Action::SnapshotCapabilities
@@ -906,6 +1001,9 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         }
         Action::PageCache { id, .. }
         | Action::LimitPages { id, .. }
+        | Action::AttachCover { id, .. }
+        | Action::CoverPage { id, .. }
+        | Action::AttachShards { id, .. }
         | Action::AttachSecondary { id, .. }
         | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
@@ -1084,6 +1182,46 @@ fn unified(
         slot,
         reader: Some(reader),
     };
+
+    let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
+    match action {
+        Action::AttachCover {
+            path,
+            cover,
+            digest,
+            ..
+        } => {
+            reader.attach_cover(path.as_ref(), &cover, &digest, || cancelled(host))?;
+            let n = reader.generation();
+            drop(guard);
+            host.reply(&n)
+        }
+        Action::CoverPage {
+            label,
+            prefix,
+            from,
+            through,
+            scope,
+            cursor,
+            limit,
+            ..
+        } => {
+            let query = indicis::CoverQuery {
+                label: &label,
+                prefix,
+                from,
+                through,
+                scope: &scope,
+            };
+            let out = reader.cover_page(&query, cursor.as_ref(), limit, || cancelled(host))?;
+            drop(guard);
+            send_search(host, &out)
+        }
+        other => unified_action(host, guard, other),
+    }
+}
+
+fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) -> Result<(), Error> {
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
     match action {
         Action::Stats { .. } => {
@@ -1125,6 +1263,12 @@ fn unified(
             reader.limit_pages(primary, auxiliary)?;
             drop(guard);
             host.reply(&true)
+        }
+        Action::AttachShards { path, spec, .. } => {
+            reader.attach_shards(path.as_ref(), spec, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            host.reply(&generation)
         }
         Action::AttachSecondary {
             path, spec, digest, ..

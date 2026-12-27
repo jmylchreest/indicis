@@ -312,3 +312,41 @@ impl<F> super::Storage for Pack<F> {
         Self::get(self, name)
     }
 }
+
+/// Read immutable packed data through one bounded, forward-looking byte window.
+/// Larger reads bypass the window. Set the window to zero for exact range reads.
+/// # Errors
+/// Returns pack validation errors, provider failures or an excessive window.
+pub fn snapshot_with_read_ahead(
+    size: u64,
+    table_budget: usize,
+    window: usize,
+    fetch: impl Fn(u64, &mut [u8]) -> Result<(), Error>,
+) -> Result<impl super::Storage, Error> {
+    if window > 16 << 20 {
+        return Err(Error::Limit);
+    }
+    let cache = std::sync::Mutex::new((0u64, Zeroizing::new(Vec::new())));
+    snapshot_from_ranges_with_budget(size, table_budget, move |pos, out| {
+        let end = pos
+            .checked_add(out.len() as u64)
+            .filter(|&end| end <= size)
+            .ok_or(Error::Invalid)?;
+        if out.len() >= window {
+            return fetch(pos, out);
+        }
+        let mut guard = cache.lock().map_err(|_| Error::Unavailable)?;
+        let (start, data) = &mut *guard;
+        if pos < *start || end > *start + data.len() as u64 {
+            let len = usize::try_from((size - pos).min(window as u64)).map_err(|_| Error::Limit)?;
+            let mut next = Zeroizing::new(vec![0; len]);
+            fetch(pos, &mut next)?;
+            *start = pos;
+            *data = next;
+        }
+        let offset = usize::try_from(pos - *start).map_err(|_| Error::Limit)?;
+        out.copy_from_slice(&data[offset..offset + out.len()]);
+        drop(guard);
+        Ok(())
+    })
+}

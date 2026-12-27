@@ -1,6 +1,10 @@
 //! Version four keeps only the first five routing bits in the commit.
 //! The incremental writer never expands the complete tree.
+mod layout;
 mod stream;
+mod wal;
+pub use layout::*;
+pub use wal::*;
 mod upgrade;
 use super::{
     Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
@@ -231,6 +235,7 @@ fn divide(id: u64, edits: Edits) -> [Edits; 2] {
 }
 
 struct Writer<'a> {
+    block_rows: usize,
     leaf_rows: usize,
     db: Database<FileStore>,
     cancel: &'a dyn Fn() -> bool,
@@ -258,11 +263,16 @@ impl Writer<'_> {
             Node::Branch([self.build(a, left)?, self.build(b, right)?])
         } else {
             let mut blocks = Vec::new();
-            self.db.pack_rows(
-                &mut blocks,
-                rows.values().flatten().map(AsRef::as_ref).collect(),
-                true,
-            )?;
+            let records: Vec<_> = rows.values().flatten().map(AsRef::as_ref).collect();
+            if self.block_rows == binary::ROWS {
+                self.db.pack_rows(&mut blocks, records, true)?;
+            } else {
+                // Keep key neighbours together and retain ordinary independently
+                // verified block framing. Every reader already understands IDIR.
+                for part in records.chunks(self.block_rows) {
+                    self.db.pack_rows(&mut blocks, part.to_vec(), false)?;
+                }
+            }
             self.db.write_keys = WriteKeys::default();
             let compression = self.db.compression();
             let directory = directory::write_tree(&mut self.db.store, &blocks, compression)?;
@@ -461,8 +471,9 @@ pub fn journal_ranges(
 }
 
 #[derive(Clone, Copy)]
-enum Publication {
+pub(super) enum Publication {
     Commit(usize),
+    Preview,
     Stage,
 }
 
@@ -552,7 +563,7 @@ pub fn commit_indexed(
     )?;
     Ok((next, digests))
 }
-fn apply_locked(
+pub(super) fn apply_locked(
     mut store: FileStore,
     expected: u64,
     next: u64,
@@ -587,9 +598,10 @@ fn apply_locked(
     }
 
     let mut writer = Writer {
+        block_rows: layout::target(&store)?,
         leaf_rows: match publication {
             Publication::Commit(n) => n,
-            Publication::Stage => binary::ROWS,
+            Publication::Stage | Publication::Preview => binary::ROWS,
         },
         db: Database::from_manifest(store, head, Options::default()),
         cancel,
@@ -605,6 +617,9 @@ fn apply_locked(
     writer.check()?;
     stage(&writer.db.store, &writer.db.head)?;
     writer.check()?;
+    if matches!(publication, Publication::Preview) {
+        return Ok(next);
+    }
     if matches!(publication, Publication::Stage) {
         // All referenced immutable objects have already been synced. Keeping
         // the exact root makes recovery independent of compression defaults.
@@ -770,7 +785,7 @@ fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64,
     }
     let logged = store.contains(LOG)?;
     if logged && !store.contains(PENDING)? {
-        let changes = read_log(&store, &store.get(&generation(current))?)?;
+        let changes = read_log(&store, &store.get(&generation(current))?, cancel)?;
         let next = current.checked_add(1).ok_or(Error::Limit)?;
         apply_locked(
             store.share()?,
@@ -814,6 +829,7 @@ fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64,
     // Keep the edit log through verification and durable publication. Either
     // marker blocks ordinary writers if recovery stops between removals.
     if logged {
+        wal::retire(&store)?;
         store.remove(LOG)?;
     }
     store.remove(PENDING)?;
@@ -851,8 +867,11 @@ pub fn extend_ranges(
     log(path.as_ref(), expected, changes, true, &cancel)
 }
 
-fn read_log(store: &FileStore, root: &[u8]) -> Result<Changes, Error> {
+fn read_log(store: &FileStore, root: &[u8], cancel: &dyn Fn() -> bool) -> Result<Changes, Error> {
     let bytes = store.get(LOG)?;
+    if bytes.starts_with(wal::MAGIC) {
+        return wal::replay(store, root, &bytes, cancel);
+    }
     let (digest, payload) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
     if Sha256::digest(payload)[..] != *digest {
         return Err(Error::Invalid);
@@ -893,7 +912,7 @@ pub fn pending_edits(path: impl AsRef<Path>, expected: u64) -> Result<PendingEdi
     if !store.contains(LOG)? {
         return Err(Error::Unavailable);
     }
-    let old = read_log(&store, &store.get(&generation(expected))?)?;
+    let old = read_log(&store, &store.get(&generation(expected))?, &|| false)?;
     Ok(overlay(old, &Changes::default()))
 }
 
@@ -929,6 +948,32 @@ fn coalesce(old: Changes, new: &Changes) -> Changes {
     merged
 }
 
+fn validate_edits(
+    head: &Manifest,
+    changes: &Changes,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), Error> {
+    for row in &changes.records {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        head.weights.check_record(row)?;
+        if binary::encode(&[row])?.len() as u64 > super::LIMIT {
+            return Err(Error::Limit);
+        }
+    }
+    for key in &changes.delete {
+        if key.namespace.is_empty()
+            || key.namespace.len() > 256
+            || key.id.is_empty()
+            || key.id.len() > 1024
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
+
 fn log(
     path: &Path,
     expected: u64,
@@ -959,26 +1004,12 @@ fn log(
     if head.version != 4 || store.base.is_some() {
         return Err(Error::Unavailable);
     }
-    for row in &changes.records {
-        if cancel() {
-            return Err(Error::Cancelled);
-        }
-        head.weights.check_record(row)?;
-        if binary::encode(&[row])?.len() as u64 > super::LIMIT {
-            return Err(Error::Limit);
-        }
-    }
-    for key in &changes.delete {
-        if key.namespace.is_empty()
-            || key.namespace.len() > 256
-            || key.id.is_empty()
-            || key.id.len() > 1024
-        {
-            return Err(Error::Invalid);
-        }
+    validate_edits(&head, changes, cancel)?;
+    if extend && store.contains(LOG)? && store.get(LOG)?.starts_with(wal::MAGIC) {
+        return Err(Error::Cancelled);
     }
     let previous = if extend && store.contains(LOG)? {
-        Some(coalesce(read_log(&store, &root)?, changes))
+        Some(coalesce(read_log(&store, &root, cancel)?, changes))
     } else {
         None
     };
@@ -998,26 +1029,29 @@ fn log(
         return Err(Error::Cancelled);
     }
     if previous.is_some() {
-        // Keep the original acknowledgement recoverable until the complete
-        // replacement has reached stable storage. Never truncate a live log.
-        use std::io::Write;
-        let mut file =
-            tempfile::NamedTempFile::new_in(&store.root).map_err(|_| Error::Unavailable)?;
-        file.write_all(&bytes)
-            .and_then(|()| file.as_file().sync_all())
-            .map_err(|_| Error::Unavailable)?;
-        if cancel() {
-            return Err(Error::Cancelled);
-        }
-        file.persist(store.path(LOG)?)
-            .map_err(|_| Error::Unavailable)?;
-        store.sync()?;
+        replace_log(&store, &bytes, cancel)?;
     } else {
         store.create(LOG, &bytes)?;
     }
     Ok(next)
 }
 
+fn replace_log(store: &FileStore, bytes: &[u8], cancel: &dyn Fn() -> bool) -> Result<(), Error> {
+    // Keep the original acknowledgement recoverable until the complete
+    // replacement has reached stable storage. Never truncate a live log.
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(&store.root).map_err(|_| Error::Unavailable)?;
+    file.write_all(bytes)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| Error::Unavailable)?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    file.persist(store.path(LOG)?)
+        .map_err(|_| Error::Unavailable)?;
+    store.sync()?;
+    Ok(())
+}
 struct LogBuffer<'a>(&'a mut Vec<u8>);
 impl std::io::Write for LogBuffer<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

@@ -34,6 +34,25 @@ fn pack_integrity() {
         assert_eq!(search(budget).expect("read").total, 1);
     }
     let mut bytes = std::fs::read(&pack).expect("read");
+    for window in [0, 32, 65536] {
+        let provider =
+            indicis::snapshot_with_read_ahead(bytes.len() as u64, 4096, window, |pos, out| {
+                let offset = usize::try_from(pos).expect("offset");
+                out.copy_from_slice(&bytes[offset..offset + out.len()]);
+                Ok(())
+            })
+            .expect("provider");
+        let mut reader =
+            CollectionReader::open_snapshot(provider, 1, OpenOptions::default(), |_, _| true)
+                .expect("reader");
+        assert_eq!(
+            reader
+                .search(&Request::literal("hello"))
+                .expect("search")
+                .total,
+            1
+        );
+    }
     bytes[0] ^= 1;
     std::fs::write(&pack, &bytes).expect("damage");
     for budget in [0, 16384] {

@@ -298,8 +298,8 @@ fn load_dir_node(
 /// Read-only, exclusive lease on a durable generation. Authorise each search.
 /// Global ranking plans may spill to anonymous temporary files.
 pub struct PagedReader<S: Storage> {
-    secondary: Vec<super::super::secondary::Secondary>,
-    db: Database<S>,
+    secondary: Vec<super::super::secondary::Attached>,
+    pub(in crate::engine::durable) db: Database<S>,
     pages: Pages,
     dirs: Map<String, (CachedDir, Option<Charge>)>,
     posting_cache: Map<String, RetainedPosting>,
@@ -379,7 +379,9 @@ impl<S: Storage> PagedReader<S> {
         let Some(latest) = self.db.reload_root(self.lease.as_mut())? else {
             return Ok(self.db.generation());
         };
-        self.secondary.clear();
+        // Never use a partial field index after publication.
+        self.secondary
+            .retain_mut(|old| old.refresh(&self.db.head).is_ok());
         if self.db.head.version >= 2 {
             let has_tree = self.db.head.directory.values().any(|d| d.tree);
             if !has_tree {
@@ -1406,15 +1408,27 @@ impl<S: Storage> PagedReader<S> {
         let keys = batch.keys;
         ranges::locate_many(root, store, keys, positions, cancel, |dir, group| {
             let targets = wanted(keys, group);
+            let candidates = self
+                .secondary
+                .iter()
+                .find(|i| i.fields.primary())
+                .map(|i| i.positions(targets.keys().copied(), cancel))
+                .transpose()?;
+            let mut offset = 0usize;
             let mut stack = vec![dir];
             while let Some(node) = stack.pop() {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
+                if !contains_doc(candidates.as_deref(), offset, node.rows) {
+                    offset = offset.checked_add(node.rows).ok_or(Error::Limit)?;
+                    continue;
+                }
                 if node.tree {
                     stack.extend(
                         load_dir_node(store, &mut self.pages, &mut self.dirs, &node)?
                             .into_iter()
+                            .rev()
                             .map(|c| c.entry),
                     );
                     continue;
@@ -1422,6 +1436,11 @@ impl<S: Storage> PagedReader<S> {
                 for block in load_dir(store, &mut self.pages, &mut self.dirs, &node)? {
                     if cancel() {
                         return Err(Error::Cancelled);
+                    }
+                    let possible = contains_doc(candidates.as_deref(), offset, block.count);
+                    offset = offset.checked_add(block.count).ok_or(Error::Limit)?;
+                    if !possible {
+                        continue;
                     }
                     block.validate()?;
                     if !block.binary {
@@ -1453,6 +1472,17 @@ impl<S: Storage> PagedReader<S> {
 }
 
 impl<S: Storage> PagedReader<S> {
+    pub(in crate::engine::durable) fn attach_shards(
+        &mut self,
+        dir: &std::path::Path,
+        fields: crate::SecondaryFields,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let index = super::super::secondary::attach(&self.db.head, dir, fields, &cancel)?;
+        self.secondary.retain(|old| old.fields != index.fields);
+        self.secondary.push(index);
+        Ok(())
+    }
     pub(in crate::engine::durable) fn attach_secondary(
         &mut self,
         path: &std::path::Path,
@@ -1472,7 +1502,8 @@ impl<S: Storage> PagedReader<S> {
             cancel,
         )?;
         self.secondary.retain(|old| old.fields != index.fields);
-        self.secondary.push(index);
+        self.secondary
+            .push(super::super::secondary::Attached::single(index));
         Ok(())
     }
 }
@@ -1487,5 +1518,12 @@ fn sparse_rows(candidates: Option<(u32, &[u32])>, count: usize) -> Option<Vec<us
                 .map(|&doc| (doc - start) as usize)
                 .collect::<Vec<_>>()
         })
+    })
+}
+
+fn contains_doc(docs: Option<&[u32]>, start: usize, rows: usize) -> bool {
+    docs.is_none_or(|ids| {
+        ids.get(ids.partition_point(|&id| (id as usize) < start))
+            .is_some_and(|&id| (id as usize) < start.saturating_add(rows))
     })
 }

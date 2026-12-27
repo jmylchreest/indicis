@@ -18,6 +18,20 @@ pub struct SecondaryFields {
     /// Numeric field, or empty for a keyword index.
     pub numeric: String,
 }
+impl SecondaryFields {
+    /// A direct primary key locator. Hash collisions are resolved against the
+    /// original authorised namespace and ID after loading candidate pages.
+    #[must_use]
+    pub const fn keys() -> Self {
+        Self {
+            keyword: String::new(),
+            numeric: String::new(),
+        }
+    }
+    pub(super) const fn primary(&self) -> bool {
+        self.keyword.is_empty() && self.numeric.is_empty()
+    }
+}
 fn io<T>(_: T) -> Error {
     Error::Unavailable
 }
@@ -25,9 +39,6 @@ fn term(value: &str) -> u64 {
     routing::hash("", value)
 }
 fn binding(root: &[u8], fields: &SecondaryFields) -> Result<Sha256, Error> {
-    if fields.keyword.is_empty() && fields.numeric.is_empty() {
-        return Err(Error::Invalid);
-    }
     let mut h = Sha256::new();
     h.update(b"ISEC001");
     h.update(Sha256::digest(root));
@@ -247,7 +258,16 @@ impl Secondary {
         digest: &str,
         cancel: impl Fn() -> bool,
     ) -> Result<Self, Error> {
-        let mut hash = binding(&store.get(&generation(n))?, &fields)?;
+        Self::verified(&store.get(&generation(n))?, path, fields, digest, &cancel)
+    }
+    fn verified(
+        root: &[u8],
+        path: &Path,
+        fields: SecondaryFields,
+        digest: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        let mut hash = binding(root, &fields)?;
         let mut file = File::open(path).map_err(io)?;
         let meta = file.metadata().map_err(io)?;
         if !meta.is_file() {
@@ -290,7 +310,36 @@ impl Secondary {
             u32::from_le_bytes(b[24..].try_into().map_err(io)?),
         ))
     }
+    pub(super) fn positions<'a>(
+        &self,
+        keys: impl Iterator<Item = (&'a str, &'a str)>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<u32>, Error> {
+        let mut docs = Vec::new();
+        for (namespace, id) in keys {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let key = routing::hash(namespace, id);
+            let start = self.boundary(key, 0, false)?;
+            let mut at = start;
+            while at < self.count {
+                let (k, _, _, row) = self.read(at)?;
+                if k != key {
+                    break;
+                }
+                docs.push(row);
+                at += 1;
+            }
+        }
+        docs.sort_unstable();
+        docs.dedup();
+        Ok(docs)
+    }
     fn bounds(&self, q: &Filter) -> Option<(u64, i64, i64)> {
+        if self.fields.primary() {
+            return None;
+        }
         let key = if self.fields.keyword.is_empty() {
             0
         } else {
@@ -348,8 +397,62 @@ impl Secondary {
     }
 }
 
+pub(super) struct Attached {
+    pub fields: SecondaryFields,
+    pub parts: Map<u64, Secondary>,
+    pub directory: Option<std::path::PathBuf>,
+    roots: Map<u64, String>,
+}
+impl Attached {
+    // Only retain handles verified against exactly the same immutable subtree.
+    // On failure the caller discards the entire attachment.
+    pub fn refresh(&mut self, head: &super::Manifest) -> Result<(), Error> {
+        let dir = self.directory.as_ref().ok_or(Error::Unavailable)?;
+        if head.version != 4 {
+            return Err(Error::Unavailable);
+        }
+        self.parts.retain(|id, _| head.ranges.contains_key(id));
+        for (&id, name) in &head.ranges {
+            if self.roots.get(&id) != Some(name) {
+                let path = shard(dir, name, &self.fields)?;
+                self.parts
+                    .insert(id, open_part(&path, name, self.fields.clone(), &|| false)?);
+            }
+        }
+        self.roots.clone_from(&head.ranges);
+        Ok(())
+    }
+
+    pub fn single(index: Secondary) -> Self {
+        Self {
+            fields: index.fields.clone(),
+            parts: Map::from([(0, index)]),
+            directory: None,
+            roots: Map::new(),
+        }
+    }
+    pub fn positions<'a>(
+        &self,
+        keys: impl Iterator<Item = (&'a str, &'a str)>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<u32>, Error> {
+        let mut iter = keys.peekable();
+        let Some(&(ns, id)) = iter.peek() else {
+            return Ok(Vec::new());
+        };
+        let part = if self.directory.is_some() {
+            routing::hash(ns, id) & 31
+        } else {
+            0
+        };
+        self.parts
+            .get(&part)
+            .ok_or(Error::Invalid)?
+            .positions(iter, cancel)
+    }
+}
 pub(super) fn select(
-    indexes: &[Secondary],
+    indexes: &[Attached],
     filter: &Filter,
     budget: usize,
     cancel: &dyn Fn() -> bool,
@@ -359,19 +462,28 @@ pub(super) fn select(
         if cancel() {
             return Err(Error::Cancelled);
         }
-        let Some((key, lower, upper)) = index.bounds(filter) else {
+        let Some((key, lower, upper)) = index.parts.values().next().and_then(|i| i.bounds(filter))
+        else {
             continue;
         };
-        let lo = index.boundary(key, lower, false)?;
-        let count = index.boundary(key, upper, true)?.saturating_sub(lo);
-        if best.is_none_or(|(n, _, _)| count < n) {
-            best = Some((count, lo, index));
+        let mut spans = Vec::new();
+        let mut total = 0u64;
+        for part in index.parts.values() {
+            let lo = part.boundary(key, lower, false)?;
+            let hi = part.boundary(key, upper, true)?;
+            total = total.saturating_add(hi.saturating_sub(lo));
+            if hi > lo {
+                spans.push((part, lo, hi));
+            }
         }
-        if count == 0 {
+        if best.as_ref().is_none_or(|(n, _)| total < *n) {
+            best = Some((total, spans));
+        }
+        if total == 0 {
             break;
         }
     }
-    let Some((count, lo, index)) = best else {
+    let Some((_, spans)) = best else {
         return Ok(None);
     };
     let mut out = Selection {
@@ -379,27 +491,29 @@ pub(super) fn select(
         paths: Set::new(),
         bytes: 0,
     };
-    index.visit(lo, lo + count, cancel, |(_, _, slot, id)| {
-        if !out.docs.contains_key(&slot) {
-            out.bytes += 192;
-            let mut next = Some(slot);
-            while let Some(node) = next {
-                if !out.paths.insert(node) {
-                    break;
+    for (index, lo, hi) in spans {
+        index.visit(lo, hi, cancel, |(_, _, slot, id)| {
+            if !out.docs.contains_key(&slot) {
+                out.bytes += 192;
+                let mut next = Some(slot);
+                while let Some(node) = next {
+                    if !out.paths.insert(node) {
+                        break;
+                    }
+                    out.bytes += 64;
+                    next = routing::parent(node);
                 }
-                out.bytes += 64;
-                next = routing::parent(node);
             }
-        }
-        out.bytes += 16;
+            out.bytes += 16;
+            if out.bytes > budget {
+                return Ok(false);
+            }
+            out.docs.entry(slot).or_default().push(id);
+            Ok(true)
+        })?;
         if out.bytes > budget {
-            return Ok(false);
+            return Ok(None);
         }
-        out.docs.entry(slot).or_default().push(id);
-        Ok(true)
-    })?;
-    if out.bytes > budget {
-        return Ok(None);
     }
     for ids in out.docs.values_mut() {
         ids.sort_unstable();
@@ -416,6 +530,9 @@ fn index_row(
     doc: u32,
     cancel: &impl Fn() -> bool,
 ) -> Result<(), Error> {
+    if fields.primary() {
+        return sort.push((routing::hash(&r.namespace, &r.id), 0, slot, doc), 0);
+    }
     let mut add = |key| {
         if fields.numeric.is_empty() {
             sort.push((key, 0, slot, doc), 0)?;
@@ -444,4 +561,162 @@ fn index_row(
     }
 
     Ok(())
+}
+
+fn shard(dir: &Path, name: &str, fields: &SecondaryFields) -> Result<std::path::PathBuf, Error> {
+    let hash = binding(name.as_bytes(), fields)?.finalize();
+    Ok(dir.join(crate::digest_path("field-", &hash, "")))
+}
+fn open_part(
+    path: &Path,
+    name: &str,
+    fields: SecondaryFields,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Secondary, Error> {
+    let mut bytes = [0; 64];
+    let mut meta = File::open(path.with_extension("sha")).map_err(io)?;
+    if meta.metadata().map_err(io)?.len() != 64 {
+        return Err(Error::Invalid);
+    }
+    meta.read_exact(&mut bytes).map_err(io)?;
+    Secondary::verified(
+        name.as_bytes(),
+        path,
+        fields,
+        std::str::from_utf8(&bytes).map_err(io)?,
+        cancel,
+    )
+}
+pub(super) fn attach(
+    head: &super::Manifest,
+    dir: &Path,
+    fields: SecondaryFields,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Attached, Error> {
+    if head.version != 4 {
+        return Err(Error::Unavailable);
+    }
+    let mut parts = Map::new();
+    let dir = dir.canonicalize().map_err(io)?;
+    for (&id, name) in &head.ranges {
+        let path = shard(&dir, name, &fields)?;
+        parts.insert(id, open_part(&path, name, fields.clone(), cancel)?);
+    }
+    Ok(Attached {
+        fields,
+        parts,
+        directory: Some(dir),
+        roots: head.ranges.clone(),
+    })
+}
+
+fn populate(
+    store: &FileStore,
+    head: &super::Manifest,
+    dir: &Path,
+    fields: &SecondaryFields,
+    cancel: &dyn Fn() -> bool,
+) -> Result<usize, Error> {
+    if head.version != 4 {
+        return Err(Error::Unavailable);
+    }
+    if dir.canonicalize().map_err(io)? == store.root {
+        return Err(Error::Invalid);
+    }
+    let mut created = 0;
+    for (&id, name) in &head.ranges {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let path = shard(dir, name, fields)?;
+        let meta = path.with_extension("sha");
+        if meta.try_exists().map_err(io)? {
+            open_part(&path, name, fields.clone(), cancel)?;
+            continue;
+        }
+        let mut part = head.clone();
+        part.ranges.retain(|&key, _| key == id);
+        // A crash between publishing a payload and its checksum may leave
+        // an orphan. Recompute it from the authenticated tree before reuse.
+        let temp = tempfile::tempdir_in(dir).map_err(io)?;
+        let staging = temp.path().join("data");
+        let digest = build(
+            store,
+            &part,
+            name.as_bytes(),
+            &staging,
+            fields,
+            None,
+            cancel,
+        )?;
+        match std::fs::hard_link(&staging, &path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Secondary::verified(name.as_bytes(), &path, fields.clone(), &digest, cancel)?;
+            }
+            Err(e) => return Err(io(e)),
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+        file.write_all(digest.as_bytes()).map_err(io)?;
+        file.as_file().sync_all().map_err(io)?;
+        file.persist_noclobber(meta).map_err(io)?;
+        created += 1;
+    }
+    #[cfg(unix)]
+    File::open(dir).and_then(|f| f.sync_all()).map_err(io)?;
+    Ok(created)
+}
+
+/// Build missing field shards in a trusted, private host directory.
+/// Returns the number of new files excluding checksum metadata.
+/// # Errors
+/// Rejects stale or unsupported data, conflicting files and uncertain I/O.
+pub fn build_shards(
+    path: &Path,
+    expected: u64,
+    dir: &Path,
+    fields: &SecondaryFields,
+    cancel: impl Fn() -> bool,
+) -> Result<usize, Error> {
+    let store = FileStore::open(path)?;
+    if super::ranges::latest(&store, &cancel)? != expected {
+        return Err(Error::Expired);
+    }
+    let head = super::paged_root(&store, expected)?;
+    populate(&store, &head, dir, fields, &cancel)
+}
+
+/// Publish new data only after all requested field shards are durable.
+/// Returns the new generation and number of rebuilt parts across fields.
+/// # Errors
+/// Propagates commit, staging, cancellation and storage errors.
+pub fn commit_sharded(
+    path: &Path,
+    expected: u64,
+    changes: super::Changes,
+    dir: &Path,
+    fields: &[SecondaryFields],
+    cancel: impl Fn() -> bool,
+) -> Result<(u64, usize), Error> {
+    let store = FileStore::open(path)?;
+    if expected == 0 || super::ranges::latest(&store, &cancel)? != expected {
+        return Err(Error::Expired);
+    }
+    let next = expected.checked_add(1).ok_or(Error::Limit)?;
+    let mut parts = 0;
+    super::ranges::apply_locked(
+        store,
+        expected,
+        next,
+        changes,
+        super::ranges::Publication::Commit(super::binary::ROWS),
+        &cancel,
+        |s, h| {
+            for spec in fields {
+                parts += populate(s, h, dir, spec, &cancel)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok((next, parts))
 }

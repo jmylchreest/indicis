@@ -294,6 +294,8 @@ func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (
 }
 
 type lookupRequest struct {
+	Cover *CoverFields `json:"cover,omitempty"`
+	*CoverQuery
 	Primary   uint64           `json:"primary"`
 	Auxiliary uint64           `json:"auxiliary"`
 	Path      string           `json:"path,omitempty"`

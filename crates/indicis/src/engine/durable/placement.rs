@@ -132,3 +132,42 @@ pub fn search_placed(
         failures: reads.failures.load(Relaxed),
     })
 }
+
+impl Placement {
+    /// Stage a verified replica and make it the first choice for the specified
+    /// leaves. Old locations remain available to readers during cutover.
+    /// Persist the updated placement in the host catalogue before retirement.
+    /// # Errors
+    /// Invalid pins and failed transfers leave this placement unchanged.
+    pub fn promote_replica(
+        &mut self,
+        source: &std::path::Path,
+        destination: &std::path::Path,
+        plan: &super::ReplicaTransfer,
+        cancel: impl Fn() -> bool,
+    ) -> Result<super::SnapshotReport, Error> {
+        if plan.digest != self.digest
+            || plan
+                .partitions
+                .iter()
+                .any(|id| !self.partitions.contains_key(id))
+        {
+            return Err(Error::Invalid);
+        }
+        let report = super::stage_replica(source, destination, plan, &cancel)?;
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let promote = |paths: &mut Vec<PathBuf>| {
+            paths.retain(|p| p != destination);
+            paths.insert(0, destination.to_path_buf());
+        };
+        promote(&mut self.roots);
+        for id in &plan.partitions {
+            if let Some(paths) = self.partitions.get_mut(id) {
+                promote(paths);
+            }
+        }
+        Ok(report)
+    }
+}

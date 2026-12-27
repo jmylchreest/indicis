@@ -226,3 +226,7 @@ required-features = ["durable"]
 [[test]]
 name = "journal_restart"
 required-features = ["durable"]
+
+[[example]]
+name = "routing_probe"
+required-features = ["durable"]

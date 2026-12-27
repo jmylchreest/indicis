@@ -19,7 +19,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let digest =
         build_secondary(&dir, &root.join("field"), 1, &fields, || false).expect("secondary");
     std::fs::write(root.join("digest"), digest)?;
+    let cover = indicis::CoverFields {
+        label: "text".into(),
+        number: "line".into(),
+        select: std::collections::BTreeSet::new(),
+    };
+    let hash = indicis::build_cover(&dir, 1, &root.join("cover"), &cover, || false).expect("cover");
+    std::fs::write(root.join("cover.sha"), hash)?;
+    build_secondary(
+        &dir,
+        &root.join("keys"),
+        1,
+        &SecondaryFields::keys(),
+        || false,
+    )
+    .expect("keys");
+    let other = root.join("wal");
+    std::fs::create_dir(&other)?;
+    import_stream(
+        &other,
+        Weights::default(),
+        [Ok(Record::new("a", "1", "seed"))],
+        &root,
+        || false,
+    )
+    .expect("import");
     for text in ["first", "latest"] {
+        indicis::append_ranges(
+            &other,
+            1,
+            &Changes {
+                records: vec![Record::new("a", "1", text)],
+                delete: vec![],
+            },
+            indicis::WalBudget {
+                bytes: 4096,
+                batches: 2,
+            },
+            || false,
+        )
+        .expect("append");
         extend_ranges(
             &dir,
             1,

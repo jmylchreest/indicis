@@ -120,3 +120,26 @@ The initial upgrade took 372.619 seconds with other work on the same device. A f
 ### Native profiles
 
 On this Linux x86-64 host the default standalone native build measured 9,602,208 bytes before compression. The separately remapped `scripts/build-purego` builds with `INDICIS_DEVICE_HINTS=1` measured 3,010,442 gzip bytes for `INDICIS_ENGINES=scan`, 3,028,055 for `terms,equality` and 3,038,839 for `default`. The scan profile saves less than 1% here, because the native ABI still includes durable storage, history and static readers. The Rust durable feature now uses the same hash table dependency as timeline indexing. A core-only build continues to omit it.
+
+### Compact native library
+
+On Linux x86-64 the default native library measured 9,899,928 bytes in release and 5,139,144 bytes with the compact profile. The gzip level 9 sizes were 3,144,518 and 1,789,166 bytes respectively, a 43% reduction in distribution size. Both passed local Go integration tests. Compact selects size optimisation and thin LTO, while retaining the same ABI and engines. Measure application latency before choosing it.
+
+### Routing and hot keys
+
+`routing_probe` records sequential decimal IDs in namespace events. Ten million keys took 0.774 s and assigned 311,172 to 313,641 keys per root. At 100 million the range was 3,121,808 to 3,127,951 in 7.18 s cumulative. This exercises hashing and counters only. It excludes document payloads, persistence, replicas and queries. All requests for one key still land on one root. Splitting addresses activity spread across distinct keys, while read replication can help a single popular key.
+
+### Checkpoint intervals
+
+The intervals run admits 128 batches of 16 new records with 768 bytes of repeated text per row and publishes after every 64 batches. Two shared-host runs showed substantial filesystem variance. In the faster run the coalescing log took 888 ms total and the segmented log 1,615 ms. Median acknowledgement was 4.06 and 4.67 ms, p95 was 7.91 and 9.53 ms, and the two checkpoints together took 312 and 957 ms respectively. Under heavy concurrent build and import traffic total times were 27.0 s and 20.3 s respectively. Both produced three generations with the same verified byte count. Segmentation avoids copying all prior payloads per append but adds syncs and files. Keep the coalescing log for small batches unless deployment measurements justify a switch.
+
+```sh
+cargo run --locked --release -p indicis --example routing_probe
+cargo run --locked --release -p indicis --example update_probe -- intervals
+cargo build --locked -p indicis-native --profile compact
+gzip -nc9 target/compact/libindicis_native.so | wc -c
+```
+
+### Failure boundaries
+
+The restart test exits a child process during prepared publication and checks recovery twice with both log formats. A separate Linux CLI check limited a child writer to one byte per output file using RLIMIT_FSIZE. A failed replacement left no successor commit. The previous generation verified, and retrying without the restriction published a verifiable successor. This simulates a file write error. Physical power loss, real filesystem exhaustion, cross-host partitions and persistent device faults still need dedicated qualification.

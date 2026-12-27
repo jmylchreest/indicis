@@ -7,14 +7,15 @@ import (
 	"github.com/jmylchreest/indicis/go/internal/native"
 )
 
-// SecondaryFields selects a keyword, a numeric interval, or both.
+// SecondaryFields selects a keyword, a numeric interval, or both. The zero
+// value builds a primary key locator for batched record reads.
 type SecondaryFields struct {
 	Keyword string `json:"keyword"`
 	Numeric string `json:"numeric"`
 }
 
 func (s SecondaryFields) valid() bool {
-	return (s.Keyword != "" || s.Numeric != "") && utf8.ValidString(s.Keyword) && utf8.ValidString(s.Numeric)
+	return utf8.ValidString(s.Keyword) && utf8.ValidString(s.Numeric)
 }
 
 // BuildSecondary creates a new immutable file under the exclusive writer lease.
@@ -115,4 +116,49 @@ func commitOutputs(ctx context.Context, action, path string, expected uint64, ch
 		}
 	}
 	return reply.Generation, reply.Digests, nil
+}
+
+// ConfigureBlockRows sets the compressed block row cap for subsequent range writes.
+func ConfigureBlockRows(ctx context.Context, path string, rows int) error {
+	if path == "" || !utf8.ValidString(path) || rows < 1 || rows > 4096 {
+		return ErrInvalid
+	}
+	var ok bool
+	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "configure_block_rows", "path": path, "rows": rows}, &ok)
+	if err == nil && !ok {
+		return ErrInvalid
+	}
+	return err
+}
+
+// BuildShards fills missing per-root indexes in a trusted external directory.
+func BuildShards(ctx context.Context, path, directory string, expected uint64, spec SecondaryFields) (int, error) {
+	if path == "" || directory == "" || expected == 0 || !utf8.ValidString(path) || !utf8.ValidString(directory) || !spec.valid() {
+		return 0, ErrInvalid
+	}
+	var n int
+	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "build_shards", "path": path, "destination": directory, "expected": expected, "spec": spec}, &n)
+	return n, err
+}
+
+// AttachShards verifies a complete index in a trusted immutable directory.
+func (c *CollectionReader) AttachShards(ctx context.Context, path string, spec SecondaryFields) error {
+	if path == "" || !utf8.ValidString(path) || !spec.valid() {
+		return ErrInvalid
+	}
+	var generation uint64
+	return c.callQuery(ctx, "attach_shards", false, nil, &lookupRequest{Path: path, Spec: &spec}, &generation)
+}
+
+// WalReceipt describes the pending checkpoint. RecoverRanges publishes it.
+type WalReceipt struct{ Generation, Bytes, Batches uint64 }
+
+// AppendRanges durably stages an ordered batch subject to cumulative limits.
+func AppendRanges(ctx context.Context, path string, expected uint64, changes Changes, maxBytes, maxBatches uint64) (WalReceipt, error) {
+	if path == "" || !utf8.ValidString(path) || expected == 0 || maxBytes == 0 || maxBatches == 0 {
+		return WalReceipt{}, ErrInvalid
+	}
+	var r WalReceipt
+	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "append_ranges", "path": path, "expected": expected, "changes": changes, "bytes": maxBytes, "batches": maxBatches}, &r)
+	return r, err
 }

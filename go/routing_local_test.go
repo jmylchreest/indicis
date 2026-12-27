@@ -274,3 +274,81 @@ func TestCoordinatedOutputs(t *testing.T) {
 		t.Fatal(digest, e)
 	}
 }
+
+func TestBlockPolicyAndShards(t *testing.T) {
+	ctx := context.Background()
+	path, dir := t.TempDir(), t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err = ConfigureBlockRows(ctx, path, 128); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = CommitRanges(ctx, path, 1, Changes{}); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := AppendRanges(ctx, path, 2, Changes{Records: []Record{{Namespace: "n", ID: "1", Text: "word"}}}, 1<<20, 5)
+	if err != nil || receipt.Generation != 3 || receipt.Batches != 1 {
+		t.Fatal(receipt, err)
+	}
+	if _, err = RecoverRanges(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if n, e := BuildShards(ctx, path, dir, 3, SecondaryFields{}); e != nil || n != 1 {
+		t.Fatal(e, n)
+	}
+	r, err := OpenSnapshot(ctx, path, 3, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err = r.AttachShards(ctx, dir, SecondaryFields{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCoverPages(t *testing.T) {
+	ctx := context.Background()
+	path, dst := t.TempDir(), t.TempDir()+"/by-line"
+	db, e := (NativeClient{}).CreateWriter(ctx, path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	db.Close()
+	var edits Changes
+	for i, id := range []string{"z", "a", "b"} {
+		edits.Records = append(edits.Records, Record{Namespace: "n", ID: id, Text: "record", Fields: map[string]string{"path": "dir/file"}, Numbers: map[string]int64{"line": int64(i)}})
+	}
+	if _, e = CommitRanges(ctx, path, 1, edits); e != nil {
+		t.Fatal(e)
+	}
+	spec := CoverFields{Label: "path", Number: "line"}
+	digest, e := BuildCover(ctx, path, dst, 2, spec)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, e := OpenSnapshot(ctx, path, 2, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	if e = r.AttachCover(ctx, dst, spec, digest); e != nil {
+		t.Fatal(e)
+	}
+	q := CoverQuery{Label: "dir/", Prefix: true, Through: 5, Limit: 2, Scope: "v1"}
+	first, e := r.ReadCover(ctx, q)
+	if e != nil || len(first.Hits) != 2 || first.Hits[0].ID != "z" {
+		t.Fatal(first, e)
+	}
+	q.Cursor = first.Next
+	last, e := r.ReadCover(ctx, q)
+	if e != nil || last.Count != 1 || last.Hits[0].ID != "b" {
+		t.Fatal(last, e)
+	}
+	q.Scope = "changed"
+	if _, e = r.ReadCover(ctx, q); e == nil {
+		t.Fatal("stale cursor accepted")
+	}
+}

@@ -4,6 +4,10 @@
 
 ### Added
 
+- Rust and Go now support [configurable compressed blocks, key locators, sharded field files and ordered covering indexes](docs/embedded.md#physical-layout-and-ordered-reads) for v4 stores. Existing packing remains the default.
+- [Segmented range logs](docs/embedded.md#segmented-logs) support durable batches between checkpoints. Rust can search a private pending view.
+- Rust adds bounded root repacking, heat-driven maintenance, verified replica promotion, shared query admission and packed snapshot read-ahead. Local Go builds can select a compact native profile.
+
 - Paged searches share the compact string dictionary with timeline indexing to track exact text frequencies in less workspace. Local Go library builds can select resident engines and device hints independently. The standalone Rust durable module omits flate2 unless gzip or another module needs it.
 - Rust and Go can [commit matching field indexes](docs/embedded.md#coordinated-field-file-publication), reuse unchanged postings and plan across several attached indexes. Place field outputs outside the store directory to avoid collisions with storage metadata.
 - [Grouped range edits](docs/embedded.md#deferred-range-publication) support durable coalescing and optional smaller leaves for hot updates. Rust adds a pending key view and recovery against a verified base.
