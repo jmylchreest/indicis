@@ -22,7 +22,13 @@ case "$platform" in
   darwin_*) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-install_name,@rpath/libindicis_native.dylib" ;;
   windows_*) export SOURCE_DATE_EPOCH=0 ;;
 esac
-cargo build --release --locked --target-dir target --target "$target" -p indicis-native
+set -- --release --locked --target-dir target --target "$target" -p indicis-native
+case "${INDICIS_RANKED_CODECS:-0}" in
+  0) ;;
+  1) set -- "$@" --features ranked-codecs ;;
+  *) echo "INDICIS_RANKED_CODECS must be 0 or 1" >&2; exit 1 ;;
+esac
+cargo build "$@"
 dest="${INDICIS_LIB_DIR:-go/internal/native/lib}/$platform.gz"
 mkdir -p "$(dirname "$dest")"
 gzip -nc9 "target/$target/release/$lib" > "$dest.new"
