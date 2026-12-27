@@ -173,7 +173,9 @@ impl Shared {
             if let Some(send) = jobs {
                 digest = log_base(&store.get(log)?);
                 // Rendezvous only after the previous slot has been retired.
+                let start = Instant::now();
                 send.send((base, through)).map_err(|_| Error::Unavailable)?;
+                self.monitor.add(start, |s| &mut s.publisher_wait_ns);
                 base = next;
             } else {
                 base = self.finish(store, base, through)?;

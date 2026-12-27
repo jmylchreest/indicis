@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go writer statistics report time waiting to hand asynchronous checkpoint journals to the publisher.
+
 - Rust and Go checkpoint writers can [select the journal format adaptively](docs/embedded.md#adaptive-checkpoint-journals) and report inline groups and promotions. Segmented journalling remains the default.
 
 - Rust and Go writers can [coalesce small checkpoint journals](docs/embedded.md#inline-checkpoint-journals) before each durable receipt and report journal file and byte counts. [Pack compaction](docs/embedded.md#compacting-checkpoint-packs) can reclaim retired members after collection without changing generation identities.
@@ -74,6 +76,8 @@
 
 ### Changed
 
+- File collection [batches directory syncs](docs/embedded.md#collecting-retired-files) for unreachable objects after retiring manifests.
+
 - Range commits [share a directory sync](docs/benchmarks/modular-storage.md#write-latency-under-storage-contention) across immutable objects before publication. File syncs and the final publication sync remain in place.
 
 - External sorting reuses encoded records between runs and streams the final merge. Truncated runs fail verification.
@@ -89,6 +93,8 @@
 - Large weighted posting lists now use independently verified pages so selective queries can skip unrelated data. Upgrade readers before publishing IMFP v2.
 
 ### Fixed
+
+- Encrypted stores now honour external reader leases during collection.
 
 - Generation collection now reclaims unreferenced segmented journal payloads and interrupted descriptor staging files after recovery.
 

@@ -45,6 +45,20 @@ pub trait Storage {
     /// # Errors
     /// Fail on I/O errors.
     fn remove(&mut self, name: &str) -> Result<(), Error>;
+    /// Retire old generations before reclaiming their unreachable objects.
+    /// Overrides must durably retire every listed manifest before removing
+    /// any objects. No ordering is required among unreachable objects.
+    /// # Errors
+    /// Stop on the first failure. A partial collection requires a fresh listing.
+    fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
+        for &n in generations {
+            self.remove(&super::generation(n))?;
+        }
+        for name in objects {
+            self.remove(name)?;
+        }
+        Ok(())
+    }
     /// Return generation numbers pinned by live external reader leases.
     /// # Errors
     /// Fail if lease tracking state cannot be inspected.
@@ -294,6 +308,42 @@ impl FileStore {
         self.staging_objects = false;
         Ok(())
     }
+    fn retire_with(
+        &self,
+        generations: &[u64],
+        objects: &[String],
+        mut barrier: impl FnMut() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if generations.is_empty() && objects.is_empty() {
+            return Ok(());
+        }
+        for &n in generations {
+            self.unlink(&super::generation(n))?;
+        }
+        // A retry can see a previous manifest unlink whose directory sync
+        // failed. Establish the barrier even if this listing has no old roots.
+        barrier()?;
+        for batch in objects.chunks(256) {
+            for name in batch {
+                self.unlink(name)?;
+            }
+            barrier()?;
+        }
+        Ok(())
+    }
+    fn unlink(&self, name: &str) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
+        // Temporary journal names have a mixed-case random suffix. Keep
+        // ordinary object lookup restricted to canonical lower-case names.
+        let path = if super::ranges::journal_object(name) {
+            self.root.join(name)
+        } else {
+            self.path(name)?
+        };
+        fs::remove_file(path).map_err(io)
+    }
     pub(super) fn sync(&self) -> Result<(), Error> {
         #[cfg(unix)]
         let at = self.clock();
@@ -417,18 +467,11 @@ impl Storage for FileStore {
         }
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
-        if self.read_only {
-            return Err(Error::Unavailable);
-        }
-        // Temporary journal names have a mixed-case random suffix. Keep
-        // ordinary object lookup restricted to canonical lower-case names.
-        let path = if super::ranges::journal_object(name) {
-            self.root.join(name)
-        } else {
-            self.path(name)?
-        };
-        fs::remove_file(path).map_err(io)?;
+        self.unlink(name)?;
         self.sync()
+    }
+    fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
+        self.retire_with(generations, objects, || self.sync())
     }
     fn leased_generations(&self) -> Result<Vec<u64>, Error> {
         let dir = self.root.join("leases");
@@ -484,6 +527,35 @@ impl Storage for FileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_sync_failure_preserves_data_until_retry() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut store = FileStore::open(dir.path())?;
+        let root = super::super::generation(1);
+        store.create(&root, b"old")?;
+        let objects: Vec<_> = (0..257).map(|n| format!("block-{n}")).collect();
+        for name in &objects {
+            fs::write(dir.path().join(name), b"payload").expect("object");
+        }
+        assert_eq!(
+            store.retire_with(&[1], &objects, || Err(Error::Unavailable)),
+            Err(Error::Unavailable)
+        );
+        assert!(!dir.path().join(root).exists());
+        let mut remaining = Vec::new();
+        store.retire_with(&[], &objects, || {
+            remaining.push(
+                objects
+                    .iter()
+                    .filter(|name| dir.path().join(name).exists())
+                    .count(),
+            );
+            store.sync()
+        })?;
+        assert_eq!(remaining, [257, 1, 0]);
+        Ok(())
+    }
 
     #[test]
     fn staged_objects_cannot_publish_before_directory_barrier() {

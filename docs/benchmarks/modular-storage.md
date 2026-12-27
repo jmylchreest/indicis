@@ -751,3 +751,44 @@ objects. These figures count each inode once per store and exclude
 directory metadata. The short runs with compressible values do not
 establish steady-state growth or a production latency bound. Competing
 syncs pushed the slowest receipt past one second.
+
+## Directory syncs during collection
+
+The mixed probe now reports queue admission percentiles separately from
+receipt times. Each round prints the slowest receipt, retired name and
+pack counts, collection time including open, compaction time including
+listing, and writer statistics. `publisher_wait_ns` measures the journal
+worker's time handing sealed slots to the publisher. Timings for
+different threads overlap. A group can be waiting for publication
+while the other store is collecting or compacting.
+
+For this Linux comparison both release builds used the instrumented
+probe and `mixed --load`. The baseline synced after every deletion.
+The batched version synced after retiring manifests, then once per
+256 unreachable files or remaining fraction. Collection of four
+manifests and 450 unreachable objects thus requires three directory
+syncs instead of 454. Journal, object installation and publication
+barriers stayed the same. The two binaries ran in opposite orders
+across pairs, with separate temporary stores each time.
+
+| Run | Elapsed s | Median collection ms | Median compaction ms | Receipt p95 / p99 ms | Max receipt ms | Lookup p99 µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline 1 | 84.2 | 1,585 | 279 | 111 / 484 | 5,236 | 421 |
+| Batched 1 | 26.4 | 54 | 431 | 93 / 161 | 6,445 | 203 |
+| Batched 2 | 19.3 | 50 | 278 | 112 / 183 | 768 | 189 |
+| Baseline 2 | 63.6 | 1,033 | 212 | 96 / 178 | 338 | 200 |
+
+Collection medians fell by 95–97% and both mixed runs finished sooner.
+The second pair each removed 14,008 names during the timed rounds and
+compacted 1,370 packs including final cleanup. All four runs passed
+snapshot and row verification. Earlier compaction can overlap more of
+the active writer's work. Compaction medians and maximum receipt times
+rose in both pairs. The p99 improvement in the first pair did not repeat.
+
+In the slowest baseline round, directory syncs took 5.57 s across the
+writer threads while publisher handoff took 19 µs. In the slowest
+batched round, journal installation took 6.85 s, compaction took 7.04 s
+on the other store and publisher handoff took 86 ms. These overlapping
+round totals cannot attribute a particular stall to a single syscall.
+Measure compaction pacing and file sync latency on the target device
+before setting a tail latency objective.

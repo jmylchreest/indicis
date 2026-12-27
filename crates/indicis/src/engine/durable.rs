@@ -1310,12 +1310,7 @@ impl<S: Storage> Database<S> {
             })
             .collect();
         if apply {
-            for &n in &old {
-                self.store.remove(&generation(n))?;
-            }
-            for name in &unused {
-                self.store.remove(name)?;
-            }
+            self.store.retire(&old, &unused)?;
             self.clear_cache();
         }
         Ok(old.len() + unused.len())

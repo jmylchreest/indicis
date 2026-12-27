@@ -624,6 +624,13 @@ sync time overlaps these phases. Backlog counts accepted submissions
 through completion of publication and cleanup. Queue bytes measure
 encoded admission cost. These counters exclude caller-side retries.
 
+For asynchronous checkpoints, `publisher_wait_ns` (Go `PublisherWaitNS`)
+sums time spent handing sealed journals to the publisher. This includes
+waiting for the previous slot to retire. During this wait the worker
+cannot log another group. Compare this counter with journal and directory
+sync times before increasing checkpoint limits. The handoff follows
+receipts for the sealed group, so the wait can affect later receipts.
+
 Construction statistics sum time across workers. Routing covers old
 range nodes. Leaf reads include decoding and validation. Packing includes
 binary encoding, codec work, record block installation and fingerprints.
@@ -757,6 +764,19 @@ retains its existing format. An ordinary object has no envelope.
 The executable vector in `backend/objects.rs` constructs the expected
 bytes independently for payloads `abc` and `defg` at offsets 8 and 11
 with the table at 15. Run `cargo test -p indicis --lib framing_and_independent_members`.
+
+#### Collecting retired files
+
+Collection checks retained snapshots and reader leases before removing
+old manifests. The file store syncs the directory after retiring those
+manifests and then after each batch of up to 256 unreachable objects.
+Directory syncs use the same platform support as single-file removal.
+After an error, rerun collection so it can rescan the remaining names.
+The encrypted adapter forwards leases and retirement to its inner store.
+
+Custom Rust backends inherit sequential `Storage::retire` calls to
+`remove`. An override must make manifest retirement durable before
+deleting any referenced objects, including when retrying a failed sync.
 
 #### Compacting checkpoint packs
 

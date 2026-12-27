@@ -667,3 +667,30 @@ fn snapshot_conflicts_and_corruption_prevent_publication() {
     ));
     assert!(!fresh.path().join(root).exists());
 }
+
+#[cfg(feature = "encrypted")]
+#[test]
+fn encrypted_collection_keeps_external_reader_generations() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let store = indicis::Encrypted::new(FileStore::open(dir.path())?, &[1; 32])?;
+    let mut db = Database::import(
+        store,
+        Weights::default(),
+        Options::default(),
+        vec![Record::new("n", "1", "prior")],
+    )?;
+    let pin = FileStore::open_readonly(dir.path())?.acquire_lease(1)?;
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("n", "1", "next")],
+            delete: vec![],
+        },
+    )?;
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [1, 2]);
+    drop(pin);
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [2]);
+    Ok(())
+}

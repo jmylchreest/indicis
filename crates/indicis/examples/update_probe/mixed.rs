@@ -12,12 +12,27 @@ use std::{
 
 const ROWS: usize = 16384;
 
-fn maintain(path: &Path, head: u64) -> Result<u64, Error> {
+struct Maintenance {
+    removed: usize,
+    packs: u64,
+    collect: Duration,
+    compact: Duration,
+}
+fn maintain(path: &Path, head: u64) -> Result<Maintenance, Error> {
+    let start = Instant::now();
     let mut db = Database::open(FileStore::open(path)?, Options::default())?;
-    db.collect(head, 1, true)?;
+    let removed = db.collect(head, 1, true)?;
     drop(db);
+    let collect = start.elapsed();
+    let start = Instant::now();
     let names = FileStore::open_readonly(path)?.list()?;
-    Ok(compact_packs(path, &names, true, || false)?.packs)
+    let packs = compact_packs(path, &names, true, || false)?.packs;
+    Ok(Maintenance {
+        removed,
+        packs,
+        collect,
+        compact: start.elapsed(),
+    })
 }
 
 fn reads(path: &Path, head: u64) -> Result<Vec<Duration>, Error> {
@@ -79,6 +94,21 @@ fn report(label: &str, times: &mut [Duration]) {
     );
 }
 
+fn seed(path: &Path) -> Result<(), Error> {
+    let scratch = tempfile::tempdir().expect("scratch");
+    import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        (0..ROWS).map(|i| Ok(Record::new("n", i.to_string(), "seed"))),
+        scratch.path(),
+        128,
+        || false,
+    )?;
+    #[cfg(unix)]
+    super::footprint(path);
+    Ok(())
+}
+
 pub fn run() -> Result<(), Error> {
     let dirs = [
         tempfile::tempdir().expect("first"),
@@ -88,19 +118,10 @@ pub fn run() -> Result<(), Error> {
     let mut heads = [1, 1];
     let mut expected = paths.map(|_| vec![String::from("seed"); ROWS]);
     for path in paths {
-        let scratch = tempfile::tempdir().expect("scratch");
-        import_stream_with_leaf_rows(
-            path,
-            Weights::default(),
-            (0..ROWS).map(|i| Ok(Record::new("n", i.to_string(), "seed"))),
-            scratch.path(),
-            128,
-            || false,
-        )?;
-        #[cfg(unix)]
-        super::footprint(path);
+        seed(path)?;
     }
     let mut receipts = Vec::new();
+    let mut admissions = Vec::new();
     let mut lookups = Vec::new();
     let mut packs = 0;
     let mut promotions = 0;
@@ -129,14 +150,25 @@ pub fn run() -> Result<(), Error> {
             let readers = [w, m].map(|i| scope.spawn(move || reads(paths[i], heads[i])));
             let maintenance = scope.spawn(move || maintain(paths[m], heads[m]));
             let group = writer(paths[w], heads[w])?;
-            let (last, times, _) = super::observe(&group, heads[w], &edits)?;
+            let (last, times, waits) = super::observe(&group, heads[w], &edits)?;
+            let slowest = times.iter().max().expect("receipts").as_micros();
+            admissions.extend(waits);
             receipts.extend(times);
             assert_eq!(group.flush()?, last);
             let stats = group.stats();
             assert_eq!(stats.published, 128);
             promotions += stats.journal_promotions;
             journal += stats.journal_bytes;
-            packs += maintenance.join().expect("maintenance")?;
+            let work = maintenance.join().expect("maintenance")?;
+            packs += work.packs;
+            println!(
+                "round {round} max_us {slowest} removed {} packs {} collect_us {} compact_us {} {}",
+                work.removed,
+                work.packs,
+                work.collect.as_micros(),
+                work.compact.as_micros(),
+                serde_json::to_string(&stats).expect("stats")
+            );
             for reader in readers {
                 lookups.extend(reader.join().expect("reader")?);
             }
@@ -147,10 +179,11 @@ pub fn run() -> Result<(), Error> {
         "elapsed {:?} journal {journal} promotions {promotions}",
         start.elapsed()
     );
+    report("admission", &mut admissions);
     report("receipt", &mut receipts);
     report("lookup", &mut lookups);
     for (i, path) in paths.into_iter().enumerate() {
-        packs += maintain(path, heads[i])?;
+        packs += maintain(path, heads[i])?.packs;
         verify_snapshot(path, heads[i], || false)?;
         let mut db = Database::open(FileStore::open(path)?, Options::default())?;
         assert_eq!(

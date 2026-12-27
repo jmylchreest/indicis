@@ -244,6 +244,7 @@ type GroupStats struct {
 	JournalBytes      uint64 `json:"journal_bytes"`
 	JournalGroups     uint64 `json:"journal_groups"`
 	JournalNS         uint64 `json:"journal_ns"`
+	PublisherWaitNS   uint64 `json:"publisher_wait_ns"`
 	StageNS           uint64 `json:"stage_ns"`
 	RoutingNS         uint64 `json:"routing_ns"`
 	LeafReadNS        uint64 `json:"leaf_read_ns"`

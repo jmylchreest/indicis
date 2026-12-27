@@ -27,6 +27,8 @@ pub struct GroupStats {
     pub journal_bytes: u64,
     /// Journal file installation and sync, including descriptor updates.
     pub journal_ns: u64,
+    /// Async journal worker time waiting for the publisher to accept sealed slots.
+    pub publisher_wait_ns: u64,
     /// Constructing immutable objects and staging the successor.
     pub stage_ns: u64,
     /// Reading and parsing routing nodes.
