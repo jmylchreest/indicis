@@ -7,10 +7,13 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 mod backend;
+pub use backend::{PackCompaction, PackCompactionStep, compact_packs, compact_packs_step};
 pub(super) mod binary;
 mod bulk;
 pub use bulk::*;
 mod catalogue;
+mod cover;
+pub use cover::*;
 mod codec;
 #[cfg(feature = "providers")]
 mod ranked_codec;
@@ -29,10 +32,25 @@ pub use partition::*;
 pub mod postings;
 mod ranges;
 mod resident;
-pub use ranges::commit_ranges;
-pub use ranges::{import_stream, import_stream_with_leaf_rows};
+pub use ranges::{
+    CheckpointLayout, GroupOptions, GroupPolicy, GroupStats, GroupTicket, GroupWriter,
+    PendingEdits, WalBudget, WalReceipt, append_ranges, commit_indexed, commit_ranges,
+    commit_ranges_with_leaf_rows, extend_ranges, journal_ranges, log_ranges, pending_edits,
+    recover_changed_ranges, recover_ranges, search_pending_ranges,
+};
+pub use ranges::{
+    HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
+    configure_pages, import_stream, import_stream_with_leaf_rows, repack_range,
+};
 mod routing;
 pub use routing::*;
+mod pack;
+pub use pack::{
+    StorageHints, pack_snapshot, snapshot_from_ranges, snapshot_from_ranges_with_budget,
+    snapshot_with_read_ahead, storage_hints,
+};
+mod secondary;
+pub use secondary::{IndexOutput, SecondaryFields, build_secondary, build_shards, commit_sharded};
 mod snapshot;
 pub use snapshot::*;
 mod unified;
@@ -318,6 +336,31 @@ fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
     Index::new(m.weights.clone())?;
     Ok(m)
 }
+/// Verify and visit every primary record of a pinned plaintext generation,
+/// including immutable sources that cannot list objects.
+///
+/// Only use with a trusted snapshot and an unrestricted visitor. As with
+/// [`Database::walk_records`], directory metadata is hydrated and an error can
+/// follow earlier callbacks. Publish derived output only after success.
+///
+/// # Errors
+/// Rejects invalid data, cancellation and storage errors.
+pub fn walk_snapshot<S: Storage>(
+    store: S,
+    expected: u64,
+    cancel: impl Fn() -> bool,
+    visit: impl FnMut(&Record) -> Result<(), Error>,
+) -> Result<usize, Error> {
+    if expected == 0 {
+        return Err(Error::Invalid);
+    }
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let head = paged_root(&store, expected)?;
+    Database::from_manifest(store, head, Options::default()).walk_records(expected, cancel, visit)
+}
+
 fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     hydrate(store, manifest_root(store, n)?)
 }
@@ -533,18 +576,6 @@ impl<S: Storage> Database<S> {
             }
             *lease = pin;
         }
-        self.head = next;
-        self.clear_cache();
-        Ok(Some(latest))
-    }
-    /// Reload the latest manifest, hydrating `IDIR` pages for version 2 to 4 roots.
-    /// Returns `Ok(None)` when already at the latest generation.
-    pub(super) fn reload(&mut self) -> Result<Option<u64>, Error> {
-        let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
-        if latest == self.generation() {
-            return Ok(None);
-        }
-        let next = manifest(&self.store, latest)?;
         self.head = next;
         self.clear_cache();
         Ok(Some(latest))
@@ -920,13 +951,18 @@ impl<S: Storage> Database<S> {
     }
     // Estimated row sizes omit dictionary growth, JSON escaping and codec
     // overhead. Retry only sizing errors before any backend operation.
-    fn pack_chunk(&mut self, chunks: &mut Vec<Block>, rows: &[&Record]) -> Result<(), Error> {
-        match Self::encode_chunk(rows, self.compression()) {
+    fn pack_chunk(
+        &mut self,
+        chunks: &mut Vec<Block>,
+        rows: &[&Record],
+        monitor: Option<&ranges::Monitor>,
+    ) -> Result<(), Error> {
+        match Self::encode_chunk(rows, self.compression(), monitor) {
             Ok(data) => chunks.push(self.put_chunk(rows, &data)?),
             Err(Error::Limit) if rows.len() > 1 => {
                 let (a, b) = rows.split_at(rows.len() / 2);
-                self.pack_chunk(chunks, a)?;
-                self.pack_chunk(chunks, b)?;
+                self.pack_chunk(chunks, a, monitor)?;
+                self.pack_chunk(chunks, b, monitor)?;
             }
             Err(error) => return Err(error),
         }
@@ -934,11 +970,23 @@ impl<S: Storage> Database<S> {
     }
     #[cfg(test)]
     fn write_chunk(&mut self, rows: &[&Record]) -> Result<Block, Error> {
-        self.put_chunk(rows, &Self::encode_chunk(rows, self.compression())?)
+        self.put_chunk(rows, &Self::encode_chunk(rows, self.compression(), None)?)
     }
-    fn encode_chunk(rows: &[&Record], level: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
+    fn encode_chunk(
+        rows: &[&Record],
+        level: u32,
+        monitor: Option<&ranges::Monitor>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let Some(m) = monitor else {
+            return codec::encode(binary::encode(rows)?, level);
+        };
+        let start = std::time::Instant::now();
         let raw = binary::encode(rows)?;
-        codec::encode(raw, level)
+        m.add(start, |s| &mut s.encode_ns);
+        let start = std::time::Instant::now();
+        let result = codec::encode(raw, level);
+        m.add(start, |s| &mut s.codec_ns);
+        result
     }
     fn put_chunk(&mut self, rows: &[&Record], data: &[u8]) -> Result<Block, Error> {
         let level = self.compression();
@@ -1028,7 +1076,7 @@ impl<S: Storage> Database<S> {
         // The newest page is an independent authenticated object. Older pages
         // stay large to preserve compression and bound directory growth.
         let sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
-        self.pack_rows(&mut chunks, sorted, compact || blocks.is_empty())?;
+        self.pack_rows(&mut chunks, sorted, compact || blocks.is_empty(), None)?;
         Ok(chunks)
     }
     fn pack_rows(
@@ -1036,6 +1084,7 @@ impl<S: Storage> Database<S> {
         chunks: &mut Vec<Block>,
         mut sorted: Vec<&Record>,
         compact: bool,
+        monitor: Option<&ranges::Monitor>,
     ) -> Result<(), Error> {
         sorted.sort_unstable_by(|a, b| {
             b.time
@@ -1053,7 +1102,7 @@ impl<S: Storage> Database<S> {
         for row in sorted {
             let length = binary::estimated_size(row);
             if !part.is_empty() && (size + length >= CHUNK || part.len() >= capacity) {
-                self.pack_chunk(chunks, &part)?;
+                self.pack_chunk(chunks, &part, monitor)?;
                 capacity = binary::ROWS;
                 part.clear();
                 size = 2;
@@ -1062,7 +1111,7 @@ impl<S: Storage> Database<S> {
             size += length;
         }
         if !part.is_empty() {
-            self.pack_chunk(chunks, &part)?;
+            self.pack_chunk(chunks, &part, monitor)?;
         }
         Ok(())
     }
@@ -1230,12 +1279,17 @@ impl<S: Storage> Database<S> {
             }
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));
         }
-        let unused: Vec<_> = self
-            .store
-            .list()?
+        let objects = self.store.list()?;
+        // A staged segment can outlive a failed descriptor publication. Never
+        // reclaim journal objects while either recovery fence is present.
+        let retired = !objects
+            .iter()
+            .any(|name| matches!(name.as_str(), ranges::LOG | ranges::PENDING));
+        let unused: Vec<_> = objects
             .into_iter()
             .filter(|name| {
-                (valid_block(name)
+                ((retired && ranges::journal_object(name))
+                    || valid_block(name)
                     || ranges::valid(name)
                     || directory::valid_dir(name)
                     || postings::valid_posting(name)
@@ -1244,12 +1298,7 @@ impl<S: Storage> Database<S> {
             })
             .collect();
         if apply {
-            for &n in &old {
-                self.store.remove(&generation(n))?;
-            }
-            for name in &unused {
-                self.store.remove(name)?;
-            }
+            self.store.retire(&old, &unused)?;
             self.clear_cache();
         }
         Ok(old.len() + unused.len())
@@ -1514,7 +1563,7 @@ mod legacy {
             .collect();
         for n in [binary::ROWS - 1, binary::ROWS, binary::ROWS + 1] {
             let mut blocks = Vec::new();
-            db.pack_chunk(&mut blocks, &rows[..n].iter().collect::<Vec<_>>())
+            db.pack_chunk(&mut blocks, &rows[..n].iter().collect::<Vec<_>>(), None)
                 .expect("pack");
             assert_eq!(blocks.len(), n.div_ceil(binary::ROWS));
             let mut count = 0;

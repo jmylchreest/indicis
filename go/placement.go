@@ -22,36 +22,7 @@ type ReplicaTransfer struct {
 // StageReplica copies primary search data into a dedicated plaintext directory.
 // Publish the host placement only after all transfers succeed.
 func StageReplica(ctx context.Context, source, destination string, plan ReplicaTransfer) (SnapshotReport, error) {
-	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || len(plan.Digest) != 64 || plan.Generation == 0 {
-		return SnapshotReport{}, ErrInvalid
-	}
-	if plan.Partitions == nil {
-		plan.Partitions = []uint64{}
-	}
-	req := struct {
-		Op          string          `json:"op"`
-		Action      string          `json:"action"`
-		Path        string          `json:"path"`
-		Destination string          `json:"destination"`
-		Plan        ReplicaTransfer `json:"plan"`
-	}{"database_v1", "stage_replica", source, destination, plan}
-	var out struct {
-		SnapshotReport
-		Failure string
-	}
-	if _, err := native.DatabaseCall(ctx, req, &out); err != nil {
-		return SnapshotReport{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return SnapshotReport{}, err
-	}
-	if out.Failure == "busy" {
-		return SnapshotReport{}, ErrBusy
-	}
-	if out.Failure != "" || out.Generation != plan.Generation || out.RootDigest != plan.Digest {
-		return SnapshotReport{}, ErrInvalid
-	}
-	return out.SnapshotReport, nil
+	return native.StageReplica(ctx, source, destination, native.ReplicaTransfer(plan))
 }
 
 // PlacedPage includes physical object requests, returned bytes and failed attempts.
@@ -63,6 +34,20 @@ type PlacedPage struct {
 // SearchPlaced searches a pre-authorised snapshot across trusted file replicas.
 // Never accept a placement from an untrusted query.
 func SearchPlaced(ctx context.Context, placement Placement, p PartitionRequest) (PlacedPage, error) {
+	return searchPlaced(ctx, placement, p, nil)
+}
+
+// SearchPlacedWithAccess restricts scoring, counts and pages to the supplied keys.
+func SearchPlacedWithAccess(ctx context.Context, placement Placement, p PartitionRequest, policy KeyAccess) (PlacedPage, error) {
+	scope, access, err := policy.bind(p.Scope)
+	if err != nil {
+		return PlacedPage{}, err
+	}
+	p.Scope = scope
+	return searchPlaced(ctx, placement, p, access)
+}
+
+func searchPlaced(ctx context.Context, placement Placement, p PartitionRequest, access *native.Access) (PlacedPage, error) {
 	valid := func(paths []string) bool {
 		if len(paths) == 0 {
 			return false
@@ -85,7 +70,7 @@ func SearchPlaced(ctx context.Context, placement Placement, p PartitionRequest) 
 	if placement.Partitions == nil {
 		placement.Partitions = map[uint64][]string{}
 	}
-	page, err := native.SearchPartitions[PartitionResult](ctx, "", &placement, p.wire())
+	page, err := native.SearchPartitions[PartitionResult](ctx, "", &placement, p.wire(), access)
 	if err != nil {
 		return PlacedPage{}, err
 	}

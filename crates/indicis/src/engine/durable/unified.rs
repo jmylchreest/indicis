@@ -79,6 +79,9 @@ pub struct CollectionReader<S: Storage> {
     residency: Residency,
     allow: Allow,
     immutable: bool,
+    cover: Option<(u64, Arc<super::CoverReader>)>,
+    shared: Option<Arc<MemoryBudget>>,
+    workspace: usize,
 }
 
 impl<S: Storage> CollectionReader<S> {
@@ -136,6 +139,7 @@ impl<S: Storage> CollectionReader<S> {
         };
         let allow: Allow = Arc::new(allow);
         let root = paged_root(&store, generation)?;
+        let shared = options.shared.clone();
         let effective = match options.residency {
             Residency::Automatic if options.budget == 0 => Residency::Lazy,
             Residency::Automatic => Residency::Budgeted,
@@ -184,10 +188,29 @@ impl<S: Storage> CollectionReader<S> {
         };
         Ok(Self {
             inner,
+            cover: None,
+            shared,
+            workspace: options.workspace,
             residency: effective,
             immutable,
             allow,
         })
+    }
+
+    /// Use bounded external sorting for exact frequencies of non-distinct
+    /// paged top hits. Pass None to return to in-memory counting. The private
+    /// scratch filesystem must have space for the matching texts and merges.
+    /// # Errors
+    /// Rejects resident readers or a missing scratch directory.
+    pub fn set_frequency_scratch(&mut self, dir: Option<&std::path::Path>) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        if dir.is_some_and(|p| !p.is_dir()) {
+            return Err(Error::Invalid);
+        }
+        reader.frequency_scratch = dir.map(std::path::Path::to_path_buf);
+        Ok(())
     }
 
     /// Effective residency strategy selected for this reader.
@@ -222,6 +245,11 @@ impl<S: Storage> CollectionReader<S> {
         request: &Request,
         cancel: impl Fn() -> bool,
     ) -> Result<Results, Error> {
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(self.workspace))
+            .transpose()?;
         match &mut self.inner {
             Inner::Paged(reader) => {
                 let allow = Arc::clone(&self.allow);
@@ -249,6 +277,11 @@ impl<S: Storage> CollectionReader<S> {
         q: &Request,
         cancel: impl Fn() -> bool,
     ) -> Result<(Results, SearchDiagnostics), Error> {
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(self.workspace))
+            .transpose()?;
         let mut d = SearchDiagnostics {
             residency: self.residency,
             paged: None,
@@ -283,23 +316,15 @@ impl<S: Storage> CollectionReader<S> {
     /// pages or chunks. Returns the new generation.
     ///
     /// # Errors
-    /// Leaves paged snapshots intact if the latest root is invalid; propagates
-    /// storage and resource errors.
+    /// Leaves the generation unchanged on error. Full readers retain the old
+    /// view only if still authorised. A revoked view fails closed until rebuilt.
     pub fn refresh(&mut self) -> Result<u64, Error> {
         if self.immutable {
             return Ok(self.generation());
         }
         match &mut self.inner {
             Inner::Paged(reader) => reader.refresh(),
-            Inner::Full { db, view } => {
-                if let Some(latest) = db.reload()? {
-                    let allow = Arc::clone(&self.allow);
-                    let _ = db.refresh(view, |ns, id| allow(ns, id))?;
-                    Ok(latest)
-                } else {
-                    Ok(db.generation())
-                }
-            }
+            Inner::Full { db, view } => db.refresh_full(view, |ns, id| (self.allow)(ns, id)),
         }
     }
 
@@ -334,7 +359,7 @@ impl<S: Storage> CollectionReader<S> {
 }
 
 impl<S: Storage> CollectionReader<S> {
-    /// Project a key directly from a paged v4 binary snapshot.
+    /// Project a key directly from a resident or paged v4 binary snapshot.
     ///
     /// Missing and unauthorised keys both return None. The projection uses
     /// the same field permissions as search. An empty projection tests existence.
@@ -348,21 +373,191 @@ impl<S: Storage> CollectionReader<S> {
         fields: &[String],
         cancel: impl Fn() -> bool,
     ) -> Result<Option<super::Map<String, crate::Value>>, Error> {
-        let Inner::Paged(reader) = &mut self.inner else {
-            return Err(Error::Invalid);
-        };
+        Ok(self
+            .lookup_many_until(std::slice::from_ref(key), fields, cancel)?
+            .pop()
+            .flatten())
+    }
+    /// Read in input order, including duplicates. Missing and denied rows return None.
+    /// # Errors
+    /// Rejects invalid keys, unavailable projections, cancellation, corruption or budget exhaustion.
+    pub fn lookup_many_until(
+        &mut self,
+        keys: &[crate::Key],
+        fields: &[String],
+        cancel: impl Fn() -> bool,
+    ) -> Result<Vec<Option<Projection>>, Error> {
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(self.workspace))
+            .transpose()?;
         if cancel() {
             return Err(Error::Cancelled);
         }
-        if !(self.allow)(&key.namespace, &key.id) {
-            return Ok(None);
+        let mut budget = self
+            .workspace
+            .min(16 << 20)
+            .checked_sub(keys.len().saturating_mul(192))
+            .ok_or(Error::Limit)?;
+        let mut positions = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            if k.namespace.is_empty()
+                || k.namespace.len() > 256
+                || k.id.is_empty()
+                || k.id.len() > 1024
+            {
+                return Err(Error::Invalid);
+            }
+            if (self.allow)(&k.namespace, &k.id) {
+                positions.push(i);
+            }
         }
         let mut q = Request::literal("");
         q.select = fields.iter().cloned().collect();
-        let out = reader.lookup_key(key, &q, &cancel)?;
+        let mut output: Vec<_> = (0..keys.len()).map(|_| None).collect();
+        let mut batch = Lookup {
+            keys,
+            q: &q,
+            output: &mut output,
+            budget: &mut budget,
+        };
+        match &mut self.inner {
+            Inner::Paged(reader) => reader.lookup_batch(&mut batch, positions, &cancel)?,
+            Inner::Full { view, db } => {
+                view.lookup_batch(&db.head, &mut batch, positions, &cancel)?;
+            }
+        }
         if cancel() {
             return Err(Error::Cancelled);
         }
-        Ok(out)
+        Ok(output)
+    }
+}
+/// Authorised fields of a matched record.
+pub type Projection = super::Map<String, crate::Value>;
+pub(super) struct Lookup<'a> {
+    pub keys: &'a [crate::Key],
+    pub q: &'a Request,
+    pub output: &'a mut [Option<Projection>],
+    pub budget: &'a mut usize,
+}
+pub(super) fn wanted(
+    keys: &[crate::Key],
+    positions: Vec<usize>,
+) -> super::Map<(&str, &str), Vec<usize>> {
+    let mut map = super::Map::<_, Vec<_>>::new();
+    for i in positions {
+        map.entry((keys[i].namespace.as_str(), keys[i].id.as_str()))
+            .or_default()
+            .push(i);
+    }
+    map
+}
+impl Lookup<'_> {
+    pub fn project(&mut self, record: &crate::Record, indices: &[usize]) -> Result<(), Error> {
+        for &i in indices {
+            if self.output[i].is_some() {
+                return Err(Error::Invalid);
+            }
+            self.output[i] = Some(record.project(self.q, self.budget)?);
+        }
+        Ok(())
+    }
+}
+
+impl<S: Storage> CollectionReader<S> {
+    /// Attach a complete set of immutable shards from a trusted directory.
+    /// Refresh automatically reopens matching shards or detaches an incomplete set.
+    /// # Errors
+    /// Rejects unverified, incomplete, cancelled or unsupported attachments.
+    pub fn attach_shards(
+        &mut self,
+        dir: &std::path::Path,
+        fields: crate::SecondaryFields,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        reader.attach_shards(dir, fields, cancel)
+    }
+
+    /// Verify one trusted immutable field index and enable it until generation refresh.
+    /// Keep the file unchanged for the entire reader lifetime.
+    /// # Errors
+    /// Rejects incompatible readers, incorrect digests, cancellation and I/O errors.
+    pub fn attach_secondary(
+        &mut self,
+        path: &std::path::Path,
+        fields: crate::SecondaryFields,
+        digest: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        reader.attach_secondary(path, fields, digest, cancel)
+    }
+}
+
+impl<S: Storage> CollectionReader<S> {
+    /// Trim retained pages and cap primary and auxiliary residency independently.
+    /// The open-time aggregate limit still applies. Zero disables that class.
+    /// # Errors
+    /// Full readers manage derived structures separately.
+    pub fn limit_pages(&mut self, primary: usize, auxiliary: usize) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        reader.limit_pages(primary, auxiliary);
+        Ok(())
+    }
+}
+
+impl CollectionReader<super::FileStore> {
+    /// Verify and retain one ordered index for the current generation.
+    /// # Errors
+    /// Fails on invalid binding, cancellation, or unavailable files.
+    pub fn attach_cover(
+        &mut self,
+        path: &std::path::Path,
+        spec: &super::CoverFields,
+        digest: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let store = match &self.inner {
+            Inner::Full { db, .. } => &db.store,
+            Inner::Paged(reader) => &reader.db.store,
+        };
+        let n = self.generation();
+        let cover = super::CoverReader::open(store, n, path, spec, digest, cancel)?;
+        let cover = Arc::new(cover);
+        if let Inner::Paged(reader) = &mut self.inner {
+            reader.cover = Some(cover.clone());
+        }
+        self.cover = Some((n, cover));
+        Ok(())
+    }
+    /// Page through the attached ordered index under this reader's permissions.
+    /// # Errors
+    /// Rejects absent or stale indexes, mismatched cursors and invalid queries.
+    pub fn cover_page(
+        &self,
+        query: &super::CoverQuery<'_>,
+        cursor: Option<&super::CoverCursor>,
+        limit: usize,
+        cancel: impl Fn() -> bool,
+    ) -> Result<super::CoverPage, Error> {
+        let (n, reader) = self.cover.as_ref().ok_or(Error::Unavailable)?;
+        if *n != self.generation() {
+            return Err(Error::Expired);
+        }
+        let _permit = self
+            .shared
+            .as_ref()
+            .map(|pool| pool.reserve_collection(16 << 20))
+            .transpose()?;
+        reader.page(query, cursor, limit, |ns, id| (self.allow)(ns, id), cancel)
     }
 }

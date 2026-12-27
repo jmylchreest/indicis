@@ -4,8 +4,10 @@ package indicis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"testing"
 )
@@ -176,5 +178,96 @@ func TestPagedExplanation(t *testing.T) {
 	r, _, err := reader.Search(ctx, Query{Text: "Get", Explain: true, Limit: 1})
 	if err != nil || len(r.Hits) != 1 || r.Hits[0].Explanation == nil {
 		t.Fatal(r, err)
+	}
+}
+
+func TestKeyAccessPages(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var rows []Record
+	fixture, err := os.ReadFile("testdata/access.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(fixture, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Commit(ctx, 1, Changes{Records: rows}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := VerifySnapshot(ctx, path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica := t.TempDir()
+	placement := Placement{Digest: report.RootDigest, Roots: []string{replica}, Partitions: map[uint64][]string{}}
+	for _, row := range rows {
+		loc, e := db.Locate(ctx, Key{"n", row.ID})
+		if e != nil {
+			t.Fatal(e)
+		}
+		placement.Partitions[loc.Partition] = []string{replica}
+	}
+	plan := ReplicaTransfer{Generation: 2, Digest: report.RootDigest, Budget: 4 << 20}
+	for id := range placement.Partitions {
+		plan.Partitions = append(plan.Partitions, id)
+	}
+	if _, err = StageReplica(ctx, path, replica, plan); err != nil {
+		t.Fatal(err)
+	}
+	req := PartitionRequest{Generation: 2, Scope: "docs", Workers: 3, Workspace: 4 << 20, DecodedBytes: 4 << 20, Query: Query{Text: "needle", Limit: 1}, Group: "team", Stats: "size"}
+	top, err := SearchPartitions(ctx, path, req)
+	if err != nil || top.Result.Hits[0].ID != "0" {
+		t.Fatal(top, err)
+	}
+	policy := KeyAccess{Revision: "one", Allow: []Key{{"n", "1"}, {"n", "2"}}}
+	for _, kind := range []string{"partition", "placed", "batch"} {
+		t.Run(kind, func(t *testing.T) {
+			read := func(cursor string, a KeyAccess) (PartitionPage, error) {
+				p := req
+				p.Cursor = cursor
+				switch kind {
+				case "partition":
+					return SearchPartitionsWithAccess(ctx, path, p, a)
+				case "placed":
+					r, e := SearchPlacedWithAccess(ctx, placement, p, a)
+					return r.PartitionPage, e
+				default:
+					p.Query.Limit = 2
+					r, e := SearchRankedBatchWithAccess(ctx, path, RankedBatch{Generation: 2, Scope: p.Scope, Workers: 3, Workspace: p.Workspace, DecodedBytes: p.DecodedBytes, Queries: []RankedQuery{{Query: p.Query, Group: p.Group, Stats: p.Stats}}, PageSize: 1, Cursor: cursor}, a)
+					return r.PartitionPage, e
+				}
+			}
+			first, e := read("", policy)
+			if e != nil || first.Next == "" {
+				t.Fatal(first, e)
+			}
+			second, e := read(first.Next, policy)
+			if e != nil || second.Next != "" {
+				t.Fatal(second, e)
+			}
+			for _, page := range []PartitionPage{first, second} {
+				r := page.Result
+				if r.Total != 2 || r.Groups["green"] != 2 || r.Summary == nil || r.Summary.Count != 2 || r.Summary.Min != 1 || len(r.Hits) != 1 || r.Hits[0].ID == "0" {
+					t.Fatal(r)
+				}
+			}
+			if first.Result.Hits[0].ID != "1" || second.Result.Hits[0].ID != "2" {
+				t.Fatal("permission order")
+			}
+			for _, changed := range []KeyAccess{{Revision: "two", Allow: policy.Allow}, {Revision: "one", Allow: policy.Allow[:1]}} {
+				if _, e = read(first.Next, changed); !errors.Is(e, ErrExpiredCursor) {
+					t.Fatal(e)
+				}
+			}
+			if empty, e := read("", KeyAccess{Revision: "empty"}); e != nil || empty.Result.Total != 0 {
+				t.Fatal(empty, e)
+			}
+		})
 	}
 }

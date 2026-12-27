@@ -8,16 +8,216 @@ use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IndexOutput {
+    destination: String,
+    fields: indicis::SecondaryFields,
+    previous: Option<String>,
+    digest: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GroupConfig {
+    path: String,
+    expected: u64,
+    requests: usize,
+    bytes: usize,
+    delay_ns: u64,
+    journalled: bool,
+    checkpoint: Option<CheckpointConfig>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JournalMode {
+    #[default]
+    Segmented,
+    Inline,
+    Adaptive,
+}
+
+#[derive(Deserialize)]
+struct CheckpointConfig {
+    #[serde(default)]
+    journal_mode: JournalMode,
+    #[serde(default)]
+    parallel: bool,
+    #[serde(default)]
+    packed: bool,
+    batches: usize,
+    bytes: usize,
+    interval_ns: u64,
+    incremental: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    GroupOpen(GroupConfig),
+    GroupCheckpoint(GroupConfig),
+    GroupBackground(GroupConfig),
+    GroupTrySubmit {
+        id: u64,
+        changes: Changes,
+        timeout_ns: u64,
+    },
+    GroupPipeline(GroupConfig),
+    GroupIncremental(GroupConfig),
+    GroupPipelineIncremental(GroupConfig),
+    GroupSubmitWait {
+        id: u64,
+        changes: Changes,
+        timeout_ns: u64,
+    },
+    GroupSubmit {
+        id: u64,
+        changes: Changes,
+    },
+    GroupWait {
+        id: u64,
+    },
+    GroupStats {
+        id: u64,
+    },
+    GroupFlush {
+        id: u64,
+    },
     WalkRecords {
         path: String,
         expected: u64,
+    },
+    SearchPacked {
+        size: u64,
+        generation: u64,
+        query: Box<Request>,
+        workspace: usize,
+    },
+    ExtendRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+    },
+    LogRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+    },
+    JournalRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+    },
+    RecoverRanges {
+        path: String,
     },
     CommitRanges {
         path: String,
         expected: u64,
         changes: Changes,
+    },
+    CommitIndexed {
+        path: String,
+        expected: u64,
+        changes: Changes,
+        outputs: Vec<IndexOutput>,
+    },
+    CommitSplit {
+        path: String,
+        expected: u64,
+        changes: Changes,
+        rows: usize,
+    },
+    CompactPacksStep {
+        path: String,
+        names: Vec<String>,
+        max_packs: u64,
+    },
+    CompactPacks {
+        path: String,
+        names: Vec<String>,
+        apply: bool,
+    },
+    ConfigurePages {
+        path: String,
+        pages: indicis::PageLayout,
+    },
+    ConfigureBlockRows {
+        path: String,
+        rows: usize,
+    },
+    BuildCompactCover {
+        previous: Option<(u64, String, String)>,
+        path: String,
+        expected: u64,
+        destination: String,
+        cover: indicis::CoverFields,
+    },
+    BuildCover {
+        previous: Option<(u64, String, String)>,
+        path: String,
+        expected: u64,
+        destination: String,
+        cover: indicis::CoverFields,
+    },
+    FrequencyScratch {
+        id: u64,
+        path: Option<String>,
+    },
+    AttachCover {
+        id: u64,
+        path: String,
+        cover: indicis::CoverFields,
+        digest: String,
+    },
+    CoverPage {
+        #[serde(default)]
+        frames: bool,
+        id: u64,
+        label: String,
+        prefix: bool,
+        from: i64,
+        through: i64,
+        scope: String,
+        cursor: Option<indicis::CoverCursor>,
+        limit: usize,
+    },
+    BuildShards {
+        path: String,
+        destination: String,
+        expected: u64,
+        spec: indicis::SecondaryFields,
+    },
+    AttachShards {
+        id: u64,
+        path: String,
+        spec: indicis::SecondaryFields,
+    },
+    AppendRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+        bytes: u64,
+        batches: usize,
+    },
+    BuildSecondary {
+        path: String,
+        destination: String,
+        expected: u64,
+        spec: indicis::SecondaryFields,
+    },
+    LimitPages {
+        id: u64,
+        primary: usize,
+        auxiliary: usize,
+    },
+    AttachSecondary {
+        id: u64,
+        path: String,
+        spec: indicis::SecondaryFields,
+        digest: String,
+    },
+    StorageHints {
+        path: String,
     },
     SnapshotCapabilities,
     DescribeSnapshot {
@@ -34,6 +234,17 @@ pub(super) enum Action {
         path: String,
         destination: String,
         plan: indicis::ReplicaTransfer,
+    },
+    RestrictedPartitions {
+        path: Option<String>,
+        placement: Option<serde_json::Value>,
+        access: Access,
+        request: Box<indicis::PartitionRequest>,
+    },
+    RestrictedBatch {
+        path: String,
+        access: Access,
+        request: Box<indicis::RankedBatch>,
     },
     SearchPlaced {
         // Decode numeric JSON map keys after the tagged action has been resolved.
@@ -58,6 +269,11 @@ pub(super) enum Action {
         destination: String,
         generation: u64,
         digest: String,
+    },
+    PackSnapshot {
+        path: String,
+        destination: String,
+        generation: u64,
     },
     ExportSnapshot {
         path: String,
@@ -110,6 +326,11 @@ pub(super) enum Action {
         weights: Box<Weights>,
         #[serde(default)]
         records: Vec<Record>,
+    },
+    LookupMany {
+        id: u64,
+        keys: Vec<indicis::Key>,
+        fields: Vec<String>,
     },
     Lookup {
         id: u64,
@@ -593,16 +814,65 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     }
     match action {
         Action::WalkRecords { path, expected } => walk_records(host, &path, expected),
+        Action::SearchPacked {
+            size,
+            generation,
+            query,
+            workspace,
+        } => search_packed(host, size, generation, &query, workspace),
+        Action::ExtendRanges {
+            path,
+            expected,
+            changes,
+        } => reply_ranges(
+            host,
+            indicis::extend_ranges(path, expected, &changes, || cancelled(host)),
+        ),
+        Action::LogRanges {
+            path,
+            expected,
+            changes,
+        } => reply_ranges(
+            host,
+            indicis::log_ranges(path, expected, &changes, || cancelled(host)),
+        ),
+        Action::JournalRanges {
+            path,
+            expected,
+            changes,
+        } => reply_ranges(
+            host,
+            indicis::journal_ranges(path, expected, changes, || cancelled(host)),
+        ),
+        Action::RecoverRanges { path } => {
+            reply_ranges(host, indicis::recover_ranges(path, || cancelled(host)))
+        }
         Action::CommitRanges {
             path,
             expected,
             changes,
-        } => match indicis::commit_ranges(path, expected, changes, || cancelled(host)) {
-            Ok(generation) => host.reply(&serde_json::json!({"generation":generation})),
-            Err(Error::Cancelled) => failure(host, "busy"),
-            Err(Error::Expired) => failure(host, "stale"),
-            Err(e) => Err(e),
-        },
+        } => reply_ranges(
+            host,
+            indicis::commit_ranges(path, expected, changes, || cancelled(host)),
+        ),
+        Action::CommitSplit {
+            path,
+            expected,
+            changes,
+            rows,
+        } => reply_ranges(
+            host,
+            indicis::commit_ranges_with_leaf_rows(path, expected, changes, rows, || {
+                cancelled(host)
+            }),
+        ),
+        Action::CommitIndexed {
+            path,
+            expected,
+            changes,
+            outputs,
+        } => commit_indexed(host, &path, expected, changes, &outputs),
+        Action::StorageHints { path } => host.reply(&indicis::storage_hints(path)),
         Action::SnapshotCapabilities => host.reply(&indicis::snapshot_capabilities()),
         Action::DescribeSnapshot {
             path,
@@ -624,7 +894,150 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             indicis::verify_contract(path, &contract, || cancelled(host))?;
             host.reply(&contract)
         }
+        other => run_indexes(host, other),
+    }
+}
+
+fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
+        Action::CompactPacksStep {
+            path,
+            names,
+            max_packs,
+        } => host.reply(&indicis::compact_packs_step(
+            path,
+            &names,
+            max_packs,
+            || cancelled(host),
+        )?),
+        Action::CompactPacks { path, names, apply } => {
+            host.reply(&indicis::compact_packs(path, &names, apply, || {
+                cancelled(host)
+            })?)
+        }
+        Action::ConfigurePages { path, pages } => {
+            indicis::configure_pages(path, &pages)?;
+            host.reply(&true)
+        }
+        Action::ConfigureBlockRows { path, rows } => {
+            indicis::configure_block_rows(path, rows)?;
+            host.reply(&true)
+        }
+        Action::AppendRanges {
+            path,
+            expected,
+            changes,
+            bytes,
+            batches,
+        } => host.reply(&indicis::append_ranges(
+            path,
+            expected,
+            &changes,
+            indicis::WalBudget { bytes, batches },
+            || cancelled(host),
+        )?),
+        Action::BuildCompactCover {
+            path,
+            expected,
+            destination,
+            cover,
+            previous,
+        } => host.reply(&indicis::update_compact_cover(
+            path.as_ref(),
+            expected,
+            destination.as_ref(),
+            &cover,
+            previous
+                .as_ref()
+                .map(|(n, file, digest)| (*n, file.as_ref(), digest.as_str())),
+            || cancelled(host),
+        )?),
+        Action::BuildCover {
+            path,
+            expected,
+            destination,
+            cover,
+            previous,
+        } => host.reply(&indicis::update_cover(
+            path.as_ref(),
+            expected,
+            destination.as_ref(),
+            &cover,
+            previous
+                .as_ref()
+                .map(|(n, file, digest)| (*n, file.as_ref(), digest.as_str())),
+            || cancelled(host),
+        )?),
+        Action::BuildShards {
+            path,
+            destination,
+            expected,
+            spec,
+        } => host.reply(&indicis::build_shards(
+            path.as_ref(),
+            expected,
+            destination.as_ref(),
+            &spec,
+            || cancelled(host),
+        )?),
+        Action::BuildSecondary {
+            path,
+            destination,
+            expected,
+            spec,
+        } => host.reply(&indicis::build_secondary(
+            path.as_ref(),
+            destination.as_ref(),
+            expected,
+            &spec,
+            || cancelled(host),
+        )?),
         other => run_storage(host, other),
+    }
+}
+
+type Access = std::collections::HashMap<String, std::collections::HashSet<String>>;
+
+fn search_snapshot(host: &Host, action: Action, access: Option<&Access>) -> Result<(), Error> {
+    let allow = |ns: &str, id: &str| {
+        access
+            .as_ref()
+            .is_none_or(|keys| keys.get(ns).is_some_and(|ids| ids.contains(id)))
+    };
+    match action {
+        Action::SearchPlaced { placement, request } => {
+            match indicis::search_placed(
+                &serde_json::from_value(placement).map_err(|_| Error::Invalid)?,
+                &request,
+                allow,
+                || cancelled(host),
+            ) {
+                Ok(page) => send_search(host, &page),
+                Err(Error::Expired) => failure(host, "expired"),
+                Err(e) => Err(e),
+            }
+        }
+        Action::RankedBatch { path, request } => {
+            #[derive(Serialize)]
+            struct Reply<T> {
+                page: T,
+            }
+            let store = FileStore::open_readonly(path)?;
+            match indicis::search_ranked_batch(&store, *request, allow, || cancelled(host)) {
+                Ok(page) => send_search(host, &Reply { page }),
+                Err(Error::Expired) => failure(host, "expired"),
+                Err(e) => Err(e),
+            }
+        }
+        Action::SearchPartitions { path, request } => {
+            let store = FileStore::open_readonly(path)?;
+            match indicis::search_partitions(&store, &request, allow, || cancelled(host)) {
+                Ok(page) => send_search(host, &page),
+                Err(Error::Expired) => failure(host, "expired"),
+                Err(e) => Err(e),
+            }
+        }
+        _ => Err(Error::Invalid),
     }
 }
 
@@ -639,38 +1052,27 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
             Err(Error::Cancelled) => failure(host, "busy"),
             Err(e) => Err(e),
         },
-        Action::SearchPlaced { placement, request } => {
-            match indicis::search_placed(
-                &serde_json::from_value(placement).map_err(|_| Error::Invalid)?,
-                &request,
-                |_, _| true,
-                || cancelled(host),
-            ) {
-                Ok(page) => send_search(host, &page),
-                Err(Error::Expired) => failure(host, "expired"),
-                Err(e) => Err(e),
-            }
+        Action::RestrictedPartitions {
+            path,
+            placement,
+            request,
+            access,
+        } => {
+            let search = match (path, placement) {
+                (Some(path), None) => Action::SearchPartitions { path, request },
+                (None, Some(placement)) => Action::SearchPlaced { placement, request },
+                _ => return Err(Error::Invalid),
+            };
+            search_snapshot(host, search, Some(&access))
         }
-        Action::RankedBatch { path, request } => {
-            #[derive(Serialize)]
-            struct Reply<T> {
-                page: T,
-            }
-            let store = FileStore::open_readonly(path)?;
-            match indicis::search_ranked_batch(&store, *request, |_, _| true, || cancelled(host)) {
-                Ok(page) => send_search(host, &Reply { page }),
-                Err(Error::Expired) => failure(host, "expired"),
-                Err(e) => Err(e),
-            }
-        }
-        Action::SearchPartitions { path, request } => {
-            let store = FileStore::open_readonly(path)?;
-            match indicis::search_partitions(&store, &request, |_, _| true, || cancelled(host)) {
-                Ok(page) => send_search(host, &page),
-                Err(Error::Expired) => failure(host, "expired"),
-                Err(e) => Err(e),
-            }
-        }
+        Action::RestrictedBatch {
+            path,
+            request,
+            access,
+        } => search_snapshot(host, Action::RankedBatch { path, request }, Some(&access)),
+        action @ (Action::SearchPlaced { .. }
+        | Action::SearchPartitions { .. }
+        | Action::RankedBatch { .. }) => search_snapshot(host, action, None),
         Action::CreateOverlay {
             path,
             destination,
@@ -682,6 +1084,15 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
             Ok(report) => host.reply(&report),
             Err(Error::AlreadyExists) => failure(host, "conflict"),
             Err(Error::Cancelled) => failure(host, "busy"),
+            Err(err) => Err(err),
+        },
+        Action::PackSnapshot {
+            path,
+            destination,
+            generation,
+        } => match indicis::pack_snapshot(path, destination, generation, || cancelled(host)) {
+            Ok(report) => host.reply(&report),
+            Err(Error::AlreadyExists) => failure(host, "conflict"),
             Err(err) => Err(err),
         },
         Action::ExportSnapshot {
@@ -703,23 +1114,7 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
         Action::OpenSnapshot {
             generation,
             options,
-        } => {
-            let reader = indicis::CollectionReader::open_with_decoded_limit(
-                FileStore::open_readonly(&options.path)?,
-                Some(generation),
-                indicis::OpenOptions {
-                    residency: options.residency,
-                    engines: options.engines,
-                    prepare: options.prepare,
-                    budget: options.budget,
-                    workspace: options.workspace,
-                    shared: options.pool.map(super::ranked::Pool::resolve).transpose()?,
-                },
-                options.resident_decoded_bytes,
-                |_, _| true,
-            )?;
-            store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
-        }
+        } => open_snapshot(host, generation, options),
         Action::OpenPaged {
             path,
             cache,
@@ -734,22 +1129,52 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
         Action::WalkRecords { .. }
+        | Action::SearchPacked { .. }
+        | Action::ExtendRanges { .. }
+        | Action::LogRanges { .. }
+        | Action::JournalRanges { .. }
+        | Action::RecoverRanges { .. }
         | Action::CommitRanges { .. }
+        | Action::CommitIndexed { .. }
+        | Action::CommitSplit { .. }
+        | Action::CompactPacksStep { .. }
+        | Action::CompactPacks { .. }
+        | Action::ConfigurePages { .. }
+        | Action::ConfigureBlockRows { .. }
+        | Action::BuildCompactCover { .. }
+        | Action::BuildCover { .. }
+        | Action::BuildShards { .. }
+        | Action::AppendRanges { .. }
+        | Action::BuildSecondary { .. }
+        | Action::StorageHints { .. }
         | Action::SnapshotCapabilities
         | Action::DescribeSnapshot { .. }
         | Action::VerifyContract { .. }
         | Action::StageReplica { .. }
+        | Action::RestrictedPartitions { .. }
+        | Action::RestrictedBatch { .. }
         | Action::SearchPlaced { .. }
         | Action::RankedBatch { .. }
         | Action::SearchPartitions { .. }
         | Action::CreateOverlay { .. }
+        | Action::PackSnapshot { .. }
         | Action::ExportSnapshot { .. }
         | Action::VerifySnapshot { .. }
         | Action::OpenUnified(_)
         | Action::OpenSnapshot { .. }
-        | Action::OpenPaged { .. } => {
-            return Err(Error::Invalid);
-        }
+        | Action::OpenPaged { .. } => return Err(Error::Invalid),
+        Action::GroupOpen(_)
+        | Action::GroupCheckpoint(_)
+        | Action::GroupBackground(_)
+        | Action::GroupTrySubmit { .. }
+        | Action::GroupPipeline(_)
+        | Action::GroupIncremental(_)
+        | Action::GroupPipelineIncremental(_)
+        | Action::GroupSubmitWait { .. }
+        | Action::GroupSubmit { .. }
+        | Action::GroupWait { .. }
+        | Action::GroupStats { .. }
+        | Action::GroupFlush { .. } => return run_group(host, action),
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
         Action::Open {
             path,
@@ -774,6 +1199,13 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
             return register(host, None, Some(view), 1, revision);
         }
         Action::PageCache { id, .. }
+        | Action::LimitPages { id, .. }
+        | Action::FrequencyScratch { id, .. }
+        | Action::AttachCover { id, .. }
+        | Action::CoverPage { id, .. }
+        | Action::AttachShards { id, .. }
+        | Action::AttachSecondary { id, .. }
+        | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
         | Action::ReadDiagnostics { id, .. }
         | Action::Read { id, .. }
@@ -883,6 +1315,49 @@ fn reply(host: &Host, result: indicis::Results, snapshot: Stats) -> Result<(), E
     )
 }
 
+// Go already exposes each field as raw JSON. Framing preserves that value
+// without parsing an enclosing object for every hit on the receiving side.
+fn send_cover(host: &Host, page: &indicis::CoverPage) -> Result<(), Error> {
+    fn length(bytes: &mut Vec<u8>, size: usize) -> Result<(), Error> {
+        bytes.extend_from_slice(&u32::try_from(size).map_err(|_| Error::Limit)?.to_le_bytes());
+        Ok(())
+    }
+    fn string(bytes: &mut Vec<u8>, s: &str) -> Result<(), Error> {
+        length(bytes, s.len())?;
+        bytes.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+    let mut bytes = Zeroizing::new(b"ICPG1".to_vec());
+    bytes.extend_from_slice(&(page.count as u64).to_le_bytes());
+    length(&mut bytes, page.hits.len())?;
+    string(
+        &mut bytes,
+        &serde_json::to_string(&page.next).map_err(|_| Error::Invalid)?,
+    )?;
+    for (i, row) in page.hits.iter().enumerate() {
+        if i.is_multiple_of(128) && cancelled(host) {
+            return Err(Error::Cancelled);
+        }
+        string(&mut bytes, &row.namespace)?;
+        string(&mut bytes, &row.id)?;
+        length(&mut bytes, row.fields.len())?;
+        for (k, v) in &row.fields {
+            string(&mut bytes, k)?;
+            let start = bytes.len();
+            bytes.extend_from_slice(&[0; 4]);
+            serde_json::to_writer(&mut *bytes, v).map_err(|_| Error::Invalid)?;
+            let len = u32::try_from(bytes.len() - start - 4).map_err(|_| Error::Limit)?;
+            bytes[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        }
+        if bytes.len() > 64 << 20 {
+            return Err(Error::Limit);
+        }
+    }
+    if host.send(0, "", &bytes) != 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
 fn send_search(host: &Host, report: &impl Serialize) -> Result<(), Error> {
     let bytes = Zeroizing::new(serde_json::to_vec(report).map_err(|_| Error::Invalid)?);
     if bytes.len() > 64 << 20 {
@@ -950,6 +1425,64 @@ fn unified(
         slot,
         reader: Some(reader),
     };
+
+    let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
+    match action {
+        Action::FrequencyScratch { path, .. } => {
+            reader.set_frequency_scratch(path.as_deref().map(std::path::Path::new))?;
+            drop(guard);
+            host.reply(&true)
+        }
+        Action::AttachCover {
+            path,
+            cover,
+            digest,
+            ..
+        } => {
+            reader.attach_cover(path.as_ref(), &cover, &digest, || cancelled(host))?;
+            let n = reader.generation();
+            drop(guard);
+            host.reply(&n)
+        }
+        Action::CoverPage {
+            frames,
+            label,
+            prefix,
+            from,
+            through,
+            scope,
+            cursor,
+            limit,
+            ..
+        } => {
+            let query = indicis::CoverQuery {
+                label: &label,
+                prefix,
+                from,
+                through,
+                scope: &scope,
+            };
+            let polls = std::cell::Cell::new(0usize);
+            let out = reader.cover_page(&query, cursor.as_ref(), limit, || {
+                let n = polls.get();
+                polls.set(n.wrapping_add(1));
+                n.is_multiple_of(32) && cancelled(host)
+            })?;
+            drop(guard);
+            if cancelled(host) {
+                return Err(Error::Cancelled);
+            }
+            if frames {
+                send_cover(host, &out)
+            } else {
+                send_search(host, &out)
+            }
+        }
+        other => unified_action(host, guard, other),
+    }
+}
+
+fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) -> Result<(), Error> {
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
     match action {
         Action::Stats { .. } => {
@@ -982,6 +1515,35 @@ fn unified(
             let stats = reader.page_stats().unwrap_or_default();
             drop(guard);
             host.reply(&stats)
+        }
+        Action::LimitPages {
+            id: _,
+            primary,
+            auxiliary,
+        } => {
+            reader.limit_pages(primary, auxiliary)?;
+            drop(guard);
+            host.reply(&true)
+        }
+        Action::AttachShards { path, spec, .. } => {
+            reader.attach_shards(path.as_ref(), spec, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            host.reply(&generation)
+        }
+        Action::AttachSecondary {
+            path, spec, digest, ..
+        } => {
+            reader.attach_secondary(path.as_ref(), spec, &digest, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            host.reply(&generation)
+        }
+        Action::LookupMany { keys, fields, .. } => {
+            let values = reader.lookup_many_until(&keys, &fields, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            send_search(host, &BatchReply { generation, values })
         }
         Action::Lookup { key, fields, .. } => {
             let values = reader.lookup_until(&key, &fields, || cancelled(host))?;
@@ -1087,4 +1649,278 @@ fn paged(
 struct LookupResponse {
     generation: u64,
     values: Option<std::collections::BTreeMap<String, indicis::Value>>,
+}
+
+fn open_snapshot(host: &Host, generation: u64, options: OpenUnifiedReq) -> Result<(), Error> {
+    let reader = indicis::CollectionReader::open_with_decoded_limit(
+        FileStore::open_snapshot_source(&options.path)?,
+        Some(generation),
+        indicis::OpenOptions {
+            residency: options.residency,
+            engines: options.engines,
+            prepare: options.prepare,
+            budget: options.budget,
+            workspace: options.workspace,
+            shared: options.pool.map(super::ranked::Pool::resolve).transpose()?,
+        },
+        options.resident_decoded_bytes,
+        |_, _| true,
+    )?;
+    store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
+}
+
+fn commit_indexed(
+    host: &Host,
+    path: &str,
+    expected: u64,
+    changes: Changes,
+    outputs: &[IndexOutput],
+) -> Result<(), Error> {
+    let specs = outputs
+        .iter()
+        .map(|spec| {
+            let previous = match (&spec.previous, &spec.digest) {
+                (None, None) => None,
+                (Some(file), Some(hash)) => Some((file.as_ref(), hash.as_str())),
+                _ => return Err(Error::Invalid),
+            };
+            Ok(indicis::IndexOutput {
+                destination: spec.destination.as_ref(),
+                fields: &spec.fields,
+                previous,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match indicis::commit_indexed(path.as_ref(), expected, changes, &specs, || cancelled(host)) {
+        Ok((generation, digests)) => {
+            host.reply(&serde_json::json!({"generation":generation,"digests":digests}))
+        }
+        Err(e) => reply_ranges(host, Err(e)),
+    }
+}
+
+fn reply_ranges(host: &Host, result: Result<u64, Error>) -> Result<(), Error> {
+    match result {
+        Ok(generation) => host.reply(&serde_json::json!({"generation":generation})),
+        Err(Error::Cancelled) => failure(host, "busy"),
+        Err(Error::Expired) => failure(host, "stale"),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Serialize)]
+struct BatchReply {
+    generation: u64,
+    values: Vec<Option<indicis::Projection>>,
+}
+
+fn search_packed(
+    host: &Host,
+    size: u64,
+    generation: u64,
+    query: &Request,
+    workspace: usize,
+) -> Result<(), Error> {
+    let source = indicis::snapshot_from_ranges(size, |mut offset, buf| {
+        for part in buf.chunks_mut(1 << 20) {
+            if cancelled(host) {
+                return Err(Error::Cancelled);
+            }
+            let data = Zeroizing::new(
+                host.file(&format!("{offset}/{}", part.len()))
+                    .map_err(|_| Error::Unavailable)?
+                    .into_inner(),
+            );
+            if data.len() != part.len() {
+                return Err(Error::Invalid);
+            }
+            part.copy_from_slice(&data);
+            offset += part.len() as u64;
+        }
+        Ok(())
+    })?;
+    let mut reader = indicis::CollectionReader::open_snapshot(
+        source,
+        generation,
+        indicis::OpenOptions {
+            residency: indicis::Residency::Lazy,
+            workspace,
+            ..indicis::OpenOptions::default()
+        },
+        |_, _| true,
+    )?;
+    send_search(host, &reader.search_until(query, || cancelled(host))?)
+}
+
+impl CheckpointConfig {
+    const fn policy(self, background: bool) -> indicis::GroupPolicy {
+        let Self {
+            batches,
+            bytes,
+            interval_ns,
+            ..
+        } = self;
+        let interval = std::time::Duration::from_nanos(interval_ns);
+        if background {
+            indicis::GroupPolicy::AsyncCheckpointed {
+                batches,
+                bytes,
+                interval,
+            }
+        } else {
+            indicis::GroupPolicy::Checkpointed {
+                batches,
+                bytes,
+                interval,
+            }
+        }
+    }
+}
+
+fn open_group(
+    path: String,
+    expected: u64,
+    options: indicis::GroupOptions,
+    incremental: bool,
+    layout: Option<(indicis::CheckpointLayout, JournalMode)>,
+) -> Result<indicis::GroupWriter, Error> {
+    if let Some((layout, mode)) = layout {
+        if matches!(mode, JournalMode::Adaptive) {
+            return indicis::GroupWriter::open_adaptive(
+                path,
+                expected,
+                options,
+                incremental,
+                layout,
+            );
+        }
+        if matches!(mode, JournalMode::Inline) {
+            return indicis::GroupWriter::open_inline(path, expected, options, incremental, layout);
+        }
+        indicis::GroupWriter::open_with_layout(path, expected, options, incremental, layout)
+    } else if incremental {
+        indicis::GroupWriter::open_incremental(path, expected, options)
+    } else {
+        indicis::GroupWriter::open(path, expected, options)
+    }
+}
+
+fn run_group(host: &Host, action: Action) -> Result<(), Error> {
+    let background = matches!(action, Action::GroupBackground(_));
+    let checkpointed = background || matches!(action, Action::GroupCheckpoint(_));
+    let pipeline = matches!(
+        action,
+        Action::GroupPipeline(_) | Action::GroupPipelineIncremental(_)
+    );
+    let incremental = matches!(
+        action,
+        Action::GroupIncremental(_) | Action::GroupPipelineIncremental(_)
+    );
+    match action {
+        Action::GroupOpen(config)
+        | Action::GroupCheckpoint(config)
+        | Action::GroupBackground(config)
+        | Action::GroupPipeline(config)
+        | Action::GroupIncremental(config)
+        | Action::GroupPipelineIncremental(config) => {
+            let GroupConfig {
+                path,
+                expected,
+                requests,
+                bytes,
+                delay_ns,
+                journalled,
+                checkpoint,
+            } = config;
+            if checkpointed != checkpoint.is_some() || (checkpointed && !journalled) {
+                return Err(Error::Invalid);
+            }
+            let layout = checkpoint.as_ref().map(|c| {
+                (
+                    indicis::CheckpointLayout {
+                        parallel: c.parallel,
+                        packed: c.packed,
+                    },
+                    c.journal_mode,
+                )
+            });
+            let incremental = incremental || checkpoint.as_ref().is_some_and(|c| c.incremental);
+            if (pipeline || incremental) && !journalled {
+                return Err(Error::Invalid);
+            }
+            let options = indicis::GroupOptions {
+                requests,
+                bytes,
+                delay: std::time::Duration::from_nanos(delay_ns),
+                policy: match checkpoint {
+                    Some(c) => c.policy(background),
+                    None if pipeline => indicis::GroupPolicy::Pipelined,
+                    None if journalled => indicis::GroupPolicy::Journalled,
+                    None => indicis::GroupPolicy::Published,
+                },
+            };
+            let writer = open_group(path, expected, options, incremental, layout)?;
+            store(host, Object::Group(Box::new(writer)))
+        }
+        Action::GroupTrySubmit {
+            id,
+            changes,
+            timeout_ns,
+        } => submit_group(host, id, changes, timeout_ns, true),
+        Action::GroupSubmit { id, changes } => submit_group(host, id, changes, 0, false),
+        Action::GroupSubmitWait {
+            id,
+            changes,
+            timeout_ns,
+        } => submit_group(host, id, changes, timeout_ns, false),
+        Action::GroupWait { id } => {
+            let obj = object(id)?;
+            let Object::Ticket(ticket) = obj.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            let pending = ticket
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .take()
+                .ok_or(Error::Invalid)?;
+            host.reply(&pending.wait()?)
+        }
+        Action::GroupStats { id } => {
+            let obj = object(id)?;
+            let Object::Group(writer) = obj.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            host.reply(&writer.stats())
+        }
+        Action::GroupFlush { id } => {
+            let obj = object(id)?;
+            let Object::Group(writer) = obj.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            host.reply(&writer.flush()?)
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn submit_group(
+    host: &Host,
+    id: u64,
+    changes: Changes,
+    timeout_ns: u64,
+    distinguish: bool,
+) -> Result<(), Error> {
+    let obj = object(id)?;
+    let Object::Group(writer) = obj.as_ref() else {
+        return Err(Error::Invalid);
+    };
+    let Some(ticket) =
+        writer.try_submit_wait(changes, std::time::Duration::from_nanos(timeout_ns))?
+    else {
+        if distinguish {
+            return host.reply(&0u64);
+        }
+        return Err(Error::Limit);
+    };
+    store(host, Object::Ticket(Mutex::new(Some(ticket))))
 }

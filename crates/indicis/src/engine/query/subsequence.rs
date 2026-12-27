@@ -3,6 +3,7 @@ use super::{Evidence, Span, Weights};
 // Greedy alignment gives the first possible scalar at each step. It is linear
 // and cannot strand a later match by choosing an earlier occurrence.
 pub(super) fn evaluate(query: &str, text: &str, w: &Weights, highlight: bool) -> Option<Evidence> {
+    #[cfg(feature = "segments")]
     if !crate::CandidateQuery::Subsequence(query).matcher()(text) {
         return None;
     }

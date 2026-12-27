@@ -118,7 +118,7 @@ jobs:
         run: |
           cargo test --locked --workspace --no-default-features
           for codec in lz4 gzip zstd; do
-            cargo test --locked -p indicis --no-default-features --features "$codec" --test durable index_codec_tracks_successful_generations
+            cargo test --locked -p indicis --no-default-features --features "standard,$codec" --test durable index_codec_tracks_successful_generations
           done
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
@@ -137,6 +137,8 @@ jobs:
           cargo build --locked -p indicis-cli
           export INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis"
           python3 spec/check.py "$INDICIS_BIN"
+          cargo build --locked -p indicis --example storage_vectors
+          python3 spec/storage.py target/debug/examples/storage_vectors
           bun install --frozen-lockfile --ignore-scripts
           bun run test
           bun examples/composition/reader.mjs
@@ -176,34 +178,11 @@ jobs:
           CGO_ENABLED=0 go test -run '^$' -bench . -benchmem -benchtime=250ms -count=1 -p 1 ./...
   verify-go-libraries:
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
-        with:
-          toolchain: 1.97.1
-          targets: aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnullvm
-      - name: Rebuild and compare all packaged libraries
-        run: |
-          export TMPDIR="$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$TMPDIR/zig.tar.xz"
-          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $TMPDIR/zig.tar.xz" | sha256sum -c -
-          mkdir -p "$TMPDIR/zig"
-          tar -xf "$TMPDIR/zig.tar.xz" -C "$TMPDIR/zig" --strip-components=1
-          export PATH="$TMPDIR/zig:/usr/lib/llvm-18/bin:$PATH"
-          INDICIS_REBUILD_DIR="$RUNNER_TEMP/rebuilt" ./scripts/package-purego --check
-      - name: Retain mismatched libraries for comparison
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rebuilt-go-libraries
-          path: ${{ runner.temp }}/rebuilt/*.gz
-          retention-days: 1
-          if-no-files-found: ignore
+    uses: ./.github/workflows/verify-native.yml
+    with:
+      commit: ${{ github.sha }}
   packaged-go:
     permissions:
       contents: read
@@ -295,3 +274,22 @@ jobs:
           files: lcov.info
           use_oidc: true
           fail_ci_if_error: true
+  modules:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          for modules in "" static segments durable trigram equality terms standard; do
+            cargo run --locked --release -p indicis --no-default-features --features "$modules" --example core_search
+            exe=target/release/examples/core_search
+            if test -f "$exe.exe"; then exe="$exe.exe"; fi
+            wc -c "$exe"
+          done

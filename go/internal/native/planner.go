@@ -157,3 +157,10 @@ func Explain[Q any](r *Resident, query Q, selection Selection) (Diagnostics, err
 	}{operation{"ranked", "explain", r.id}, query, selection}, nil, &d)
 	return d, err
 }
+
+// BuildCapabilities reports modules in the loaded library.
+func BuildCapabilities() ([]string, error) {
+	var out []string
+	err := call(operation{"ranked", "build_capabilities", 0}, nil, &out)
+	return out, err
+}

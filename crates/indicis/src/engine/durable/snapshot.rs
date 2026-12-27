@@ -63,7 +63,7 @@ pub fn export_snapshot(
     if destination.base.is_some() {
         return Err(Error::Invalid);
     }
-    Transfer::run(source, Some(destination), number, None, &cancel)
+    Transfer::run(source, Some(destination), number, None, None, &cancel)
 }
 
 /// Verify the content identities of every object reachable from a retained
@@ -86,6 +86,7 @@ pub fn verify_snapshot(
         FileStore::open_readonly(source)?,
         None,
         number,
+        None,
         None,
         &cancel,
     )
@@ -126,7 +127,7 @@ pub fn create_overlay(
     }
     let stage = tempfile::tempdir_in(&destination.root).map_err(|_| Error::Unavailable)?;
     let files = FileStore::open(stage.path())?;
-    let report = Transfer::run(source, Some(files), number, Some(digest), &cancel)?;
+    let report = Transfer::run(source, Some(files), number, Some(digest), None, &cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
@@ -141,7 +142,8 @@ pub fn create_overlay(
     Ok(report)
 }
 
-struct Transfer<'a> {
+pub(super) struct Transfer<'a> {
+    pack: Option<&'a mut super::pack::Writer>,
     inventory: Option<&'a mut contract::Inventory>,
     source: FileStore,
     destination: Option<FileStore>,
@@ -152,11 +154,12 @@ struct Transfer<'a> {
 }
 
 impl<'a> Transfer<'a> {
-    fn run(
+    pub(super) fn run(
         source: FileStore,
         destination: Option<FileStore>,
         number: u64,
         expected: Option<&str>,
+        pack: Option<&'a mut super::pack::Writer>,
         cancel: &'a dyn Fn() -> bool,
     ) -> Result<SnapshotReport, Error> {
         if cancel() {
@@ -184,6 +187,7 @@ impl<'a> Transfer<'a> {
             return Err(Error::Invalid);
         }
         let mut transfer = Self {
+            pack,
             inventory: None,
             budget: u64::MAX,
             link: expected.is_some(),
@@ -207,6 +211,12 @@ impl<'a> Transfer<'a> {
             .verified_bytes
             .checked_add(data.len() as u64)
             .ok_or(Error::Limit)?;
+        if let Some(pack) = &mut self.pack
+            && pack.append(name, data)?
+        {
+            r.copied_objects += 1;
+            r.copied_bytes += data.len() as u64;
+        }
         if !existing && let Some(dst) = &mut self.destination {
             self.budget = self
                 .budget
@@ -269,7 +279,12 @@ impl<'a> Transfer<'a> {
     }
 
     fn visit(&mut self, root: Manifest) -> Result<(), Error> {
-        let root = super::ranges::expand(root, |name| self.object(name, Kind::Range, false))?;
+        self.visit_since(root, None)
+    }
+
+    fn visit_since(&mut self, root: Manifest, prior: Option<&Manifest>) -> Result<(), Error> {
+        let root =
+            super::ranges::expand_since(root, prior, |name| self.object(name, Kind::Range, false))?;
         for blocks in root.blocks.into_values() {
             self.blocks(blocks)?;
         }
@@ -430,6 +445,7 @@ pub fn stage_replica(
         return Err(Error::Invalid);
     }
     let mut transfer = Transfer {
+        pack: None,
         inventory: None,
         source,
         destination: Some(dst),
@@ -459,4 +475,23 @@ pub fn stage_replica(
     }
     transfer.record(&name, &bytes, existing)?;
     Ok(transfer.report)
+}
+
+pub(super) fn verify_pending(
+    source: FileStore,
+    root: Manifest,
+    prior: Option<&Manifest>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), Error> {
+    Transfer {
+        pack: None,
+        inventory: None,
+        source,
+        destination: None,
+        report: SnapshotReport::default(),
+        budget: u64::MAX,
+        link: false,
+        cancel,
+    }
+    .visit_since(root, prior)
 }

@@ -73,27 +73,95 @@ func (d *Database) repartition(ctx context.Context, action string, expected, id 
 // Close existing writers first. An empty batch upgrades without changing rows.
 // Check the published generation before retrying after an I/O failure.
 func CommitRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
-	if path == "" || !utf8.ValidString(path) || expected == 0 {
+	return runRanges(ctx, "commit_ranges", path, expected, changes)
+}
+
+// JournalRanges stages one durable successor. It remains invisible until RecoverRanges.
+// Upgrade all writers first. Pending publication blocks other writers.
+func JournalRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
+	return runRanges(ctx, "journal_ranges", path, expected, changes)
+}
+
+// RecoverRanges verifies and publishes a staged successor or returns the current generation.
+func RecoverRanges(ctx context.Context, path string) (uint64, error) {
+	return runRanges(ctx, "recover_ranges", path, 0, Changes{})
+}
+
+func runRanges(ctx context.Context, action, path string, expected uint64, changes Changes) (uint64, error) {
+	if path == "" || !utf8.ValidString(path) || (expected == 0 && action != "recover_ranges") || !changes.validText() {
 		return 0, ErrInvalid
 	}
-	var reply struct {
-		Generation uint64
-		Failure    string
+	n, _, err := native.ApplyRanges(ctx, action, path, expected, changes, nil, 0, 0)
+	return n, err
+}
+
+// ExtendRanges coalesces replacements and deletions into a shared 64 MiB
+// pending log. RecoverRanges publishes all batches as one successor.
+func ExtendRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
+	return runRanges(ctx, "extend_ranges", path, expected, changes)
+}
+
+// LogRanges syncs one pending v4 batch before merging. Call RecoverRanges
+// to publish it. Readers see the prior committed state until publication.
+func LogRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
+	return runRanges(ctx, "log_ranges", path, expected, changes)
+}
+
+// PackCompaction reports file lengths for the selected packs. External
+// hard links or open readers can keep the original files allocated.
+type PackCompaction struct {
+	Packs       uint64 `json:"packs"`
+	Members     uint64 `json:"members"`
+	BeforeBytes uint64 `json:"before_bytes"`
+	AfterBytes  uint64 `json:"after_bytes"`
+}
+
+// CompactPacks checks a batch of directory names after generation collection.
+// One surviving name selects its entire pack. Use apply=false for a preview.
+// A partial run can be retried without changing generation identities.
+func CompactPacks(ctx context.Context, path string, names []string, apply bool) (PackCompaction, error) {
+	var report PackCompaction
+	if err := ctx.Err(); err != nil {
+		return report, err
 	}
-	req := dbRequest{Action: "commit_ranges", Path: path, Expected: expected, Changes: changes}
-	req.Op = "database_v1"
-	if _, err := native.DatabaseCall(ctx, req, &reply); err != nil {
-		return 0, err
+	if path == "" || !utf8.ValidString(path) {
+		return report, ErrInvalid
 	}
-	switch reply.Failure {
-	case "busy":
-		return 0, ErrBusy
-	case "stale":
-		return 0, ErrStaleGeneration
-	case "":
-		if reply.Generation > expected && reply.Generation == expected+1 {
-			return reply.Generation, nil
-		}
+	if len(names) == 0 {
+		return report, nil
 	}
-	return 0, ErrInvalid
+	err := native.Compact(ctx, path, names, apply, 0, &report)
+	return report, err
+}
+
+// PackCompactionStep counts input names consumed, including skipped names,
+// and reports completed replacements.
+type PackCompactionStep struct {
+	Consumed int            `json:"consumed"`
+	Report   PackCompaction `json:"report"`
+}
+
+// CompactPacksStep applies at most maxPacks replacements and releases the
+// writer lease. Pass a bounded slice to limit scanning. On success resume at
+// names[step.Consumed:]. On error retry the same slice. Refresh the directory
+// listing after concurrent changes to include newly eligible packs.
+func CompactPacksStep(ctx context.Context, path string, names []string, maxPacks uint64) (PackCompactionStep, error) {
+	var step PackCompactionStep
+	if err := ctx.Err(); err != nil {
+		return step, err
+	}
+	if path == "" || !utf8.ValidString(path) || maxPacks == 0 {
+		return step, ErrInvalid
+	}
+	if len(names) == 0 {
+		return step, nil
+	}
+	err := native.Compact(ctx, path, names, false, maxPacks, &step)
+	if err != nil {
+		return PackCompactionStep{}, err
+	}
+	if step.Consumed < 1 || step.Consumed > len(names) || step.Report.Packs > maxPacks {
+		return PackCompactionStep{}, ErrInvalid
+	}
+	return step, nil
 }

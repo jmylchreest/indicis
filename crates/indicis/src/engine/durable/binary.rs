@@ -75,28 +75,7 @@ fn dictionary<'a>(rows: impl Iterator<Item = &'a str>) -> Result<Zeroizing<Vec<u
     }
     Ok(data)
 }
-pub(in crate::engine) fn estimated_size(r: &Record) -> usize {
-    let base = 32 + r.namespace.len() + r.id.len() + r.text.len() * 2;
-    base + r
-        .fields
-        .iter()
-        .map(|(k, v)| 16 + k.len() + v.len())
-        .sum::<usize>()
-        + r.numbers.keys().map(|k| 20 + k.len()).sum::<usize>()
-        + r.tags
-            .iter()
-            .map(|(k, v)| k.len() + v.iter().map(|s| s.len() + 4).sum::<usize>())
-            .sum::<usize>()
-        + r.metrics
-            .iter()
-            .map(|(k, v)| k.len() + v.len() * 21)
-            .sum::<usize>()
-        + r.nulls.iter().map(|s| s.len() + 4).sum::<usize>()
-        + r.vectors
-            .iter()
-            .map(|(k, v)| k.len() + v.len() * 4 + 8)
-            .sum::<usize>()
-}
+pub(in crate::engine) use super::super::estimated_size;
 pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
     if rows.is_empty() || rows.len() > ROWS {
         return Err(Error::Limit);
@@ -315,6 +294,23 @@ impl<'a> Page<'a> {
     pub const fn selected(mask: u64, i: usize) -> bool {
         mask & (1 << (i / PAGE)) != 0
     }
+    fn needs(filter: &crate::Filter, k: &str) -> bool {
+        use crate::Filter::{
+            All, Any, AnyRecord, Contains, Eq, Exists, Missing, Not, Null, Prefix, Range,
+        };
+        match filter {
+            AnyRecord => false,
+            All(v) | Any(v) => v.iter().any(|f| Self::needs(f, k)),
+            Not(f) => Self::needs(f, k),
+            Eq(field, _)
+            | Prefix(field, _)
+            | Contains(field, _)
+            | Null(field)
+            | Missing(field)
+            | Exists(field)
+            | Range(field, _, _) => field == k,
+        }
+    }
     #[cfg(test)]
     pub fn visit_terms(
         &self,
@@ -474,6 +470,7 @@ impl<'a> Page<'a> {
     }
     fn read_vectors(
         &self,
+        needed: impl Fn(&str) -> bool,
         s: &mut Input<'_>,
         out: &mut [Record],
         index: impl Fn(usize) -> Option<usize>,
@@ -491,7 +488,7 @@ impl<'a> Page<'a> {
                 }
                 let (values, rest) = s.0.split_at_checked(len * 4).ok_or(Error::Invalid)?;
                 s.0 = rest;
-                let Some(target) = index(i) else {
+                let Some(target) = index(i).filter(|_| needed(k)) else {
                     continue;
                 };
                 let row = out.get_mut(target).ok_or(Error::Invalid)?;
@@ -509,10 +506,52 @@ impl<'a> Page<'a> {
         }
         Ok(())
     }
+    // Keep projection-only scalar fields borrowed until the winners are known.
+    // Aggregations may depend on additional columns and use the complete path.
+    pub(super) fn candidates(
+        &self,
+        q: &crate::Request,
+        positions: Option<&[usize]>,
+        weights: Option<&crate::Weights>,
+    ) -> Result<Vec<Record>, Error> {
+        let count = positions.map_or(self.rows.len(), <[usize]>::len);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let pos = positions.map_or(i, |p| p[i]);
+            let row = self.rows.get(pos).ok_or(Error::Invalid)?;
+            let mut r = if weights.is_some() {
+                Record::new(row.ns, row.id, row.text)
+            } else {
+                Record::default()
+            };
+            r.time = row.time;
+            out.push(r);
+        }
+        self.fill_columns(
+            &mut out,
+            |i| positions.map_or(Some(i), |p| p.binary_search(&i).ok()),
+            |k| {
+                q.aggregate.is_some()
+                    || q.facets.contains(k)
+                    || Self::needs(&q.filter, k)
+                    || weights.is_some_and(|w| w.fields.contains_key(k))
+                    || q.vector.as_ref().is_some_and(|v| v.field == k)
+            },
+        )?;
+        Ok(out)
+    }
     fn fill(
         &self,
         out: &mut [Record],
         index: impl Fn(usize) -> Option<usize>,
+    ) -> Result<(), Error> {
+        self.fill_columns(out, index, |_| true)
+    }
+    fn fill_columns(
+        &self,
+        out: &mut [Record],
+        index: impl Fn(usize) -> Option<usize>,
+        needed: impl Fn(&str) -> bool,
     ) -> Result<(), Error> {
         let mut s = self.tail;
         for numeric in [false, true] {
@@ -521,12 +560,13 @@ impl<'a> Page<'a> {
                 if k.len() > 256 {
                     return Err(Error::Limit);
                 }
+                let keep = needed(k);
                 for _ in 0..s.size()? {
                     let i = s.size()?;
                     if i >= self.rows.len() {
                         return Err(Error::Invalid);
                     }
-                    let Some(target) = index(i) else {
+                    let Some(target) = index(i).filter(|_| keep) else {
                         if numeric {
                             s.integer()?;
                         } else {
@@ -570,7 +610,7 @@ impl<'a> Page<'a> {
             }
         }
         if self.terms.is_some() {
-            self.read_vectors(&mut s, out, index)?;
+            self.read_vectors(needed, &mut s, out, index)?;
         }
         if !s.0.is_empty() {
             return Err(Error::Invalid);
@@ -582,6 +622,33 @@ impl<'a> Page<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn candidates_keep_scores_and_nested_filters_without_projected_payloads() {
+        let mut r = Record::new("n", "a", "body");
+        r.fields.insert("title".into(), "needle".into());
+        r.fields.insert("payload".into(), "x".repeat(16384));
+        r.numbers.insert("line".into(), 11);
+        r.vectors.insert("embedding".into(), vec![0.5; 512]);
+        let bytes = encode(&[&r]).expect("encode");
+        let page = Page::open(&bytes, 1).expect("page");
+        let mut q = crate::Request::literal("needle");
+        q.filter = crate::Filter::Not(Box::new(crate::Filter::Any(vec![crate::Filter::Missing(
+            "line".into(),
+        )])));
+        q.select.insert("payload".into());
+        let mut w = crate::Weights::default();
+        w.fields.insert("title".into(), 2.);
+        let rows = page
+            .candidates(&q, Some(&[0]), Some(&w))
+            .expect("candidates");
+        assert_eq!(rows[0].fields["title"], "needle");
+        assert_eq!(rows[0].numbers["line"], 11);
+        assert!(rows[0].vectors.is_empty());
+        assert!(!rows[0].fields.contains_key("payload"));
+        let full = page.materialise_selected(&[0]).expect("winner");
+        assert_eq!(full[0].fields["payload"], r.fields["payload"]);
+        assert_eq!(full[0].vectors, r.vectors);
+    }
     #[test]
     fn shared_trigrams_match_full_page_scan() {
         let mut texts = vec!["unrelated"; 257];

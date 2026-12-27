@@ -27,13 +27,17 @@ pub mod composition;
 mod engine;
 mod external;
 mod memory;
+#[cfg(feature = "static")]
 mod reader;
 mod spill;
 mod unicode17;
 pub mod v1;
 pub use analysis::{Analyser, Token};
 pub use engine::*;
+#[cfg(not(feature = "durable"))]
+pub use memory::MemoryBudget;
 pub use memory::{ResourceLimits, ResourceUsage, StaticQueryLimits};
+#[cfg(feature = "static")]
 pub use reader::*;
 pub use spill::{OffloadOptions, OffloadPool, SpillHandle};
 
@@ -115,4 +119,38 @@ impl Batch {
         }
         index.search_batch(&self.queries, |_, _| true)
     }
+}
+
+/// Modules compiled into this binary. Runtime policy may enable a subset.
+#[must_use]
+pub const fn build_capabilities() -> &'static [&'static str] {
+    &[
+        "search",
+        #[cfg(feature = "trigram")]
+        "trigram",
+        #[cfg(feature = "equality")]
+        "equality",
+        #[cfg(feature = "terms")]
+        "terms",
+        #[cfg(feature = "device-hints")]
+        "device-hints",
+        #[cfg(feature = "segments")]
+        "segments",
+        #[cfg(feature = "durable")]
+        "durable",
+        #[cfg(feature = "static")]
+        "static",
+        #[cfg(feature = "gzip")]
+        "gzip",
+        #[cfg(feature = "lz4")]
+        "lz4",
+        #[cfg(feature = "zstd")]
+        "zstd",
+        #[cfg(feature = "encrypted")]
+        "encrypted",
+        #[cfg(feature = "providers")]
+        "providers",
+        #[cfg(feature = "secrets")]
+        "secrets",
+    ]
 }

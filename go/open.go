@@ -267,6 +267,10 @@ func (c *CollectionReader) Trim(ctx context.Context) error {
 // PagedDiagnostics reports query-local counters. Candidates precede access
 // checks. Only expose this information to trusted operators.
 type PagedDiagnostics struct {
+	DirectoryReads                                      uint64 `json:"directory_reads"`
+	DirectoryHits                                       uint64 `json:"directory_hits"`
+	RowsExamined                                        uint64 `json:"rows_examined"`
+	Secondary, Covering                                 bool
 	BlocksSkipped                                       uint64 `json:"blocks_skipped"`
 	PostingHits                                         uint64 `json:"posting_hits"`
 	PostingReads                                        uint64 `json:"posting_reads"`
@@ -300,12 +304,21 @@ func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (
 }
 
 type lookupRequest struct {
-	Key    Key      `json:"key"`
-	Fields []string `json:"fields"`
+	Frames bool         `json:"frames,omitempty"`
+	Cover  *CoverFields `json:"cover,omitempty"`
+	*CoverQuery
+	Primary   uint64           `json:"primary"`
+	Auxiliary uint64           `json:"auxiliary"`
+	Path      string           `json:"path,omitempty"`
+	Spec      *SecondaryFields `json:"spec,omitempty"`
+	Digest    string           `json:"digest,omitempty"`
+	Key       *Key             `json:"key,omitempty"`
+	Keys      *[]Key           `json:"keys,omitempty"`
+	Fields    []string         `json:"fields"`
 }
 
 // Lookup projects a key on this reader's pinned v4 binary generation.
-// Use lazy or budgeted residency on a pre-authorised collection.
+// Use a pre-authorised collection.
 // A nil map with a nil error means absent. An empty selection tests
 // existence. The generation belongs to the same read as the values.
 func (c *CollectionReader) Lookup(ctx context.Context, key Key, fields []string) (map[string]json.RawMessage, uint64, error) {
@@ -324,11 +337,55 @@ func (c *CollectionReader) Lookup(ctx context.Context, key Key, fields []string)
 		Generation uint64
 		Values     map[string]json.RawMessage
 	}
-	if err := c.callQuery(ctx, "lookup", false, nil, &lookupRequest{key, fields}, &out); err != nil {
+	if err := c.callQuery(ctx, "lookup", false, nil, &lookupRequest{Key: &key, Fields: fields}, &out); err != nil {
 		return nil, 0, err
 	}
 	if out.Generation == 0 {
 		return nil, 0, ErrInvalid
 	}
 	return out.Values, out.Generation, nil
+}
+
+// LookupMany projects keys in order on one generation. Missing keys return nil entries.
+func (c *CollectionReader) LookupMany(ctx context.Context, keys []Key, fields []string) ([]map[string]json.RawMessage, uint64, error) {
+	for _, key := range keys {
+		if !utf8.ValidString(key.Namespace) || !utf8.ValidString(key.ID) {
+			return nil, 0, ErrInvalid
+		}
+	}
+	for _, field := range fields {
+		if !utf8.ValidString(field) {
+			return nil, 0, ErrInvalid
+		}
+	}
+	if fields == nil {
+		fields = []string{}
+	}
+	if keys == nil {
+		keys = []Key{}
+	}
+	var out struct {
+		Generation uint64
+		Values     []map[string]json.RawMessage
+	}
+	if err := c.callQuery(ctx, "lookup_many", false, nil, &lookupRequest{Keys: &keys, Fields: fields}, &out); err != nil {
+		return nil, 0, err
+	}
+	if out.Generation == 0 || len(out.Values) != len(keys) {
+		return nil, 0, ErrInvalid
+	}
+	return out.Values, out.Generation, nil
+}
+
+// LimitPages trims cached pages and applies independent byte ceilings below
+// the open-time aggregate limit. Zero disables retention for that class.
+func (c *CollectionReader) LimitPages(ctx context.Context, primary, auxiliary uint64) error {
+	var ok bool
+	if err := c.callQuery(ctx, "limit_pages", false, nil, &lookupRequest{Primary: primary, Auxiliary: auxiliary}, &ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalid
+	}
+	return nil
 }

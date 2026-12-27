@@ -373,6 +373,7 @@ dependencies = [
  "getrandom",
  "hashbrown",
  "hkdf",
+ "libc",
  "lz4_flex",
  "memchr",
  "serde",

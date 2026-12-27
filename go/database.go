@@ -22,6 +22,21 @@ type Changes struct {
 	Delete  []Key    `json:"delete,omitempty"`
 }
 
+func (r Record) validText() bool { return native.LoadRow(r).ValidText() }
+func (c Changes) validText() bool {
+	for _, r := range c.Records {
+		if !r.validText() {
+			return false
+		}
+	}
+	for _, k := range c.Delete {
+		if !k.validText() {
+			return false
+		}
+	}
+	return true
+}
+
 // DatabaseStats reports the snapshot and the last publication or refresh.
 // Revision belongs to the host. RequestBytes counts the last write or open request.
 type DatabaseStats struct {
@@ -244,6 +259,9 @@ func (d *Database) Stats(ctx context.Context) (DatabaseStats, error) {
 // Commit atomically applies a durable batch against the expected generation.
 // Cancellation after native admission cannot abort publication.
 func (d *Database) Commit(ctx context.Context, expected uint64, changes Changes) (DatabaseStats, error) {
+	if !changes.validText() {
+		return DatabaseStats{}, ErrInvalid
+	}
 	return d.commit(ctx, expected, &changes)
 }
 
@@ -313,6 +331,9 @@ func (d *Database) Refresh(ctx context.Context) (DatabaseStats, error) {
 
 // Publish advances a host revision. Repeating the last identical transition is safe.
 func (d *Database) Publish(ctx context.Context, expected, revision uint64, changes Changes) (DatabaseStats, error) {
+	if !changes.validText() {
+		return DatabaseStats{}, ErrInvalid
+	}
 	_, s, err := d.run(ctx, dbRequest{Action: "publish", Expected: expected, Revision: revision, Changes: &changes})
 	return s, err
 }

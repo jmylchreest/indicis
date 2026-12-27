@@ -1,0 +1,197 @@
+//! Packed checkpoint objects must retain ordinary v4 identities across transfers.
+use indicis::{
+    Changes, CheckpointLayout, CollectionReader, Database, Error, FileStore, GroupOptions,
+    GroupPolicy, GroupWriter, OpenOptions, Options, Record, Request, Storage, Weights,
+    commit_ranges, create_overlay, export_snapshot, import_stream, pack_snapshot, verify_snapshot,
+};
+use std::{fs, path::Path, time::Duration};
+
+fn search(path: &Path, generation: u64, count: usize) -> Result<(), Error> {
+    let mut reader = CollectionReader::open_snapshot(
+        FileStore::open_snapshot_source(path)?,
+        generation,
+        OpenOptions::default(),
+        |_, _| true,
+    )?;
+    assert_eq!(reader.search(&Request::literal("needle"))?.total, count);
+    Ok(())
+}
+
+fn checkpoint(path: &Path, parallel: bool) -> Result<(), Error> {
+    let writer = GroupWriter::open_with_layout(
+        path,
+        1,
+        GroupOptions {
+            requests: 1,
+            bytes: 65536,
+            delay: Duration::ZERO,
+            policy: GroupPolicy::AsyncCheckpointed {
+                batches: 1,
+                bytes: 65536,
+                interval: Duration::from_secs(1),
+            },
+        },
+        true,
+        CheckpointLayout {
+            parallel,
+            packed: true,
+        },
+    )?;
+    assert_eq!(
+        writer.commit(Changes {
+            records: (0..128)
+                .map(|i| Record::new("n", i.to_string(), "needle"))
+                .collect(),
+            delete: vec![],
+        })?,
+        2
+    );
+    assert_eq!(writer.flush()?, 2);
+    let stats = writer.stats();
+    assert!(stats.object_files >= stats.objects.div_ceil(32));
+    assert!(stats.object_files < stats.objects);
+    Ok(())
+}
+
+#[test]
+fn transfer_and_collect_shared_files() -> Result<(), Error> {
+    for parallel in [false, true] {
+        let dir = tempfile::tempdir().expect("source");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let src = dir.path();
+        import_stream(
+            src,
+            Weights::default(),
+            [Ok(Record::new("n", "0", "old"))],
+            scratch.path(),
+            || false,
+        )?;
+        checkpoint(src, parallel)?;
+        let store = FileStore::open_readonly(src)?;
+        let lease = store.acquire_lease(2)?;
+        let root = verify_snapshot(src, 2, || false)?.root_digest;
+        search(src, 2, 128)?;
+        let exported = tempfile::tempdir().expect("export");
+        let overlay = tempfile::tempdir().expect("overlay");
+        let pack = scratch.path().join("snapshot");
+        assert_eq!(
+            export_snapshot(src, exported.path(), 2, || false)?.root_digest,
+            root
+        );
+        assert_eq!(pack_snapshot(src, &pack, 2, || false)?.root_digest, root);
+        create_overlay(src, overlay.path(), 2, &root, || false)?;
+        let loose = FileStore::open_readonly(exported.path())?;
+        for name in loose
+            .list()?
+            .into_iter()
+            .filter(|n| n.starts_with("block-"))
+        {
+            assert_eq!(
+                fs::read(exported.path().join(&name)).expect("raw"),
+                *store.get(&name)?
+            );
+        }
+        commit_ranges(
+            src,
+            2,
+            Changes {
+                records: vec![Record::new("n", "0", "replacement")],
+                delete: vec![],
+            },
+            || false,
+        )?;
+        let mut db = Database::open(FileStore::open(src)?, Options::default())?;
+        db.collect(3, 1, true)?;
+        search(src, 2, 128)?;
+        drop(lease);
+        db.collect(3, 1, true)?;
+        assert!(!src.join("commit-2").exists());
+        drop(db);
+        let pinned = store.acquire_lease(3)?;
+        let digest = verify_snapshot(src, 3, || false)?.root_digest;
+        let names = store.list()?;
+        let compact = |apply| indicis::compact_packs(src, &names, apply, || false);
+        let plan = compact(false)?;
+        assert!(plan.packs > 0 && plan.before_bytes > plan.after_bytes);
+        assert_eq!(
+            indicis::compact_packs(src, &names, true, || true),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(compact(true)?, plan);
+        assert_eq!(compact(false)?.packs, 0);
+        assert_eq!(verify_snapshot(src, 3, || false)?.root_digest, digest);
+        drop(pinned);
+        search(src, 3, 127)?;
+        search(exported.path(), 2, 128)?;
+        search(&pack, 2, 128)?;
+        search(overlay.path(), 1, 128)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_staged_pack_blocks_recovery_until_repaired() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    import_stream(
+        path,
+        Weights::default(),
+        [Ok(Record::new("n", "0", "old"))],
+        scratch.path(),
+        || false,
+    )?;
+    let writer = GroupWriter::open_with_layout(
+        path,
+        1,
+        GroupOptions {
+            requests: 1,
+            bytes: 4096,
+            delay: Duration::ZERO,
+            policy: GroupPolicy::Checkpointed {
+                batches: 4,
+                bytes: 8192,
+                interval: Duration::from_secs(60),
+            },
+        },
+        false,
+        CheckpointLayout {
+            parallel: false,
+            packed: true,
+        },
+    )?;
+    assert_eq!(
+        writer.commit(Changes {
+            records: vec![Record::new("n", "0", "needle")],
+            delete: vec![],
+        })?,
+        2
+    );
+    let blocked = path.join("commit-2");
+    fs::create_dir(&blocked).expect("obstruct publication");
+    assert!(writer.flush().is_err());
+    drop(writer);
+    fs::remove_dir(blocked).expect("unblock");
+    assert!(path.join("pending-ranges-v1").is_file());
+    let store = FileStore::open_readonly(path)?;
+    let name = store
+        .list()?
+        .into_iter()
+        .find(|n| {
+            n.starts_with("block-")
+                && fs::read(path.join(n))
+                    .expect("read")
+                    .starts_with(b"IOBJ0001")
+        })
+        .expect("packed object");
+    let file = path.join(name);
+    let original = fs::read(&file).expect("read");
+    fs::write(&file, &original[..16]).expect("truncate");
+    assert!(indicis::recover_ranges(path, || false).is_err());
+    assert_eq!(store.latest_generation()?, 1);
+    assert!(matches!(FileStore::open(path), Err(Error::Cancelled)));
+    fs::write(file, original).expect("restore");
+    assert_eq!(indicis::recover_ranges(path, || false)?, 2);
+    assert_eq!(indicis::recover_ranges(path, || false)?, 2);
+    search(path, 2, 1)
+}

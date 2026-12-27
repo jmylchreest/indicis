@@ -116,11 +116,17 @@ func (w *BulkWriter) checkLimit(ctx context.Context) error {
 
 // Upsert buffers a complete replacement and flushes at a limit.
 func (w *BulkWriter) Upsert(ctx context.Context, r Record) error {
+	if !r.validText() {
+		return ErrInvalid
+	}
 	return w.appendItem(ctx, r, true)
 }
 
 // Delete removes a key in stream order.
 func (w *BulkWriter) Delete(ctx context.Context, k Key) error {
+	if !k.validText() {
+		return ErrInvalid
+	}
 	return w.appendItem(ctx, k, false)
 }
 

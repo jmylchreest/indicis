@@ -34,6 +34,7 @@ type StaticQueryLimits struct {
 
 // ResourceUsage reports current retention charges and query reservations.
 type ResourceUsage struct {
+	Collections uint64
 	Primary     uint64
 	StaticCache uint64 `json:"static_cache"`
 	Derived     uint64
@@ -42,9 +43,10 @@ type ResourceUsage struct {
 }
 
 type pool struct {
-	ID     uint64          `json:"id"`
-	Limit  *uint64         `json:"limit,omitempty"`
-	Limits *ResourceLimits `json:"limits,omitempty"`
+	Admission []any           `json:"admission,omitempty"`
+	ID        uint64          `json:"id"`
+	Limit     *uint64         `json:"limit,omitempty"`
+	Limits    *ResourceLimits `json:"limits,omitempty"`
 }
 
 var nextBudget atomic.Uint64
@@ -61,6 +63,14 @@ func NewResources(limits ResourceLimits) *Budget {
 	}
 	// A legacy library requires limit. Omit it so unsupported limits fail closed.
 	return &Budget{pool{ID: nextBudget.Add(1), Limits: &limits}}
+}
+
+// NewResourcesWithWorkspace uses a distinct descriptor so older libraries reject it.
+func NewResourcesWithWorkspace(limits ResourceLimits, bytes uint64) *Budget {
+	b := NewResources(limits)
+	b.p.Admission = []any{*b.p.Limits, bytes}
+	b.p.Limits = nil
+	return b
 }
 
 // Usage returns a consistent breakdown across attached snapshots.

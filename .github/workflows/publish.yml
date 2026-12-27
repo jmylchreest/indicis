@@ -113,9 +113,17 @@ jobs:
             *) echo "Registry lookup failed ($status)" >&2; exit 1 ;;
           esac
 
+  native:
+    needs: verify
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-native.yml
+    with:
+      commit: ${{ needs.verify.outputs.commit }}
+
   first-upload:
     if: github.event_name == 'workflow_dispatch' && inputs.first_upload && needs.verify.outputs.registered == 'false'
-    needs: verify
+    needs: [verify, native]
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -134,7 +142,7 @@ jobs:
 
   publish:
     if: needs.verify.outputs.registered == 'true' && (github.event_name == 'push' || !inputs.first_upload)
-    needs: verify
+    needs: [verify, native]
     runs-on: ubuntu-latest
     environment: crates-io-trusted
     permissions:

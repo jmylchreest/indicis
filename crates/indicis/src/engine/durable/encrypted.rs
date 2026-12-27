@@ -80,4 +80,10 @@ impl<S: Storage> Storage for Encrypted<S> {
     fn remove(&mut self, name: &str) -> Result<(), Error> {
         self.inner.remove(name)
     }
+    fn leased_generations(&self) -> Result<Vec<u64>, Error> {
+        self.inner.leased_generations()
+    }
+    fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
+        self.inner.retire(generations, objects)
+    }
 }

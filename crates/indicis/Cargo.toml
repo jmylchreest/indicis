@@ -18,13 +18,23 @@ all-features = true
 workspace = true
 
 [features]
-default = ["lz4", "gzip"]
-gzip = []
+default = ["standard", "lz4", "gzip"]
+standard = ["durable", "static", "segments", "engines"]
+engines = ["trigram", "equality", "terms"]
+trigram = ["durable"]
+equality = ["durable"]
+terms = ["durable"]
+durable = ["dep:sha2", "dep:hashbrown"]
+device-hints = ["durable", "dep:libc"]
+static = ["dep:sha2","dep:flate2", "dep:crc32fast"]
+segments = ["dep:hashbrown","dep:crc32fast", "dep:flate2"]
+
+gzip = ["dep:flate2"]
 secrets = []
-providers = []
+providers = ["durable",]
 lz4 = ["dep:lz4_flex"]
 zstd = ["dep:zstd"]
-encrypted = ["dep:aes-gcm","dep:hkdf","sha2/zeroize","dep:getrandom"]
+encrypted = ["durable","dep:aes-gcm","dep:hkdf","sha2/zeroize","dep:getrandom"]
 
 [dependencies]
 lz4_flex = {workspace=true,optional=true}
@@ -34,12 +44,12 @@ hkdf = {workspace=true,optional=true}
 getrandom = {workspace=true,optional=true}
 serde.workspace = true
 serde_json.workspace = true
-flate2.workspace = true
-sha2.workspace = true
+flate2 = {workspace=true,optional=true}
+sha2 = {workspace=true,optional=true}
 tempfile.workspace = true
-crc32fast.workspace = true
+crc32fast = {workspace=true,optional=true}
 memchr.workspace = true
-hashbrown.workspace = true
+hashbrown = {workspace=true,optional=true}
 unicode-general-category.workspace = true
 zeroize.workspace = true
 
@@ -48,16 +58,195 @@ name = "provider_probe"
 required-features = ["providers"]
 
 [dev-dependencies]
+crc32fast.workspace = true
 divan = "=0.1.21"
 
 [[bench]]
 name = "candidates"
+required-features = ["segments"]
 harness = false
 
 [[bench]]
 name = "publication"
+required-features = ["static"]
 harness = false
 
 [[bench]]
 name = "resident"
+required-features = ["trigram"]
 harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[[test]]
+name = "analytics"
+required-features = ["durable"]
+
+[[test]]
+name = "durable"
+required-features = ["durable"]
+
+[[test]]
+name = "journal"
+required-features = ["durable"]
+
+[[test]]
+name = "large_generation"
+required-features = ["durable"]
+
+[[test]]
+name = "overlay"
+required-features = ["durable"]
+
+[[test]]
+name = "packed"
+required-features = ["durable"]
+
+[[test]]
+name = "paged_reader"
+required-features = ["durable"]
+
+[[test]]
+name = "partition"
+required-features = ["durable"]
+
+[[test]]
+name = "ranked_batch"
+required-features = ["durable"]
+
+[[test]]
+name = "routing"
+required-features = ["durable"]
+
+[[test]]
+name = "secondary"
+required-features = ["durable"]
+
+[[test]]
+name = "snapshot_contract"
+required-features = ["durable"]
+
+[[test]]
+name = "stream"
+required-features = ["durable"]
+
+[[test]]
+name = "walk"
+required-features = ["durable"]
+
+[[test]]
+name = "planner"
+required-features = ["engines"]
+
+[[test]]
+name = "predicates"
+required-features = ["engines"]
+
+[[test]]
+name = "resident"
+required-features = ["engines"]
+
+[[test]]
+name = "resident_memory"
+required-features = ["engines"]
+
+[[test]]
+name = "unified"
+required-features = ["engines"]
+
+[[test]]
+name = "segments"
+required-features = ["segments"]
+
+[[test]]
+name = "encrypted_journal"
+required-features = ["segments"]
+
+[[test]]
+name = "static_collection"
+required-features = ["static"]
+
+[[test]]
+name = "static_pages"
+required-features = ["static"]
+
+[[test]]
+name = "static_plans"
+required-features = ["static"]
+
+[[test]]
+name = "contract"
+required-features = ["durable", "static"]
+
+[[example]]
+name = "codec_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "commit_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "field_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "storage_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "mixed_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "update_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "history"
+required-features = ["segments"]
+
+[[example]]
+name = "disjoint"
+required-features = ["segments"]
+
+[[example]]
+name = "bench_matrix"
+required-features = ["engines"]
+
+[[example]]
+name = "residency_ratios"
+required-features = ["engines"]
+
+[[example]]
+name = "hot_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "storage_vectors"
+required-features = ["durable"]
+
+[[test]]
+name = "journal_restart"
+required-features = ["durable"]
+
+[[example]]
+name = "routing_probe"
+required-features = ["durable"]
+
+[[example]]
+name = "pack_capacity"
+required-features = ["durable"]
+
+[[example]]
+name = "storage_pressure"
+required-features = ["durable"]
+
+[[example]]
+name = "replica_pressure"
+required-features = ["durable"]
+
+[[test]]
+name = "journal_kill"
+required-features = ["durable"]

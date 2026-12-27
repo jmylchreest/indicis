@@ -66,7 +66,7 @@ pub(in crate::engine::durable) fn stage<I: IntoIterator<Item = Result<Record, Er
 }
 
 impl Writer<'_> {
-    fn consume(
+    pub(super) fn consume(
         &mut self,
         id: u64,
         mut rows: Edits,
@@ -156,6 +156,8 @@ pub fn import_stream_with_leaf_rows(
         postings: Map::new(),
     };
     let mut writer = Writer {
+        block_rows: super::layout::target(&store)?,
+        leaf_rows,
         db: Database::from_manifest(store, head, Options::default()),
         cancel: &cancel,
     };
