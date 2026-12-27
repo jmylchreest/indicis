@@ -22,36 +22,7 @@ type ReplicaTransfer struct {
 // StageReplica copies primary search data into a dedicated plaintext directory.
 // Publish the host placement only after all transfers succeed.
 func StageReplica(ctx context.Context, source, destination string, plan ReplicaTransfer) (SnapshotReport, error) {
-	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || len(plan.Digest) != 64 || plan.Generation == 0 {
-		return SnapshotReport{}, ErrInvalid
-	}
-	if plan.Partitions == nil {
-		plan.Partitions = []uint64{}
-	}
-	req := struct {
-		Op          string          `json:"op"`
-		Action      string          `json:"action"`
-		Path        string          `json:"path"`
-		Destination string          `json:"destination"`
-		Plan        ReplicaTransfer `json:"plan"`
-	}{"database_v1", "stage_replica", source, destination, plan}
-	var out struct {
-		SnapshotReport
-		Failure string
-	}
-	if _, err := native.DatabaseCall(ctx, req, &out); err != nil {
-		return SnapshotReport{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return SnapshotReport{}, err
-	}
-	if out.Failure == "busy" {
-		return SnapshotReport{}, ErrBusy
-	}
-	if out.Failure != "" || out.Generation != plan.Generation || out.RootDigest != plan.Digest {
-		return SnapshotReport{}, ErrInvalid
-	}
-	return out.SnapshotReport, nil
+	return native.StageReplica(ctx, source, destination, native.ReplicaTransfer(plan))
 }
 
 // PlacedPage includes physical object requests, returned bytes and failed attempts.

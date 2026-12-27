@@ -27,7 +27,7 @@ type PartitionReply[R any] struct {
 	Attempts, Bytes, Failures uint64
 }
 
-func SearchPartitions[R any](ctx context.Context, path string, placement *Placement, request any, access *Access) (PartitionReply[R], error) {
+func SearchPartitions[R any](ctx context.Context, path string, placement *Placement, request PartitionRequest, access *Access) (PartitionReply[R], error) {
 	var zero, reply PartitionReply[R]
 	req := struct {
 		Op        string     `json:"op"`
@@ -49,11 +49,8 @@ func SearchPartitions[R any](ctx context.Context, path string, placement *Placem
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	if reply.Failure == "expired" {
-		return zero, ErrExpiredCursor
-	}
-	if reply.Failure != "" {
-		return zero, ErrInvalid
+	if err := databaseStatus(ctx, reply.Failure); err != nil {
+		return zero, err
 	}
 	return reply, nil
 }
@@ -80,13 +77,20 @@ func RankedBatch[R any](ctx context.Context, path string, request any, access *A
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	if reply.Failure == "expired" {
-		return zero, ErrExpiredCursor
-	}
-	if reply.Failure != "" {
-		return zero, ErrInvalid
+	if err := databaseStatus(ctx, reply.Failure); err != nil {
+		return zero, err
 	}
 	return reply.Page, nil
 }
 
 type Access map[string][]string
+
+type PartitionRequest struct {
+	Generation uint64 `json:"generation"`
+	Scope      string `json:"scope"`
+	Query      any    `json:"query"`
+	Workers    int    `json:"workers"`
+	Decoded    uint64 `json:"decoded_bytes"`
+	Workspace  uint64 `json:"workspace"`
+	Cursor     string `json:"cursor,omitempty"`
+}

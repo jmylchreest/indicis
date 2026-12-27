@@ -82,22 +82,8 @@ func searchPartitions(ctx context.Context, path string, p PartitionRequest, acce
 	return PartitionPage{page.Result, page.Next, page.Stats}, nil
 }
 
-func (p PartitionRequest) wire() any {
-	type query struct {
-		Query
-		Group string `json:"group,omitempty"`
-		Stats string `json:"stats,omitempty"`
-		Width int64  `json:"width,omitempty"`
-	}
-	return struct {
-		Generation uint64 `json:"generation"`
-		Scope      string `json:"scope"`
-		Query      query  `json:"query"`
-		Workers    int    `json:"workers"`
-		Decoded    uint64 `json:"decoded_bytes"`
-		Workspace  uint64 `json:"workspace"`
-		Cursor     string `json:"cursor,omitempty"`
-	}{p.Generation, p.Scope, query{p.Query.wire(), p.Group, p.Stats, p.Width}, p.Workers, p.DecodedBytes, p.Workspace, p.Cursor}
+func (p PartitionRequest) wire() native.PartitionRequest {
+	return native.PartitionRequest{Generation: p.Generation, Scope: p.Scope, Query: RankedQuery{p.Query.wire(), p.Group, p.Stats, p.Width}, Workers: p.Workers, Decoded: p.DecodedBytes, Workspace: p.Workspace, Cursor: p.Cursor}
 }
 
 // PartitionSummaries enables or removes root-level pruning summaries.

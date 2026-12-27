@@ -91,26 +91,8 @@ func runRanges(ctx context.Context, action, path string, expected uint64, change
 	if path == "" || !utf8.ValidString(path) || (expected == 0 && action != "recover_ranges") || !changes.validText() {
 		return 0, ErrInvalid
 	}
-	var reply struct {
-		Generation uint64
-		Failure    string
-	}
-	req := dbRequest{Action: action, Path: path, Expected: expected, Changes: changes}
-	req.Op = "database_v1"
-	if _, err := native.DatabaseCall(ctx, req, &reply); err != nil {
-		return 0, err
-	}
-	switch reply.Failure {
-	case "busy":
-		return 0, ErrBusy
-	case "stale":
-		return 0, ErrStaleGeneration
-	case "":
-		if reply.Generation > expected && (action == "recover_ranges" || reply.Generation == expected+1) {
-			return reply.Generation, nil
-		}
-	}
-	return 0, ErrInvalid
+	n, _, err := native.ApplyRanges(ctx, action, path, expected, changes, nil, 0, 0)
+	return n, err
 }
 
 // ExtendRanges coalesces replacements and deletions into a shared 64 MiB
@@ -148,9 +130,7 @@ func CompactPacks(ctx context.Context, path string, names []string, apply bool) 
 	if len(names) == 0 {
 		return report, nil
 	}
-	_, err := native.DatabaseCall(ctx, map[string]any{
-		"op": "database_v1", "action": "compact_packs", "path": path, "names": names, "apply": apply,
-	}, &report)
+	err := native.Compact(ctx, path, names, apply, 0, &report)
 	return report, err
 }
 
@@ -176,9 +156,7 @@ func CompactPacksStep(ctx context.Context, path string, names []string, maxPacks
 	if len(names) == 0 {
 		return step, nil
 	}
-	_, err := native.DatabaseCall(ctx, map[string]any{
-		"op": "database_v1", "action": "compact_packs_step", "path": path, "names": names, "max_packs": maxPacks,
-	}, &step)
+	err := native.Compact(ctx, path, names, false, maxPacks, &step)
 	if err != nil {
 		return PackCompactionStep{}, err
 	}

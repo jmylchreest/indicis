@@ -87,35 +87,7 @@ func commitOutputs(ctx context.Context, action, path string, expected uint64, ch
 	if expected == 0 || path == "" || !utf8.ValidString(path) || !changes.validText() {
 		return 0, nil, ErrInvalid
 	}
-	var reply struct {
-		Generation uint64
-		Digests    []string
-		Failure    string
-	}
-	req := map[string]any{"op": "database_v1", "action": action, "path": path, "expected": expected, "changes": changes}
-	if rows > 0 {
-		req["rows"] = rows
-	} else {
-		req["outputs"] = outputs
-	}
-	if _, err := native.DatabaseCall(ctx, req, &reply); err != nil {
-		return 0, nil, err
-	}
-	switch reply.Failure {
-	case "busy":
-		return 0, nil, ErrBusy
-	case "stale":
-		return 0, nil, ErrStaleGeneration
-	}
-	if reply.Failure != "" || reply.Generation == 0 || reply.Generation != expected+1 || len(reply.Digests) != len(outputs) {
-		return 0, nil, ErrInvalid
-	}
-	for _, digest := range reply.Digests {
-		if len(digest) != 64 {
-			return 0, nil, ErrInvalid
-		}
-	}
-	return reply.Generation, reply.Digests, nil
+	return native.ApplyRanges(ctx, action, path, expected, changes, outputs, len(outputs), rows)
 }
 
 // PageLayout controls physical packing inside each v4 routing leaf.
@@ -178,9 +150,8 @@ func AppendRanges(ctx context.Context, path string, expected uint64, changes Cha
 	if path == "" || !utf8.ValidString(path) || expected == 0 || maxBytes == 0 || maxBatches == 0 || !changes.validText() {
 		return WalReceipt{}, ErrInvalid
 	}
-	var r WalReceipt
-	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "append_ranges", "path": path, "expected": expected, "changes": changes, "bytes": maxBytes, "batches": maxBatches}, &r)
-	return r, err
+	r, err := native.AppendRanges(ctx, path, expected, changes, maxBytes, maxBatches)
+	return WalReceipt(r), err
 }
 
 // SetFrequencyScratch uses external sorting for exact frequency counts on

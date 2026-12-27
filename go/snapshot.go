@@ -65,9 +65,8 @@ func InspectStorage(ctx context.Context, path string) (StorageHints, error) {
 	if path == "" || !utf8.ValidString(path) {
 		return StorageHints{}, ErrInvalid
 	}
-	var out StorageHints
-	_, err := native.DatabaseCall(ctx, map[string]string{"op": "database_v1", "action": "storage_hints", "path": path}, &out)
-	return out, err
+	h, err := native.InspectStorage(ctx, path)
+	return StorageHints(h), err
 }
 
 // SearchPacked searches a trusted, pre-authorised immutable pack. Reads are
@@ -79,12 +78,11 @@ func SearchPacked(ctx context.Context, source io.ReaderAt, size int64, generatio
 	if workspace == 0 {
 		workspace = 4 << 20
 	}
-	req := map[string]any{"op": "database_v1", "action": "search_packed", "size": size, "generation": generation, "query": q.wire(), "workspace": workspace}
 	var result struct {
 		Result
 		Generation uint64
 	}
-	if err := native.ReadPacked(ctx, source, size, req, &result); err != nil {
+	if err := native.SearchPacked(ctx, source, size, generation, q.wire(), workspace, &result); err != nil {
 		return Result{}, err
 	}
 	if result.Generation != generation {

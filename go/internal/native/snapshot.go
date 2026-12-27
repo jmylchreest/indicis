@@ -3,6 +3,8 @@ package native
 import (
 	"context"
 	"errors"
+	"io"
+	"unicode/utf8"
 )
 
 var ErrSnapshotConflict = errors.New("indicis: generation already names another snapshot")
@@ -39,15 +41,32 @@ func Snapshot(ctx context.Context, path, destination string, generation uint64, 
 	if _, err := DatabaseCall(ctx, req, &out); err != nil {
 		return SnapshotReport{}, err
 	}
-	switch out.Failure {
-	case "busy":
-		return SnapshotReport{}, ErrBusy
-	case "conflict":
-		return SnapshotReport{}, ErrSnapshotConflict
-	case "":
-		if out.Generation == generation && len(out.RootDigest) == 64 {
-			return out.SnapshotReport, nil
-		}
+	if err := databaseStatus(ctx, out.Failure); err != nil {
+		return SnapshotReport{}, err
 	}
-	return SnapshotReport{}, ErrInvalid
+	if out.Generation != generation || len(out.RootDigest) != 64 {
+		return SnapshotReport{}, ErrInvalid
+	}
+	return out.SnapshotReport, nil
+}
+
+// DeviceHints reports advisory capabilities. Nil rotation means unknown.
+type DeviceHints struct {
+	Positioned bool
+	Rotational *bool
+}
+
+// InspectStorage reports platform capabilities and optional device hints.
+func InspectStorage(ctx context.Context, path string) (DeviceHints, error) {
+	if path == "" || !utf8.ValidString(path) {
+		return DeviceHints{}, ErrInvalid
+	}
+	var out DeviceHints
+	_, err := DatabaseCall(ctx, map[string]string{"op": "database_v1", "action": "storage_hints", "path": path}, &out)
+	return out, err
+}
+
+func SearchPacked(ctx context.Context, source io.ReaderAt, size int64, generation uint64, query any, workspace uint64, out any) error {
+	req := map[string]any{"op": "database_v1", "action": "search_packed", "size": size, "generation": generation, "query": query, "workspace": workspace}
+	return ReadPacked(ctx, source, size, req, out)
 }
