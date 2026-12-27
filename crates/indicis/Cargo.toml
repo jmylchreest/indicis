@@ -21,6 +21,7 @@ workspace = true
 default = ["standard", "lz4", "gzip"]
 standard = ["durable", "static", "segments"]
 durable = ["segments", "dep:flate2"]
+device-hints = ["durable", "dep:libc"]
 static = ["dep:flate2", "dep:crc32fast"]
 segments = ["dep:crc32fast", "dep:flate2"]
 
@@ -66,3 +67,6 @@ harness = false
 [[bench]]
 name = "resident"
 harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }

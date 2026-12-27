@@ -103,6 +103,7 @@ impl Drop for ReaderLease {
 
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
+    pub(super) pack: Option<Arc<super::pack::Pack>>,
     pub(super) root: PathBuf,
     pub(super) base: Option<Arc<Base>>,
     lease: Option<File>,
@@ -121,6 +122,7 @@ impl FileStore {
         };
         Ok(Self {
             root: self.root.clone(),
+            pack: self.pack.clone(),
             base: self.base.clone(),
             lease,
             read_only: self.read_only,
@@ -157,6 +159,7 @@ impl FileStore {
         lease.try_lock().map_err(|_| Error::Cancelled)?;
         Ok(Self {
             base: Base::load(&root)?,
+            pack: None,
             root,
             lease: Some(lease),
             read_only: false,
@@ -183,6 +186,7 @@ impl FileStore {
     pub(super) const fn plain(root: PathBuf) -> Self {
         Self {
             base: None,
+            pack: None,
             root,
             lease: None,
             read_only: true,
@@ -257,6 +261,9 @@ impl Storage for FileStore {
             .collect()
     }
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if let Some(pack) = &self.pack {
+            return pack.get(name);
+        }
         let path = self.read_path(name)?;
         if !fs::symlink_metadata(&path).map_err(io)?.is_file() {
             return Err(Error::Invalid);

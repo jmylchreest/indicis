@@ -33,6 +33,8 @@ pub use ranges::commit_ranges;
 pub use ranges::{import_stream, import_stream_with_leaf_rows};
 mod routing;
 pub use routing::*;
+mod pack;
+pub use pack::{StorageHints, pack_snapshot, storage_hints};
 mod snapshot;
 pub use snapshot::*;
 mod unified;

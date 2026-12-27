@@ -19,6 +19,9 @@ pub(super) enum Action {
         expected: u64,
         changes: Changes,
     },
+    StorageHints {
+        path: String,
+    },
     SnapshotCapabilities,
     DescribeSnapshot {
         path: String,
@@ -58,6 +61,11 @@ pub(super) enum Action {
         destination: String,
         generation: u64,
         digest: String,
+    },
+    PackSnapshot {
+        path: String,
+        destination: String,
+        generation: u64,
     },
     ExportSnapshot {
         path: String,
@@ -600,6 +608,7 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             Err(Error::Expired) => failure(host, "stale"),
             Err(e) => Err(e),
         },
+        Action::StorageHints { path } => host.reply(&indicis::storage_hints(path)),
         Action::SnapshotCapabilities => host.reply(&indicis::snapshot_capabilities()),
         Action::DescribeSnapshot {
             path,
@@ -681,6 +690,15 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
             Err(Error::Cancelled) => failure(host, "busy"),
             Err(err) => Err(err),
         },
+        Action::PackSnapshot {
+            path,
+            destination,
+            generation,
+        } => match indicis::pack_snapshot(path, destination, generation, || cancelled(host)) {
+            Ok(report) => host.reply(&report),
+            Err(Error::AlreadyExists) => failure(host, "conflict"),
+            Err(err) => Err(err),
+        },
         Action::ExportSnapshot {
             path,
             destination,
@@ -700,22 +718,7 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
         Action::OpenSnapshot {
             generation,
             options,
-        } => {
-            let reader = indicis::CollectionReader::open_snapshot(
-                FileStore::open_readonly(&options.path)?,
-                generation,
-                indicis::OpenOptions {
-                    residency: options.residency,
-                    engines: options.engines,
-                    prepare: options.prepare,
-                    budget: options.budget,
-                    workspace: options.workspace,
-                    shared: options.pool.map(super::ranked::Pool::resolve).transpose()?,
-                },
-                |_, _| true,
-            )?;
-            store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
-        }
+        } => open_snapshot(host, generation, options),
         Action::OpenPaged {
             path,
             cache,
@@ -731,6 +734,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
         Action::WalkRecords { .. }
         | Action::CommitRanges { .. }
+        | Action::StorageHints { .. }
         | Action::SnapshotCapabilities
         | Action::DescribeSnapshot { .. }
         | Action::VerifyContract { .. }
@@ -739,6 +743,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::RankedBatch { .. }
         | Action::SearchPartitions { .. }
         | Action::CreateOverlay { .. }
+        | Action::PackSnapshot { .. }
         | Action::ExportSnapshot { .. }
         | Action::VerifySnapshot { .. }
         | Action::OpenUnified(_)
@@ -1095,4 +1100,21 @@ fn paged(
 struct LookupResponse {
     generation: u64,
     values: Option<std::collections::BTreeMap<String, indicis::Value>>,
+}
+
+fn open_snapshot(host: &Host, generation: u64, options: OpenUnifiedReq) -> Result<(), Error> {
+    let reader = indicis::CollectionReader::open_snapshot(
+        FileStore::open_snapshot_source(&options.path)?,
+        generation,
+        indicis::OpenOptions {
+            residency: options.residency,
+            engines: options.engines,
+            prepare: options.prepare,
+            budget: options.budget,
+            workspace: options.workspace,
+            shared: options.pool.map(super::ranked::Pool::resolve).transpose()?,
+        },
+        |_, _| true,
+    )?;
+    store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
 }

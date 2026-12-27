@@ -21,7 +21,7 @@ func ExportSnapshot(ctx context.Context, source, destination string, generation 
 	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 {
 		return SnapshotReport{}, ErrInvalid
 	}
-	return native.Snapshot(ctx, source, destination, generation, "")
+	return native.Snapshot(ctx, source, destination, generation, "", false)
 }
 
 // VerifySnapshot checks the stored bytes reachable from a retained generation.
@@ -30,7 +30,7 @@ func VerifySnapshot(ctx context.Context, source string, generation uint64) (Snap
 	if source == "" || !utf8.ValidString(source) || generation == 0 {
 		return SnapshotReport{}, ErrInvalid
 	}
-	return native.Snapshot(ctx, source, "", generation, "")
+	return native.Snapshot(ctx, source, "", generation, "", false)
 }
 
 // CreateOverlay forks one trusted plaintext snapshot into an empty private directory.
@@ -41,5 +41,30 @@ func CreateOverlay(ctx context.Context, source, destination string, generation u
 	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 || len(digest) != 64 {
 		return SnapshotReport{}, ErrInvalid
 	}
-	return native.Snapshot(ctx, source, destination, generation, digest)
+	return native.Snapshot(ctx, source, destination, generation, digest, false)
+}
+
+// PackSnapshot publishes a new immutable file for OpenSnapshot. The source
+// must support leases. Authenticate the file before distributing it.
+func PackSnapshot(ctx context.Context, source, destination string, generation uint64) (SnapshotReport, error) {
+	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 {
+		return SnapshotReport{}, ErrInvalid
+	}
+	return native.Snapshot(ctx, source, destination, generation, "", true)
+}
+
+// StorageHints reports advisory capabilities. Nil rotation means unknown.
+type StorageHints struct {
+	Positioned bool
+	Rotational *bool
+}
+
+// InspectStorage reports platform capabilities and optional device hints.
+func InspectStorage(ctx context.Context, path string) (StorageHints, error) {
+	if path == "" || !utf8.ValidString(path) {
+		return StorageHints{}, ErrInvalid
+	}
+	var out StorageHints
+	_, err := native.DatabaseCall(ctx, map[string]string{"op": "database_v1", "action": "storage_hints", "path": path}, &out)
+	return out, err
 }

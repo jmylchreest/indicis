@@ -1,0 +1,40 @@
+//! Packed snapshots retain the verified generation and reject damaged data.
+use indicis::{
+    CollectionReader, Error, FileStore, OpenOptions, Record, Request, Weights, import_stream,
+    pack_snapshot,
+};
+#[test]
+fn pack_integrity() {
+    let src = tempfile::tempdir().expect("src");
+    let tmp = tempfile::tempdir().expect("tmp");
+    let pack = tmp.path().join("test.pack");
+    import_stream(
+        src.path(),
+        Weights::default(),
+        [Ok(Record::new("n", "1", "hello"))],
+        tmp.path(),
+        || false,
+    )
+    .expect("import");
+    let write = |stop| pack_snapshot(src.path(), &pack, 1, || stop);
+    assert!(matches!(write(true), Err(Error::Cancelled)));
+    assert!(!pack.exists());
+    write(false).expect("pack");
+    assert!(matches!(write(false), Err(Error::AlreadyExists)));
+    let search = || {
+        let mut reader = CollectionReader::open_snapshot(
+            FileStore::open_snapshot_source(&pack)?,
+            1,
+            OpenOptions::default(),
+            |_, _| true,
+        )?;
+        reader.search(&Request::literal("hello"))
+    };
+    assert_eq!(search().expect("read").total, 1);
+    let mut bytes = std::fs::read(&pack).expect("read");
+    bytes[0] ^= 1;
+    std::fs::write(&pack, &bytes).expect("damage");
+    assert!(search().is_err());
+    std::fs::write(&pack, &bytes[..12]).expect("truncate");
+    assert!(search().is_err());
+}

@@ -4,6 +4,7 @@
 
 ### Added
 
+- [Immutable packs](docs/embedded.md#immutable-snapshot-packs) combine a verified generation into a single file. Rust and Go also report advisory storage capabilities.
 - [Stream imports](docs/stream-import.md#tune-initial-leaf-size) can create smaller initial leaves to reduce bytes rewritten by scattered edits. Rust, Go and the CLI keep the existing default.
 - Lazy, budgeted and full readers can [project records by key in batches](docs/embedded.md#read-a-record-by-key) from a pinned v4 binary snapshot in Rust and Go.
 - [Native builds](crates/native/README.md#ranked-storage-codecs) can opt into LZ4 and gzip with the `ranked-codecs` feature. Standalone builds keep their current default.

@@ -126,6 +126,8 @@ impl Batch {
 pub const fn build_capabilities() -> &'static [&'static str] {
     &[
         "search",
+        #[cfg(feature = "device-hints")]
+        "device-hints",
         #[cfg(feature = "segments")]
         "segments",
         #[cfg(feature = "durable")]

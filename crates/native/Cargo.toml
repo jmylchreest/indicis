@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 ranked-codecs = ["indicis/lz4", "indicis/gzip"]
+device-hints = ["indicis/device-hints"]
 
 [dependencies]
 indicis = { default-features = false, features = ["standard"], path = "../indicis", version = "0.2.0" }

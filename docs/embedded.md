@@ -433,3 +433,13 @@ Each call uses the pinned generation. To combine separate calls use a
 fixed snapshot or coordinate refresh and check generation numbers. For a
 page of ranked hits prefer selecting fields during search. Individual
 lookups can repeatedly decode the same leaf.
+
+## Immutable snapshot packs
+
+Use Rust `pack_snapshot` or Go `PackSnapshot` with a source directory, a **new file** and a generation. The exporter leases the source, verifies the reachable objects, writes each once, syncs the temporary pack and publishes it without overwriting. It syncs the containing directory on Unix. The writer retains one index entry per distinct object. The report counts logical bytes before the pack index.
+
+Authenticate the entire file before opening it. Keep it immutable for the reader's lifetime. Use Go `OpenSnapshot` or pass `FileStore::open_snapshot_source(path)?` to Rust `CollectionReader::open_snapshot`. Only fixed-generation access is supported. Unix and Windows readers share one file handle per store. Each lookup searches a sorted trailer, reading up to 40 adjacent entries together, and checks the selected object's digest. Internal checks detect damage. They cannot establish who published a pack.
+
+The experimental IPACK001 format concatenates object bytes, then sorted 80-byte entries containing SHA-256 of the logical name, offset and length as little-endian u64, and SHA-256 of the stored bytes. The last 16 bytes contain the little-endian index offset and eight magic bytes. Prefer directories for incremental publication.
+
+Rust `storage_hints` and Go `InspectStorage` report positioned access support. The optional `device-hints` feature enables Linux queue rotation reporting. Unknown is normal for virtual and remote storage. The result cannot determine latency or durability. It never changes sync policy.

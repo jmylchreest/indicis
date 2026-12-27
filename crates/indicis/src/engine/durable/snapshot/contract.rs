@@ -324,6 +324,7 @@ fn walk(
         inv.required.insert(encoding(level).into());
     }
     let mut transfer = Transfer {
+        pack: None,
         source,
         destination: None,
         report: SnapshotReport::default(),

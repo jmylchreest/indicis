@@ -43,6 +43,18 @@ func TestOpenSnapshot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(path, "leases")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("unexpected lease directory", err)
 	}
+	pack := filepath.Join(t.TempDir(), "data.pack")
+	if _, err := PackSnapshot(ctx, path, pack, 2); err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenSnapshot(ctx, pack, 2, OpenOptions{Residency: ResidencyLazy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if hits, _, err := r.Search(ctx, Query{Text: "original"}); err != nil || hits.Total != 1 {
+		t.Fatal(hits, err)
+	}
 	if _, err := OpenSnapshot(ctx, path, 0, OpenOptions{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
