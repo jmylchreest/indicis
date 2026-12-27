@@ -53,3 +53,23 @@ frame only on clean end of input. Errors abort staging. Event 7 polls
 cancellation. No partial handle or resume token survives the call.
 
 Use a dedicated release toolchain with the same installed components as the verification job. Installing Rust sources can change embedded standard library paths and consequently the compiled bytes. On a mismatch, CI retains the rebuilt libraries for one day. Verify the workflow revision and artifact digest before inspecting them. Only use artifacts produced from reviewed source and require a fresh successful comparison before merging.
+
+## Ranked storage codecs
+
+For a standalone build matching the standard ranked Rust and CLI codecs, run
+`cargo build --release --locked -p indicis-native --features ranked-codecs`
+or `INDICIS_RANKED_CODECS=1 scripts/build-purego`. Use a separate
+`INDICIS_LIB_DIR` for local builds. Record the flag with the artifact.
+
+The minimal standalone build has no ranked compression features and writes
+plain blocks. The opt-in build can read plain, LZ4 and legacy gzip blocks.
+New stores default to LZ4. Existing stores can retain their saved setting.
+Cargo unifies features of shared dependencies when building multiple
+packages together. Building the CLI alongside native can therefore enable
+codecs even without the flag. Build the native package alone for predictable
+minimal artifacts.
+
+Upgrade every reader and maintenance tool before publishing compressed
+objects. Stage new data separately. Retain the prior store and compatible
+binary together for rollback. A minimal reader cannot decode LZ4 or gzip.
+The flag does not change published Go modules or enable encryption.

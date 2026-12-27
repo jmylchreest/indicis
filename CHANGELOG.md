@@ -4,6 +4,8 @@
 
 ### Added
 
+- [Native builds](crates/native/README.md#ranked-storage-codecs) can opt into LZ4 and gzip with the `ranked-codecs` feature. Standalone builds keep their current default.
+
 - [Static readers](docs/static.md#query-input-and-errors) enforce analysed query budgets across Rust, Go and the browser. Browser queries report excessive input and fuzzy expansion with `RangeError`.
 - [Ranked writers](docs/capacity.md#ranked-record-and-frame-boundaries) split oversized blocks before storage, check compressed frame sizes and build repeated fragment masks once per uniform group of 64 rows.
 
