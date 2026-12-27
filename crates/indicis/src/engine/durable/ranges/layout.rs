@@ -294,10 +294,19 @@ pub struct HeatThresholds {
     pub cold: u64,
 }
 
+/// Return the stable v4 routing root for grouping independent changes.
+/// Leaf splits preserve the root. This hint does not validate a key or
+/// authorise reordering changes across visibility boundaries.
+#[must_use]
+pub fn range_root(namespace: &str, id: &str) -> u64 {
+    hash(namespace, id) % BASE
+}
+
 impl RangeHeat {
     /// Charge a key to its exact v4 root and return the slot.
     pub fn record(&mut self, namespace: &str, id: &str, cost: u64) -> u64 {
-        let slot = hash(namespace, id) % BASE;
+        let slot = range_root(namespace, id);
+        #[allow(clippy::cast_possible_truncation)] // The routing root uses only five bits.
         let value = &mut self.scores[slot as usize];
         *value = value.saturating_add(cost);
         slot

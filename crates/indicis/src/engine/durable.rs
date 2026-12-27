@@ -40,7 +40,7 @@ pub use ranges::{
 };
 pub use ranges::{
     HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
-    configure_pages, import_stream, import_stream_with_leaf_rows, repack_range,
+    configure_pages, import_stream, import_stream_with_leaf_rows, range_root, repack_range,
 };
 mod routing;
 pub use routing::*;
@@ -983,6 +983,7 @@ impl<S: Storage> Database<S> {
         let start = std::time::Instant::now();
         let raw = binary::encode(rows)?;
         m.add(start, |s| &mut s.encode_ns);
+        m.count(raw.len() as u64, |s| &mut s.leaf_encoded_bytes);
         let start = std::time::Instant::now();
         let result = codec::encode(raw, level);
         m.add(start, |s| &mut s.codec_ns);
@@ -1076,7 +1077,13 @@ impl<S: Storage> Database<S> {
         // The newest page is an independent authenticated object. Older pages
         // stay large to preserve compression and bound directory growth.
         let sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
-        self.pack_rows(&mut chunks, sorted, compact || blocks.is_empty(), None)?;
+        self.pack_rows(
+            &mut chunks,
+            sorted,
+            compact || blocks.is_empty(),
+            None,
+            &mut ranges::Reuse::default(),
+        )?;
         Ok(chunks)
     }
     fn pack_rows(
@@ -1085,7 +1092,19 @@ impl<S: Storage> Database<S> {
         mut sorted: Vec<&Record>,
         compact: bool,
         monitor: Option<&ranges::Monitor>,
+        reuse: &mut ranges::Reuse,
     ) -> Result<(), Error> {
+        let mut pack = |part: &[&Record]| {
+            if let Some(block) = reuse.take(part) {
+                if let Some(m) = monitor {
+                    m.count(1, |s| &mut s.reused_blocks);
+                }
+                chunks.push(block);
+                Ok(())
+            } else {
+                self.pack_chunk(chunks, part, monitor)
+            }
+        };
         sorted.sort_unstable_by(|a, b| {
             b.time
                 .cmp(&a.time)
@@ -1102,7 +1121,7 @@ impl<S: Storage> Database<S> {
         for row in sorted {
             let length = binary::estimated_size(row);
             if !part.is_empty() && (size + length >= CHUNK || part.len() >= capacity) {
-                self.pack_chunk(chunks, &part, monitor)?;
+                pack(&part)?;
                 capacity = binary::ROWS;
                 part.clear();
                 size = 2;
@@ -1111,7 +1130,7 @@ impl<S: Storage> Database<S> {
             size += length;
         }
         if !part.is_empty() {
-            self.pack_chunk(chunks, &part, monitor)?;
+            pack(&part)?;
         }
         Ok(())
     }

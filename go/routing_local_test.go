@@ -23,6 +23,9 @@ func TestAdaptiveRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if _, err := RangeRoot(Key{Namespace: "n", ID: "\xff"}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
 	var edits Changes
 	for i := 0; i < 512; i++ {
 		edits.Records = append(edits.Records, Record{Namespace: "ns", ID: strconv.Itoa(i), Text: "needle"})
@@ -50,6 +53,10 @@ func TestAdaptiveRouting(t *testing.T) {
 		location, err := db.Locate(ctx, Key{Namespace: r.Namespace, ID: r.ID})
 		if err != nil || location.Generation != routing.Generation {
 			t.Fatal(location, err)
+		}
+		root, e := RangeRoot(Key{Namespace: r.Namespace, ID: r.ID})
+		if e != nil || root != location.Partition%32 {
+			t.Fatal(root, location, e)
 		}
 		counts[location.Partition]++
 	}
@@ -676,6 +683,9 @@ func TestCheckpointGroups(t *testing.T) {
 		t.Fatal(e)
 	}
 	stats, e := async.Stats()
+	if e == nil && (stats.LeafVisits == 0 || stats.LeafDecodedBytes == 0 || stats.LeafEncodedBytes == 0) {
+		t.Fatal(stats)
+	}
 	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.JournalFiles != 2 || stats.JournalBytes == 0 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.ObjectFiles == 0 || stats.ObjectFiles >= stats.Objects || stats.ObjectBytes == 0 || stats.ObjectNS < stats.ObjectSyncNS || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 || stats.PublisherWaitNS == 0 {
 		t.Fatal(stats, e)
 	}

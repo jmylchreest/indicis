@@ -6,6 +6,8 @@
 
 - Rust and Go [bulk writers](docs/bulk-writes.md) keep independent deletes and upserts in the same batch. An upsert following a pending delete of the same key still starts a new batch.
 
+- Version four checkpoints can reuse verified, unchanged record blocks during leaf rewrites. Rust and Go expose [routing hints and checkpoint counters](docs/embedded.md#grouping-independent-writes) for tuning mixed updates.
+
 ## 0.3.0-rc.2
 
 ### Added

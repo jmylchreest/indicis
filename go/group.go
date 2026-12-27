@@ -251,6 +251,10 @@ type GroupStats struct {
 	StageNS              uint64 `json:"stage_ns"`
 	RoutingNS            uint64 `json:"routing_ns"`
 	LeafReadNS           uint64 `json:"leaf_read_ns"`
+	LeafVisits           uint64 `json:"leaf_visits"`
+	LeafDecodedBytes     uint64 `json:"leaf_decoded_bytes"`
+	LeafEncodedBytes     uint64 `json:"leaf_encoded_bytes"`
+	ReusedBlocks         uint64 `json:"reused_blocks"`
 	PackNS               uint64 `json:"pack_ns"`
 	EncodeNS             uint64 `json:"encode_ns"`
 	CodecNS              uint64 `json:"codec_ns"`

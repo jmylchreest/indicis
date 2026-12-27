@@ -35,6 +35,14 @@ pub struct GroupStats {
     pub routing_ns: u64,
     /// Reading, decoding and validating old leaves.
     pub leaf_read_ns: u64,
+    /// Existing leaves visited by checkpoint rewrites, counting repeat visits.
+    pub leaf_visits: u64,
+    /// Uncompressed record block bytes read while rewriting leaves.
+    pub leaf_decoded_bytes: u64,
+    /// Binary record bytes encoded before compression during checkpoint construction.
+    pub leaf_encoded_bytes: u64,
+    /// Verified record blocks reused without encoding during checkpoint construction.
+    pub reused_blocks: u64,
     /// Packing records including block creation, compression and indexing.
     pub pack_ns: u64,
     /// Binary record encoding before compression.
@@ -154,6 +162,19 @@ impl Monitor {
         s.objects = s.objects.saturating_add(objects);
         s.object_files = s.object_files.saturating_add(1);
         s.object_bytes = s.object_bytes.saturating_add(bytes as u64);
+        drop(state);
+    }
+    pub(in super::super::super) fn count(
+        &self,
+        amount: u64,
+        field: impl FnOnce(&mut GroupStats) -> &mut u64,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = field(&mut state.stats);
+        *value = value.saturating_add(amount);
         drop(state);
     }
     pub(in super::super::super) fn add(

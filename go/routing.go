@@ -2,10 +2,30 @@ package indicis
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"unicode/utf8"
 
 	"github.com/jmylchreest/indicis/go/internal/native"
 )
+
+// RangeRoot returns the v4 routing root for planning independent write batches.
+// It stays stable across leaf splits. Use Locate for the current leaf.
+// Only group edits across checkpoints when intermediate visibility permits it.
+func RangeRoot(key Key) (uint64, error) {
+	if !key.validText() || len(key.Namespace) == 0 || len(key.Namespace) > 256 || len(key.ID) == 0 || len(key.ID) > 1024 {
+		return 0, ErrInvalid
+	}
+	// Match durable/routing.rs, including the namespace length in bytes.
+	h := sha256.New()
+	var length [8]byte
+	binary.LittleEndian.PutUint64(length[:], uint64(len(key.Namespace)))
+	h.Write(length[:])
+	h.Write([]byte(key.Namespace))
+	h.Write([]byte(key.ID))
+	var sum [sha256.Size]byte
+	return uint64(h.Sum(sum[:0])[0] & 31), nil
+}
 
 // Partition reports the stable leaf ID, optional parent ID, bit depth and live row and block counts.
 type Partition = native.Partition

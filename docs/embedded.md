@@ -721,6 +721,40 @@ in `journal_promotions` (Go `InlineGroups` and `JournalPromotions`).
 Compare `journal_bytes` and receipt latency under your workload using
 the [adaptive journal probe](benchmarks/modular-storage.md#adaptive-checkpoint-journals).
 
+#### Grouping independent writes
+
+For a bounded offline batch, compute the top-level v4 routing slot with
+Rust `indicis::range_root(namespace, id)` or Go `indicis.RangeRoot(key)`.
+The Go function returns a slot and an error for invalid keys. The Rust
+function accepts borrowed strings and leaves key validation to the writer.
+The slot stays constant when leaves split or merge. Use the normal routing
+API for the current leaf.
+
+Group independent edits by slot before forming checkpoints when the order
+of intermediate snapshots is unimportant. Keep input order within a slot.
+An edit that changes a key can touch two slots. Keep both halves together
+and preserve dependencies between edits. Reordering such groups solely by
+the old key is safe only when their new keys are independent. For online
+streams, use arrival order unless the application can prove independence.
+Larger checkpoints trade fewer revisits for more buffered data and longer
+waits for visibility. The writer never reorders the checkpoint sequence.
+
+The v4 writer still reads and verifies every block of each affected leaf.
+When the target layout produces the exact same sequence of unchanged rows
+with a compatible codec, the writer can reuse that block without encoding
+it again. This check uses the original in-memory records and only lasts
+for the current leaf. It needs no on-disk metadata or conversion.
+
+Rust `GroupStats` reports `leaf_visits` including revisits,
+`leaf_decoded_bytes` for uncompressed input, `leaf_encoded_bytes`
+before compression, and `reused_blocks` for skipped encodes. The Go
+names are `LeafVisits`, `LeafDecodedBytes`, `LeafEncodedBytes`
+and `ReusedBlocks`. Use a matching native library. These counters cover
+construction and exclude verification reads. Compare with `object_bytes`
+for newly installed object payload, and account for journal writes,
+manifest files, pack headers and filesystem overhead separately.
+See the [burst measurements](benchmarks/modular-storage.md#v4-checkpoint-bursts).
+
 #### Packed checkpoint objects
 
 Enable packing per writer with Go `CheckpointOptions.Packed` or Rust

@@ -1142,3 +1142,99 @@ p95/p99/max of 88.90/138.55/264.79 ms in mixed mode and
 59.15/91.90/1,254.43 ms with pacing. The slowest paced round included
 a 1,181 ms replacement log sync. Pacing does not guarantee a bound.
 Keep durability barriers enabled.
+
+### Disjoint bulk changes
+
+On Linux amd64, seed 1,000 records in namespace n with IDs old0 through
+old999. Use the default Go bulk writer to alternate deletion of each old
+ID with insertion of new0 through new999. Flush once at the end. Measure
+the increase in regular file lengths without collection. With the same
+RC2 native library, the original SDK made 1,001 commits and added
+24,843,913 bytes. Tracking pending deleted keys made one commit and added
+59,032 bytes, identical to submitting all independent upserts before the
+deletes. Both searches returned 1,000 replacements and no old records.
+See [bulk visibility](../bulk-writes.md) before relying on automatic
+flush boundaries.
+
+### V4 checkpoint bursts
+
+Build and run the Linux matrix with these commands.
+
+```sh
+cargo build --locked --release -p indicis --example burst_probe
+python3 scripts/burst-capacity.py --kind mixed
+python3 scripts/burst-capacity.py --batch 512
+```
+
+Each process imports and verifies 65,536 records in 32 unsplit roots
+with 128 rows per block. One change group replaces a stable key, replaces
+a key with a new identity, deletes a key or updates a hot key. The skew
+workload cycles through 64 keys. Mixed interleaves the four operations.
+Each submission is one checkpoint with incremental verification and
+packed objects. The probe waits for publication, checks a pinned reader,
+measures 101 point reads, reopens through recovery and checks every live
+record against the expected revision. A separate process interruption
+test exercises recovery during construction, publication and collection.
+
+The following runs used input order and a limit of 512 groups. Encoded
+MB compares the original packing path with the same counters against
+verified block reuse. Decoded and encoded sizes are uncompressed. Object
+MB measures newly installed payload excluding journal and pack headers.
+All byte figures use decimal MB.
+
+| Workload | Groups | Unique leaves | Visits | Decoded MB | Encoded MB before / after | Reused blocks | Object MB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Stable keys | 1,000 | 32 | 64 | 23.97 | 23.98 / 14.93 | 409 | 1.76 |
+| Stable keys | 10,000 | 32 | 640 | 240.26 | 240.32 / 149.78 | 4,102 | 18.66 |
+| Key churn | 1,000 | 32 | 64 | 23.97 | 23.98 / 23.09 | 38 | 2.43 |
+| Key churn | 10,000 | 32 | 640 | 240.26 | 240.32 / 232.11 | 360 | 25.53 |
+| Deletes | 1,000 | 32 | 64 | 23.88 | 23.70 / 22.81 | 38 | 2.37 |
+| Deletes | 10,000 | 32 | 640 | 221.92 | 220.09 / 211.90 | 350 | 22.13 |
+| Skew | 1,000 | 30 | 60 | 22.47 | 22.47 / 1.41 | 932 | 0.51 |
+| Skew | 10,000 | 30 | 600 | 224.71 | 224.71 / 14.05 | 9,320 | 5.13 |
+
+Immutable object deduplication already avoided installing identical
+blocks. Reuse saves encoding work. It does not change installed bytes
+for a fixed checkpoint sequence or bypass leaf validation. Deleting
+keys often shifts later block boundaries and prevents reuse.
+
+Mixed input was 0.177 MB for 1,000 groups and 1.773 MB for 10,000,
+measured as serialised Changes including repeated operations. Prefix
+uses a stable sort on the original key's root. New churn IDs occupy
+a separate domain. This ordering would be unsafe for arbitrary dependent
+edits. Retained growth counts each inode once, including pack overhead
+and generation files. It excludes temporary writes, deleted journals
+and filesystem metadata. RSS includes import and verification. Times
+are single shared-host samples and include the wait for publication.
+
+| Workload | Groups | Limit | Order | Visits | Encoded MB | Object MB | Growth MB | Time s | Point p95 µs | Peak MiB |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| mixed | 1,000 | 512 | input | 64 | 22.31 | 2.37 | 2.46 | 1.55 | 585 | 22.0 |
+| mixed | 1,000 | 512 | prefix | 64 | 12.37 | 1.51 | 1.57 | 1.02 | 518 | 22.2 |
+| mixed | 1,000 | 4,096 | input | 32 | 11.66 | 1.23 | 1.28 | 0.88 | 452 | 23.0 |
+| mixed | 10,000 | 512 | input | 640 | 220.48 | 24.40 | 25.34 | 17.91 | 380 | 22.7 |
+| mixed | 10,000 | 512 | prefix | 618 | 27.78 | 6.85 | 7.13 | 8.23 | 515 | 22.9 |
+| mixed | 10,000 | 4,096 | input | 96 | 35.01 | 3.89 | 4.03 | 2.58 | 1477 | 26.6 |
+| mixed | 10,000 | 4,096 | prefix | 96 | 13.51 | 1.93 | 2.01 | 2.63 | 425 | 27.9 |
+| delete | 10,000 | 512 | input | 640 | 211.90 | 22.13 | 23.04 | 12.38 | 320 | 22.6 |
+| delete | 10,000 | 512 | prefix | 51 | 16.75 | 1.74 | 1.87 | 1.65 | 654 | 23.4 |
+| stable | 10,000 | 512 | input | 640 | 149.78 | 18.66 | 19.34 | 10.18 | 446 | 22.6 |
+| stable | 10,000 | 512 | prefix | 51 | 18.88 | 2.22 | 2.35 | 1.97 | 508 | 23.6 |
+| skew | 10,000 | 4,096 | input | 90 | 2.11 | 0.77 | 0.80 | 0.87 | 378 | 22.5 |
+| skew | 10,000 | 4,096 | prefix | 32 | 0.75 | 0.27 | 0.29 | 0.39 | 379 | 22.2 |
+| churn | 10,000 | 4,096 | input | 96 | 36.08 | 4.01 | 4.17 | 2.64 | 433 | 31.6 |
+| churn | 10,000 | 4,096 | prefix | 96 | 15.79 | 2.26 | 2.34 | 7.89 | 569 | 32.8 |
+
+For the 10,000 mixed groups, moving from 512 to 4,096 groups per checkpoint
+in input order cut revisits from 608 to 64. Adding prefix grouping at
+4,096 reduced growth again, from 4.03 to 2.01 MB. The latter two
+runs had similar elapsed times. A larger checkpoint uses more memory
+and can delay visibility. Use the smallest checkpoint that meets the
+workload's throughput and visibility goals.
+
+At 512 groups, grouping stable updates or deletes reduced visits from
+640 to 51. Key churn still scattered the new IDs across roots. Its
+grouped sample took longer despite writing fewer bytes. Sync latency
+varied across runs. A competing-build delete sample took 57.23 s
+including 24.88 s of file sync, compared with 12.38 s on replay.
+Use repeat runs on the intended storage before changing defaults.

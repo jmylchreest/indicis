@@ -188,6 +188,10 @@ name = "commit_probe"
 required-features = ["durable"]
 
 [[example]]
+name = "burst_probe"
+required-features = ["durable"]
+
+[[example]]
 name = "field_probe"
 required-features = ["durable"]
 

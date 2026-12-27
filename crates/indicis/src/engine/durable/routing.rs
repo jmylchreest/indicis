@@ -213,7 +213,13 @@ impl<S: Storage> Database<S> {
                     if group.len() == block.count {
                         blocks.push(block.clone());
                     } else {
-                        self.pack_rows(blocks, group, false, None)?;
+                        self.pack_rows(
+                            blocks,
+                            group,
+                            false,
+                            None,
+                            &mut super::ranges::Reuse::default(),
+                        )?;
                     }
                 }
             }

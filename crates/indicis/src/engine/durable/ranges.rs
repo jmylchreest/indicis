@@ -4,6 +4,8 @@ mod group;
 pub(super) use group::Monitor;
 pub use group::*;
 mod layout;
+mod reuse;
+pub(super) use reuse::Reuse;
 mod stream;
 mod wal;
 pub use layout::*;
@@ -348,6 +350,15 @@ impl Writer<'_> {
     }
 
     fn build(&mut self, id: u64, rows: Edits) -> Result<Option<String>, Error> {
+        self.build_with(id, rows, Reuse::default())
+    }
+
+    fn build_with(
+        &mut self,
+        id: u64,
+        rows: Edits,
+        mut reuse: Reuse,
+    ) -> Result<Option<String>, Error> {
         self.check()?;
         if rows.is_empty() {
             return Ok(None);
@@ -356,6 +367,7 @@ impl Writer<'_> {
             if marker(id).ilog2() >= MAX_DEPTH {
                 return Err(Error::Limit);
             }
+            drop(reuse);
             let [a, b] = children(id);
             let [left, right] = divide(id, rows);
             Node::Branch([self.build(a, left)?, self.build(b, right)?])
@@ -369,13 +381,18 @@ impl Writer<'_> {
                 while !rest.is_empty() {
                     self.check()?;
                     let (part, next) = rest.split_at(self.block_rows.end(rest));
-                    self.db
-                        .pack_rows(&mut blocks, part.to_vec(), false, monitor.as_deref())?;
+                    self.db.pack_rows(
+                        &mut blocks,
+                        part.to_vec(),
+                        false,
+                        monitor.as_deref(),
+                        &mut reuse,
+                    )?;
                     rest = next;
                 }
             } else {
                 self.db
-                    .pack_rows(&mut blocks, records, true, monitor.as_deref())?;
+                    .pack_rows(&mut blocks, records, true, monitor.as_deref(), &mut reuse)?;
             }
             if let Some((m, start)) = packing {
                 m.add(start, |s| &mut s.pack_ns);
@@ -447,10 +464,13 @@ impl Writer<'_> {
         insert_only: bool,
     ) -> Result<Option<String>, Error> {
         let reading = self.db.store.clock();
+        let mut decoded = 0u64;
         let mut rows = Edits::new();
         let mut staged = None;
         let mut count = 0usize;
         let expected = entry.rows;
+        let cache = entry.count > 1 && expected <= binary::ROWS && !insert_only;
+        let mut reuse = Reuse::default();
         let mut todo = vec![entry];
         let mut mask = vec![0u64; 256];
         let mut bytes = 0usize;
@@ -467,7 +487,10 @@ impl Writer<'_> {
             for block in directory::read(&self.db.store, &page)? {
                 self.check()?;
                 block.validate()?;
-                let batch = decode(&read_block(&self.db.store, &block)?, &block)?;
+                let raw = read_block(&self.db.store, &block)?;
+                decoded = decoded.saturating_add(raw.len() as u64);
+                let batch = decode(&raw, &block)?;
+                drop(raw);
                 if super::fingerprint(batch.iter().map(AsRef::as_ref), &self.db.head.weights)
                     != block.grams
                 {
@@ -477,6 +500,9 @@ impl Writer<'_> {
                     *word |= bits;
                 }
                 count = count.checked_add(batch.len()).ok_or(Error::Limit)?;
+                if cache && staged.is_none() {
+                    reuse.remember(block, &batch, self.db.compression());
+                }
                 for row in batch {
                     self.db.head.weights.check_record(&row)?;
                     if !belongs(id, hash(&row.namespace, &row.id)) {
@@ -493,6 +519,7 @@ impl Writer<'_> {
                 // Repartition a legacy oversized leaf incrementally. Flush only
                 // between blocks so a single valid large record always fits.
                 if count < expected && (rows.len() >= binary::ROWS || bytes >= TARGET) {
+                    reuse = Reuse::default();
                     staged = self.edit(id, staged, std::mem::take(&mut rows), true)?;
                     bytes = 0;
                 }
@@ -503,6 +530,8 @@ impl Writer<'_> {
         }
         if let Some((m, start)) = reading {
             m.add(start, |s| &mut s.leaf_read_ns);
+            m.count(1, |s| &mut s.leaf_visits);
+            m.count(decoded, |s| &mut s.leaf_decoded_bytes);
         }
         if staged.is_some() {
             staged = self.edit(id, staged, rows, true)?;
@@ -517,7 +546,7 @@ impl Writer<'_> {
                 rows.remove(&key);
             }
         }
-        self.build(id, rows)
+        self.build_with(id, rows, reuse)
     }
 }
 

@@ -195,3 +195,73 @@ fn corrupt_staged_pack_blocks_recovery_until_repaired() -> Result<(), Error> {
     assert_eq!(indicis::recover_ranges(path, || false)?, 2);
     search(path, 2, 1)
 }
+
+#[test]
+fn reuse_requires_identical_rows_and_boundaries() -> Result<(), Error> {
+    let mut oracle = None;
+    for original in [64, 4] {
+        let dir = tempfile::tempdir().expect("store");
+        let tmp = tempfile::tempdir().expect("scratch");
+        let path = dir.path();
+        // One root with 16 pages, or a single original page that must be split.
+        let mut heat = indicis::RangeHeat::default();
+        let ids: Vec<_> = (0..)
+            .map(|i| format!("{i:06}"))
+            .filter(|id| heat.record("n", id, 0) == 0)
+            .take(64)
+            .collect();
+        indicis::configure_block_rows(path, original)?;
+        import_stream(
+            path,
+            Weights::default(),
+            ids.iter().map(|id| Ok(Record::new("n", id.clone(), "old"))),
+            tmp.path(),
+            || false,
+        )?;
+        indicis::configure_block_rows(path, 4)?;
+        let mut pinned = CollectionReader::open_snapshot(
+            FileStore::open_snapshot_source(path)?,
+            1,
+            OpenOptions::default(),
+            |_, _| true,
+        )?;
+        let w = GroupWriter::open_with_layout(
+            path,
+            1,
+            GroupOptions {
+                requests: 1,
+                bytes: 65536,
+                delay: Duration::ZERO,
+                policy: GroupPolicy::AsyncCheckpointed {
+                    batches: 1,
+                    bytes: 65536,
+                    interval: Duration::from_secs(1),
+                },
+            },
+            true,
+            CheckpointLayout {
+                parallel: true,
+                packed: true,
+            },
+        )?;
+        // Change a non-leading key. Matching only the first key would lose this edit.
+        w.commit(Changes {
+            records: vec![Record::new("n", ids[1].clone(), "needle")],
+            delete: vec![],
+        })?;
+        assert_eq!(w.flush()?, 2);
+        let stats = w.stats();
+        assert_eq!(stats.leaf_visits, 1);
+        assert_eq!(stats.reused_blocks, if original == 4 { 15 } else { 0 });
+        assert!(stats.leaf_decoded_bytes > 0 && stats.leaf_encoded_bytes > 0);
+        drop(w);
+        assert_eq!(pinned.search(&Request::literal("old"))?.total, 64);
+        search(path, 2, 1)?;
+        let digest = verify_snapshot(path, 2, || false)?.root_digest;
+        if let Some(previous) = &oracle {
+            assert_eq!(previous, &digest);
+        }
+        oracle = Some(digest);
+    }
+    Ok(())
+}
