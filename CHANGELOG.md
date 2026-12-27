@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Rust and Go [bulk writers](docs/bulk-writes.md) keep independent deletes and upserts in the same batch. An upsert following a pending delete of the same key still starts a new batch.
+
 ## 0.3.0-rc.2
 
 ### Added

@@ -3,6 +3,7 @@ package indicis
 import (
 	"context"
 	"encoding/json"
+	"strings"
 )
 
 // BulkOptions limits the operation count and summed JSON item sizes (including
@@ -17,6 +18,7 @@ type BulkWriter struct {
 	generation uint64
 	options    BulkOptions
 	pending    bulkChanges
+	deleted    map[Key]struct{}
 	bytes      int
 	failed     error
 	pipeline   *bulkPipeline
@@ -48,7 +50,7 @@ type bulkChanges struct {
 	Delete  []json.RawMessage `json:"delete,omitempty"`
 }
 
-func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) error {
+func (w *BulkWriter) appendItem(ctx context.Context, item any, key Key, insert bool) error {
 	if w.failed != nil {
 		return w.failed
 	}
@@ -78,7 +80,8 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) erro
 		return ErrLimit
 	}
 	// Native commits apply deletes last. Preserve a later upsert.
-	if (insert && len(w.pending.Delete) > 0) || n > w.options.Bytes-w.bytes {
+	_, conflict := w.deleted[key]
+	if (insert && conflict) || n > w.options.Bytes-w.bytes {
 		if err = w.submit(ctx); err != nil {
 			return err
 		}
@@ -104,7 +107,22 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, insert bool) erro
 		}
 		return err
 	}
+	// Only index admitted deletes still in the producer buffer. A limit
+	// can submit the whole batch or cancel admission during backpressure.
+	if !insert && w.bytes != 0 {
+		if w.deleted == nil {
+			w.deleted = make(map[Key]struct{})
+		}
+		// Small substrings must not retain the producer's input buffer.
+		w.deleted[Key{Namespace: strings.Clone(key.Namespace), ID: strings.Clone(key.ID)}] = struct{}{}
+	}
 	return nil
+}
+
+func (w *BulkWriter) resetPending() {
+	w.pending = bulkChanges{}
+	w.deleted = nil
+	w.bytes = 0
 }
 
 func (w *BulkWriter) checkLimit(ctx context.Context) error {
@@ -119,7 +137,7 @@ func (w *BulkWriter) Upsert(ctx context.Context, r Record) error {
 	if !r.validText() {
 		return ErrInvalid
 	}
-	return w.appendItem(ctx, r, true)
+	return w.appendItem(ctx, r, Key{Namespace: r.Namespace, ID: r.ID}, true)
 }
 
 // Delete removes a key in stream order.
@@ -127,7 +145,7 @@ func (w *BulkWriter) Delete(ctx context.Context, k Key) error {
 	if !k.validText() {
 		return ErrInvalid
 	}
-	return w.appendItem(ctx, k, false)
+	return w.appendItem(ctx, k, k, false)
 }
 
 // Flush waits for the previous commit and synchronously commits the tail.
@@ -148,7 +166,6 @@ func (w *BulkWriter) Flush(ctx context.Context) error {
 		return err
 	}
 	w.generation = st.Generation
-	w.pending = bulkChanges{}
-	w.bytes = 0
+	w.resetPending()
 	return nil
 }
