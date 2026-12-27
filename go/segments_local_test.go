@@ -45,3 +45,14 @@ func TestRotatedProjection(t *testing.T) {
 		t.Fatal(err, s.Count(), got)
 	}
 }
+
+func TestWideDisjoint(t *testing.T) {
+	view, err := FromDisjoint(make([]Segment, 257)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if view.Generation() != 257 || view.Count() != 0 {
+		t.Fatal(view.Generation(), view.Count())
+	}
+}
