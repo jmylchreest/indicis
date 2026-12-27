@@ -105,6 +105,11 @@ pub(super) enum Action {
         #[serde(default)]
         records: Vec<Record>,
     },
+    Lookup {
+        id: u64,
+        key: indicis::Key,
+        fields: Vec<String>,
+    },
     ReadDiagnostics {
         id: u64,
         query: Box<Request>,
@@ -720,6 +725,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
             return register(host, None, Some(view), 1, revision);
         }
         Action::PageCache { id, .. }
+        | Action::Lookup { id, .. }
         | Action::ReadDiagnostics { id, .. }
         | Action::Read { id, .. }
         | Action::ConfigureHost { id, .. }
@@ -928,6 +934,12 @@ fn unified(
             drop(guard);
             host.reply(&stats)
         }
+        Action::Lookup { key, fields, .. } => {
+            let values = reader.lookup_until(&key, &fields, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            send_search(host, &LookupResponse { generation, values })
+        }
         Action::ReadDiagnostics { query, .. } => {
             let (result, diagnostics) =
                 reader.search_with_diagnostics_until(&query, || cancelled(host))?;
@@ -1020,4 +1032,10 @@ fn paged(
         }
         _ => Err(Error::Invalid),
     }
+}
+
+#[derive(Serialize)]
+struct LookupResponse {
+    generation: u64,
+    values: Option<std::collections::BTreeMap<String, indicis::Value>>,
 }

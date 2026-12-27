@@ -559,3 +559,38 @@ pub(super) fn leaves_for<'a>(
         None
     }))
 }
+
+// Walk just the authenticated path for a point read. A missing child is
+// absence. A missing object referenced by the path is a storage error.
+pub(super) fn locate_key(
+    root: &Manifest,
+    store: &impl Storage,
+    key: &crate::Key,
+    cancel: &impl Fn() -> bool,
+) -> Result<Option<directory::DirEntry>, Error> {
+    if root.version != 4
+        || key.namespace.is_empty()
+        || key.namespace.len() > 256
+        || key.id.is_empty()
+        || key.id.len() > 1024
+    {
+        return Err(Error::Invalid);
+    }
+    let bits = hash(&key.namespace, &key.id);
+    let mut id = bits & (BASE - 1);
+    let mut next = root.ranges.get(&id).cloned();
+    while let Some(name) = next {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        match parse(id, &name, &store.get(&name)?, root.summaries.is_some())? {
+            Node::Leaf { directory, .. } => return Ok(Some(directory)),
+            Node::Branch(mut pair) => {
+                let side = usize::from(bits & marker(id) != 0);
+                id = children(id)[side];
+                next = pair[side].take();
+            }
+        }
+    }
+    Ok(None)
+}
