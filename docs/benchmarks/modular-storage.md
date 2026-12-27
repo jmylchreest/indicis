@@ -1112,3 +1112,33 @@ secondary. This comparison relies on complete sort keys, unrestricted
 access and literal scoring with all required fields projected. Missing
 keys, filtered access or collection-wide statistics require separate
 parity checks. Keep the ordinary ranked reader as the general path.
+
+### RC2 selective reads and incremental writes
+
+Run the release field_probe with INDICIS_PAYLOAD=1, then add
+INDICIS_PAGE_BYTES=65536 and INDICIS_CLUSTER=name. The first read follows
+reader trimming. It can still benefit from the OS cache. Medians span
+nine searches. These Linux amd64 samples ran during release builds.
+Use the byte counts for layout decisions and repeat timings on the target
+device. Peak RSS was about 20 MiB for each layout, measured for the whole
+process. The reader cache budget was 8 MiB.
+
+| Layout | Build ms | Attach ms (budgeted) | First indexed ms (budgeted) | Warm median ms | Lazy indexed median ms | Decoded bytes (lazy) |
+|---|---:|---:|---:|---:|---:|---:|
+| Ordinary | 148 | 1.09 | 11.77 | 0.067 | 8.24 | 6,047,544 |
+| Clustered 64 KiB | 143 | 0.75 | 1.37 | 0.034 | 1.14 | 509,399 |
+
+The initial index took 917,504 bytes. Replacing one matching row and
+deleting another reduced permitted matches from 15 to 13. The reopened
+index matched a scan and its digest matched a fresh rebuild. The 180-byte
+JSON edit added 36,682 bytes to the ordinary store and 10,506 to the
+clustered store. Both produced a new 917,476-byte index. These are
+retained file lengths, excluding filesystem metadata and transient IO.
+Reusing index entries still writes the entire sidecar. The clustered
+base occupied 1,733,310 bytes against 1,534,813 for ordinary layout.
+
+The mixed update_probe replay (4,096 edits per mode) measured receipt
+p95/p99/max of 88.90/138.55/264.79 ms in mixed mode and
+59.15/91.90/1,254.43 ms with pacing. The slowest paced round included
+a 1,181 ms replacement log sync. Pacing does not guarantee a bound.
+Keep durability barriers enabled.

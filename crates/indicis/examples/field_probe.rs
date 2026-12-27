@@ -50,9 +50,19 @@ fn main() -> Result<(), indicis::Error> {
         start.elapsed(),
         file.metadata().expect("metadata").len()
     );
+    read_probe(dir.path(), &file, &fields, &digest)?;
+    update_probe(dir.path(), tmp.path(), &file, &fields, &digest)
+}
+
+fn read_probe(
+    path: &std::path::Path,
+    file: &std::path::Path,
+    fields: &SecondaryFields,
+    digest: &str,
+) -> Result<(), indicis::Error> {
     for mode in [Residency::Lazy, Residency::Budgeted] {
         let mut reader = CollectionReader::open(
-            FileStore::open_readonly(dir.path())?,
+            FileStore::open_readonly(path)?,
             OpenOptions {
                 residency: mode,
                 budget: setting("INDICIS_BUDGET", 8 << 20),
@@ -66,8 +76,11 @@ fn main() -> Result<(), indicis::Error> {
         assert_eq!(expected.total, 15);
         for indexed in [false, true] {
             if indexed {
-                reader.attach_secondary(&file, fields.clone(), &digest, || false)?;
+                let attach = Instant::now();
+                reader.attach_secondary(file, fields.clone(), digest, || false)?;
+                println!("{mode:?} attach {:?}", attach.elapsed());
             }
+            reader.trim();
             let mut times = Vec::new();
             let mut blocks = 0;
             let mut decoded = 0;
@@ -94,33 +107,75 @@ fn main() -> Result<(), indicis::Error> {
             );
         }
     }
-    let dest = tmp.path().join("next");
-    let mut r = Record::new("symbols", "0", "changed");
+    Ok(())
+}
+
+fn retained(path: &std::path::Path) -> u64 {
+    std::fs::read_dir(path)
+        .expect("list")
+        .map(|entry| entry.expect("file").metadata().expect("size"))
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| m.len())
+        .sum()
+}
+
+fn update_probe(
+    path: &std::path::Path,
+    tmp: &std::path::Path,
+    file: &std::path::Path,
+    fields: &SecondaryFields,
+    digest: &str,
+) -> Result<(), indicis::Error> {
+    let dest = tmp.join("next");
+    let mut r = Record::new("symbols", "2048", "changed");
     r.fields.insert("name".into(), "replacement".into());
+    let changes = indicis::Changes {
+        records: vec![r],
+        delete: vec![indicis::Key {
+            namespace: "symbols".into(),
+            id: "4096".into(),
+        }],
+    };
+    let logical = serde_json::to_vec(&changes).expect("encode").len();
+    let before = retained(path);
     let t = Instant::now();
     let (_, digests) = indicis::commit_indexed(
-        dir.path(),
+        path,
         1,
-        indicis::Changes {
-            records: vec![r],
-            delete: vec![],
-        },
+        changes,
         &[indicis::IndexOutput {
             destination: &dest,
-            fields: &fields,
-            previous: Some((&file, &digest)),
+            fields,
+            previous: Some((file, digest)),
         }],
         || false,
     )?;
     let update = t.elapsed();
     let t = Instant::now();
-    let full = build_secondary(dir.path(), &tmp.path().join("rebuilt"), 2, &fields, || {
-        false
-    })?;
+    let full = build_secondary(path, &tmp.join("rebuilt"), 2, fields, || false)?;
     assert_eq!(full, digests[0]);
     println!(
         "commit with reuse {update:?} full rebuild alone {:?}",
         t.elapsed()
+    );
+    let growth = retained(path) - before;
+    let sidecar = dest.metadata().expect("index").len();
+    println!("base {before} growth {growth} new_index {sidecar} logical {logical}");
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(path)?,
+        OpenOptions::default(),
+        |_, id| id != "0",
+    )?;
+    let mut q = Request::literal("symbol");
+    q.filter = Filter::Eq("name".into(), "needle".into());
+    let expected = reader.search(&q)?;
+    assert_eq!(expected.total, 13);
+    reader.attach_secondary(&dest, fields.clone(), &full, || false)?;
+    let (got, diag) = reader.search_with_diagnostics(&q)?;
+    assert!(diag.paged.expect("paged").secondary);
+    assert_eq!(
+        serde_json::to_value(got).expect("got"),
+        serde_json::to_value(expected).expect("expected")
     );
     Ok(())
 }
