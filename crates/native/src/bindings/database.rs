@@ -14,6 +14,12 @@ pub(super) enum Action {
         path: String,
         expected: u64,
     },
+    SearchPacked {
+        size: u64,
+        generation: u64,
+        query: Box<Request>,
+        workspace: usize,
+    },
     LogRanges {
         path: String,
         expected: u64,
@@ -628,6 +634,12 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     }
     match action {
         Action::WalkRecords { path, expected } => walk_records(host, &path, expected),
+        Action::SearchPacked {
+            size,
+            generation,
+            query,
+            workspace,
+        } => search_packed(host, size, generation, &query, workspace),
         Action::LogRanges {
             path,
             expected,
@@ -792,6 +804,7 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
         Action::WalkRecords { .. }
+        | Action::SearchPacked { .. }
         | Action::LogRanges { .. }
         | Action::JournalRanges { .. }
         | Action::RecoverRanges { .. }
@@ -1209,4 +1222,42 @@ fn reply_ranges(host: &Host, result: Result<u64, Error>) -> Result<(), Error> {
 struct BatchReply {
     generation: u64,
     values: Vec<Option<indicis::Projection>>,
+}
+
+fn search_packed(
+    host: &Host,
+    size: u64,
+    generation: u64,
+    query: &Request,
+    workspace: usize,
+) -> Result<(), Error> {
+    let source = indicis::snapshot_from_ranges(size, |mut offset, buf| {
+        for part in buf.chunks_mut(1 << 20) {
+            if cancelled(host) {
+                return Err(Error::Cancelled);
+            }
+            let data = Zeroizing::new(
+                host.file(&format!("{offset}/{}", part.len()))
+                    .map_err(|_| Error::Unavailable)?
+                    .into_inner(),
+            );
+            if data.len() != part.len() {
+                return Err(Error::Invalid);
+            }
+            part.copy_from_slice(&data);
+            offset += part.len() as u64;
+        }
+        Ok(())
+    })?;
+    let mut reader = indicis::CollectionReader::open_snapshot(
+        source,
+        generation,
+        indicis::OpenOptions {
+            residency: indicis::Residency::Lazy,
+            workspace,
+            ..indicis::OpenOptions::default()
+        },
+        |_, _| true,
+    )?;
+    send_search(host, &reader.search_until(query, || cancelled(host))?)
 }

@@ -3,6 +3,7 @@
 package indicis
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -46,6 +47,13 @@ func TestOpenSnapshot(t *testing.T) {
 	pack := filepath.Join(t.TempDir(), "data.pack")
 	if _, err := PackSnapshot(ctx, path, pack, 2); err != nil {
 		t.Fatal(err)
+	}
+	data, err := os.ReadFile(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, e := SearchPacked(ctx, bytes.NewReader(data), int64(len(data)), 2, Query{Text: "original"}, 0); e != nil || got.Total != 1 {
+		t.Fatal(got, e)
 	}
 	r, err := OpenSnapshot(ctx, pack, 2, OpenOptions{Residency: ResidencyLazy})
 	if err != nil {

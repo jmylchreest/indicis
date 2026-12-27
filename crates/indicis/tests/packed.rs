@@ -38,3 +38,19 @@ fn pack_integrity() {
     std::fs::write(&pack, &bytes[..12]).expect("truncate");
     assert!(search().is_err());
 }
+
+#[test]
+fn provider_propagates_failed_reads() {
+    assert!(matches!(
+        indicis::snapshot_from_ranges(15, |_, _| panic!("short pack")),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        indicis::snapshot_from_ranges(64, |offset, data| {
+            assert_eq!(offset, 48);
+            assert_eq!(data.len(), 16);
+            Err(Error::Cancelled)
+        }),
+        Err(Error::Cancelled)
+    ));
+}

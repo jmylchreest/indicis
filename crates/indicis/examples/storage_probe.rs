@@ -24,6 +24,31 @@ fn main() -> Result<(), indicis::Error> {
         report.copied_bytes,
         pack.metadata().expect("pack").len()
     );
+    let data = std::fs::read(&pack).expect("pack");
+    let host = indicis::snapshot_from_ranges(data.len() as u64, |pos, buf| {
+        let offset = usize::try_from(pos).map_err(|_| indicis::Error::Limit)?;
+        buf.copy_from_slice(&data[offset..offset + buf.len()]);
+        Ok(())
+    })?;
+    let mut source = CollectionReader::open_snapshot(
+        host,
+        1,
+        OpenOptions {
+            residency: Residency::Lazy,
+            ..OpenOptions::default()
+        },
+        |_, _| true,
+    )?;
+    for _ in 0..3 {
+        let start = Instant::now();
+        assert!(
+            source
+                .lookup_many_until(&keys, &[], || false)?
+                .iter()
+                .all(Option::is_some)
+        );
+        println!("host bytes batch {:?}", start.elapsed());
+    }
     for source in [dir.path(), pack.as_path()] {
         println!("packed {}", source.is_file());
         for mode in [Residency::Lazy, Residency::Budgeted, Residency::Full] {

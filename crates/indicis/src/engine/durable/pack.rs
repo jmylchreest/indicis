@@ -110,8 +110,9 @@ pub(super) fn read(file: &File, mut offset: u64, mut data: &mut [u8]) -> Result<
     }
     Ok(())
 }
-pub(super) struct Pack {
-    file: File,
+pub(super) struct Pack<F = File> {
+    file: F,
+    fetch: fn(&F, u64, &mut [u8]) -> Result<(), Error>,
     start: u64,
     count: u64,
 }
@@ -124,20 +125,26 @@ impl Pack {
             return Err(Error::Invalid);
         }
         let file = File::open(path).map_err(io)?;
-        let end = file
-            .metadata()
-            .map_err(io)?
-            .len()
-            .checked_sub(16)
-            .ok_or(Error::Invalid)?;
+        let size = file.metadata().map_err(io)?.len();
+        Self::from_source(file, size, read)
+    }
+}
+impl<F> Pack<F> {
+    fn from_source(
+        file: F,
+        size: u64,
+        fetch: fn(&F, u64, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let end = size.checked_sub(16).ok_or(Error::Invalid)?;
         let mut footer = [0; 16];
-        read(&file, end, &mut footer)?;
+        fetch(&file, end, &mut footer)?;
         let start = number(&footer[..8])?;
         if &footer[8..] != MAGIC || start >= end || !(end - start).is_multiple_of(ENTRY) {
             return Err(Error::Invalid);
         }
         Ok(Self {
             file,
+            fetch,
             start,
             count: (end - start) / ENTRY,
         })
@@ -151,7 +158,7 @@ impl Pack {
         while lo < hi {
             if base.is_none() && hi - lo <= 40 {
                 let size = usize::try_from((hi - lo) * ENTRY).map_err(io)?;
-                read(&self.file, self.start + lo * ENTRY, &mut window[..size])?;
+                (self.fetch)(&self.file, self.start + lo * ENTRY, &mut window[..size])?;
                 base = Some(lo);
             }
             let pos = lo + (hi - lo) / 2;
@@ -160,7 +167,7 @@ impl Pack {
                 let i = usize::try_from((pos - first) * ENTRY).map_err(io)?;
                 e.copy_from_slice(&window[i..i + 80]);
             } else {
-                read(&self.file, self.start + pos * ENTRY, &mut e)?;
+                (self.fetch)(&self.file, self.start + pos * ENTRY, &mut e)?;
             }
             match e[..32].cmp(&key) {
                 std::cmp::Ordering::Less => lo = pos + 1,
@@ -172,7 +179,7 @@ impl Pack {
                         return Err(Error::Invalid);
                     }
                     let mut buf = Zeroizing::new(vec![0; usize::try_from(len).map_err(io)?]);
-                    read(&self.file, start, &mut buf)?;
+                    (self.fetch)(&self.file, start, &mut buf)?;
                     if digest(&buf) != e[48..] {
                         return Err(Error::Invalid);
                     }
@@ -243,4 +250,31 @@ fn rotation(path: &Path) -> Option<bool> {
 #[cfg(not(all(target_os = "linux", feature = "device-hints")))]
 const fn rotation(_: &Path) -> Option<bool> {
     None
+}
+
+/// Open a host-managed immutable pack for [`crate::CollectionReader::open_snapshot`].
+///
+/// The callback fills the entire requested range or returns an error. It may
+/// read from a pinned read-only mapping or a caller-owned positioned I/O provider.
+/// # Errors
+/// Rejects short or malformed packs. Objects are checked when read.
+pub fn snapshot_from_ranges(
+    size: u64,
+    fetch: impl Fn(u64, &mut [u8]) -> Result<(), Error>,
+) -> Result<impl super::Storage, Error> {
+    Pack::from_source(fetch, size, |source, pos, buf| source(pos, buf))
+}
+impl<F> super::Storage for Pack<F> {
+    fn list(&self) -> Result<Vec<String>, Error> {
+        Err(Error::Unavailable)
+    }
+    fn create(&mut self, _: &str, _: &[u8]) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+    fn remove(&mut self, _: &str) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+    fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        Self::get(self, name)
+    }
 }

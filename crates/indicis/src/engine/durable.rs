@@ -34,7 +34,7 @@ pub use ranges::{import_stream, import_stream_with_leaf_rows};
 mod routing;
 pub use routing::*;
 mod pack;
-pub use pack::{StorageHints, pack_snapshot, storage_hints};
+pub use pack::{StorageHints, pack_snapshot, snapshot_from_ranges, storage_hints};
 mod secondary;
 pub use secondary::{SecondaryFields, build_secondary};
 mod snapshot;

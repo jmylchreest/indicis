@@ -440,6 +440,8 @@ Use Rust `pack_snapshot` or Go `PackSnapshot` with a source directory, a **new f
 
 Authenticate the entire file before opening it. Keep it immutable for the reader's lifetime. Use Go `OpenSnapshot` or pass `FileStore::open_snapshot_source(path)?` to Rust `CollectionReader::open_snapshot`. Only fixed-generation access is supported. Unix and Windows readers share one file handle per store. Each lookup searches a sorted trailer, reading up to 40 adjacent entries together, and checks the selected object's digest. Internal checks detect damage. They cannot establish who published a pack.
 
+For a host-managed read-only mapping or another positioned I/O provider, use Rust `snapshot_from_ranges(size, fetch)` with `CollectionReader::open_snapshot`, or Go `SearchPacked` with a pre-authorised `io.ReaderAt`. Keep the mapping valid and unchanged throughout use. Rust retains the callback with the reader. Go borrows the source for one synchronous search and transfers at most 1 MiB per callback. Indicis verifies selected objects and copies them into bounded buffers. The host owns mapping, prefetch and file lifetime.
+
 The experimental IPACK001 format concatenates object bytes, then sorted 80-byte entries containing SHA-256 of the logical name, offset and length as little-endian u64, and SHA-256 of the stored bytes. The last 16 bytes contain the little-endian index offset and eight magic bytes. Prefer directories for incremental publication.
 
 Rust `storage_hints` and Go `InspectStorage` report positioned access support. The optional `device-hints` feature enables Linux queue rotation reporting. Unknown is normal for virtual and remote storage. The result cannot determine latency or durability. It never changes sync policy.
