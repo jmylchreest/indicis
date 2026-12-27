@@ -1019,3 +1019,30 @@ GOWORK=off, the pinned linux_amd64 v0.2.0 module failed TestKeyAccessPages.
 Keep publication blocked until the pinned modules match the release build
 and the [platform checks](../go-platforms.md) pass. The local negative
 checks cover archive drift and host key replacement. No release was made.
+
+### Native compact covers (202 follow-up)
+
+The opt-in [compact cover](../embedded.md#compact-ordered-covers) uses a
+direct offset for each key and projection. Unlike the page experiment,
+it shares a repeated run label without decoding other rows. It keeps the
+original 24-byte offset entries and uses positional projection cells.
+The default writer still produces ICOV0001.
+
+Repeat the ordered Go benchmark above with INDICIS_COLUMNS=1 and the
+seven-field projection. Use INDICIS_COMPACT=1 to select the second format.
+Set INDICIS_UNIQUE=1 for distinct equal-length labels and a prefix scan.
+The control uses one label and an exact scan. Each returns all 7,799 rows.
+The benchmark checks order, IDs and scalar values against a JSON read.
+
+| Labels | Format | File bytes | Build ms | Listing p50 / p95 ms |
+|---|---|---:|---:|---:|
+| Repeated | ICOV0001 | 1,884,053 | 35.24 | 20.25 / 43.03 |
+| Repeated | ICOV0002 | 1,503,012 | 71.88 | 18.28 / 27.45 |
+| Unique | ICOV0001 | 1,884,053 | 31.70 | 19.16 / 25.74 |
+| Unique | ICOV0002 | 1,526,406 | 51.45 | 19.93 / 34.93 |
+
+These Linux amd64 runs used a local release build with ranked codecs,
+50 timed reads and one timed build per case on a shared host. File sizes
+fell by 19 to 20 percent. Build time increased in both cases. Projection
+encoding currently parses the sorted JSON once more to produce each
+compact row. Prefer the original format when build cost dominates.

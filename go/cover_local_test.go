@@ -32,13 +32,18 @@ func BenchmarkOrderedProjection(b *testing.B) {
 		policy[k] = map[string]any{"kind": kind, "filter": true, "project": true, "sort": k == "line"}
 	}
 	client := NativeClient{Weights: map[string]any{"policy": policy}}
+	unique := os.Getenv("INDICIS_UNIQUE") == "1"
 	i := 0
 	gen, err := client.ImportStream(ctx, path, b.TempDir(), func() (Record, error) {
 		if i == rows {
 			return Record{}, io.EOF
 		}
 		i++
-		return Record{Namespace: "events", ID: strconv.Itoa(i), Text: "example", Fields: map[string]string{"source": "group/large", "kind": "entry", "lang": "en", "context": "a moderately long example record for measuring full ordered projection throughput"}, Numbers: map[string]int64{"line": int64(i), "col": 1}}, nil
+		label := "group/large"
+		if unique {
+			label = "group/" + strconv.Itoa(100000 + i)[1:]
+		}
+		return Record{Namespace: "events", ID: strconv.Itoa(i), Text: "example", Fields: map[string]string{"source": label, "kind": "entry", "lang": "en", "context": "a moderately long example record for measuring full ordered projection throughput"}, Numbers: map[string]int64{"line": int64(i), "col": 1}}, nil
 	})
 	if err != nil {
 		b.Fatal(err)
@@ -70,6 +75,10 @@ func BenchmarkOrderedProjection(b *testing.B) {
 		b.Fatal(err)
 	}
 	q := CoverQuery{Label: "group/large", Through: rows, Limit: 10000, Scope: "bench"}
+	if unique {
+		q.Label = "group/"
+		q.Prefix = true
+	}
 	var reference CoverPage
 	if err = r.callQuery(ctx, "cover_page", false, nil, &lookupRequest{CoverQuery: &q}, &reference); err != nil {
 		b.Fatal(err)
