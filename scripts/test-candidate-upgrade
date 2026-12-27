@@ -6,6 +6,7 @@ candidate=$(realpath "${1:?pass the extracted candidate directory}")
 test -f "$candidate/go.work"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/store"
 git archive v0.2.0 go | tar -x -C "$work"
 cp scripts/qualification/upgrade.go "$work/"
 export CGO_ENABLED=0

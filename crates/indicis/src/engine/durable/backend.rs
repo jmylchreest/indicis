@@ -574,6 +574,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run in isolation because fork can temporarily inherit unrelated writer leases"]
     fn interrupted_checkpoint_and_collection() -> Result<(), Error> {
         use crate::{
             Changes, Database, Options, Record, WalBudget, Weights, append_ranges, import_stream,
@@ -616,6 +617,7 @@ mod tests {
             )?;
             let status = std::process::Command::new(std::env::current_exe().expect("test"))
                 .args([
+                    "--ignored",
                     "--exact",
                     concat!(module_path!(), "::interrupted_checkpoint_and_collection")
                         .split_once("::")

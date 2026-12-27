@@ -103,6 +103,8 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154
       - run: cargo test --workspace
+      - name: Isolate checkpoint interruption from other writer leases
+        run: cargo test --locked -p indicis --all-features --lib interrupted_checkpoint_and_collection -- --ignored
       - name: Verify the standalone library package
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
