@@ -72,7 +72,7 @@ pub fn append_ranges(
     if head.version != 4 || store.base.is_some() {
         return Err(Error::Unavailable);
     }
-    validate_edits(&head, changes, &cancel)?;
+    validate_edits(&head.weights, changes, &cancel)?;
     let base = Sha256::digest(root.as_slice());
     let exists = store.contains(LOG)?;
     let mut header = Zeroizing::new(vec![0; HEADER]);

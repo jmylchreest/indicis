@@ -32,13 +32,14 @@ pub mod postings;
 mod ranges;
 mod resident;
 pub use ranges::{
-    HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
-    configure_pages, import_stream, import_stream_with_leaf_rows, repack_range,
+    GroupOptions, GroupPolicy, GroupTicket, GroupWriter, PendingEdits, WalBudget, WalReceipt,
+    append_ranges, commit_indexed, commit_ranges, commit_ranges_with_leaf_rows, extend_ranges,
+    journal_ranges, log_ranges, pending_edits, recover_changed_ranges, recover_ranges,
+    search_pending_ranges,
 };
 pub use ranges::{
-    PendingEdits, WalBudget, WalReceipt, append_ranges, commit_indexed, commit_ranges,
-    commit_ranges_with_leaf_rows, extend_ranges, journal_ranges, log_ranges, pending_edits,
-    recover_changed_ranges, recover_ranges, search_pending_ranges,
+    HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
+    configure_pages, import_stream, import_stream_with_leaf_rows, repack_range,
 };
 mod routing;
 pub use routing::*;

@@ -19,6 +19,24 @@ pub(super) struct IndexOutput {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    GroupOpen {
+        path: String,
+        expected: u64,
+        requests: usize,
+        bytes: usize,
+        delay_ns: u64,
+        journalled: bool,
+    },
+    GroupSubmit {
+        id: u64,
+        changes: Changes,
+    },
+    GroupWait {
+        id: u64,
+    },
+    GroupFlush {
+        id: u64,
+    },
     WalkRecords {
         path: String,
         expected: u64,
@@ -1004,6 +1022,10 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::OpenPaged { .. } => {
             return Err(Error::Invalid);
         }
+        Action::GroupOpen { .. }
+        | Action::GroupSubmit { .. }
+        | Action::GroupWait { .. }
+        | Action::GroupFlush { .. } => return run_group(host, action),
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
         Action::Open {
             path,
@@ -1579,4 +1601,64 @@ fn search_packed(
         |_, _| true,
     )?;
     send_search(host, &reader.search_until(query, || cancelled(host))?)
+}
+
+fn run_group(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
+        Action::GroupOpen {
+            path,
+            expected,
+            requests,
+            bytes,
+            delay_ns,
+            journalled,
+        } => {
+            let options = indicis::GroupOptions {
+                requests,
+                bytes,
+                delay: std::time::Duration::from_nanos(delay_ns),
+                policy: if journalled {
+                    indicis::GroupPolicy::Journalled
+                } else {
+                    indicis::GroupPolicy::Published
+                },
+            };
+            store(
+                host,
+                Object::Group(Box::new(indicis::GroupWriter::open(
+                    path, expected, options,
+                )?)),
+            )
+        }
+        Action::GroupSubmit { id, changes } => {
+            let obj = object(id)?;
+            let Object::Group(writer) = obj.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            store(
+                host,
+                Object::Ticket(Mutex::new(Some(writer.submit(changes)?))),
+            )
+        }
+        Action::GroupWait { id } => {
+            let obj = object(id)?;
+            let Object::Ticket(ticket) = obj.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            let pending = ticket
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .take()
+                .ok_or(Error::Invalid)?;
+            host.reply(&pending.wait()?)
+        }
+        Action::GroupFlush { id } => {
+            let obj = object(id)?;
+            let Object::Group(writer) = obj.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            host.reply(&writer.flush()?)
+        }
+        _ => Err(Error::Invalid),
+    }
 }

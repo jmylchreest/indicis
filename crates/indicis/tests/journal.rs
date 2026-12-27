@@ -502,3 +502,111 @@ fn retry_can_publish_immutable_objects_left_before_the_directory_barrier() {
     indicis::verify_snapshot(path, 1, || false).expect("original");
     indicis::verify_snapshot(path, 2, || false).expect("recovered");
 }
+
+fn group_fixture() -> Result<tempfile::TempDir, Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let scratch = tempfile::tempdir().expect("scratch");
+    import_stream(
+        dir.path(),
+        Weights::default(),
+        [Ok(Record::new("n", "1", "old"))],
+        scratch.path(),
+        || false,
+    )?;
+    Ok(dir)
+}
+fn group_edit(text: &str) -> Changes {
+    Changes {
+        records: vec![Record::new("n", "1", text)],
+        delete: vec![],
+    }
+}
+const fn group_options(policy: indicis::GroupPolicy) -> indicis::GroupOptions {
+    indicis::GroupOptions {
+        requests: 8,
+        bytes: 4096,
+        delay: std::time::Duration::from_secs(60),
+        policy,
+    }
+}
+#[test]
+fn group_order_barriers_and_drain() -> Result<(), Error> {
+    use indicis::{GroupPolicy, GroupWriter};
+    for policy in [GroupPolicy::Published, GroupPolicy::Journalled] {
+        let dir = group_fixture()?;
+        let path = dir.path();
+        assert!(matches!(
+            GroupWriter::open(path, 2, group_options(policy)),
+            Err(Error::Expired)
+        ));
+        let w = GroupWriter::open(path, 1, group_options(policy))?;
+        assert!(FileStore::open(path).is_err());
+        assert_eq!(w.flush(), Ok(1));
+        let a = w.submit(group_edit("first"))?;
+        assert!(matches!(
+            w.submit(group_edit(&"x".repeat(5000))),
+            Err(Error::Limit)
+        ));
+        let mut del = group_edit("second");
+        del.delete.push(indicis::Key {
+            namespace: "n".into(),
+            id: "1".into(),
+        });
+        let b = w.submit(del)?;
+        let c = w.submit(group_edit("last"))?;
+        assert_eq!(w.flush(), Ok(2));
+        for t in [a, b, c] {
+            assert_eq!(t.wait(), Ok(2));
+        }
+        let mut db =
+            indicis::Database::open(FileStore::open_readonly(path)?, indicis::Options::default())?;
+        assert_eq!(
+            db.walk_records(
+                2,
+                || false,
+                |r| {
+                    assert_eq!(r.text, "last");
+                    Ok(())
+                }
+            )?,
+            1
+        );
+        let pending = w.submit(group_edit("drained"))?;
+        drop(w);
+        assert_eq!(pending.wait(), Ok(3));
+        assert_eq!(recover_ranges(path, || false), Ok(3));
+    }
+    Ok(())
+}
+
+#[test]
+fn journal_receipt_survives_failed_publication() -> Result<(), Error> {
+    let dir = group_fixture()?;
+    let path = dir.path();
+    let mut options = group_options(indicis::GroupPolicy::Journalled);
+    options.requests = 1;
+    let w = indicis::GroupWriter::open(path, 1, options)?;
+    let pending = path.join("pending-ranges-v1");
+    std::fs::create_dir(&pending).expect("obstruct publication");
+    assert_eq!(w.commit(group_edit("recover me")), Ok(2));
+    assert_eq!(w.flush(), Err(Error::Invalid));
+    assert_eq!(w.commit(group_edit("too late")), Err(Error::Invalid));
+    drop(w);
+    std::fs::remove_dir(pending).expect("clear obstruction");
+    assert_eq!(FileStore::open_readonly(path)?.latest_generation()?, 1);
+    assert!(matches!(FileStore::open(path), Err(Error::Cancelled)));
+    assert_eq!(recover_ranges(path, || false), Ok(2));
+    let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
+    assert_eq!(
+        db.walk_records(
+            2,
+            || false,
+            |r| {
+                assert_eq!(r.text, "recover me");
+                Ok(())
+            }
+        )?,
+        1
+    );
+    Ok(())
+}

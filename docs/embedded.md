@@ -464,6 +464,45 @@ For a durable handoff, `journal_ranges` or Go `JournalRanges` writes the changed
 
 Upgrade every writer and maintenance process first. A pending journal blocks new exclusive writers, including collection. Only one successor can be pending. Protect the entire directory and never copy a journal between stores. Recovery verifies the entire successor and may take time on large collections. This mode defers visibility and adds verification cost. It still performs the range rewrites before returning. Use a host worker to schedule publication and existing budgeted compaction separately.
 
+### Group commit
+
+Use Rust `GroupWriter::open(path, expected, options)` or Go
+`NativeClient.OpenGroupWriter(ctx, path, expected, options)` for an existing
+local v4 collection. One worker holds the exclusive writer lease until drop
+or close. Overlays and pending recovery are rejected. Existing direct writes
+and search defaults are unchanged. Use coordinated indexed commits separately
+when external secondary files must be published with a generation.
+
+Set `GroupOptions` explicitly. A starting experiment is eight requests,
+1 MiB and a 2 ms delay. Each of the active and waiting groups has its own
+limit of 1–65,536 requests and 1 byte–63 MiB of JSON edits before merging.
+These limits exclude caller allocations, decoded heap overhead and publication
+workspace. Full queues reject submissions. The delay (zero to one minute)
+starts once the worker is free. A full group or flush ends the wait early.
+The delay does not bound disk time or the wait behind a preceding publication.
+
+- `submit` (Go `Submit`) only admits work to volatile memory. Use this boundary
+  for rebuildable data. Wait on each ticket for a receipt. Dropping a ticket
+  leaves its edits queued. In Go call `Wait` or `Close` on every ticket.
+- `commit` (Go `Commit`) submits and waits. Use concurrent callers or submit
+  several tickets before waiting. Sequential blocking calls cannot share a sync.
+  Go checks cancellation before admission. Accepted edits run to completion.
+- Rust `GroupPolicy::Published` (Go `Journalled: false`) acknowledges the
+  published generation. `Journalled` acknowledges the synced edit log first.
+  The same worker then replays, verifies the full successor and publishes it
+  before processing the next group. Readers can still see the previous head.
+- `flush` (Go `Flush`) waits for publication through all prior admissions.
+  Refresh readers afterwards. Rust drop drains and joins, so flush explicitly
+  to observe errors. Go `Close` flushes and releases the lease.
+
+A group has one generation. Within each submission records precede deletes.
+Across submissions the last edit in admission order wins, including deletes.
+Intermediate values have no separate visibility. A publication failure stops
+the worker and fails queued tickets. After an error or crash, release the
+writer and run `recover_ranges` (Go `RecoverRanges`) before deciding what
+to retry. An unobserved receipt can still correspond to durable work.
+
+
 For a previously verified and protected v4 base, Rust `recover_changed_ranges` can skip unchanged top-level range trees before publication. It still verifies whole changed trees and fully verifies an already published successor. Use ordinary recovery when the base could have changed or been damaged. Keep independent full integrity checks.
 
 For concentrated updates, Rust `commit_ranges_with_leaf_rows` or Go `CommitRangesWithLeafRows` can split touched leaves at 1 to 4,096 records while leaving cold regions untouched. Ordinary commits preserve earlier splits. Small targets increase routing depth, directory costs and the initial rewrite. Measure the expected number of future edits before choosing one. See the [hot-key experiment](benchmarks/modular-storage.md#hot-leaves).

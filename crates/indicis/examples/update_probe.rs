@@ -5,6 +5,9 @@ use indicis::{
 };
 use std::time::Instant;
 fn main() -> Result<(), indicis::Error> {
+    if std::env::args().nth(1).as_deref() == Some("groups") {
+        return groups();
+    }
     if std::env::args().nth(1).as_deref() == Some("intervals") {
         return checkpoint_intervals();
     }
@@ -165,5 +168,114 @@ fn checkpoint_intervals() -> Result<(), indicis::Error> {
             times[63], times[121], report.verified_bytes
         );
     }
+    Ok(())
+}
+
+fn groups() -> Result<(), indicis::Error> {
+    use indicis::{GroupOptions, GroupPolicy, GroupWriter};
+    for hot in [false, true] {
+        for policy in [
+            None,
+            Some(GroupPolicy::Published),
+            Some(GroupPolicy::Journalled),
+        ] {
+            let dir = tempfile::tempdir().expect("store");
+            let tmp = tempfile::tempdir().expect("scratch");
+            let path = dir.path();
+            import_stream(
+                path,
+                Weights::default(),
+                (0..16384).map(|i| Ok(Record::new("n", i.to_string(), "original"))),
+                tmp.path(),
+                || false,
+            )?;
+            let writer = policy
+                .map(|policy| {
+                    GroupWriter::open(
+                        path,
+                        1,
+                        GroupOptions {
+                            requests: 8,
+                            bytes: 1 << 20,
+                            delay: std::time::Duration::from_millis(2),
+                            policy,
+                        },
+                    )
+                })
+                .transpose()?;
+            let mut head = 1;
+            let mut times = Vec::new();
+            let start = Instant::now();
+            for wave in 0..8 {
+                let burst = Instant::now();
+                let mut tickets = Vec::new();
+                for i in 0..8 {
+                    let n = wave * 8 + i;
+                    let changes = Changes {
+                        records: vec![Record::new(
+                            "n",
+                            if hot { 0 } else { n * 797 % 16384 }.to_string(),
+                            format!("revision {n}"),
+                        )],
+                        delete: vec![],
+                    };
+                    if let Some(w) = &writer {
+                        tickets.push(w.submit(changes)?);
+                    } else {
+                        head = commit_ranges(path, head, changes, || false)?;
+                        times.push(burst.elapsed());
+                    }
+                }
+                for ticket in tickets {
+                    head = ticket.wait()?;
+                    times.push(burst.elapsed());
+                }
+            }
+            let last = start.elapsed();
+            if let Some(w) = &writer {
+                assert_eq!(w.flush()?, head);
+            }
+            let total = start.elapsed();
+            drop(writer);
+            verify_group(path, head, hot)?;
+            times.sort_unstable();
+            println!(
+                "{policy:?} hot {hot} groups {} burst-to-ack p50 {:?} p95 {:?} max {:?} last ack {last:?} visible {total:?}",
+                head - 1,
+                times[31],
+                times[60],
+                times[63]
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_group(path: &std::path::Path, head: u64, hot: bool) -> Result<(), indicis::Error> {
+    verify_snapshot(path, head, || false)?;
+    let mut db =
+        indicis::Database::open(indicis::FileStore::open(path)?, indicis::Options::default())?;
+    let mut expected = std::collections::BTreeMap::new();
+    for n in 0..64 {
+        expected.insert(
+            if hot { 0 } else { n * 797 % 16384 }.to_string(),
+            format!("revision {n}"),
+        );
+    }
+    assert_eq!(
+        db.walk_records(
+            head,
+            || false,
+            |row| {
+                assert_eq!(
+                    row.text,
+                    expected.remove(&row.id).as_deref().unwrap_or("original")
+                );
+                Ok(())
+            }
+        )?,
+        16384
+    );
+    assert!(expected.is_empty());
     Ok(())
 }

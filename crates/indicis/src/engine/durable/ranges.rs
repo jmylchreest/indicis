@@ -1,5 +1,7 @@
 //! Version four keeps only the first five routing bits in the commit.
 //! The incremental writer never expands the complete tree.
+mod group;
+pub use group::*;
 mod layout;
 mod stream;
 mod wal;
@@ -795,8 +797,17 @@ pub fn recover_changed_ranges(
 }
 
 fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64, Error> {
-    let mut store = FileStore::lock_for_recovery(path)?;
+    let store = FileStore::lock_for_recovery(path)?;
     let current = latest(&store, &cancel)?;
+    recover_locked(store, current, trusted, cancel)
+}
+
+fn recover_locked(
+    mut store: FileStore,
+    current: u64,
+    trusted: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<u64, Error> {
     if current == 0 {
         return Err(Error::Unavailable);
     }
@@ -954,6 +965,9 @@ fn overlay(old: Changes, new: &Changes) -> PendingEdits {
 }
 fn coalesce(old: Changes, new: &Changes) -> Changes {
     let PendingEdits(edits) = overlay(old, new);
+    merge_map(edits)
+}
+fn merge_map(edits: Map<(String, String), Option<Record>>) -> Changes {
     let mut merged = Changes::default();
     for ((namespace, id), row) in edits {
         if let Some(r) = row {
@@ -966,7 +980,7 @@ fn coalesce(old: Changes, new: &Changes) -> Changes {
 }
 
 fn validate_edits(
-    head: &Manifest,
+    weights: &crate::Weights,
     changes: &Changes,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
@@ -974,7 +988,7 @@ fn validate_edits(
         if cancel() {
             return Err(Error::Cancelled);
         }
-        head.weights.check_record(row)?;
+        weights.check_record(row)?;
         if binary::encode(&[row])?.len() as u64 > super::LIMIT {
             return Err(Error::Limit);
         }
@@ -1021,7 +1035,7 @@ fn log(
     if head.version != 4 || store.base.is_some() {
         return Err(Error::Unavailable);
     }
-    validate_edits(&head, changes, cancel)?;
+    validate_edits(&head.weights, changes, cancel)?;
     if extend && store.contains(LOG)? && store.get(LOG)?.starts_with(wal::MAGIC) {
         return Err(Error::Cancelled);
     }
@@ -1031,7 +1045,18 @@ fn log(
         None
     };
     let changes = previous.as_ref().unwrap_or(changes);
-    let base: [u8; 32] = Sha256::digest(root.as_slice()).into();
+    write_log(&mut store, &root, changes, previous.is_some(), cancel)?;
+    Ok(next)
+}
+
+fn write_log(
+    store: &mut FileStore,
+    root: &[u8],
+    changes: &Changes,
+    replace: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), Error> {
+    let base: [u8; 32] = Sha256::digest(root).into();
     let mut bytes = Zeroizing::new(vec![0; 32]);
     serde_json::to_writer(LogBuffer(&mut bytes), &(base, changes)).map_err(|e| {
         if e.is_io() {
@@ -1045,12 +1070,12 @@ fn log(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    if previous.is_some() {
-        replace_log(&store, &bytes, cancel)?;
+    if replace {
+        replace_log(store, &bytes, cancel)?;
     } else {
         store.create(LOG, &bytes)?;
     }
-    Ok(next)
+    Ok(())
 }
 
 fn replace_log(store: &FileStore, bytes: &[u8], cancel: &dyn Fn() -> bool) -> Result<(), Error> {

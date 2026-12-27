@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestAdaptiveRouting(t *testing.T) {
@@ -435,5 +437,62 @@ func TestFrequencyScratch(t *testing.T) {
 	}
 	if _, _, e = reader.Search(ctx, q); e == nil {
 		t.Fatal("expected workspace limit")
+	}
+}
+
+func TestGroupWriter(t *testing.T) {
+	ctx := context.Background()
+	client := NativeClient{}
+	dir := t.TempDir()
+	sent := false
+	_, err := client.ImportStream(ctx, dir, t.TempDir(), func() (Record, error) {
+		if sent {
+			return Record{}, io.EOF
+		}
+		sent = true
+		return Record{Namespace: "n", ID: "1", Text: "old"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := client.OpenGroupWriter(ctx, dir, 1, GroupOptions{Requests: 8, Bytes: 4096, Delay: time.Minute, Journalled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var tickets [4]*GroupTicket
+	var wg sync.WaitGroup
+	for i := range tickets {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ticket, e := w.Submit(ctx, Changes{Records: []Record{{Namespace: "n", ID: strconv.Itoa(i), Text: "new"}}})
+			if e != nil {
+				t.Error(e)
+				return
+			}
+			tickets[i] = ticket
+		}(i)
+	}
+	wg.Wait()
+	if n, e := w.Flush(); n != 2 || e != nil {
+		t.Fatal(n, e)
+	}
+	for _, ticket := range tickets {
+		if ticket == nil {
+			t.Fatal("missing ticket")
+		}
+		if n, e := ticket.Wait(); n != 2 || e != nil {
+			t.Fatal(n, e)
+		}
+		if _, e := ticket.Wait(); !errors.Is(e, ErrClosed) {
+			t.Fatal(e)
+		}
+	}
+	if e := w.Close(); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := w.Flush(); !errors.Is(e, ErrClosed) {
+		t.Fatal(e)
 	}
 }

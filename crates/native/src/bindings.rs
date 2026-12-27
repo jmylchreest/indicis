@@ -75,6 +75,8 @@ impl Host {
 }
 
 enum Object {
+    Group(Box<indicis::GroupWriter>),
+    Ticket(Mutex<Option<indicis::GroupTicket>>),
     Unified(Box<Mutex<Option<indicis::CollectionReader<indicis::FileStore>>>>),
     Paged(Box<Mutex<Option<indicis::PagedReader<indicis::FileStore>>>>),
     Database(Box<Mutex<database::State>>),

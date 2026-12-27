@@ -244,3 +244,39 @@ Both the original and final generations verified. The pinned reader completed 10
 A separate control on the same filesystem wrote 256 new 4 KiB files, syncing each before rename and syncing the parent afterwards. The combined sync times alone reached 2.64 ms p50, 99.70 ms p95 and 192.83 ms p99. These numbers describe this host under load. They do not distinguish filesystem, device and competing workload effects. Measure the target volume directly before setting a durability latency objective. Where several edits can share a visibility boundary, submit them together to amortise publication.
 
 A final uninstrumented 128-step release run with revisions verified both generations and completed 19,026 pinned queries. Commit p50/p95/p99 were 13.55/64.27/167.71 ms. The slowest single hot write still took 8.74 seconds. Report maximum latency alongside percentiles for small samples.
+
+## Group commit under bursts
+
+Run `cargo run --locked --release -p indicis --example update_probe -- groups`.
+Each case starts with 16,384 records and issues eight bursts of eight edits.
+A burst targets one repeated key or eight scattered keys. The baseline
+services the burst serially with `commit_ranges`. The group writer admits
+up to eight submissions or 1 MiB with a 2 ms batching window. It used eight
+generations per case versus 64 individually. Each run verified the snapshot
+and compared all records with the expected final values outside the timer.
+
+Times below are in milliseconds on the shared Linux Btrfs host. Each row
+reports the median of three runs for each percentile, last acknowledgement
+and total time through flush. Max is the worst observation across those runs.
+The receipt clock starts at the beginning of each burst, including time
+queued behind other work. These are burst response times. The observations
+within each group are correlated and eight groups give little tail resolution.
+
+| Keys | Boundary | p50 | p95 | Max | Last ack | Published |
+|---|---|---:|---:|---:|---:|---:|
+| Scattered | Individual publication | 19.36 | 35.76 | 86.72 | 285.54 | 285.54 |
+| Scattered | Group publication | 21.33 | 25.95 | 91.29 | 174.55 | 174.55 |
+| Scattered | Group journal | 27.47 | 34.52 | 63.29 | 202.18 | 224.22 |
+| Repeated | Individual publication | 110.61 | 237.02 | 2157.37 | 1692.13 | 1692.13 |
+| Repeated | Group publication | 5.58 | 7.90 | 29.61 | 47.92 | 47.92 |
+| Repeated | Group journal | 43.04 | 89.00 | 90.64 | 364.01 | 464.97 |
+
+The cases ran in fixed order without overlapping our builds. Device load
+varied widely. Individual repeated-key publication took 282–5795 ms in
+total. In an earlier exploratory run during compilation, scattered group
+publication hit 1928 ms for a single burst. No tail bound follows from these
+numbers. Prefer grouped publication when requests can share visibility.
+Journal acknowledgement reserves a durable successor early, but the next
+burst can still wait for full verification and publication of that successor.
+Measure sustained queueing and recovery cost on the deployment volume before
+selecting a policy.
