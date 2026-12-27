@@ -208,3 +208,12 @@ func (r *Reader) StaticCache(trim bool) (StaticCacheStats, error) {
 	err = call(req, nil, &stats)
 	return stats, err
 }
+
+// PublishPaged pulls one JSON document at a time until the host returns null.
+func PublishPaged(p Publication, scratch string, get func(string) ([]byte, error), put func(string, []byte) error) error {
+	return call(struct {
+		Op          string      `json:"op"`
+		Publication Publication `json:"publication"`
+		Scratch     string      `json:"scratch"`
+	}{"publish_paged", p, scratch}, &host{Get: get, Put: put}, nil)
+}

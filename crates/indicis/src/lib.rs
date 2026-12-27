@@ -25,6 +25,7 @@ pub mod providers;
 mod analysis;
 pub mod composition;
 mod engine;
+mod external;
 mod memory;
 mod reader;
 mod spill;

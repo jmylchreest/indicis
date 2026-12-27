@@ -11,6 +11,7 @@ same query API for all supported formats. Older readers may reject v3.
 | Single BM25 index (v1) | `publish_static` | `search.Build` |
 | Inline collection (v2) | `publish_collection` | `search.BuildCollection` |
 | Shared collection (v3) | `CompactOptions::default().publish` | `search.BuildCompact` |
+| [Paged single index (v4)](static-pages.md) | `publish_paged` | `search.BuildPaged` |
 
 Go and Rust accept the same collection definition for v2 and v3. For example,
 given the [collection example](composition.md#publish-a-collection), Go can use

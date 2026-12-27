@@ -21,8 +21,8 @@ The on-disk encoding is unchanged.
 - [Version 4 range commits](range-commits.md) move split IDs, summaries
   and references into a tree under at most 32 root pointers. The opt-in
   file writer limits key tracking to the input batch and active range.
-  Readers still expand the routing tree. Regular writers and maintenance
-  still load block descriptors.
+  Lazy and budgeted readers stream the tree during search. Regular
+  writers and maintenance still load block descriptors.
 - [Partition search](embedded.md#search-across-partitions) allows up to
   16 workers. It retains every eligible match for exact global ranking.
   The estimated ranking charge is the binary row size estimate plus
@@ -60,11 +60,12 @@ The on-disk encoding is unchanged.
   layers. The multi-store recent merge accepts 256 partitions and a
   10,000-hit window. Hosts must colocate updates and tombstones with
   their keys. This API provides no cross-store transaction.
-- [Static publishing](static-v3.md) uses a 64 MiB indexed-input and
+- [Legacy static publishing](static-v3.md) uses a 64 MiB indexed-input and
   dictionary accounting budget, four million tokens per postings build
   and four million trigram windows for fuzzy expansion. A static object
-  is limited to 16 MiB. Splitting the finished assets across a CDN does
-  not remove build-time limits.
+  is limited to 16 MiB. [Paged static publishing](static-pages.md)
+  removes those aggregate build budgets through external sorting and
+  paged directories while keeping the individual object limit.
 - [Static search](static.md) has its own limits. For example, the Rust
   reader checks 4,096 query bytes, 64 tokens, 128 Unicode scalars per
   token and 10,000 fuzzy candidates per expansion. Use error-returning

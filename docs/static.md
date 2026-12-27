@@ -19,6 +19,8 @@ printf '%s\n' '{"text":"browser","limit":10,"plan":"combined","fuzzy":true}' | t
 
 ## Publish
 
+For large single indexes use [paged publication](static-pages.md) with a streaming source and lazy readers.
+
 Run these commands from the repository root in a POSIX shell. The prefix `roll` finds the guide because its body contains `Rollback`.
 
 ```sh

@@ -273,10 +273,8 @@ impl<S: Storage> PagedReader<S> {
     /// # Errors
     /// Rejects missing, invalid or inaccessible manifests.
     pub fn open(store: S, options: PageOptions) -> Result<Self, Error> {
-        let latest = super::super::versions(&store)?
-            .pop()
-            .ok_or(Error::Unavailable)?;
-        let root = super::super::manifest_root(&store, latest)?;
+        let latest = store.latest_generation()?;
+        let root = super::super::paged_root(&store, latest)?;
         Ok(Self::from_database(
             Database::from_manifest(store, root, Options::default()),
             options,
@@ -448,7 +446,12 @@ impl<S: Storage> PagedReader<S> {
         d.decoded = after.decoded.saturating_sub(before.decoded);
         d.auxiliary_bytes = self.pages.dir_bytes;
         d.primary_bytes = after.used;
-        let total: usize = if self.db.head.version >= 2 {
+        let total: usize = if self.db.head.version == 4 {
+            if d.published == 0 && d.fallback.is_none() {
+                d.fallback = Some("unpublished");
+            }
+            d.blocks_skipped
+        } else if self.db.head.version >= 2 {
             self.db.head.directory.values().map(|root| root.count).sum()
         } else {
             self.db.head.blocks.values().map(Vec::len).sum()
@@ -495,7 +498,7 @@ impl<S: Storage> PagedReader<S> {
             && q.vector.is_none()
             && q.analyser.is_none()
             && !terms.is_empty()
-            && !self.db.head.postings.is_empty();
+            && (self.db.head.version == 4 || !self.db.head.postings.is_empty());
         if let Some(d) = &mut diagnostics {
             d.fallback = if use_postings {
                 None
@@ -526,12 +529,26 @@ impl<S: Storage> PagedReader<S> {
         if self.db.head.version >= 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
             // IPST v1 posting segments first and pruning subtrees via trigram blooms.
-            for (&slot, root) in &self.db.head.directory {
+            for leaf in super::super::ranges::leaves(&self.db.head, &self.db.store, &cancel) {
+                let leaf = leaf?;
+                let root = leaf.directory;
+                if !root.all_binary {
+                    return Err(Error::Unavailable);
+                }
+                if self.db.head.version == 4
+                    && let Some(d) = &mut diagnostics
+                {
+                    d.published += usize::from(leaf.posting.is_some());
+                    d.blocks_skipped = d
+                        .blocks_skipped
+                        .checked_add(root.count)
+                        .ok_or(Error::Limit)?;
+                }
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                if let Some(summaries) = &self.db.head.summaries
-                    && !super::super::grams_possible(&summaries[&slot], q, w)
+                if let Some(summary) = &leaf.summary
+                    && !super::super::grams_possible(summary, q, w)
                 {
                     continue;
                 }
@@ -540,7 +557,7 @@ impl<S: Storage> PagedReader<S> {
                         &self.db.store,
                         &mut self.pages,
                         &mut self.posting_cache,
-                        self.db.head.postings.get(&slot),
+                        leaf.posting.as_ref(),
                         diagnostics.as_deref_mut(),
                         weighted,
                         &terms,
@@ -554,7 +571,7 @@ impl<S: Storage> PagedReader<S> {
                 if candidates.as_ref().is_some_and(Vec::is_empty) {
                     continue;
                 }
-                let mut stack: Vec<super::super::directory::DirEntry> = vec![root.clone()];
+                let mut stack: Vec<super::super::directory::DirEntry> = vec![root];
                 let mut doc_offset = 0_u32;
                 let mut cand_idx = 0_usize;
                 while let Some(entry) = stack.pop() {

@@ -71,7 +71,7 @@ func FromManifests(available []Module, manifests ...any) (Bundle, error) {
 			return nil, err
 		}
 		switch m.V {
-		case 1:
+		case 1, 4:
 			if m.Engine != "" && m.Engine != "bm25-v1" {
 				return nil, fmt.Errorf("unsupported engine %q", m.Engine)
 			}

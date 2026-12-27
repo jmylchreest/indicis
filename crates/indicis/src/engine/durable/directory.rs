@@ -441,6 +441,53 @@ pub(super) fn write_tree(
         put_idempotent(store, &entry.name, &payload)?;
         level.push(DirChild::from_blocks(entry, chunk));
     }
+    finish_level(store, level, compression)
+}
+
+#[derive(Default)]
+pub(super) struct Inline {
+    blocks: Vec<Block>,
+    level: Vec<DirChild>,
+}
+impl Inline {
+    pub(super) fn add(
+        &mut self,
+        store: &mut impl Storage,
+        block: Block,
+        compression: u32,
+    ) -> Result<(), Error> {
+        self.blocks.push(block);
+        if self.blocks.len() == LEAF_MAX_BLOCKS {
+            self.flush(store, compression)?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self, store: &mut impl Storage, compression: u32) -> Result<(), Error> {
+        if !self.blocks.is_empty() {
+            let entry = write_tree(store, &self.blocks, compression)?;
+            if read_all(store, &entry)? != self.blocks {
+                return Err(Error::Invalid);
+            }
+            self.level.push(DirChild::from_blocks(entry, &self.blocks));
+            self.blocks.clear();
+        }
+        Ok(())
+    }
+    pub(super) fn finish(
+        mut self,
+        store: &mut impl Storage,
+        compression: u32,
+    ) -> Result<DirEntry, Error> {
+        self.flush(store, compression)?;
+        finish_level(store, self.level, compression)
+    }
+}
+
+fn finish_level(
+    store: &mut impl Storage,
+    mut level: Vec<DirChild>,
+    compression: u32,
+) -> Result<DirEntry, Error> {
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(NODE_FANOUT));
         for group in level.chunks(NODE_FANOUT) {

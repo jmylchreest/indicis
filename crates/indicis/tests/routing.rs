@@ -496,3 +496,81 @@ fn range_migration_streams_multiple_blocks_of_one_existing_leaf() {
         8299
     );
 }
+
+#[test]
+fn paged_range_open_and_refresh_defer_routing_io() -> Result<(), Error> {
+    let tmp = tempfile::tempdir().expect("store");
+    let path = tmp.path();
+    let mut db = Database::import(
+        FileStore::open(path)?,
+        Weights::default(),
+        Options::default(),
+        records(),
+    )?;
+    db.publish_postings_checked(1)?;
+    drop(db);
+    indicis::commit_ranges(path, 2, Changes::default(), || false)?;
+    let file = path.join(manifest(path, 3)["ranges"]["0"].as_str().expect("range"));
+    let bytes = std::fs::read(&file).expect("page");
+    std::fs::write(&file, b"damaged").expect("damage");
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(path)?,
+        OpenOptions {
+            residency: Residency::Lazy,
+            ..OpenOptions::default()
+        },
+        |_, _| true,
+    )?;
+    let q = Request::literal("needle");
+    assert!(matches!(reader.search(&q), Err(Error::Invalid)));
+    indicis::commit_ranges(path, 3, Changes::default(), || false)?;
+    assert_eq!(reader.refresh()?, 4);
+    assert!(matches!(reader.search(&q), Err(Error::Invalid)));
+    std::fs::write(file, bytes).expect("restore");
+    let (got, stats) = reader.search_with_diagnostics(&q)?;
+    assert_eq!(result(got), oracle(&q));
+    let stats = stats.paged.expect("paged");
+    assert_eq!(stats.published, 32);
+    assert_eq!(stats.blocks_visited + stats.blocks_skipped, 32);
+    Ok(())
+}
+
+#[test]
+fn streamed_upgrade_rejects_damaged_or_unreachable_metadata() -> Result<(), Error> {
+    let tmp = tempfile::tempdir().expect("store");
+    let path = tmp.path();
+    let mut db = Database::import(
+        FileStore::open(path)?,
+        Weights::default(),
+        Options::default(),
+        records(),
+    )?;
+    db.split_partition(1, 0)?;
+    db.partition_summaries(2, true)?;
+    drop(db);
+    let original = manifest(path, 3);
+    for broken in ["checksum", "summary", "unreachable", "parent"] {
+        let mut m = original.clone();
+        match broken {
+            "summary" => {
+                m["summaries"].as_object_mut().expect("map").remove("1");
+            }
+            "unreachable" => m["splits"] = serde_json::json!([0, 33]),
+            "parent" => m["splits"] = serde_json::json!([0, 1]),
+            _ => (),
+        }
+        let data = serde_json::to_vec(&m).expect("json");
+        let mut stored = Sha256::digest(&data).to_vec();
+        if broken == "checksum" {
+            stored[0] ^= 1;
+        }
+        stored.extend(data);
+        std::fs::write(path.join("commit-3"), stored).expect("edit");
+        assert_eq!(
+            indicis::commit_ranges(path, 3, Changes::default(), || false),
+            Err(Error::Invalid)
+        );
+        assert!(!path.join("commit-4").exists());
+    }
+    Ok(())
+}

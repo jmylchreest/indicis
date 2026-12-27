@@ -1,4 +1,6 @@
 //! Deterministic static publication for public documents.
+mod paged;
+pub use paged::publish_paged;
 mod collection;
 mod compact;
 use super::{Analyser, Card, Doc, Error, Manifest, Map, Params, Set, Shard};

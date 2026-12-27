@@ -20,6 +20,15 @@ pub trait Storage {
     /// # Errors
     /// Fail on incomplete listings.
     fn list(&self) -> Result<Vec<String>, Error>;
+    /// Find the current generation. Backends may stream their listings.
+    /// # Errors
+    /// Rejects malformed names, incomplete listings and empty stores.
+    fn latest_generation(&self) -> Result<u64, Error>
+    where
+        Self: Sized,
+    {
+        super::versions(self)?.pop().ok_or(Error::Unavailable)
+    }
     /// Fetch a bounded immutable object.
     /// # Errors
     /// Fail on missing objects or I/O errors.
@@ -234,6 +243,12 @@ impl FileStore {
     }
 }
 impl Storage for FileStore {
+    fn latest_generation(&self) -> Result<u64, Error> {
+        match super::ranges::latest(self, &|| false)? {
+            0 => Err(Error::Unavailable),
+            n => Ok(n),
+        }
+    }
     fn list(&self) -> Result<Vec<String>, Error> {
         fs::read_dir(&self.root)
             .map_err(io)?

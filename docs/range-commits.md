@@ -38,10 +38,14 @@ the last split.
 
 ## Work and limits
 
-- The first call reads the existing root, converts inline descriptors
-  to directory pages if needed and writes a tree for the existing
-  routing map. Migrate before exhausting the old limit. Existing large
-  leaves split incrementally when first edited.
+- On an ordinary file store the first call streams the legacy root
+  through checksum validation. It sorts routing entries in 8 MiB runs
+  on the system temporary filesystem. Use a private temporary directory
+  with room for the runs and their merge. The writer joins directory
+  entries, postings and summaries in depth-first order, converting
+  inline descriptors in groups of 64. It retains the header and active
+  path. Existing large leaves split when edited. Private overlays still
+  resolve the retained base and delta before promotion.
 - Later calls read the root and follow the edited hash paths. A changed
   leaf is repacked. Other leaf references are reused. Each updated path
   copies its ancestors. The writer drops the optional generation-wide
@@ -60,10 +64,11 @@ the last split.
 - The file backend still enumerates names to check the current head.
   This takes time proportional to directory size with bounded memory.
   The regular database writer, compactor and collector still hydrate
-  descriptors. Readers, snapshot tools and replica staging currently
-  expand the routing tree in memory. A selective query can skip
-  primary data and still read every routing page. Each replica root
-  therefore needs the complete routing tree.
+  descriptors. Lazy and budgeted readers open and refresh the small
+  root, then stream ranges depth first at query time. Corrupt ranges
+  fail the query. Even selective queries visit all routing pages.
+  Resident readers, snapshot tools and replica staging still expand
+  the tree. Each replica needs the complete routing tree.
 
 ## Version 4 format
 
@@ -134,7 +139,10 @@ fresh processes with the OS cache intact.
 | 1,024 | 5,876 | 20 | 64 / 6,578 | 9 | 26 / 26 |
 | 13,546 | 5,796 | 49 | 66 / 7,289 | 13 | 241 / 233 |
 
-The largest migration took 121 seconds and reached 167,200 KiB.
+The previous largest migration took 121 seconds and reached 167,200 KiB.
+The streaming upgrade of the same 64 MiB fixture took 87 seconds and
+peaked at 21,240 KiB. The following single-key edit used 5,952 KiB and
+wrote 7,289 bytes across 13 files.
 Subsequent selective searches opened one directory and one primary
 block each after loading the routing pages. The first reached 36,640
 KiB. Deployment costs depend on filesystem latency and the number

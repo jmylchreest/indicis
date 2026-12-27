@@ -123,6 +123,7 @@ enum Request {
         text: String,
     },
     Publish(Publication),
+    PublishPaged(PagedRequest),
     PublishCompact(CompactRequest),
     PublishCollection {
         publication: Publication,
@@ -476,6 +477,7 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
         Request::Ranked(action) => ranked::run(host, action),
         Request::DatabaseV1(action) => database::run(host, action),
         Request::Analyse { profile, text } => analyse(host, &profile, &text),
+        Request::PublishPaged(p) => publish_pages(host, &p.publication, &p.scratch),
         Request::Publish(settings) => publish(host, settings, None, None),
         Request::PublishCompact(req) => req.run(host),
         Request::PublishCollection {
@@ -606,4 +608,44 @@ pub extern "C" fn indicis_call_v1(
 fn analyse(host: &Host, name: &str, text: &str) -> Result<(), Error> {
     let tokens = profile(name)?.tokens(text);
     host.reply(&tokens.iter().map(|t| &t.term).collect::<Vec<_>>())
+}
+
+#[derive(Deserialize)]
+struct PagedRequest {
+    publication: Publication,
+    scratch: String,
+}
+
+fn publish_pages(host: &Host, p: &Publication, scratch: &str) -> Result<(), Error> {
+    let docs = std::iter::from_fn(|| {
+        host.file("document")
+            .map_err(|_| Error::Unavailable)
+            .and_then(|bytes| {
+                serde_json::from_slice::<Option<Document>>(&bytes.into_inner())
+                    .map_err(|_| Error::Invalid)
+            })
+            .transpose()
+    });
+    indicis::publish_paged(
+        docs,
+        PublicationOptions {
+            manifest: &p.manifest,
+            fuzzy: p.fuzzy,
+        },
+        profile(&p.profile)?,
+        p.passages,
+        &StaticSettings {
+            k1: p.k1,
+            b: p.b,
+            ..StaticSettings::default()
+        },
+        std::path::Path::new(scratch),
+        |path, bytes| {
+            if host.send(1, path, bytes) == 0 {
+                Ok(())
+            } else {
+                Err(Error::Unavailable)
+            }
+        },
+    )
 }

@@ -1,5 +1,6 @@
 //! Version four keeps only the first five routing bits in the commit.
 //! The incremental writer never expands the complete tree.
+mod upgrade;
 use super::{
     Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
     Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, decode, decode_root, directory,
@@ -391,7 +392,7 @@ impl Writer<'_> {
 }
 
 // FileStore::list would allocate one name per immutable object on every edit.
-fn latest(store: &FileStore, cancel: &dyn Fn() -> bool) -> Result<u64, Error> {
+pub(super) fn latest(store: &FileStore, cancel: &dyn Fn() -> bool) -> Result<u64, Error> {
     let mut head = 0;
     for (i, file) in std::fs::read_dir(&store.root)
         .map_err(|_| Error::Unavailable)?
@@ -472,7 +473,11 @@ pub fn commit_ranges(
     if latest(&store, &cancel)? != expected {
         return Err(Error::Expired);
     }
-    let mut root = decode_root(&store.get(&generation(expected))?, expected)?;
+    let mut root = if store.base.is_some() {
+        decode_root(&store.get(&generation(expected))?, expected)?
+    } else {
+        upgrade::read(&mut store, expected, &cancel)?
+    };
     let mut touched = Map::<u64, Edits>::new();
     for row in changes.records {
         root.weights.check_record(&row)?;
@@ -513,4 +518,64 @@ pub fn commit_ranges(
     writer.check()?;
     publish(&mut writer.db.store, &writer.db.head)?;
     Ok(next)
+}
+
+pub(super) struct Leaf {
+    pub directory: directory::DirEntry,
+    pub summary: Option<Vec<u64>>,
+    pub posting: Option<postings::PostingEntry>,
+}
+
+// A depth-first scan keeps only the pending siblings. Version four never
+// materialises the leaf map in a lazy reader, even on refresh.
+pub(super) fn leaves<'a>(
+    root: &'a Manifest,
+    store: &'a impl Storage,
+    cancel: &'a dyn Fn() -> bool,
+) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
+    let flat = root.directory.iter().map(|(id, entry)| {
+        Ok(Leaf {
+            directory: entry.clone(),
+            posting: root.postings.get(id).cloned(),
+            summary: root.summaries.as_ref().map(|m| m[id].clone()),
+        })
+    });
+    let mut stack: Vec<_> = root
+        .ranges
+        .iter()
+        .rev()
+        .map(|(&id, name)| (id, name.clone()))
+        .collect();
+    flat.chain(std::iter::from_fn(move || {
+        while let Some((id, name)) = stack.pop() {
+            if cancel() {
+                return Some(Err(Error::Cancelled));
+            }
+            match store
+                .get(&name)
+                .and_then(|data| parse(id, &name, &data, root.summaries.is_some()))
+            {
+                Err(e) => return Some(Err(e)),
+                Ok(Node::Branch(pair)) => {
+                    for (child, path) in children(id).into_iter().zip(pair).rev() {
+                        if let Some(key) = path {
+                            stack.push((child, key));
+                        }
+                    }
+                }
+                Ok(Node::Leaf {
+                    directory,
+                    summary,
+                    posting,
+                }) => {
+                    return Some(Ok(Leaf {
+                        directory,
+                        summary,
+                        posting,
+                    }));
+                }
+            }
+        }
+        None
+    }))
 }

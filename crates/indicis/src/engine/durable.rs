@@ -239,6 +239,9 @@ fn versions(store: &impl Storage) -> Result<Vec<u64>, Error> {
     out.sort_unstable();
     Ok(out)
 }
+fn paged_root(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
+    decode_root(&store.get(&generation(n))?, n)
+}
 fn manifest_root(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     let bytes = store.get(&generation(n))?;
     ranges::expand(decode_root(&bytes, n)?, |name| store.get(name))
@@ -492,17 +495,17 @@ impl<S: Storage> Database<S> {
         &mut self,
         lease: Option<&mut backend::ReaderLease>,
     ) -> Result<Option<u64>, Error> {
-        let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
+        let latest = self.store.latest_generation()?;
         if latest == self.generation() {
             return Ok(None);
         }
-        let next = manifest_root(&self.store, latest)?;
+        let next = paged_root(&self.store, latest)?;
         if let Some(lease) = lease {
             // A writer may have advanced and collected the candidate while
             // we read its manifest. Pin it before checking it is still head.
             // Failure leaves the old root and lease intact.
             let pin = lease.successor(self.generation(), latest)?;
-            if versions(&self.store)?.last() != Some(&latest) {
+            if self.store.latest_generation()? != latest {
                 return Err(Error::Unavailable);
             }
             *lease = pin;

@@ -134,7 +134,7 @@ impl StaticSnapshot {
             analyser: manifest.analyser,
             cache: Arc::new(Mutex::new(objects)),
         };
-        if !options.automatic {
+        if !options.automatic || snapshot.publication.pages.is_some() {
             return Ok(snapshot);
         }
         let reader = snapshot.reader(get);
