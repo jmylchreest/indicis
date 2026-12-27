@@ -116,8 +116,39 @@ pub struct PageStats {
     pub bypasses: u64,
 }
 
-struct Cached {
+// Keep source ordinals for ranking, late projection and cache compatibility.
+// A subset is never a valid answer to a full-page request.
+#[derive(Clone)]
+struct Loaded {
+    source_count: usize,
     bytes: Bytes,
+    positions: Option<Arc<[usize]>>,
+}
+
+impl Loaded {
+    fn size(&self) -> usize {
+        self.bytes.len() + self.positions.as_deref().map_or(0, std::mem::size_of_val)
+    }
+    fn covers(&self, requested: Option<&[usize]>) -> bool {
+        self.positions.as_ref().is_none_or(|ids| {
+            requested.is_some_and(|rows| rows.iter().all(|i| ids.binary_search(i).is_ok()))
+        })
+    }
+    fn local(&self, original: usize) -> Result<usize, Error> {
+        self.positions.as_ref().map_or(Ok(original), |ids| {
+            ids.binary_search(&original).map_err(|_| Error::Invalid)
+        })
+    }
+    fn open(&self, count: usize) -> Result<Page<'_>, Error> {
+        Page::open(
+            &self.bytes,
+            self.positions.as_ref().map_or(count, |ids| ids.len()),
+        )
+    }
+}
+
+struct Cached {
+    data: Loaded,
     _charge: Option<Charge>,
     stamp: u64,
 }
@@ -139,33 +170,77 @@ impl Pages {
     fn evict(&mut self) -> Result<(), Error> {
         let (_, key) = self.order.pop_first().ok_or(Error::Invalid)?;
         let page = self.blocks.remove(&key).ok_or(Error::Invalid)?;
-        self.stats.used -= page.bytes.len();
+        self.stats.used -= page.data.size();
         self.stats.evictions += 1;
         Ok(())
     }
     fn load(&mut self, store: &impl Storage, block: &Block) -> Result<Bytes, Error> {
+        Ok(self.load_rows(store, block, None)?.bytes)
+    }
+    fn load_rows(
+        &mut self,
+        store: &impl Storage,
+        block: &Block,
+        rows: Option<&[usize]>,
+    ) -> Result<Loaded, Error> {
         let stamp = self.stats.hits + self.stats.misses;
-        if let Some(page) = self.blocks.get_mut(&block.name) {
+        if let Some(page) = self.blocks.get_mut(&block.name)
+            && page.data.covers(rows)
+        {
+            if page.data.source_count != block.count {
+                return Err(Error::Invalid);
+            }
             self.stats.hits += 1;
             self.order.remove(&page.stamp);
             page.stamp = stamp;
             self.order.insert(stamp, block.name.clone());
-            return Ok(page.bytes.clone());
+            return Ok(page.data.clone());
         }
         self.stats.misses += 1;
         let bytes = Arc::new(read_block(store, block)?);
-        // Reject malformed pages before evicting valid entries or charging the pool.
-        let _ = Page::open(&bytes, block.count)?;
-        let size = bytes.len();
-        self.stats.decoded = self.stats.decoded.saturating_add(size as u64);
+        let page = Page::open(&bytes, block.count)?;
+        self.stats.decoded = self.stats.decoded.saturating_add(bytes.len() as u64);
         let budget = self
             .options
             .cache
             .saturating_sub(self.dir_bytes)
             .min(self.primary_limit);
+        let mut data = Loaded {
+            source_count: block.count,
+            bytes: bytes.clone(),
+            positions: None,
+        };
+        // A loop over widely scattered matches can evict its own working set.
+        // Keep complete records independent of query, projection and permissions.
+        if budget != 0
+            && bytes.len() >= 64 << 10
+            && let Some(ids) = rows
+            && !ids.is_empty()
+            && ids.len() <= block.count / 16
+            && ids.is_sorted_by(|a, b| a < b)
+        {
+            let records = page.materialise_selected(ids)?;
+            let refs = records.iter().collect::<Vec<_>>();
+            if let Ok(mut small) = super::super::binary::encode(&refs)
+                && small.len() + std::mem::size_of_val(ids) < bytes.len() / 2
+            {
+                small.shrink_to_fit();
+                data = Loaded {
+                    source_count: block.count,
+                    bytes: Arc::new(small),
+                    positions: Some(ids.into()),
+                };
+            }
+        }
+        let size = data.size();
         if size > budget {
             self.stats.bypasses += 1;
-            return Ok(bytes);
+            return Ok(data);
+        }
+        if let Some(old) = self.blocks.remove(&block.name) {
+            self.order.remove(&old.stamp);
+            self.stats.used -= old.data.size();
+            self.stats.evictions += 1;
         }
         let charge = if let Some(pool) = self.options.shared.clone() {
             let mut acquired = None;
@@ -182,7 +257,7 @@ impl Pages {
             }
             let Some(charge) = acquired else {
                 self.stats.bypasses += 1;
-                return Ok(bytes);
+                return Ok(data);
             };
             while self.stats.used > budget - size {
                 self.evict()?;
@@ -199,12 +274,12 @@ impl Pages {
         self.blocks.insert(
             block.name.clone(),
             Cached {
-                bytes: bytes.clone(),
+                data: data.clone(),
                 _charge: charge,
                 stamp,
             },
         );
-        Ok(bytes)
+        Ok(data)
     }
 }
 
@@ -428,7 +503,7 @@ impl<S: Storage> PagedReader<S> {
             for key in stale {
                 if let Some(page) = self.pages.blocks.remove(&key) {
                     self.pages.order.remove(&page.stamp);
-                    self.pages.stats.used -= page.bytes.len();
+                    self.pages.stats.used -= page.data.size();
                     self.pages.stats.evictions += 1;
                 }
             }
@@ -1074,8 +1149,10 @@ fn visit_block(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let bytes = pages.load(store, &block)?;
-    let page = Page::open(&bytes, block.count)?;
+    let sparse = sparse_rows(candidates, block.count)
+        .filter(|_| !matches!(q.filter, crate::Filter::AnyRecord) && q.vector.is_none());
+    let data = pages.load_rows(store, &block, sparse.as_deref())?;
+    let page = data.open(block.count)?;
     let block = Arc::new(block);
     let eligible = |row: Row<'_>| {
         q.namespaces.as_ref().is_none_or(|ns| ns.contains(row.ns)) && allow(row.ns, row.id)
@@ -1087,13 +1164,19 @@ fn visit_block(
     if mask == 0 {
         return Ok(());
     }
-    let (bits, exact) = page.fragments.restrict(terms, block.count);
-    if let Some(ids) = sparse_rows(candidates, block.count)
-        && !matches!(q.filter, crate::Filter::AnyRecord)
-    {
+    if let Some(ids) = sparse {
+        let local = ids
+            .iter()
+            .map(|&i| data.local(i))
+            .collect::<Result<Vec<_>, _>>()?;
         pages.rows_examined = pages.rows_examined.saturating_add(ids.len() as u64);
-        for (record, i) in page.candidates(q, Some(&ids), None)?.iter().zip(ids) {
-            let row = page.rows[i];
+        for ((record, i), index) in page
+            .candidates(q, Some(&local), None)?
+            .iter()
+            .zip(ids)
+            .zip(local)
+        {
+            let row = page.rows[index];
             if cancel() {
                 return Err(Error::Cancelled);
             }
@@ -1111,6 +1194,7 @@ fn visit_block(
         return Ok(());
     }
     pages.rows_examined = pages.rows_examined.saturating_add(block.count as u64);
+    let (bits, exact) = page.fragments.restrict(terms, block.count);
     let attrs = attributes(&page, q)?;
     for (i, row) in page.rows.into_iter().enumerate() {
         if i % 64 == 0 && cancel() {
@@ -1449,8 +1533,13 @@ impl Matches<'_> {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            let raw = pages.load(store, block)?;
-            let page = Page::open(&raw, block.count)?;
+            let mut ids = positions
+                .iter()
+                .map(|&pos| winners[pos].index)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let data = pages.load_rows(store, block, Some(&ids))?;
+            let page = data.open(block.count)?;
             let records = if q.highlight {
                 Some(page.materialise()?)
             } else {
@@ -1463,7 +1552,9 @@ impl Matches<'_> {
                 let winner = &winners[pos];
                 let frequency = self.counts[winner.group];
                 let mut rank = winner.rank();
-                rank.row = page.rows[winner.index];
+                let index = data.local(winner.index)?;
+                rank.position.1 = index;
+                rank.row = page.rows[index];
                 let mut hit = if q.select.is_empty() {
                     rank.hit(q, &[], frequency, &mut budget)?
                 } else {
@@ -1476,8 +1567,7 @@ impl Matches<'_> {
                     hit.lexical = None;
                 }
                 if let Some(records) = &records
-                    && let Some(evidence) =
-                        plan.evaluate(q, (&records[winner.index]).into(), w, true)
+                    && let Some(evidence) = plan.evaluate(q, (&records[index]).into(), w, true)
                 {
                     let span_bytes: usize = evidence
                         .spans

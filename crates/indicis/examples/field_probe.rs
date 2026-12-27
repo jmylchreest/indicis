@@ -28,12 +28,13 @@ fn main() -> Result<(), indicis::Error> {
     let tmp = tempfile::tempdir().expect("scratch");
     configure(dir.path())?;
     let start = Instant::now();
+    let rows = setting("INDICIS_LEAF_ROWS", 512);
     import_stream_with_leaf_rows(
         dir.path(),
         Weights::default(),
         data(),
         tmp.path(),
-        512,
+        rows,
         || false,
     )?;
     println!("import {:?}", start.elapsed());
@@ -54,7 +55,7 @@ fn main() -> Result<(), indicis::Error> {
             FileStore::open_readonly(dir.path())?,
             OpenOptions {
                 residency: mode,
-                budget: 8 << 20,
+                budget: setting("INDICIS_BUDGET", 8 << 20),
                 ..OpenOptions::default()
             },
             |_, id| id != "0",
@@ -70,6 +71,7 @@ fn main() -> Result<(), indicis::Error> {
             let mut times = Vec::new();
             let mut blocks = 0;
             let mut decoded = 0;
+            let (mut hits, mut misses) = (0, 0);
             for _ in 0..9 {
                 let t = Instant::now();
                 let (result, diag) = reader.search_with_diagnostics(&q)?;
@@ -78,15 +80,17 @@ fn main() -> Result<(), indicis::Error> {
                 assert_eq!(stats.secondary, indexed);
                 blocks = stats.blocks_visited;
                 decoded = stats.decoded;
+                (hits, misses) = (stats.hits, stats.misses);
                 assert_eq!(
                     serde_json::to_value(&result).expect("actual"),
                     serde_json::to_value(&expected).expect("oracle")
                 );
             }
+            let first = times[0];
             times.sort_unstable();
             println!(
-                "{mode:?} indexed {indexed} median {:?} blocks {blocks} decoded {decoded}",
-                times[4]
+                "{mode:?} indexed {indexed} first {first:?} median {:?} max {:?} blocks {blocks} decoded {decoded} hits {hits} misses {misses}",
+                times[4], times[8]
             );
         }
     }
@@ -133,4 +137,8 @@ fn configure(path: &std::path::Path) -> Result<(), indicis::Error> {
         )?;
     }
     Ok(())
+}
+
+fn setting(name: &str, default: usize) -> usize {
+    std::env::var(name).map_or(default, |s| s.parse().expect("numeric setting"))
 }

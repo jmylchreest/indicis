@@ -1029,3 +1029,18 @@ update_cover calls continue to write ICOV0001. Both update paths can reuse
 either prior format. In Go use UpdateCompactCover to keep compact output.
 To migrate back, rebuild with the original writer. Reattach with the new
 digest and restart pagination. Keep earlier files until readers release them.
+
+### Sparse ranked reads
+
+When an indexed literal filter selects at most one row in sixteen from
+a decoded block of at least 64 KiB, a paged reader can cache the selected
+records together. The reader only uses the smaller representation if it
+saves at least half the space. The original row positions are retained
+and charged to the primary page budget. The first read still fetches and
+decodes the original block. No on-disk change or index rebuild is required.
+
+A cache entry contains full records so later searches can choose different
+fields. Every search still checks permissions and filters, computes scores
+and selects winners. A request for other rows or a full scan fetches the
+original block. Lazy readers stream the original pages. Use smaller physical
+pages when the first read is the main cost.

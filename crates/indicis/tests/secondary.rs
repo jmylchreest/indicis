@@ -836,3 +836,76 @@ fn compact_cover_matches_legacy_across_ties_and_label_runs() -> Result<(), Error
     }
     Ok(())
 }
+
+#[test]
+fn sparse_cache_preserves_positions_permissions_and_projection() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..8192).map(|n| {
+        let mut row = Record::new(
+            "events",
+            n.to_string(),
+            format!("needle {n} {}", "x".repeat(480)),
+        );
+        row.fields.insert("label".into(), format!("{}", n % 128));
+        row.numbers.insert("line".into(), n);
+        Ok(row)
+    });
+    indicis::import_stream(dir.path(), projected_schema(), rows, tmp.path(), || false)?;
+    let path = tmp.path().join("by-label");
+    let spec = SecondaryFields {
+        keyword: "label".into(),
+        numeric: String::new(),
+    };
+    let digest = build_secondary(dir.path(), &path, 1, &spec, || false)?;
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new(17 << 20));
+    let open = |mode| {
+        CollectionReader::open(
+            FileStore::open_readonly(dir.path())?,
+            OpenOptions {
+                residency: mode,
+                budget: 1 << 20,
+                workspace: 16 << 20,
+                shared: Some(pool.clone()),
+                ..OpenOptions::default()
+            },
+            |_, id| id != "128",
+        )
+    };
+    let mut scan = open(indicis::Residency::Lazy)?;
+    let mut reader = open(indicis::Residency::Budgeted)?;
+    reader.attach_secondary(&path, spec, &digest, || false)?;
+    let mut query = Request::literal("needle");
+    query.limit = 40;
+    let check = |reader: &mut CollectionReader<FileStore>,
+                 query: &Request,
+                 scan: &mut CollectionReader<FileStore>| {
+        let (result, stats) = reader.search_with_diagnostics(query).expect("indexed");
+        assert_eq!(
+            serde_json::to_value(result).expect("indexed"),
+            serde_json::to_value(scan.search(query).expect("scan")).expect("oracle")
+        );
+        stats.paged.expect("paged")
+    };
+    for label in ["0", "1", "0"] {
+        query.filter = Filter::Eq("label".into(), label.into());
+        query.select.clear();
+        assert!(check(&mut reader, &query, &mut scan).decoded > 0);
+        query.select = ["text".into(), "line".into(), "label".into()].into();
+        let warm = check(&mut reader, &query, &mut scan);
+        assert_eq!(warm.decoded, 0);
+        assert!(warm.hits > 0 && pool.used() <= 1 << 20);
+        query.offset = 8;
+        assert_eq!(check(&mut reader, &query, &mut scan).decoded, 0);
+    }
+    query.filter = Filter::AnyRecord;
+    assert!(check(&mut reader, &query, &mut scan).decoded > 0);
+    reader.trim();
+    assert_eq!(pool.used(), 0);
+    query.filter = Filter::Eq("label".into(), "1".into());
+    assert!(check(&mut reader, &query, &mut scan).decoded > 0);
+    reader.limit_pages(0, 0)?;
+    assert!(check(&mut reader, &query, &mut scan).decoded > 0);
+    assert_eq!(pool.used(), 0);
+    Ok(())
+}
