@@ -532,7 +532,11 @@ const fn group_options(policy: indicis::GroupPolicy) -> indicis::GroupOptions {
 #[test]
 fn group_order_barriers_and_drain() -> Result<(), Error> {
     use indicis::{GroupPolicy, GroupWriter};
-    for policy in [GroupPolicy::Published, GroupPolicy::Journalled] {
+    for policy in [
+        GroupPolicy::Published,
+        GroupPolicy::Journalled,
+        GroupPolicy::Pipelined,
+    ] {
         let dir = group_fixture()?;
         let path = dir.path();
         assert!(matches!(

@@ -5,6 +5,9 @@ use indicis::{
 };
 use std::time::Instant;
 fn main() -> Result<(), indicis::Error> {
+    if std::env::args().nth(1).as_deref() == Some("pairs") {
+        return pairs();
+    }
     if std::env::args().nth(1).as_deref() == Some("groups") {
         return groups();
     }
@@ -178,6 +181,7 @@ fn groups() -> Result<(), indicis::Error> {
             None,
             Some(GroupPolicy::Published),
             Some(GroupPolicy::Journalled),
+            Some(GroupPolicy::Pipelined),
         ] {
             let dir = tempfile::tempdir().expect("store");
             let tmp = tempfile::tempdir().expect("scratch");
@@ -277,5 +281,95 @@ fn verify_group(path: &std::path::Path, head: u64, hot: bool) -> Result<(), indi
         16384
     );
     assert!(expected.is_empty());
+    Ok(())
+}
+
+// Alternate order on one store. Draining each pair isolates the latency of a
+// follower from the steady-state throughput limit of full verification.
+fn pairs() -> Result<(), indicis::Error> {
+    use indicis::{
+        GroupOptions,
+        GroupPolicy::{Journalled, Pipelined},
+        GroupWriter,
+    };
+    let dir = tempfile::tempdir().expect("store");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    import_stream(
+        path,
+        Weights::default(),
+        (0..131_072).map(|i| Ok(Record::new("n", i.to_string(), "original"))),
+        scratch.path(),
+        || false,
+    )?;
+    let mut head = 1;
+    let mut expected = std::collections::BTreeMap::new();
+    let mut samples = [Vec::new(), Vec::new()];
+    for policy in [Journalled, Pipelined, Pipelined, Journalled]
+        .into_iter()
+        .cycle()
+        .take(8)
+    {
+        let w = GroupWriter::open(
+            path,
+            head,
+            GroupOptions {
+                requests: 1,
+                bytes: 1 << 20,
+                delay: std::time::Duration::ZERO,
+                policy,
+            },
+        )?;
+        for _ in 0..8 {
+            let mut edit = |n: u64| {
+                let id = (n * 797 % 131_072).to_string();
+                let text = format!("revision {n}");
+                expected.insert(id.clone(), text.clone());
+                Changes {
+                    records: vec![Record::new("n", id, text)],
+                    delete: vec![],
+                }
+            };
+            let first = edit(head + 1);
+            let second = edit(head + 2);
+            let start = Instant::now();
+            assert_eq!(w.commit(first)?, head + 1);
+            let follower = Instant::now();
+            head += 2;
+            assert_eq!(w.commit(second)?, head);
+            let latency = follower.elapsed();
+            let both = start.elapsed();
+            assert_eq!(w.flush()?, head);
+            samples[usize::from(policy == Pipelined)].push([latency, both, start.elapsed()]);
+        }
+    }
+    verify_snapshot(path, head, || false)?;
+    let mut db =
+        indicis::Database::open(indicis::FileStore::open(path)?, indicis::Options::default())?;
+    assert_eq!(
+        db.walk_records(
+            head,
+            || false,
+            |row| {
+                assert_eq!(
+                    row.text,
+                    expected.remove(&row.id).as_deref().unwrap_or("original")
+                );
+                Ok(())
+            }
+        )?,
+        131_072
+    );
+    assert!(expected.is_empty());
+    for (policy, rows) in [Journalled, Pipelined].into_iter().zip(samples) {
+        for (i, label) in ["follower", "both", "published"].iter().enumerate() {
+            let mut times: Vec<_> = rows.iter().map(|row| row[i]).collect();
+            times.sort_unstable();
+            println!(
+                "{policy:?} {label} p50 {:?} p95 {:?} max {:?}",
+                times[15], times[30], times[31]
+            );
+        }
+    }
     Ok(())
 }

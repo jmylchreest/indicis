@@ -280,3 +280,41 @@ Journal acknowledgement reserves a durable successor early, but the next
 burst can still wait for full verification and publication of that successor.
 Measure sustained queueing and recovery cost on the deployment volume before
 selecting a policy.
+
+## Acknowledging a second group during verification
+
+Run `cargo run --locked --release -p indicis --example update_probe -- pairs`.
+The release probe imports 131,072 records. It issues two consecutive one-edit
+commits to different keys and flushes after each pair. The second timer
+starts after the first receipt. Each run alternates blocks of eight pairs
+in serial, pipelined, pipelined, serial order twice on the same collection.
+That gives 32 pairs per policy per run. Snapshot verification and comparison
+of every record with the expected final state follow the timed writes.
+
+Results on the shared Linux Btrfs host, in milliseconds. The first three
+columns of timings cover just the second acknowledgement. The last column
+includes both commits and the publication barrier.
+
+| Run | Journal mode | Second p50 | Second p95 | Second max | Pair publication p50 |
+|---|---|---:|---:|---:|---:|
+| 1 | Serial | 20.75 | 245.24 | 16675.36 | 42.58 |
+| 1 | Pipelined | 10.47 | 41.03 | 58.29 | 35.97 |
+| 2 | Serial | 49.31 | 472.63 | 655.96 | 101.65 |
+| 2 | Pipelined | 21.90 | 57.76 | 66.64 | 49.15 |
+| 3 | Serial | 23.33 | 75.60 | 100.20 | 44.20 |
+| 3 | Pipelined | 25.41 | 101.71 | 114.05 | 55.41 |
+
+Pipelining improved both second-write percentiles in two runs and regressed
+in the third. With 32 observations the second slowest determines p95.
+The outliers and reversal make these results unsuitable for setting a
+latency objective. A separate test paused the publisher before verification
+and observed two durable receipts while the original generation was still
+visible. Recovery replayed both in order across four interruption states.
+
+The `groups` probe also includes pipelining. In a follow-up run, scattered
+burst p95 was 30.06 ms for serial journalling, 29.31 ms for pipelining
+and 24.86 ms for grouped publication. Repeated-key p95 was 3218.05,
+9.07 and 22.91 ms respectively. The serial result was dominated by one
+stall. The pipeline still waits for staging and verifies every successor.
+Choose it when early receipts matter and remeasure sustained writes on the
+target storage before enabling it.

@@ -6,6 +6,9 @@ use std::{
     time::Duration,
 };
 
+mod pipeline;
+pub(super) use pipeline::{FENCE, recover_pipeline};
+
 /// When a group ticket completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupPolicy {
@@ -13,6 +16,8 @@ pub enum GroupPolicy {
     Published,
     /// After syncing the recoverable edit log. Publication follows on the worker.
     Journalled,
+    /// Sync one further group while the staged predecessor verifies and publishes.
+    Pipelined,
 }
 
 /// Bounds for each of the waiting and active batches.
@@ -54,6 +59,8 @@ struct Queue {
 }
 #[derive(Default)]
 struct Shared {
+    #[cfg(test)]
+    pause: Mutex<Option<mpsc::Receiver<Error>>>,
     queue: Mutex<Queue>,
     ready: Condvar,
 }
@@ -207,63 +214,91 @@ impl std::io::Write for Size {
 
 impl Shared {
     fn run(&self, mut store: FileStore, options: GroupOptions) -> Result<(), Error> {
-        loop {
-            let q = self.queue.lock().map_err(|_| Error::Unavailable)?;
-            let (mut q, _) = self
-                .ready
-                .wait_timeout_while(
-                    self.ready
-                        .wait_while(q, |s| s.edits.is_empty() && !s.closing)
-                        .map_err(|_| Error::Unavailable)?,
-                    options.delay,
-                    |s| {
-                        !s.closing
-                            && !s.force
-                            && s.edits.len() < options.requests
-                            && s.bytes < options.bytes
-                    },
-                )
-                .map_err(|_| Error::Unavailable)?;
-            if q.edits.is_empty() {
-                return Ok(());
-            }
-            let (current, target) = (q.generation, q.accepted);
-            let group = std::mem::take(&mut q.edits);
-            q.bytes = 0;
-            q.force = false;
-            drop(q);
-            let mut replies = Vec::with_capacity(group.len());
-            let mut edits = Map::new();
-            for (changes, reply) in group {
-                replies.push(reply);
-                for row in changes.records {
-                    edits.insert((row.namespace.clone(), row.id.clone()), Some(row));
-                }
-                for key in changes.delete {
-                    edits.insert((key.namespace, key.id), None);
-                }
-            }
+        if options.policy == GroupPolicy::Pipelined {
+            return self.pipeline(store, options);
+        }
+        while let Some(Batch {
+            target,
+            changes,
+            mut replies,
+        }) = self.take(options)?
+        {
+            let current = self
+                .queue
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .generation;
             let mut respond = |result: Receipt| {
                 for reply in std::mem::take(&mut replies) {
                     let _ = reply.send(result);
                 }
             };
-            let result = publish(
-                &mut store,
-                current,
-                super::merge_map(edits),
-                options.policy,
-                &mut respond,
-            );
+            let result = publish(&mut store, current, changes, options.policy, &mut respond);
             respond(result);
             let next = result?;
-            let mut q = self.queue.lock().map_err(|_| Error::Unavailable)?;
-            q.generation = next;
-            q.published = target;
-            drop(q);
-            self.ready.notify_all();
+            self.published(next, target)?;
         }
+        Ok(())
     }
+    fn published(&self, next: u64, target: u64) -> Result<(), Error> {
+        let mut q = self.queue.lock().map_err(|_| Error::Unavailable)?;
+        q.generation = next;
+        q.published = target;
+        drop(q);
+        self.ready.notify_all();
+        Ok(())
+    }
+    fn take(&self, options: GroupOptions) -> Result<Option<Batch>, Error> {
+        let q = self.queue.lock().map_err(|_| Error::Unavailable)?;
+        let (mut q, _) = self
+            .ready
+            .wait_timeout_while(
+                self.ready
+                    .wait_while(q, |s| s.edits.is_empty() && !s.closing && s.error.is_none())
+                    .map_err(|_| Error::Unavailable)?,
+                options.delay,
+                |s| {
+                    !s.closing
+                        && s.error.is_none()
+                        && !s.force
+                        && s.edits.len() < options.requests
+                        && s.bytes < options.bytes
+                },
+            )
+            .map_err(|_| Error::Unavailable)?;
+        if let Some(e) = q.error {
+            return Err(e);
+        }
+        if q.edits.is_empty() {
+            return Ok(None);
+        }
+        let target = q.accepted;
+        let group = std::mem::take(&mut q.edits);
+        q.bytes = 0;
+        q.force = false;
+        drop(q);
+        let mut replies = Vec::with_capacity(group.len());
+        let mut edits = Map::new();
+        for (changes, reply) in group {
+            replies.push(reply);
+            for row in changes.records {
+                edits.insert((row.namespace.clone(), row.id.clone()), Some(row));
+            }
+            for key in changes.delete {
+                edits.insert((key.namespace, key.id), None);
+            }
+        }
+        Ok(Some(Batch {
+            target,
+            changes: super::merge_map(edits),
+            replies,
+        }))
+    }
+}
+struct Batch {
+    target: u64,
+    changes: Changes,
+    replies: Vec<Reply>,
 }
 fn publish(
     store: &mut FileStore,
@@ -275,7 +310,14 @@ fn publish(
     let next = current.checked_add(1).ok_or(Error::Limit)?;
     if policy == GroupPolicy::Journalled {
         let root = store.get(&generation(current))?;
-        super::write_log(store, &root, &changes, false, &|| false)?;
+        super::write_log(
+            store,
+            super::log_base(&root),
+            &changes,
+            false,
+            super::LOG,
+            &|| false,
+        )?;
         respond(Ok(next));
         super::recover_locked(store.share()?, current, false, &|| false)
     } else {

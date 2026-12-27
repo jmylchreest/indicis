@@ -17,16 +17,20 @@ pub(super) struct IndexOutput {
 }
 
 #[derive(Deserialize)]
+pub(super) struct GroupConfig {
+    path: String,
+    expected: u64,
+    requests: usize,
+    bytes: usize,
+    delay_ns: u64,
+    journalled: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
-    GroupOpen {
-        path: String,
-        expected: u64,
-        requests: usize,
-        bytes: usize,
-        delay_ns: u64,
-        journalled: bool,
-    },
+    GroupOpen(GroupConfig),
+    GroupPipeline(GroupConfig),
     GroupSubmit {
         id: u64,
         changes: Changes,
@@ -1022,7 +1026,8 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::OpenPaged { .. } => {
             return Err(Error::Invalid);
         }
-        Action::GroupOpen { .. }
+        Action::GroupOpen(_)
+        | Action::GroupPipeline(_)
         | Action::GroupSubmit { .. }
         | Action::GroupWait { .. }
         | Action::GroupFlush { .. } => return run_group(host, action),
@@ -1604,20 +1609,27 @@ fn search_packed(
 }
 
 fn run_group(host: &Host, action: Action) -> Result<(), Error> {
+    let pipeline = matches!(action, Action::GroupPipeline(_));
     match action {
-        Action::GroupOpen {
-            path,
-            expected,
-            requests,
-            bytes,
-            delay_ns,
-            journalled,
-        } => {
+        Action::GroupOpen(config) | Action::GroupPipeline(config) => {
+            let GroupConfig {
+                path,
+                expected,
+                requests,
+                bytes,
+                delay_ns,
+                journalled,
+            } = config;
+            if pipeline && !journalled {
+                return Err(Error::Invalid);
+            }
             let options = indicis::GroupOptions {
                 requests,
                 bytes,
                 delay: std::time::Duration::from_nanos(delay_ns),
-                policy: if journalled {
+                policy: if pipeline {
+                    indicis::GroupPolicy::Pipelined
+                } else if journalled {
                     indicis::GroupPolicy::Journalled
                 } else {
                     indicis::GroupPolicy::Published

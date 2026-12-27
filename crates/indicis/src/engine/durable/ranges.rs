@@ -481,14 +481,20 @@ pub fn journal_ranges(
     changes: Changes,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
-    apply_ranges(path.as_ref(), expected, changes, Publication::Stage, cancel)
+    apply_ranges(
+        path.as_ref(),
+        expected,
+        changes,
+        Publication::Stage(PENDING),
+        cancel,
+    )
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Publication {
     Commit(usize),
     Preview,
-    Stage,
+    Stage(&'static str),
 }
 
 /// Split only the touched v4 leaves to the supplied row target.
@@ -615,7 +621,7 @@ pub(super) fn apply_locked(
         block_rows: layout::target(&store)?,
         leaf_rows: match publication {
             Publication::Commit(n) => n,
-            Publication::Stage | Publication::Preview => binary::ROWS,
+            Publication::Stage(_) | Publication::Preview => binary::ROWS,
         },
         db: Database::from_manifest(store, head, Options::default()),
         cancel,
@@ -639,11 +645,11 @@ pub(super) fn apply_locked(
     if matches!(publication, Publication::Preview) {
         return Ok(next);
     }
-    if matches!(publication, Publication::Stage) {
+    if let Publication::Stage(marker) = publication {
         // All referenced immutable objects have already been synced. Keeping
         // the exact root makes recovery independent of compression defaults.
         let bytes = super::encode_root(&writer.db.head)?;
-        writer.db.store.create(PENDING, &bytes)?;
+        writer.db.store.create(marker, &bytes)?;
     } else {
         publish(&mut writer.db.store, &writer.db.head)?;
     }
@@ -799,36 +805,59 @@ pub fn recover_changed_ranges(
 fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64, Error> {
     let store = FileStore::lock_for_recovery(path)?;
     let current = latest(&store, &cancel)?;
+    if store.contains(LOG)?
+        && store.size(LOG)? == group::FENCE.len() as u64
+        && store.get(LOG)?.as_slice() == group::FENCE
+    {
+        return group::recover_pipeline(store, current, cancel);
+    }
     recover_locked(store, current, trusted, cancel)
 }
 
 fn recover_locked(
-    mut store: FileStore,
+    store: FileStore,
     current: u64,
     trusted: bool,
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, Error> {
+    recover_one(store, current, trusted, cancel, LOG, PENDING, |_| Ok(()))
+}
+
+fn recover_one(
+    mut store: FileStore,
+    current: u64,
+    trusted: bool,
+    cancel: &dyn Fn() -> bool,
+    log: &str,
+    marker: &'static str,
+    staged: impl FnOnce(&[u8]) -> Result<(), Error>,
+) -> Result<u64, Error> {
     if current == 0 {
         return Err(Error::Unavailable);
     }
-    let logged = store.contains(LOG)?;
-    if logged && !store.contains(PENDING)? {
-        let changes = read_log(&store, &store.get(&generation(current))?, cancel)?;
+    let logged = store.contains(log)?;
+    if logged && !store.contains(marker)? {
+        let changes = decode_log(
+            &store,
+            &store.get(log)?,
+            &store.get(&generation(current))?,
+            cancel,
+        )?;
         let next = current.checked_add(1).ok_or(Error::Limit)?;
         apply_locked(
             store.share()?,
             current,
             next,
             changes,
-            Publication::Stage,
+            Publication::Stage(marker),
             &cancel,
             |_, _| Ok(()),
         )?;
     }
-    if !store.contains(PENDING)? {
+    if !store.contains(marker)? {
         return Ok(current);
     }
-    let bytes = store.get(PENDING)?;
+    let bytes = store.get(marker)?;
     let mut root = super::parse_root(&bytes)?;
     let next = root.generation;
     if root.version != 4 || !(current == next || current.checked_add(1) == Some(next)) {
@@ -845,6 +874,7 @@ fn recover_locked(
                 .retain(|id, name| prior.ranges.get(id) != Some(name));
         }
     }
+    staged(&bytes)?;
     super::snapshot::verify_pending(store.share()?, root, cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
@@ -857,10 +887,12 @@ fn recover_locked(
     // Keep the edit log through verification and durable publication. Either
     // marker blocks ordinary writers if recovery stops between removals.
     if logged {
-        wal::retire(&store)?;
-        store.remove(LOG)?;
+        if log == LOG {
+            wal::retire(&store)?;
+        }
+        store.remove(log)?;
     }
-    store.remove(PENDING)?;
+    store.remove(marker)?;
     Ok(next)
 }
 
@@ -896,9 +928,17 @@ pub fn extend_ranges(
 }
 
 fn read_log(store: &FileStore, root: &[u8], cancel: &dyn Fn() -> bool) -> Result<Changes, Error> {
-    let bytes = store.get(LOG)?;
+    decode_log(store, &store.get(LOG)?, root, cancel)
+}
+
+fn decode_log(
+    store: &FileStore,
+    bytes: &[u8],
+    root: &[u8],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Changes, Error> {
     if bytes.starts_with(wal::MAGIC) {
-        return wal::replay(store, root, &bytes, cancel);
+        return wal::replay(store, root, bytes, cancel);
     }
     let (digest, payload) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
     if Sha256::digest(payload)[..] != *digest {
@@ -1045,18 +1085,29 @@ fn log(
         None
     };
     let changes = previous.as_ref().unwrap_or(changes);
-    write_log(&mut store, &root, changes, previous.is_some(), cancel)?;
+    write_log(
+        &mut store,
+        log_base(&root),
+        changes,
+        previous.is_some(),
+        LOG,
+        cancel,
+    )?;
     Ok(next)
+}
+
+fn log_base(root: &[u8]) -> [u8; 32] {
+    Sha256::digest(root).into()
 }
 
 fn write_log(
     store: &mut FileStore,
-    root: &[u8],
+    base: [u8; 32],
     changes: &Changes,
     replace: bool,
+    name: &str,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
-    let base: [u8; 32] = Sha256::digest(root).into();
     let mut bytes = Zeroizing::new(vec![0; 32]);
     serde_json::to_writer(LogBuffer(&mut bytes), &(base, changes)).map_err(|e| {
         if e.is_io() {
@@ -1073,7 +1124,7 @@ fn write_log(
     if replace {
         replace_log(store, &bytes, cancel)?;
     } else {
-        store.create(LOG, &bytes)?;
+        store.create(name, &bytes)?;
     }
     Ok(())
 }

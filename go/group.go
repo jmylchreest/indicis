@@ -14,6 +14,7 @@ type GroupOptions struct {
 	Bytes      int           // 1..63 MiB of encoded edits
 	Delay      time.Duration // up to one minute once the worker is free
 	Journalled bool          // acknowledge synced journal before publication
+	Pipelined  bool          // requires Journalled and overlaps one more group with verification
 }
 
 // GroupWriter holds an exclusive lease until Close. Share it between producers.
@@ -30,10 +31,17 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 	if o.Delay < 0 || o.Delay > time.Minute || o.Requests < 1 || o.Requests > 65536 || o.Bytes < 1 || o.Bytes > 63<<20 {
 		return nil, ErrInvalid
 	}
+	action := "group_open"
+	if o.Pipelined {
+		if !o.Journalled {
+			return nil, ErrInvalid
+		}
+		action = "group_pipeline"
+	}
 	w := new(GroupWriter)
 	req := map[string]any{
 		"op":         "database_v1",
-		"action":     "group_open",
+		"action":     action,
 		"path":       path,
 		"expected":   expected,
 		"requests":   o.Requests,

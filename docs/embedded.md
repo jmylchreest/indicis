@@ -462,13 +462,13 @@ Rust `pending_edits(path, expected)` gives a trusted writer a point-in-time view
 
 For a durable handoff, `journal_ranges` or Go `JournalRanges` writes the changed immutable objects and syncs a pending successor manifest. This reserves the returned generation. Readers continue to see the prior generation. The host calls `recover_ranges` or Go `RecoverRanges` to verify dependencies, publish the successor and remove the journal. Call recovery at startup and after uncertain I/O. It is safe to repeat following publication. With no pending journal it reports the current generation.
 
-Upgrade every writer and maintenance process first. A pending journal blocks new exclusive writers, including collection. Only one successor can be pending. Protect the entire directory and never copy a journal between stores. Recovery verifies the entire successor and may take time on large collections. This mode defers visibility and adds verification cost. It still performs the range rewrites before returning. Use a host worker to schedule publication and existing budgeted compaction separately.
+Upgrade every writer and maintenance process first. A pending journal blocks new exclusive writers, including collection. The staged manifest API reserves one successor. Protect the entire directory and never copy a journal between stores. Recovery verifies the entire successor and may take time on large collections. This mode defers visibility and adds verification cost. It still performs the range rewrites before returning. Use a host worker to schedule publication and existing budgeted compaction separately.
 
 ### Group commit
 
 Use Rust `GroupWriter::open(path, expected, options)` or Go
 `NativeClient.OpenGroupWriter(ctx, path, expected, options)` for an existing
-local v4 collection. One worker holds the exclusive writer lease until drop
+local v4 collection. The writer holds the exclusive lease until drop
 or close. Overlays and pending recovery are rejected. Existing direct writes
 and search defaults are unchanged. Use coordinated indexed commits separately
 when external secondary files must be published with a generation.
@@ -491,6 +491,14 @@ The delay does not bound disk time or the wait behind a preceding publication.
   published generation. `Journalled` acknowledges the synced edit log first.
   The same worker then replays, verifies the full successor and publishes it
   before processing the next group. Readers can still see the previous head.
+- Rust `GroupPolicy::Pipelined` (Go `Journalled: true, Pipelined: true`)
+  adds a checkpoint thread. Once the first root is staged and synced, the
+  writer can log and acknowledge a second group during verification and
+  publication of the first. Its log is bound to that exact staged root.
+  At most two acknowledged generations can await publication. A third group
+  waits for the second root to be staged. Each queued or logged group has
+  its own request and byte limits. Allow space for both logs, the staged
+  root and immutable files.
 - `flush` (Go `Flush`) waits for publication through all prior admissions.
   Refresh readers afterwards. Rust drop drains and joins, so flush explicitly
   to observe errors. Go `Close` flushes and releases the lease.
@@ -502,6 +510,15 @@ the worker and fails queued tickets. After an error or crash, release the
 writer and run `recover_ranges` (Go `RecoverRanges`) before deciding what
 to retry. An unobserved receipt can still correspond to durable work.
 
+Pipelined mode reserves `group-root-v1`, `group-even-v1` and `group-odd-v1`.
+A marker in `pending-edits-v1` blocks other writers until shutdown or recovery.
+Use a pipeline-aware build for recovery, even if the process stopped with
+an idle writer. Older builds reject this marker. Recovery completes the
+staged generation first, checks the next log against the published root
+and verifies each full successor. Recovery can publish the first generation
+before reporting a damaged second log. Keep the directory intact and repair
+the failure before retrying. Pending-edit views and manual journal extension
+are unavailable during pipeline recovery.
 
 For a previously verified and protected v4 base, Rust `recover_changed_ranges` can skip unchanged top-level range trees before publication. It still verifies whole changed trees and fully verifies an already published successor. Use ordinary recovery when the base could have changed or been damaged. Keep independent full integrity checks.
 
