@@ -42,8 +42,10 @@ The on-disk encoding is unchanged.
   grouping, exact counts and wide result windows may exhaust workspace.
   Budget errors are not empty result sets. Propagate them to callers.
 - A durable [resident view](resident.md) can decode at most 512 MiB of
-  block data. A separate resident batch import accepts four million rows.
-  Native chunk transfer limits are 16 MiB per frame and 512 MiB total.
+  block data. [Streaming imports](stream-import.md) stage any number of
+  input rows within counter and storage limits. Native frames stay within
+  16 MiB and each transfer window within 512 MiB. Full resident output
+  must fit in memory. Choose paged storage for larger collections.
 - A ranked request accepts 4,096 bytes of query text, up to 10,000
   requested hits or 128 with explanations. The batch path allows 128
   requests, 10,000 total requested hits and four million candidate

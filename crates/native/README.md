@@ -39,6 +39,17 @@ Run `(cd go && CGO_ENABLED=0 go test -count=1 ./...)`. See [runtime requirements
 | Attribute block | Empty for simple rows. Otherwise a v1 record with empty primary strings and omitted time. The binary primary fields take precedence. |
 | Publication | After exactly the declared row count and a successful build, Rust requests `publish` and requires the six bytes `commit` |
 
-Frames cannot split rows. The maximum is 16 MiB including the header, 512 MiB for all frames and four million rows. No pointer crosses a callback lifetime. Go clears the completed transfer buffer and Rust zeroises its frame after decoding. Decoded records remain owned by Rust until failure or closure. Publication failure discards the staged view. Both languages exercise the [same frame vectors](../../go/internal/native/testdata/resident-frames.json).
+Frames cannot split rows. The maximum is 16 MiB including the header, 512 MiB for all frames of a load. No pointer crosses a callback lifetime. Go clears the completed transfer buffer and Rust zeroises its frame after decoding. Decoded records remain owned by Rust until failure or closure. Publication failure discards the staged view. Both languages exercise the [same frame vectors](../../go/internal/native/testdata/resident-frames.json).
+
+The opt-in ranked action `stream` takes optional weights, a private
+`scratch` directory and an optional destination `path`. Without a path
+it returns load statistics and a resident ID. With a path it returns
+the committed v4 generation. Rust pulls IRJ1 frames under decimal keys
+`window/slot` starting at `0/0`. After `0/31` the next key is `1/0`.
+Each window is at most 512 MiB. Sequence numbers continue across
+windows, from zero to at most u32::MAX minus one. A frame holds at most
+65,536 records. Return the literal bytes `commit` in place of the next
+frame only on clean end of input. Errors abort staging. Event 7 polls
+cancellation. No partial handle or resume token survives the call.
 
 Use a dedicated release toolchain with the same installed components as the verification job. Installing Rust sources can change embedded standard library paths and consequently the compiled bytes. On a mismatch, CI retains the rebuilt libraries for one day. Verify the workflow revision and artifact digest before inspecting them. Only use artifacts produced from reviewed source and require a fresh successful comparison before merging.

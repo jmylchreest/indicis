@@ -15,7 +15,6 @@ mod planner;
 mod updates;
 use super::super::Row;
 pub use planner::*;
-const MAX_BATCH_ROWS: usize = 4_000_000;
 
 #[derive(Clone, Copy)]
 struct Span(u32, u32);
@@ -295,7 +294,7 @@ impl<S: Storage> Database<S> {
             .catalogue
             .as_ref()
             .is_some_and(|catalogue| catalogue.ids.is_none());
-        let mut view = Resident::assemble(
+        let mut view = Resident::assemble::<false>(
             &chunks,
             self.head.weights.clone(),
             self.generation(),
@@ -307,7 +306,7 @@ impl<S: Storage> Database<S> {
     }
 }
 impl Resident {
-    fn assemble(
+    fn assemble<const DEDUPLICATED: bool>(
         chunks: &[Arc<Chunk>],
         weights: Weights,
         generation: u64,
@@ -317,13 +316,20 @@ impl Resident {
             .iter()
             .try_fold(0usize, |n, c| n.checked_add(c.rows.len()))
             .ok_or(Error::Limit)?;
-        let mut counts = HashMap::with_capacity(if unique_texts { 0 } else { total });
-        let mut keys = HashSet::with_capacity(total);
+        let mut counts = HashMap::with_capacity(if unique_texts || DEDUPLICATED {
+            0
+        } else {
+            total
+        });
+        // Batch and streamed rows are already sorted and deduplicated.
+        // Preserve full duplicate checks for untrusted storage and edits.
+        let mut keys = HashSet::with_capacity(if DEDUPLICATED { 0 } else { total });
         let mut parts = Vec::with_capacity(chunks.len());
         for c in chunks {
             let mut first = vec![0; c.rows.len().div_ceil(64)];
             for (i, r) in c.rows.iter().enumerate() {
-                if !keys.insert((r.ns.get(&c.pool), r.id.get(&c.pool))) {
+                let key = (r.ns.get(&c.pool), r.id.get(&c.pool));
+                if !DEDUPLICATED && !keys.insert(key) {
                     return Err(Error::Invalid);
                 }
                 if unique_texts {
@@ -386,6 +392,14 @@ impl Resident {
         if batch.version != 1 || !batch.queries.is_empty() {
             return Err(Error::Invalid);
         }
+        if batch.records.len() > 65536 {
+            return Self::from_stream(
+                batch.weights,
+                batch.records.into_iter().map(Ok),
+                &std::env::temp_dir(),
+                || false,
+            );
+        }
         Index::new(batch.weights.clone())?;
         let generation = batch.records.len() as u64;
         let mut live = Map::new();
@@ -393,19 +407,61 @@ impl Resident {
             batch.weights.check_record(&r)?;
             live.insert((r.namespace.clone(), r.id.clone()), r);
         }
-        if live.len() > MAX_BATCH_ROWS {
-            return Err(Error::Limit);
-        }
+        Self::collect_chunks(
+            batch.weights,
+            generation,
+            live.into_values().map(Ok),
+            &|| false,
+        )
+    }
+
+    /// Stage pre-authorised rows in private plaintext scratch files. The
+    /// completed snapshot and its derived indexes must fit in memory.
+    /// # Errors
+    /// Rejects invalid rows, cancellation or scratch failures.
+    pub fn from_stream(
+        weights: super::Weights,
+        input: impl IntoIterator<Item = Result<Record, Error>>,
+        scratch: &std::path::Path,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Self, Error> {
+        let (generation, rows) = super::ranges::stage(&weights, input, scratch, false, &cancel)?;
+        Self::collect_chunks(
+            weights,
+            generation,
+            rows.map(|item| item.map(|(_, r)| r)),
+            &cancel,
+        )
+    }
+
+    fn collect_chunks(
+        weights: super::Weights,
+        generation: u64,
+        rows: impl Iterator<Item = Result<Record, Error>>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
         let mut chunks = Vec::new();
-        let mut rows = live.into_values();
-        while rows.len() != 0 {
-            chunks.push(Arc::new(Chunk::new(
-                rows.by_ref().take(super::binary::ROWS).collect(),
-                None,
-                0,
-            )?));
+        let mut buffer = Vec::new();
+        let mut bytes = 0usize;
+        for item in rows {
+            let row = item?;
+            bytes = bytes.saturating_add(super::binary::estimated_size(&row));
+            buffer.push(row);
+            if buffer.len() == super::binary::ROWS || bytes >= 4 << 20 {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                chunks.push(Arc::new(Chunk::new(std::mem::take(&mut buffer), None, 0)?));
+                bytes = 0;
+            }
         }
-        Self::assemble(&chunks, batch.weights, generation, false)
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        if !buffer.is_empty() {
+            chunks.push(Arc::new(Chunk::new(buffer, None, 0)?));
+        }
+        Self::assemble::<true>(&chunks, weights, generation, false)
     }
     /// Evaluate a bounded set of requests with independent posting selection.
     /// # Errors

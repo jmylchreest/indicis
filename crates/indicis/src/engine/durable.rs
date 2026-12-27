@@ -30,6 +30,7 @@ pub mod postings;
 mod ranges;
 mod resident;
 pub use ranges::commit_ranges;
+pub use ranges::import_stream;
 mod routing;
 pub use routing::*;
 mod snapshot;

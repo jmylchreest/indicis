@@ -43,6 +43,12 @@ pub(super) enum Action {
         #[serde(default)]
         cancellable: bool,
     },
+    Stream {
+        #[serde(default)]
+        weights: Box<Weights>,
+        scratch: String,
+        path: Option<String>,
+    },
     Load {
         #[serde(default)]
         weights: Box<Weights>,
@@ -174,6 +180,11 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             }
             Ok(())
         }
+        Action::Stream {
+            weights,
+            scratch,
+            path,
+        } => stream(host, *weights, &scratch, path.as_deref()),
         Action::Load {
             weights,
             count,
@@ -198,40 +209,47 @@ struct Load {
 // Staging belongs to the synchronous call. An error or unwind drops all
 // decoded rows without leaving an externally reachable staging handle.
 fn load(host: &Host, weights: Weights, count: usize, binary: bool) -> Result<(), Error> {
-    if count > 4_000_000 {
-        return Err(Error::Limit);
-    }
-    let mut records = Vec::new();
     let mut stats = Load::default();
-    while records.len() < count {
-        let frame = Zeroizing::new(
-            host.file(&stats.frames.to_string())
-                .map_err(|_| Error::Invalid)?
-                .into_inner(),
-        );
+    let mut remaining = count;
+    let mut pending = Vec::new().into_iter();
+    let start = Instant::now();
+    let rows = std::iter::from_fn(|| {
+        if let Some(row) = pending.next() {
+            return Some(Ok(row));
+        }
+        if remaining == 0 {
+            return None;
+        }
+        let Ok(data) = host.file(&stats.frames.to_string()) else {
+            return Some(Err(Error::Invalid));
+        };
+        let frame = Zeroizing::new(data.into_inner());
         stats.bytes += frame.len();
         if stats.bytes > 512 << 20 {
-            return Err(Error::Limit);
+            return Some(Err(Error::Limit));
         }
-        let start = Instant::now();
-        decode(
-            &frame,
-            stats.frames,
-            binary,
-            count - records.len(),
-            &mut records,
-        )?;
+        let now = Instant::now();
+        let mut decoded = Vec::new();
+        if let Err(e) = decode(&frame, stats.frames, binary, remaining, &mut decoded) {
+            return Some(Err(e));
+        }
         stats.frames += 1;
-        stats.decode_ns += elapsed(start);
-    }
-    let start = Instant::now();
-    let index = Resident::from_batch(Batch {
-        version: 1,
-        weights,
-        records,
-        queries: Vec::new(),
-    })?;
-    stats.build_ns = elapsed(start);
+        stats.decode_ns += elapsed(now);
+        remaining -= decoded.len();
+        pending = decoded.into_iter();
+        pending.next().map(Ok)
+    });
+    let index = if count > 65536 {
+        Resident::from_stream(weights, rows, &std::env::temp_dir(), || false)?
+    } else {
+        Resident::from_batch(Batch {
+            version: 1,
+            weights,
+            records: rows.collect::<Result<_, _>>()?,
+            queries: Vec::new(),
+        })?
+    };
+    stats.build_ns = elapsed(start).saturating_sub(stats.decode_ns);
     if host
         .file("publish")
         .map_err(|_| Error::Cancelled)?
@@ -240,6 +258,58 @@ fn load(host: &Host, weights: Weights, count: usize, binary: bool) -> Result<(),
     {
         return Err(Error::Cancelled);
     }
+    register(host, index, stats)
+}
+
+fn stream(host: &Host, weights: Weights, scratch: &str, path: Option<&str>) -> Result<(), Error> {
+    let mut stats = Load::default();
+    let start = Instant::now();
+    let mut pending = Vec::new().into_iter();
+    let rows = std::iter::from_fn(|| {
+        if let Some(r) = pending.next() {
+            return Some(Ok(r));
+        }
+        // Each window contains at most 32 frames of at most 16 MiB.
+        // Sequence numbers span windows to reject replay or reordering.
+        let key = format!("{}/{}", stats.frames / 32, stats.frames % 32);
+        let Ok(data) = host.file(&key) else {
+            return Some(Err(Error::Invalid));
+        };
+        let frame = Zeroizing::new(data.into_inner());
+        if frame.as_slice() == b"commit" {
+            return None;
+        }
+        let mut decoded = Vec::new();
+        let now = Instant::now();
+        if let Err(e) = decode(&frame, stats.frames, false, 65536, &mut decoded) {
+            return Some(Err(e));
+        }
+        stats.decode_ns += elapsed(now);
+        let Some(bytes) = stats.bytes.checked_add(frame.len()) else {
+            return Some(Err(Error::Limit));
+        };
+        let Some(next) = stats.frames.checked_add(1) else {
+            return Some(Err(Error::Limit));
+        };
+        stats.bytes = bytes;
+        stats.frames = next;
+        pending = decoded.into_iter();
+        pending.next().map(Ok)
+    });
+    let cancel = || host.send(7, "", &[]) != 0;
+    if let Some(dir) = path {
+        let generation = indicis::import_stream(dir, weights, rows, scratch.as_ref(), cancel)?;
+        return host.reply(&generation);
+    }
+    let index = Resident::from_stream(weights, rows, scratch.as_ref(), cancel)?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    stats.build_ns = elapsed(start).saturating_sub(stats.decode_ns);
+    register(host, index, stats)
+}
+
+fn register(host: &Host, index: Resident, mut stats: Load) -> Result<(), Error> {
     stats.id = crate::register(index)?;
     if let Err(e) = host.reply(&stats) {
         INDEXES

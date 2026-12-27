@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust, Go and CLI callers can [stream ranked imports](docs/stream-import.md) into v4 storage and search by page. Rust and Go can also stage resident snapshots beyond four million rows. Large batch loads use temporary disk space. Automatic ranked readers now stay paged even for version 1 stores. Request full residency explicitly.
+
 - Rust, Go and CLI publishers can [stream static v4 indexes](docs/static-pages.md) with external sorting and paged manifests. The Rust, Go and browser readers fetch matching pages on demand.
 - [Ranked range upgrades](docs/range-commits.md) stream legacy file roots and private overlays. Lazy and budgeted readers now traverse version 4 routing pages during search.
 
