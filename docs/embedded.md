@@ -408,6 +408,8 @@ The [contract suite](../crates/indicis/tests/contract.rs) rebuilds three pinned 
 
 ## Measurement
 
+See the [modular storage measurements](benchmarks/modular-storage.md) for build sizes, selective lookups, immutable packs and mutation costs.
+
 Run `python3 benches/ranked.py --rows 100000 --runs 5` after the release build. It compares ranked responses against the gzip scan oracle and reports build, update, size and query costs. See the [comparison suite](benchmarks/comparison.md) for additional engines and workload differences.
 
 ## Read a record by key
