@@ -172,6 +172,7 @@ struct Part {
 /// Bound to the records authorised at creation. Drop before locking.
 #[derive(Clone)]
 pub struct Resident {
+    decoded_limit: usize,
     lease: Option<Weak<()>>,
     owner: Weak<()>,
     parts: Arc<Vec<Part>>,
@@ -186,7 +187,7 @@ impl<S: Storage> Database<S> {
     /// # Errors
     /// Fails on an unreadable block, invalid data or resource limits.
     pub fn resident(&self, allow: impl Fn(&str, &str) -> bool) -> Result<Resident, Error> {
-        Ok(self.load_view(None, allow)?.0)
+        Ok(self.load_view(None, 0, allow)?.0)
     }
     /// Load one generation for an authorised scope with selective engine
     /// configuration and an optional shared memory budget.
@@ -198,7 +199,16 @@ impl<S: Storage> Database<S> {
         budget: Option<Arc<MemoryBudget>>,
         allow: impl Fn(&str, &str) -> bool,
     ) -> Result<Resident, Error> {
-        let base = self.resident(allow)?;
+        self.resident_budgeted(options, budget, 0, allow)
+    }
+    pub(super) fn resident_budgeted(
+        &self,
+        options: ResidentOptions,
+        budget: Option<Arc<MemoryBudget>>,
+        decoded_limit: usize,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<Resident, Error> {
+        let base = self.load_view(None, decoded_limit, allow)?.0;
         let attached = match budget {
             Some(pool) => base.with_budget(pool),
             None => base,
@@ -215,7 +225,7 @@ impl<S: Storage> Database<S> {
         allow: impl Fn(&str, &str) -> bool,
     ) -> Result<usize, Error> {
         view.lease = Some(Weak::new());
-        let (mut updated, reused) = self.load_view(Some(view), allow)?;
+        let (mut updated, reused) = self.load_view(Some(view), view.decoded_limit, allow)?;
         updated.rebuild(view, &|| false)?;
         *view = updated;
         Ok(reused)
@@ -223,11 +233,16 @@ impl<S: Storage> Database<S> {
     fn load_view(
         &self,
         prior: Option<&Resident>,
+        decoded_limit: usize,
         allow: impl Fn(&str, &str) -> bool,
     ) -> Result<(Resident, usize), Error> {
         let mut chunks = Vec::new();
         let mut reused = 0;
-        let mut remaining = 512usize << 20;
+        let mut remaining = if decoded_limit == 0 {
+            512usize << 20
+        } else {
+            decoded_limit
+        };
         let old: HashMap<_, _> = prior
             .into_iter()
             .filter(|v| {
@@ -300,6 +315,7 @@ impl<S: Storage> Database<S> {
             self.generation(),
             unique,
         )?;
+        view.decoded_limit = decoded_limit;
         view.lease = Some(Arc::downgrade(&self.lease));
         view.owner = Arc::downgrade(&self.owner);
         Ok((view, reused))
@@ -375,6 +391,7 @@ impl Resident {
             }
         }
         Ok(Self {
+            decoded_limit: 0,
             lease: None,
             owner: Weak::new(),
             weights,

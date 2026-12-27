@@ -139,3 +139,18 @@ for mode in shell resident; do
 done
 (cd go && INDICIS_BIN="$PWD/../target/release/indicis" CGO_ENABLED=0 go test -bench NativeReuse -benchmem -count=1)
 ```
+
+### Large full collection readers
+
+A full collection reader checks the sum of decoded input block sizes at
+open and refresh, including reused blocks. The default allowance is 512 MiB.
+For larger trusted stores use Rust `CollectionReader::open_with_decoded_limit`
+or Go `OpenOptions.ResidentDecodedBytes` with a matching native library.
+Pass zero for the existing default. The Rust snapshot argument is `None`
+for a live store and `Some(generation)` for an authenticated, caller-retained
+snapshot. Retain all referenced objects while that snapshot is open.
+
+The allowance controls how much decoded input may be materialised. Process
+memory can be much larger because rows, keys and acceleration structures
+require additional storage. The derived accelerator budget remains separate.
+Use paged readers when the full view will not fit comfortably in RAM.

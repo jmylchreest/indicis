@@ -64,7 +64,9 @@ pub(super) enum Action {
         path: String,
         generation: u64,
     },
+    #[serde(alias = "open_unified_decoded")]
     OpenUnified(OpenUnifiedReq),
+    #[serde(alias = "open_snapshot_decoded")]
     OpenSnapshot {
         generation: u64,
         #[serde(flatten)]
@@ -410,8 +412,9 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
             let candidate = latest_commit(&lease_store)?;
             let lease = lease_store.acquire_lease(candidate)?;
             let files = FileStore::open_readonly(&req.path)?;
-            match indicis::CollectionReader::open(
+            match indicis::CollectionReader::open_with_decoded_limit(
                 files,
+                None,
                 indicis::OpenOptions {
                     residency: req.residency,
                     engines: req.engines.clone(),
@@ -420,6 +423,7 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
                     workspace: req.workspace,
                     shared: shared.clone(),
                 },
+                req.resident_decoded_bytes,
                 |_, _| true,
             ) {
                 Ok(reader) => {
@@ -448,8 +452,9 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
             Err(Error::Cancelled) => return failure(host, "busy"),
             other => other?,
         };
-        indicis::CollectionReader::open(
+        indicis::CollectionReader::open_with_decoded_limit(
             files,
+            None,
             indicis::OpenOptions {
                 residency: req.residency,
                 engines: req.engines,
@@ -458,6 +463,7 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
                 workspace: req.workspace,
                 shared,
             },
+            req.resident_decoded_bytes,
             |_, _| true,
         )?
     };
@@ -466,6 +472,8 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
 
 #[derive(Deserialize)]
 pub(super) struct OpenUnifiedReq {
+    #[serde(default)]
+    resident_decoded_bytes: usize,
     path: String,
     residency: indicis::Residency,
     #[serde(default)]
@@ -652,9 +660,9 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
             generation,
             options,
         } => {
-            let reader = indicis::CollectionReader::open_snapshot(
+            let reader = indicis::CollectionReader::open_with_decoded_limit(
                 FileStore::open_readonly(&options.path)?,
-                generation,
+                Some(generation),
                 indicis::OpenOptions {
                     residency: options.residency,
                     engines: options.engines,
@@ -663,6 +671,7 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
                     workspace: options.workspace,
                     shared: options.pool.map(super::ranked::Pool::resolve).transpose()?,
                 },
+                options.resident_decoded_bytes,
                 |_, _| true,
             )?;
             store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
