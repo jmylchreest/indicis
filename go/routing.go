@@ -73,14 +73,29 @@ func (d *Database) repartition(ctx context.Context, action string, expected, id 
 // Close existing writers first. An empty batch upgrades without changing rows.
 // Check the published generation before retrying after an I/O failure.
 func CommitRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
-	if path == "" || !utf8.ValidString(path) || expected == 0 {
+	return runRanges(ctx, "commit_ranges", path, expected, changes)
+}
+
+// JournalRanges stages one durable successor. It remains invisible until RecoverRanges.
+// Upgrade all writers first. Pending publication blocks other writers.
+func JournalRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
+	return runRanges(ctx, "journal_ranges", path, expected, changes)
+}
+
+// RecoverRanges verifies and publishes a staged successor or returns the current generation.
+func RecoverRanges(ctx context.Context, path string) (uint64, error) {
+	return runRanges(ctx, "recover_ranges", path, 0, Changes{})
+}
+
+func runRanges(ctx context.Context, action, path string, expected uint64, changes Changes) (uint64, error) {
+	if path == "" || !utf8.ValidString(path) || (expected == 0 && action != "recover_ranges") {
 		return 0, ErrInvalid
 	}
 	var reply struct {
 		Generation uint64
 		Failure    string
 	}
-	req := dbRequest{Action: "commit_ranges", Path: path, Expected: expected, Changes: changes}
+	req := dbRequest{Action: action, Path: path, Expected: expected, Changes: changes}
 	req.Op = "database_v1"
 	if _, err := native.DatabaseCall(ctx, req, &reply); err != nil {
 		return 0, err
@@ -91,7 +106,7 @@ func CommitRanges(ctx context.Context, path string, expected uint64, changes Cha
 	case "stale":
 		return 0, ErrStaleGeneration
 	case "":
-		if reply.Generation > expected && reply.Generation == expected+1 {
+		if reply.Generation > expected && (action == "recover_ranges" || reply.Generation == expected+1) {
 			return reply.Generation, nil
 		}
 	}

@@ -157,3 +157,30 @@ func TestCommitRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestJournalRanges(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	changes := Changes{Records: []Record{{Namespace: "ns", ID: "1", Text: "new"}}}
+	if n, e := JournalRanges(ctx, path, 1, changes); n != 2 || e != nil {
+		t.Fatal(n, e)
+	}
+	for i := 0; i < 2; i++ {
+		if n, e := RecoverRanges(ctx, path); n != 2 || e != nil {
+			t.Fatal(n, e)
+		}
+	}
+	r, e := OpenSnapshot(ctx, path, 2, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	if v, _, e := r.Lookup(ctx, Key{Namespace: "ns", ID: "1"}, nil); e != nil || v == nil {
+		t.Fatal(v, e)
+	}
+}

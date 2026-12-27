@@ -434,6 +434,32 @@ pub fn commit_ranges(
     changes: Changes,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
+    apply_ranges(path.as_ref(), expected, changes, false, cancel)
+}
+pub(super) const PENDING: &str = "pending-ranges-v1";
+
+/// Prepare and sync a successor without making it visible. The returned
+/// generation is reserved. Call [`recover_ranges`] to finish publication.
+///
+/// Upgrade every writer first. Only one pending successor is supported.
+/// # Errors
+/// As for [`commit_ranges`]. After uncertain I/O inspect and recover the store.
+pub fn journal_ranges(
+    path: impl AsRef<Path>,
+    expected: u64,
+    changes: Changes,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
+    apply_ranges(path.as_ref(), expected, changes, true, cancel)
+}
+
+fn apply_ranges(
+    path: &Path,
+    expected: u64,
+    changes: Changes,
+    journal: bool,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
     if expected == 0 {
         return Err(Error::Invalid);
     }
@@ -483,7 +509,14 @@ pub fn commit_ranges(
     writer.db.head.generation = next;
     writer.db.head.compression = Some(writer.db.compression());
     writer.check()?;
-    publish(&mut writer.db.store, &writer.db.head)?;
+    if journal {
+        // All referenced immutable objects have already been synced. Keeping
+        // the exact root makes recovery independent of compression defaults.
+        let bytes = super::encode_root(&writer.db.head)?;
+        writer.db.store.create(PENDING, &bytes)?;
+    } else {
+        publish(&mut writer.db.store, &writer.db.head)?;
+    }
     Ok(next)
 }
 
@@ -605,4 +638,40 @@ pub(super) fn locate_many(
         }
     }
     Ok(())
+}
+
+/// Finish an interrupted or staged publication under the exclusive lease.
+/// Returns the current generation unchanged if there is no pending root.
+/// # Errors
+/// Rejects damaged objects, conflicting successors, cancellation or uncertain I/O.
+pub fn recover_ranges(path: impl AsRef<Path>, cancel: impl Fn() -> bool) -> Result<u64, Error> {
+    let mut store = FileStore::lock_for_recovery(path.as_ref())?;
+    let current = latest(&store, &cancel)?;
+    if current == 0 {
+        return Err(Error::Unavailable);
+    }
+    if !store.contains(PENDING)? {
+        return Ok(current);
+    }
+    let bytes = store.get(PENDING)?;
+    let root = super::parse_root(&bytes)?;
+    let next = root.generation;
+    if root.version != 4 || !(current == next || current.checked_add(1) == Some(next)) {
+        return Err(Error::Expired);
+    }
+    let name = generation(next);
+    if current == next && store.get(&name)? != bytes {
+        return Err(Error::Expired);
+    }
+    super::snapshot::verify_pending(store.share()?, root, &cancel)?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    if current == next {
+        store.sync()?;
+    } else {
+        store.create(&name, &bytes)?;
+    }
+    store.remove(PENDING)?;
+    Ok(next)
 }

@@ -148,7 +148,14 @@ impl FileStore {
     /// # Errors
     /// Fails when a lease is held or the directory is unavailable.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
-        let root = root.as_ref().canonicalize().map_err(io)?;
+        let store = Self::lock_for_recovery(root.as_ref())?;
+        if store.contains(super::ranges::PENDING)? {
+            return Err(Error::Cancelled);
+        }
+        Ok(store)
+    }
+    pub(super) fn lock_for_recovery(root: &Path) -> Result<Self, Error> {
+        let root = root.canonicalize().map_err(io)?;
         let lease = File::options()
             .create(true)
             .truncate(false)

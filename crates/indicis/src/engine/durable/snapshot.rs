@@ -471,3 +471,21 @@ pub fn stage_replica(
     transfer.record(&name, &bytes, existing)?;
     Ok(transfer.report)
 }
+
+pub(super) fn verify_pending(
+    source: FileStore,
+    root: Manifest,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), Error> {
+    Transfer {
+        pack: None,
+        inventory: None,
+        source,
+        destination: None,
+        report: SnapshotReport::default(),
+        budget: u64::MAX,
+        link: false,
+        cancel,
+    }
+    .visit(root)
+}

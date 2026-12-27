@@ -443,3 +443,11 @@ Authenticate the entire file before opening it. Keep it immutable for the reader
 The experimental IPACK001 format concatenates object bytes, then sorted 80-byte entries containing SHA-256 of the logical name, offset and length as little-endian u64, and SHA-256 of the stored bytes. The last 16 bytes contain the little-endian index offset and eight magic bytes. Prefer directories for incremental publication.
 
 Rust `storage_hints` and Go `InspectStorage` report positioned access support. The optional `device-hints` feature enables Linux queue rotation reporting. Unknown is normal for virtual and remote storage. The result cannot determine latency or durability. It never changes sync policy.
+
+## Deferred range publication
+
+Use `commit_ranges` or Go `CommitRanges` for synchronous edits. For rebuildable input the existing bulk writer buffers operations until a threshold or explicit flush. Unflushed operations are lost on drop.
+
+For a durable handoff, `journal_ranges` or Go `JournalRanges` writes the changed immutable objects and syncs a pending successor manifest. This reserves the returned generation. Readers continue to see the prior generation. The host calls `recover_ranges` or Go `RecoverRanges` to verify dependencies, publish the successor and remove the journal. Call recovery at startup and after uncertain I/O. It is safe to repeat following publication. With no pending journal it reports the current generation.
+
+Upgrade every writer and maintenance process first. A pending journal blocks new exclusive writers, including collection. Only one successor can be pending. Protect the entire directory and never copy a journal between stores. Recovery verifies the entire successor and may take time on large collections. This mode defers visibility and adds verification cost. It still performs the range rewrites before returning. Use a host worker to schedule publication and existing budgeted compaction separately.

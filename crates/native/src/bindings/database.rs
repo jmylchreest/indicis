@@ -14,6 +14,14 @@ pub(super) enum Action {
         path: String,
         expected: u64,
     },
+    JournalRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+    },
+    RecoverRanges {
+        path: String,
+    },
     CommitRanges {
         path: String,
         expected: u64,
@@ -598,16 +606,25 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     }
     match action {
         Action::WalkRecords { path, expected } => walk_records(host, &path, expected),
+        Action::JournalRanges {
+            path,
+            expected,
+            changes,
+        } => reply_ranges(
+            host,
+            indicis::journal_ranges(path, expected, changes, || cancelled(host)),
+        ),
+        Action::RecoverRanges { path } => {
+            reply_ranges(host, indicis::recover_ranges(path, || cancelled(host)))
+        }
         Action::CommitRanges {
             path,
             expected,
             changes,
-        } => match indicis::commit_ranges(path, expected, changes, || cancelled(host)) {
-            Ok(generation) => host.reply(&serde_json::json!({"generation":generation})),
-            Err(Error::Cancelled) => failure(host, "busy"),
-            Err(Error::Expired) => failure(host, "stale"),
-            Err(e) => Err(e),
-        },
+        } => reply_ranges(
+            host,
+            indicis::commit_ranges(path, expected, changes, || cancelled(host)),
+        ),
         Action::StorageHints { path } => host.reply(&indicis::storage_hints(path)),
         Action::SnapshotCapabilities => host.reply(&indicis::snapshot_capabilities()),
         Action::DescribeSnapshot {
@@ -733,6 +750,8 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
         Action::WalkRecords { .. }
+        | Action::JournalRanges { .. }
+        | Action::RecoverRanges { .. }
         | Action::CommitRanges { .. }
         | Action::StorageHints { .. }
         | Action::SnapshotCapabilities
@@ -1117,4 +1136,13 @@ fn open_snapshot(host: &Host, generation: u64, options: OpenUnifiedReq) -> Resul
         |_, _| true,
     )?;
     store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
+}
+
+fn reply_ranges(host: &Host, result: Result<u64, Error>) -> Result<(), Error> {
+    match result {
+        Ok(generation) => host.reply(&serde_json::json!({"generation":generation})),
+        Err(Error::Cancelled) => failure(host, "busy"),
+        Err(Error::Expired) => failure(host, "stale"),
+        Err(e) => Err(e),
+    }
 }
