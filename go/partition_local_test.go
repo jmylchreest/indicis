@@ -4,8 +4,10 @@ package indicis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"testing"
 )
@@ -188,8 +190,12 @@ func TestKeyAccessPages(t *testing.T) {
 	}
 	defer db.Close()
 	var rows []Record
-	for i, text := range []string{"needle", "needle longer", "needle much longer"} {
-		rows = append(rows, Record{Namespace: "n", ID: fmt.Sprint(i), Text: text, Fields: map[string]string{"team": "green"}, Numbers: map[string]int64{"size": int64(i)}})
+	fixture, err := os.ReadFile("testdata/access.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(fixture, &rows); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = db.Commit(ctx, 1, Changes{Records: rows}); err != nil {
 		t.Fatal(err)
@@ -251,8 +257,8 @@ func TestKeyAccessPages(t *testing.T) {
 					t.Fatal(r)
 				}
 			}
-			if first.Result.Hits[0].ID == second.Result.Hits[0].ID {
-				t.Fatal("duplicate")
+			if first.Result.Hits[0].ID != "1" || second.Result.Hits[0].ID != "2" {
+				t.Fatal("permission order")
 			}
 			for _, changed := range []KeyAccess{{Revision: "two", Allow: policy.Allow}, {Revision: "one", Allow: policy.Allow[:1]}} {
 				if _, e = read(first.Next, changed); !errors.Is(e, ErrExpiredCursor) {
