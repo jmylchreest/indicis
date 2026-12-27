@@ -70,20 +70,21 @@ impl Writer<'_> {
         &mut self,
         id: u64,
         mut rows: Edits,
+        leaf_rows: usize,
         input: &mut Peekable<impl Iterator<Item = Row>>,
     ) -> Result<Option<String>, Error> {
         self.check()?;
         let mut bytes = size(&rows);
         loop {
-            if rows.len() > binary::ROWS || (rows.len() > 1 && bytes > TARGET) {
+            if rows.len() > leaf_rows || (rows.len() > 1 && bytes > TARGET) {
                 if marker(id).ilog2() >= MAX_DEPTH {
                     return Err(Error::Limit);
                 }
                 let [a, b] = children(id);
                 let [left, right] = divide(id, rows);
                 let node = Node::Branch([
-                    self.consume(a, left, input)?,
-                    self.consume(b, right, input)?,
+                    self.consume(a, left, leaf_rows, input)?,
+                    self.consume(b, right, leaf_rows, input)?,
                 ]);
                 return put(&mut self.db.store, id, node).map(Some);
             }
@@ -114,6 +115,27 @@ pub fn import_stream(
     scratch: &Path,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
+    import_stream_with_leaf_rows(path, weights, input, scratch, binary::ROWS, cancel)
+}
+
+/// Like [`import_stream`], with a smaller initial leaf target for scattered updates.
+///
+/// Existing branches survive range commits. Future edits can grow a leaf up to
+/// the ordinary packing threshold. Smaller leaves increase routing and read IO.
+///
+/// # Errors
+/// In addition to [`import_stream`] errors, rejects targets outside 1..=4096.
+pub fn import_stream_with_leaf_rows(
+    path: impl AsRef<Path>,
+    weights: Weights,
+    input: impl IntoIterator<Item = Result<Record, Error>>,
+    scratch: &Path,
+    leaf_rows: usize,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
+    if !(1..=binary::ROWS).contains(&leaf_rows) {
+        return Err(Error::Invalid);
+    }
     let store = FileStore::open(path)?;
     if store.base.is_some() || latest(&store, &cancel)? != 0 || cancel() {
         return Err(Error::Cancelled);
@@ -139,7 +161,7 @@ pub fn import_stream(
     };
     for slot in 0..BASE {
         let id = slot.reverse_bits() >> (64 - BASE.ilog2());
-        if let Some(name) = writer.consume(id, Map::new(), &mut input)? {
+        if let Some(name) = writer.consume(id, Map::new(), leaf_rows, &mut input)? {
             writer.db.head.ranges.insert(id, name);
         }
     }
