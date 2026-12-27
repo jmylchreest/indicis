@@ -233,7 +233,7 @@ impl<S: Storage> Database<S> {
             }
         }
         self.clear_cache();
-        self.visit_checked(&next, &[], &|| false, |_, row| {
+        self.visit_checked(&next, &[], usize::MAX, &|| false, |_, row| {
             if !keys.remove(&(row.namespace.clone(), row.id.clone())) {
                 return Err(Error::Invalid);
             }

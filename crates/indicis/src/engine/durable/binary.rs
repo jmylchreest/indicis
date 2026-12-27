@@ -70,7 +70,7 @@ fn dictionary<'a>(rows: impl Iterator<Item = &'a str>) -> Result<Zeroizing<Vec<u
     }
     Ok(data)
 }
-pub(super) fn estimated_size(r: &Record) -> usize {
+pub(in crate::engine) fn estimated_size(r: &Record) -> usize {
     let base = 32 + r.namespace.len() + r.id.len() + r.text.len() * 2;
     base + r
         .fields

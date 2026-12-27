@@ -72,6 +72,7 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   locate DIR                  Resolve the JSON key on stdin to a partition
   stage-replica DIR DEST      Stage primary partitions from a JSON transfer plan
   placed-page MAP             Search with a trusted placement JSON file
+  ranked-batch DIR            Read a ranked batch page request on stdin
   partition-page DIR          Read a partition request on stdin
   summaries DIR EXPECTED BOOL Enable or disable root summaries
   routing DIR                 Show current partition IDs and counts
@@ -177,7 +178,10 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
     let path = Path::new(&dir);
     let op = op.to_str().ok_or(Error::Invalid)?;
     let args = args.collect::<Vec<_>>();
-    if matches!(op, "stage-replica" | "placed-page" | "partition-page") {
+    if matches!(
+        op,
+        "stage-replica" | "placed-page" | "partition-page" | "ranked-batch"
+    ) {
         return partitions(op, path, &args, input);
     }
     if snapshot_command(op) {
@@ -397,6 +401,14 @@ fn partitions(op: &str, path: &Path, args: &[OsString], input: impl BufRead) -> 
         return emit(&indicis::search_placed(
             &decode(std::fs::File::open(path).map_err(|_| Error::Unavailable)?)?,
             &decode(input)?,
+            |_, _| true,
+            || false,
+        )?);
+    }
+    if op == "ranked-batch" && args.is_empty() {
+        return emit(&indicis::search_ranked_batch(
+            &FileStore::open_readonly(path)?,
+            decode(input)?,
             |_, _| true,
             || false,
         )?);

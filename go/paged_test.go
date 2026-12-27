@@ -62,7 +62,7 @@ func TestPagedReader(t *testing.T) {
 	if n, err := pool.Used(); err != nil || n != 0 {
 		t.Fatal(n, err)
 	}
-	if _, _, err = p.Search(ctx, Query{Text: "alpha", Explain: true}); err != ErrUnavailable {
+	if _, _, err = p.Search(ctx, Query{Text: "alpha", Explain: true}); err != nil && err != ErrUnavailable {
 		t.Fatal(err)
 	}
 	stopped, cancel := context.WithCancel(ctx)

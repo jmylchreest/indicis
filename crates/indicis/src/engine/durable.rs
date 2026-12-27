@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 mod backend;
-mod binary;
+pub(super) mod binary;
 mod bulk;
 pub use bulk::*;
 mod catalogue;
@@ -605,7 +605,7 @@ impl<S: Storage> Database<S> {
         cancel: &impl Fn() -> bool,
     ) -> Result<Index, Error> {
         let mut index = Index::new(m.weights.clone())?;
-        self.visit_checked(m, queries, cancel, |_, r| {
+        self.visit_checked(m, queries, 512 << 20, cancel, |_, r| {
             if Arc::make_mut(&mut index.data)
                 .entry(r.namespace.clone())
                 .or_default()
@@ -628,7 +628,7 @@ impl<S: Storage> Database<S> {
         let mut keys = std::collections::HashSet::new();
         let mut current = None;
         let mut count = 0;
-        self.visit_checked(m, &[], &|| false, |slot, r| {
+        self.visit_checked(m, &[], usize::MAX, &|| false, |slot, r| {
             if current != Some(slot) {
                 keys.clear();
                 current = Some(slot);
@@ -645,11 +645,11 @@ impl<S: Storage> Database<S> {
         &mut self,
         m: &Manifest,
         queries: &[Request],
+        mut bytes_left: usize,
         cancel: &impl Fn() -> bool,
         mut visit: impl FnMut(u64, Arc<Record>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut visited = 0usize;
-        let mut bytes_left = 512usize << 20;
         for q in queries {
             q.plan_for(&m.weights)?;
         }
@@ -759,8 +759,69 @@ impl<S: Storage> Database<S> {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
-        self.view_until(&self.head.clone(), queries, &cancel)?
-            .search_batch_until(queries, allow, cancel)
+        let head = self.head.clone();
+        let scratch = std::env::temp_dir();
+        let mut runs = queries
+            .iter()
+            .map(|q| {
+                if !q.minimum_revisions.is_empty() {
+                    return Err(Error::Unavailable);
+                }
+                Ok((
+                    q.plan_for(&head.weights)?,
+                    super::runs::Ranking::new(
+                        &scratch,
+                        (32 << 20) / queries.len(),
+                        q,
+                        &head.weights,
+                        q.offset,
+                    ),
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut keys = crate::external::Sort::new(&scratch);
+        self.visit_checked(&head, queries, usize::MAX, &cancel, |_, row| {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            keys.push(
+                (row.namespace.clone(), row.id.clone()),
+                row.namespace.len() + row.id.len(),
+            )?;
+            let active = |q: &Request| {
+                q.namespaces
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&row.namespace))
+            };
+            if !queries.iter().any(active) || !allow(&row.namespace, &row.id) {
+                return Ok(());
+            }
+            let mut candidates = Vec::new();
+            for (q, (plan, run)) in queries.iter().zip(&mut runs) {
+                if active(q) {
+                    super::Candidate::append(&mut candidates, &row, q, &head.weights, plan)?;
+                    if let Some(c) = candidates.pop() {
+                        run.push(&c, q, &head.weights)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let mut previous = None;
+        for key in keys.ordered()? {
+            let key = key?;
+            if previous.as_ref() == Some(&key) {
+                return Err(Error::Invalid);
+            }
+            previous = Some(key);
+        }
+        queries
+            .iter()
+            .zip(runs)
+            .map(|(q, (plan, run))| {
+                run.finish(q, &head.weights, head.generation, q.offset, &plan, &cancel)
+            })
+            .collect()
     }
     /// Query a retained generation without changing the head.
     /// # Errors

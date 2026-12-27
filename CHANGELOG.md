@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust, Go and CLI callers can [page ranked batches](docs/ranked-batch.md) across query, hit and explanation windows. Large rankings and statistics can spill to temporary disk. Partition searches stream v4 routing pages. Binary paged readers support grouping, statistics, frequency, hybrid scoring and explanations.
+
 - Rust, Go and CLI callers can [stream ranked imports](docs/stream-import.md) into v4 storage and search by page. Rust and Go can also stage resident snapshots beyond four million rows. Large batch loads use temporary disk space. Automatic ranked readers now stay paged even for version 1 stores. Request full residency explicitly.
 
 - Rust, Go and CLI publishers can [stream static v4 indexes](docs/static-pages.md) with external sorting and paged manifests. The Rust, Go and browser readers fetch matching pages on demand.

@@ -221,21 +221,20 @@ The checksum detects mismatches. Authenticate untrusted client state
 separately. Treat `stats` as private operator diagnostics because pruning
 counts include work before authorisation.
 
-Each request starts up to 16 workers across eligible partitions. Each
-worker reads directory pages and primary blocks, checks access and
-collects every match. The coordinator orders matches by namespace and ID
-before computing global frequencies, hybrid ranks, distinct winners,
-groups, aggregates and the requested page. This preserves the scan's
-floating-point accumulation and tie order. A broad request can visit
-every partition. The coordinator repeats this work on each page without
-holding server-side cursor state.
+Each request starts up to 16 workers. On v4 each worker streams a routing
+subtree from one of the root pointers. Workers check routing and access
+before passing eligible matches to the global ranking stage. Ordinary
+relevance and time queries can drop losing candidates early. Global
+frequency, hybrid and distinct plans can spill sorted runs to disk.
+The coordinator repeats the search on each page. For an ordered list
+of queries use [ranked batch pages](ranked-batch.md).
 
-`decoded_bytes` limits the total decompressed primary bytes admitted per
-request. `workspace` charges an estimate for each retained match and its
-ranking data. The counters are shared across workers. Exhaustion fails
-the whole page. Root and directory data, thread stacks, transient block
-decoding, analytics and reply allocation require additional memory.
-See [capacity limits](capacity.md).
+`decoded_bytes` limits total decompressed primary bytes admitted per page.
+`workspace` estimates ranking storage. Below 1 MiB the cumulative match
+charge must fit. Larger budgets can be reused as runs flush. Individual
+matches must fit the allowance. Directory data, thread stacks, transient
+decoding, analytics and replies require additional memory. Configure a
+private temporary filesystem for plaintext runs. See [capacity limits](capacity.md).
 
 ### Optional partition summaries
 
@@ -344,7 +343,7 @@ New blocks use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace
 
 For vector-only relevance searches with no extra output, grouping, analytics, filters, distinct or context scoring, `db explain` can report `direct`. This path uses a bounded heap and checks authorisation before scoring. The same flag applies to literal primary-text searches ordered by relevance or time without context, syntax, highlighting, vector scoring or legacy stats and grouping. This path filters and accumulates facets and nested metrics per block, retains a bounded heap for the requested prefix and fetches projections for winners. Time bounds can skip ranking older blocks after the heap fills. Scoped searches compute exact totals and duplicate frequencies over eligible matches. Unrestricted recent searches can use generation summaries via Rust `search_all`, CLI `query` and `shell`. The path retains candidate block buffers and per-text counts. Distinct requests also keep a best candidate per text. Multi-field scoring, batches, historical reads and mixed legacy stores use the general path.
 
-Queries limit candidate payloads to 512 MiB. Durable generations have no fixed live row limit. See [capacity and resource limits](capacity.md) for sizing and paged reads. Publishing above four million rows requires upgrading readers first, as older versions may reject the generation. Resource and format limits still apply to individual operations. These limits exclude auxiliary allocations. Rust callers can use `search_until` and `search_batch_until` for cooperative cancellation between units of work. Blocking I/O, individual decodes and sorts can delay a cancellation.
+Direct queries limit candidate payloads to 512 MiB. Durable generations have no fixed live row limit. See [capacity and resource limits](capacity.md) for sizing and paged reads. Publishing above four million rows requires upgrading readers first, as older versions may reject the generation. Resource and format limits still apply to individual operations. These limits exclude auxiliary allocations. Rust callers can use `search_until` and `search_batch_until` for cooperative cancellation between units of work. Blocking I/O, individual decodes and sorts can delay a cancellation.
 
 ### Optional authenticated storage
 
@@ -358,7 +357,7 @@ Use [field policies](ranked.md) to allow each operation. A field must have a sin
 
 Projection, facets and nested aggregation require a strict policy. Enable `project` only on retrievable fields. Missing values are omitted, nulls are returned explicitly and vectors cannot be retrieved. Enable `aggregate` only on public dimensions or measurements. A record contributes once per distinct label at each level and once per measurement to each applicable group. Counts precede deduplication and pagination. Limits are 64 selected fields, 16 facets and four grouping levels.
 
-`Index::search_batch` and `Database::search_batch` share one access decision per visited record. The predicate must stay stable for the batch. Requests retain independent ordering and ranking. The batch fails as a unit on invalid input, stale snapshots or budget exhaustion. Allow up to 128 requests, 10,000 requested hits, four million candidate matches and one request with projection or analytics. `Batch::execute` assumes every input record has already been authorised.
+`Index::search_batch` and `Database::search_batch` share one access decision per visited record. The predicate must stay stable for the batch. Requests retain independent ordering and ranking. The batch fails as a unit on invalid input, stale snapshots or budget exhaustion. Allow up to 128 requests, 10,000 requested hits and one request with projection or analytics. `Batch::execute` assumes every input record has already been authorised.
 
 The compatibility boundary includes the version 1 JSON batch, the bounded Rust function `indicis::v1::run(&[u8])` and the `indicis_batch_v1` symbol. Preserve existing request meanings and allow additive response fields. Reject unknown input fields and unsupported versions. Rust source APIs remain pre-1.0. Prefer constructors and defaults to exhaustive struct literals. The CLI `explain FILE` now returns a plan. Use `query FILE` for scored hits.
 

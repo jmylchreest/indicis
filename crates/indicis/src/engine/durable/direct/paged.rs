@@ -4,6 +4,7 @@ use super::super::{Block, Bytes, Options, read_block};
 use super::{
     Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
 };
+use crate::engine::runs::Ranking;
 use crate::{MemoryBudget, engine::analytics::Accumulator, memory::Charge};
 use serde::Serialize;
 use std::{
@@ -258,7 +259,7 @@ fn load_dir_node(
 }
 
 /// Read-only, exclusive lease on a durable generation. Authorise each search.
-/// Queries outside the direct primary-column plans return `Error::Unavailable`.
+/// Global ranking plans may spill to anonymous temporary files.
 pub struct PagedReader<S: Storage> {
     db: Database<S>,
     pages: Pages,
@@ -474,7 +475,7 @@ impl<S: Storage> PagedReader<S> {
         let w = &self.db.head.weights;
         let plan = q.plan_for(w)?;
         let is_direct = self.db.direct(q);
-        if !q.minimum_revisions.is_empty() || (!is_direct && !self.general_supported(q)) {
+        if !q.minimum_revisions.is_empty() || (!is_direct && !self.db.all_binary()) {
             return Err(Error::Unavailable);
         }
         if q.namespaces
@@ -485,7 +486,18 @@ impl<S: Storage> PagedReader<S> {
         }
         let terms: Vec<_> = q.text.split_whitespace().collect();
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
-        let mut matches = Matches::new(q, self.pages.options.workspace);
+        let scratch = std::env::temp_dir();
+        let workspace = self.pages.options.workspace;
+        let mut matches = Matches::new(q, workspace);
+        if !is_direct && !self.general_supported(q) {
+            matches.runs = Some(Ranking::new(
+                &scratch,
+                (workspace / 4).clamp(1, 8 << 20),
+                q,
+                w,
+                q.offset,
+            ));
+        }
         let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
         let use_postings = (is_direct
             || (weighted
@@ -688,6 +700,9 @@ impl<S: Storage> PagedReader<S> {
                 }
             }
         }
+        if let Some(runs) = matches.runs.take() {
+            return runs.finish(q, w, self.db.generation(), q.offset, &plan, &cancel);
+        }
         let total = matches.total;
         let unique = matches.counts.len();
         let hits = matches.finish(q, w, &plan, &mut self.pages, &self.db.store, &cancel)?;
@@ -814,7 +829,7 @@ fn visit_one(
     allow: &impl Fn(&str, &str) -> bool,
     cancel: &impl Fn() -> bool,
     acc: &mut Accumulator,
-    matches: &mut Matches,
+    matches: &mut Matches<'_>,
 ) -> Result<(), Error> {
     if is_direct {
         visit_block(
@@ -840,7 +855,7 @@ fn visit_general_block(
     allow: &impl Fn(&str, &str) -> bool,
     cancel: &impl Fn() -> bool,
     acc: &mut Accumulator,
-    matches: &mut Matches,
+    matches: &mut Matches<'_>,
 ) -> Result<(), Error> {
     if cancel() {
         return Err(Error::Cancelled);
@@ -891,6 +906,17 @@ fn visit_general_block(
             || !allow(&r.namespace, &r.id)
             || !q.filter.accepts(r)
         {
+            continue;
+        }
+        if let Some(runs) = &mut matches.runs {
+            let mut candidate = Vec::new();
+            crate::engine::Candidate::append(&mut candidate, r, q, w, plan)?;
+            if let Some(row) = candidate.pop() {
+                if super::super::binary::estimated_size(r).saturating_add(1024) > matches.left {
+                    return Err(Error::Limit);
+                }
+                runs.push(&row, q, w)?;
+            }
             continue;
         }
         let evidence = plan.evaluate(q, r.into(), w, false);
@@ -946,7 +972,7 @@ fn visit_block(
     allow: &impl Fn(&str, &str) -> bool,
     cancel: &impl Fn() -> bool,
     acc: &mut Accumulator,
-    matches: &mut Matches,
+    matches: &mut Matches<'_>,
 ) -> Result<(), Error> {
     if cancel() {
         return Err(Error::Cancelled);
@@ -998,7 +1024,7 @@ fn scan_vector(
     weight: f64,
     eligible: &impl Fn(Row<'_>) -> bool,
     cancel: &impl Fn() -> bool,
-    matches: &mut Matches,
+    matches: &mut Matches<'_>,
 ) -> Result<(), Error> {
     page.column(&v.field, |i, values| {
         if i % 64 == 0 && cancel() {
@@ -1104,7 +1130,8 @@ impl PartialEq for Winner {
 }
 impl Eq for Winner {}
 
-struct Matches {
+struct Matches<'a> {
+    runs: Option<Ranking<'a>>,
     total: usize,
     ids: HashMap<Text, usize>,
     counts: Vec<usize>,
@@ -1113,10 +1140,11 @@ struct Matches {
     k: usize,
     left: usize,
 }
-impl Matches {
+impl Matches<'_> {
     fn new(q: &Request, workspace: usize) -> Self {
         Self {
             total: 0,
+            runs: None,
             ids: HashMap::new(),
             counts: Vec::new(),
             distinct: q.distinct.then(HashMap::new),

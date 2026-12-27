@@ -121,3 +121,60 @@ func TestPlacedSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRankedBatchTraversal(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Commit(ctx, 1, Changes{Records: symbolRows(150)}); err != nil {
+		t.Fatal(err)
+	}
+	batch := RankedBatch{Generation: 2, Scope: "docs/access-1", Workers: 2, Workspace: 4 << 20, DecodedBytes: 4 << 20, PageSize: 10000,
+		Queries: []RankedQuery{{Query: Query{Text: "Get", Explain: true, Limit: 149}, Stats: "time"}, {Query: Query{Text: "missing"}}}}
+	first, err := SearchRankedBatch(ctx, path, batch)
+	if err != nil || first.Index != 0 || len(first.Result.Hits) != 128 || first.Result.Summary.Count != 150 || first.Next == "" {
+		t.Fatal(err, first.Index, len(first.Result.Hits))
+	}
+	batch.Cursor = first.Next
+	batch.Queries[1].Text = "changed"
+	if _, err = SearchRankedBatch(ctx, path, batch); !errors.Is(err, ErrExpiredCursor) {
+		t.Fatal(err)
+	}
+	batch.Queries[1].Text = "missing"
+	second, err := SearchRankedBatch(ctx, path, batch)
+	if err != nil || second.Index != 0 || len(second.Result.Hits) != 21 || second.Next == "" {
+		t.Fatal(err)
+	}
+	batch.Cursor = second.Next
+	last, err := SearchRankedBatch(ctx, path, batch)
+	if err != nil || last.Index != 1 || last.Result.Total != 0 || last.Next != "" {
+		t.Fatal(last, err)
+	}
+}
+
+func TestPagedExplanation(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Commit(ctx, 1, Changes{Records: symbolRows(5)})
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenPagedDatabase(ctx, path, PageOptions{Workspace: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	r, _, err := reader.Search(ctx, Query{Text: "Get", Explain: true, Limit: 1})
+	if err != nil || len(r.Hits) != 1 || r.Hits[0].Explanation == nil {
+		t.Fatal(r, err)
+	}
+}

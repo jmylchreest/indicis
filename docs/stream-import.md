@@ -55,8 +55,8 @@ explicitly for resident-only features. The 512 MiB decoded block limit
 on durable full loads and direct queries remains. Use a paged reader
 to process more candidate bytes. It traverses v4 routing pages without
 hydrating the entire directory. Exact distinct counts and top hits
-still need workspace. Unsupported grouping or statistics can return
-Unavailable. Propagate errors to callers. See [capacity](capacity.md).
+still need workspace. Binary paged readers can spill global
+ranking, grouping and statistics. See [ranked batches](ranked-batch.md). See [capacity](capacity.md).
 
 Resident generation counts input records. The existing Rust batch and
 native chunked loaders use anonymous files in the system temporary
