@@ -389,6 +389,11 @@ impl<S: Storage> PagedReader<S> {
         // Never use a partial field index after publication.
         self.secondary
             .retain_mut(|old| old.refresh(&self.db.head).is_ok());
+        // V4 descriptors live in range leaves. The caches are keyed by
+        // immutable names and remain bounded even if a leaf becomes stale.
+        if self.db.head.version == 4 {
+            return Ok(latest);
+        }
         if self.db.head.version >= 2 {
             let has_tree = self.db.head.directory.values().any(|d| d.tree);
             if !has_tree {

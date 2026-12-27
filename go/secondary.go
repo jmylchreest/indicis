@@ -84,7 +84,7 @@ func CommitRangesWithLeafRows(ctx context.Context, path string, expected uint64,
 }
 
 func commitOutputs(ctx context.Context, action, path string, expected uint64, changes Changes, outputs []IndexOutput, rows int) (uint64, []string, error) {
-	if expected == 0 || path == "" || !utf8.ValidString(path) {
+	if expected == 0 || path == "" || !utf8.ValidString(path) || !changes.validText() {
 		return 0, nil, ErrInvalid
 	}
 	var reply struct {
@@ -175,7 +175,7 @@ type WalReceipt struct{ Generation, Bytes, Batches uint64 }
 
 // AppendRanges durably stages an ordered batch subject to cumulative limits.
 func AppendRanges(ctx context.Context, path string, expected uint64, changes Changes, maxBytes, maxBatches uint64) (WalReceipt, error) {
-	if path == "" || !utf8.ValidString(path) || expected == 0 || maxBytes == 0 || maxBatches == 0 {
+	if path == "" || !utf8.ValidString(path) || expected == 0 || maxBytes == 0 || maxBatches == 0 || !changes.validText() {
 		return WalReceipt{}, ErrInvalid
 	}
 	var r WalReceipt

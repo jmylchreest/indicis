@@ -140,6 +140,9 @@ func (w *GroupWriter) admit(ctx context.Context, c Changes, timeout time.Duratio
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !c.validText() {
+		return nil, ErrInvalid
+	}
 	t := new(GroupTicket)
 	req := map[string]any{
 		"op":      "database_v1",

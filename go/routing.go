@@ -88,7 +88,7 @@ func RecoverRanges(ctx context.Context, path string) (uint64, error) {
 }
 
 func runRanges(ctx context.Context, action, path string, expected uint64, changes Changes) (uint64, error) {
-	if path == "" || !utf8.ValidString(path) || (expected == 0 && action != "recover_ranges") {
+	if path == "" || !utf8.ValidString(path) || (expected == 0 && action != "recover_ranges") || !changes.validText() {
 		return 0, ErrInvalid
 	}
 	var reply struct {

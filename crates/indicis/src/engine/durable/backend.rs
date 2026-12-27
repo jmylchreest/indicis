@@ -98,6 +98,9 @@ impl ReaderLease {
     /// # Errors
     /// Fail on I/O errors.
     pub fn update(&self, generation: u64) -> Result<(), Error> {
+        if generation == 0 {
+            return Err(Error::Invalid);
+        }
         // A collector must see a complete old or new number, never a
         // truncated prefix that pins an unrelated generation.
         let dir = self.gen_path.parent().ok_or(Error::Invalid)?;
@@ -247,6 +250,9 @@ impl FileStore {
     /// # Errors
     /// Fail if the `leases/` directory cannot be created or locked.
     pub fn acquire_lease(&self, generation: u64) -> Result<ReaderLease, Error> {
+        if generation == 0 {
+            return Err(Error::Invalid);
+        }
         let dir = self.root.join("leases");
         fs::create_dir_all(&dir).map_err(io)?;
         // Publish the lock only after acquiring it. A concurrent scan

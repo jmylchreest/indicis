@@ -316,23 +316,15 @@ impl<S: Storage> CollectionReader<S> {
     /// pages or chunks. Returns the new generation.
     ///
     /// # Errors
-    /// Leaves paged snapshots intact if the latest root is invalid; propagates
-    /// storage and resource errors.
+    /// Leaves the generation unchanged on error. Full readers retain the old
+    /// view only if still authorised. A revoked view fails closed until rebuilt.
     pub fn refresh(&mut self) -> Result<u64, Error> {
         if self.immutable {
             return Ok(self.generation());
         }
         match &mut self.inner {
             Inner::Paged(reader) => reader.refresh(),
-            Inner::Full { db, view } => {
-                if let Some(latest) = db.reload()? {
-                    let allow = Arc::clone(&self.allow);
-                    let _ = db.refresh(view, |ns, id| allow(ns, id))?;
-                    Ok(latest)
-                } else {
-                    Ok(db.generation())
-                }
-            }
+            Inner::Full { db, view } => db.refresh_full(view, |ns, id| (self.allow)(ns, id)),
         }
     }
 

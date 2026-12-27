@@ -621,3 +621,60 @@ fn smaller_stream_leaves_preserve_rank_and_edits() {
     let mut db = open();
     assert_eq!(db.search(&q, |_, _| true).expect("search").total, 1199);
 }
+
+#[test]
+fn range_refresh_keeps_verified_directory_and_posting_pages() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    let mut db = Database::import(
+        FileStore::open(path)?,
+        Weights::default(),
+        Options::default(),
+        records(),
+    )?;
+    db.publish_postings_checked(1)?;
+    drop(db);
+    indicis::commit_ranges(path, 2, Changes::default(), || false)?;
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new(16 << 20));
+    let open = || {
+        CollectionReader::open(
+            FileStore::open_readonly(path)?,
+            OpenOptions {
+                residency: Residency::Budgeted,
+                budget: 8 << 20,
+                shared: Some(pool.clone()),
+                ..OpenOptions::default()
+            },
+            |_, _| true,
+        )
+    };
+    let mut warm = open()?;
+    let q = Request::literal("needle");
+    warm.search(&q)?;
+    indicis::commit_ranges(
+        path,
+        3,
+        Changes {
+            records: vec![Record::new("ns", "0001", "changed")],
+            delete: vec![],
+        },
+        || false,
+    )?;
+    assert_eq!(warm.refresh()?, 4);
+    let (hits, d) = warm.search_with_diagnostics(&q)?;
+    let (cold, dc) = open()?.search_with_diagnostics(&q)?;
+    assert_eq!(result(hits), result(cold));
+    let d = d.paged.expect("paged");
+    let dc = dc.paged.expect("paged");
+    eprintln!(
+        "warm reads {} hits {} postings {}, cold reads {} postings {}",
+        d.directory_reads, d.directory_hits, d.posting_hits, dc.directory_reads, dc.posting_reads
+    );
+    assert!(d.directory_reads < dc.directory_reads && d.posting_hits > 0);
+    warm.trim();
+    let (_, d) = warm.search_with_diagnostics(&q)?;
+    let d = d.paged.expect("paged");
+    assert_eq!(d.posting_hits, 0);
+    assert_eq!(d.directory_reads, dc.directory_reads);
+    Ok(())
+}

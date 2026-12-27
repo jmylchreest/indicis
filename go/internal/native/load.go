@@ -47,7 +47,7 @@ func validNames[T any](values map[string]T) bool {
 	}
 	return true
 }
-func (row LoadRow) validText() bool {
+func (row LoadRow) ValidText() bool {
 	if !utf8.ValidString(row.Namespace) || !utf8.ValidString(row.ID) || !utf8.ValidString(row.Text) || !validNames(row.Vectors) || !validNames(row.Metrics) || !validNames(row.Numbers) {
 		return false
 	}
@@ -75,7 +75,7 @@ func (row LoadRow) validText() bool {
 }
 
 func appendRow(dst []byte, row LoadRow, compact bool) ([]byte, error) {
-	if !row.validText() {
+	if !row.ValidText() {
 		return dst, ErrInvalid
 	}
 	if len(row.Namespace)+len(row.ID)+len(row.Text) > maxFrame {

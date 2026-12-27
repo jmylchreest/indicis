@@ -966,3 +966,23 @@ Use `walk_snapshot` for an unrestricted primary-record audit or offline migratio
 Exact unique totals and per-hit text frequencies normally need a dictionary of matching text. A broad query can exhaust its workspace even with a small result limit. For non-distinct paged top-hit searches on a collection reader, use Rust `reader.set_frequency_scratch(Some(dir))` or Go `reader.SetFrequencyScratch(ctx, dir)` to explicitly sort matching texts in a private scratch directory. Use `None` or the empty string to restore in-memory counting. Resident readers reject this setting. Distinct searches still use their normal grouping strategy. Queries already using global ranking runs retain that strategy.
 
 The external sort receives half the available query workspace up to 8 MiB per run. This is a logical allowance, excluding merge buffers, input pages, filesystem caches and host copies. The directory must be private because matching text is written in plaintext. Budget for the encoded text of every authorised match, including duplicates, plus overlapping merge runs. Use a filesystem quota if a hard disk ceiling is needed. This option does not charge the analytics offload pool. Insufficient space or an unreadable run fails the query. Repeated-text workloads generally benefit from leaving this option off.
+
+### Refresh and key safety
+
+Live full readers advance the generation only after rebuilding the authorised
+view. After a failed refresh they retry the same generation on the next
+refresh. A previously authorised view remains searchable only if its keys
+are still allowed. Revocation blocks searches until a successful rebuild.
+Call refresh after data changes and reopen readers when changing policy
+independently of a generation change.
+
+Budgeted v4 readers retain immutable directory and posting entries on
+refresh. The new ranges select entries by content name. Old entries still
+count against local and shared budgets until eviction or trim. The routing
+regression fixture with 32 ranges and one edit measured one directory read
+and 31 posting hits after refresh, compared with 32 directory reads and
+31 posting reads on a cold reader. Generation zero is invalid when acquiring
+or advancing an external reader lease.
+
+Go writes reject malformed UTF-8 before JSON encoding or implicit bulk
+flush. A valid replacement character remains a distinct, addressable key.

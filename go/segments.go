@@ -18,6 +18,8 @@ type Key struct {
 	ID        string `json:"id"`
 }
 
+func (k Key) validText() bool { return utf8.ValidString(k.Namespace) && utf8.ValidString(k.ID) }
+
 // Segment shares an immutable Rust batch across views.
 type Segment struct{ batch native.Segment }
 
@@ -36,7 +38,7 @@ func BuildSegment(records []Record, deleted []Key) (Segment, error) {
 	}
 	keys := make([]native.Key, len(deleted))
 	for i, k := range deleted {
-		if !utf8.ValidString(k.ID) || !utf8.ValidString(k.Namespace) {
+		if !k.validText() {
 			return Segment{}, ErrInvalid
 		}
 		keys[i] = native.Key(k)

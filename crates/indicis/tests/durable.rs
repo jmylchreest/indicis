@@ -694,3 +694,36 @@ fn encrypted_collection_keeps_external_reader_generations() -> Result<(), Error>
     assert_eq!(db.snapshots()?, [2]);
     Ok(())
 }
+
+#[test]
+fn zero_lease_is_rejected_without_mutation() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let mut db = Database::create(
+        FileStore::open(dir.path())?,
+        Weights::default(),
+        Options::default(),
+    )?;
+    let reader = FileStore::open_readonly(dir.path())?;
+    assert!(matches!(reader.acquire_lease(0), Err(Error::Invalid)));
+    assert!(!dir.path().join("leases").exists());
+    assert_eq!(reader.leased_generations()?, Vec::<u64>::new());
+    assert_eq!(db.collect(1, 1, true)?, 0);
+    let pin = reader.acquire_lease(1)?;
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("n", "1", "new")],
+            delete: vec![],
+        },
+    )?;
+    assert_eq!(pin.update(0), Err(Error::Invalid));
+    assert_eq!(reader.leased_generations()?, [1]);
+    for apply in [false, true] {
+        assert_eq!(db.collect(2, 1, apply)?, 0);
+    }
+    assert_eq!(db.snapshots()?, [1, 2]);
+    drop(pin);
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [2]);
+    Ok(())
+}

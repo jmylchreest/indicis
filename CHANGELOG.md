@@ -100,6 +100,8 @@
 
 ### Fixed
 
+- Preserve authorised full snapshots across failed refreshes and reuse immutable v4 directory and posting caches. Reject zero-generation leases and malformed UTF-8 in Go edits before admission.
+
 - Encrypted stores now honour external reader leases during collection.
 
 - Generation collection now reclaims unreferenced segmented journal payloads and interrupted descriptor staging files after recovery.

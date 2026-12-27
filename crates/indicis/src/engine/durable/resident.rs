@@ -215,6 +215,53 @@ impl<S: Storage> Database<S> {
         };
         attached.configured(options)
     }
+    pub(super) fn refresh_full(
+        &mut self,
+        view: &mut Resident,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<u64, Error> {
+        let result = (|| {
+            let latest = super::versions(&self.store)?
+                .pop()
+                .ok_or(Error::Unavailable)?;
+            if latest == self.generation() && view.lease.as_ref().and_then(Weak::upgrade).is_some()
+            {
+                return Ok(latest);
+            }
+            let next = super::manifest(&self.store, latest)?;
+            let previous = std::mem::replace(&mut self.head, next);
+            let staged = self
+                .load_view(Some(view), view.decoded_limit, &allow)
+                .and_then(|(mut replacement, _)| {
+                    replacement.rebuild(view, &|| false)?;
+                    Ok(replacement)
+                });
+            match staged {
+                Ok(replacement) => {
+                    *view = replacement;
+                    self.clear_cache();
+                    Ok(latest)
+                }
+                Err(err) => {
+                    self.head = previous;
+                    Err(err)
+                }
+            }
+        })();
+        // A failed rebuild cannot extend access to revoked rows in the prior view.
+        if result.is_err()
+            && view.parts.iter().any(|part| {
+                let c = &part.chunk;
+                c.rows
+                    .iter()
+                    .any(|r| !allow(r.ns.get(&c.pool), r.id.get(&c.pool)))
+            })
+        {
+            view.lease = Some(Weak::new());
+        }
+        result
+    }
+
     /// Replace a view, rechecking authorisation and retaining unchanged complete chunks.
     /// Returns the number reused. A failed refresh leaves the view invalid.
     /// # Errors
