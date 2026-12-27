@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 indicis = { default-features = false, path = "../../crates/indicis", features = ["secrets"] }
-kingfisher-scanner = { version = "=5.0.2", default-features = false, optional = true }
+kingfisher-scanner = { version = "=6.0.1", default-features = false, optional = true }
 
 [features]
 default = ["kingfisher"]
