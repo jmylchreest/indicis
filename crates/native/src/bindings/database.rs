@@ -33,6 +33,11 @@ pub(super) enum Action {
         expected: u64,
         spec: indicis::SecondaryFields,
     },
+    LimitPages {
+        id: u64,
+        primary: usize,
+        auxiliary: usize,
+    },
     AttachSecondary {
         id: u64,
         path: String,
@@ -819,6 +824,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
             return register(host, None, Some(view), 1, revision);
         }
         Action::PageCache { id, .. }
+        | Action::LimitPages { id, .. }
         | Action::AttachSecondary { id, .. }
         | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
@@ -1030,6 +1036,15 @@ fn unified(
             drop(guard);
             host.reply(&stats)
         }
+        Action::LimitPages {
+            id: _,
+            primary,
+            auxiliary,
+        } => {
+            reader.limit_pages(primary, auxiliary)?;
+            drop(guard);
+            host.reply(&true)
+        }
         Action::AttachSecondary {
             path, spec, digest, ..
         } => {
@@ -1039,11 +1054,6 @@ fn unified(
             host.reply(&generation)
         }
         Action::LookupMany { keys, fields, .. } => {
-            #[derive(Serialize)]
-            struct BatchReply {
-                generation: u64,
-                values: Vec<Option<indicis::Projection>>,
-            }
             let values = reader.lookup_many_until(&keys, &fields, || cancelled(host))?;
             let generation = reader.generation();
             drop(guard);
@@ -1179,4 +1189,10 @@ fn reply_ranges(host: &Host, result: Result<u64, Error>) -> Result<(), Error> {
         Err(Error::Expired) => failure(host, "stale"),
         Err(e) => Err(e),
     }
+}
+
+#[derive(Serialize)]
+struct BatchReply {
+    generation: u64,
+    values: Vec<Option<indicis::Projection>>,
 }

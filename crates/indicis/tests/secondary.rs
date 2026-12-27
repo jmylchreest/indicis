@@ -80,3 +80,39 @@ fn exact_range_and_conjunction() {
         }
     }
 }
+
+#[test]
+fn separate_residency_limits() {
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("tmp");
+    let rows = (0..256).map(|n| Ok(Record::new("n", n.to_string(), "example")));
+    import_stream_with_leaf_rows(dir.path(), Weights::default(), rows, tmp.path(), 64, || {
+        false
+    })
+    .expect("import");
+    let shared = std::sync::Arc::new(indicis::MemoryBudget::new(1 << 20));
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(dir.path()).expect("store"),
+        OpenOptions {
+            budget: 1 << 20,
+            shared: Some(shared.clone()),
+            ..OpenOptions::default()
+        },
+        |_, _| true,
+    )
+    .expect("open");
+    let q = Request::literal("example");
+    for (primary, auxiliary) in [(0, 1 << 20), (1 << 20, 0), (0, 0)] {
+        reader.limit_pages(primary, auxiliary).expect("limits");
+        assert_eq!(shared.used(), 0);
+        for _ in 0..2 {
+            let (result, d) = reader.search_with_diagnostics(&q).expect("query");
+            let stats = d.paged.expect("paged");
+            assert_eq!(result.total, 256);
+            assert_eq!(stats.rows_examined, 256);
+            assert_eq!(stats.primary_bytes > 0, primary > 0);
+            assert_eq!(stats.auxiliary_bytes > 0, auxiliary > 0);
+            assert_eq!(shared.used(), stats.primary_bytes + stats.auxiliary_bytes);
+        }
+    }
+}

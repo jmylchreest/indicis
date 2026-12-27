@@ -4,6 +4,7 @@
 
 ### Added
 
+- Paged readers can [limit primary and auxiliary pages separately](docs/embedded.md#independent-retention-limits) and report directory activity and rows examined.
 - [Field indexes](docs/embedded.md#generation-bound-field-indexes) narrow exact keyword, numeric and composite filters on paged v4 generations.
 - [Deferred range publication](docs/embedded.md#deferred-range-publication) reserves a single durable successor for explicit verification and recovery in Rust and Go.
 - [Immutable packs](docs/embedded.md#immutable-snapshot-packs) combine a verified generation into a single file. Rust and Go also report advisory storage capabilities.

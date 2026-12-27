@@ -1,9 +1,6 @@
 //! Optional immutable candidate lists. The digest covers the resolved root,
 //! field specification and ordered entries. Only conjunctive predicates qualify.
-use super::{
-    Database, Digest, Error, FileStore, Map, Options, Set, Sha256, Storage, generation, pack,
-    routing,
-};
+use super::{Digest, Error, FileStore, Map, Set, Sha256, Storage, generation, pack, routing};
 use crate::{Filter, external::Sort};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,45 +62,34 @@ pub fn build_secondary(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut sort = Sort::<Entry>::new(parent);
-    let mut last = None;
-    let mut doc = 0_u32;
-    // Use the verified physical block order used by paged posting lists.
-    let root = super::hydrate(
-        &store,
-        super::ranges::expand(head.clone(), |name| store.get(name))?,
-    )?;
-    let mut db = Database::from_manifest(store, head, Options::default());
-    db.visit_checked(&root, &[], usize::MAX, &cancel, |slot, r| {
-        if last != Some(slot) {
-            last = Some(slot);
-            doc = 0;
-        }
-        let mut add = |key| {
-            if fields.numeric.is_empty() {
-                sort.push((key, 0, slot, doc), 0)?;
-            } else {
-                for number in super::super::Row::from(r.as_ref()).measurements(&fields.numeric) {
-                    sort.push((key, number, slot, doc), 0)?;
+
+    // A posting ordinal is local to its authenticated leaf. Never expand
+    // the complete routing tree just to recover physical row order.
+    for item in super::ranges::leaves_for(&head, &store, &cancel, None) {
+        let leaf = item?;
+        let mut doc = 0_u32;
+        for block in super::directory::read_all(&store, &leaf.directory)? {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            block.validate()?;
+            if !block.binary {
+                return Err(Error::Unavailable);
+            }
+            let data = super::read_block(&store, &block)?;
+            for r in super::decode(&data, &block)? {
+                head.weights.check_record(&r)?;
+                if !super::ranges::belongs(leaf.id, routing::hash(&r.namespace, &r.id)) {
+                    return Err(Error::Invalid);
                 }
-            }
-            Ok::<_, Error>(())
-        };
-        let field = &fields.keyword;
-        if field.is_empty() {
-            add(0)?;
-        } else if field == "text" {
-            add(term(&r.text))?;
-        } else {
-            if let Some(value) = r.fields.get(field) {
-                add(term(value))?;
-            }
-            for value in r.tags.get(field).into_iter().flatten() {
-                add(term(value))?;
+                index_row(&mut sort, fields, &r, leaf.id, doc, &cancel)?;
+                doc = doc.checked_add(1).ok_or(Error::Limit)?;
             }
         }
-        doc = doc.checked_add(1).ok_or(Error::Limit)?;
-        Ok(())
-    })?;
+        if doc as usize != leaf.directory.rows {
+            return Err(Error::Invalid);
+        }
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
     let mut writer = std::io::BufWriter::new(&mut file);
     let mut prior = None;
@@ -283,4 +269,42 @@ impl Secondary {
         }
         Ok(Some(out))
     }
+}
+
+fn index_row(
+    sort: &mut Sort<'_, Entry>,
+    fields: &SecondaryFields,
+    r: &crate::Record,
+    slot: u64,
+    doc: u32,
+    cancel: &impl Fn() -> bool,
+) -> Result<(), Error> {
+    let mut add = |key| {
+        if fields.numeric.is_empty() {
+            sort.push((key, 0, slot, doc), 0)?;
+        } else {
+            for number in super::super::Row::from(r).measurements(&fields.numeric) {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                sort.push((key, number, slot, doc), 0)?;
+            }
+        }
+        Ok::<_, Error>(())
+    };
+    let field = &fields.keyword;
+    if field.is_empty() {
+        add(0)?;
+    } else if field == "text" {
+        add(term(&r.text))?;
+    } else {
+        if let Some(value) = r.fields.get(field) {
+            add(term(value))?;
+        }
+        for value in r.tags.get(field).into_iter().flatten() {
+            add(term(value))?;
+        }
+    }
+
+    Ok(())
 }

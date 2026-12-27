@@ -441,3 +441,17 @@ impl<S: Storage> CollectionReader<S> {
         reader.attach_secondary(path, fields, digest, cancel)
     }
 }
+
+impl<S: Storage> CollectionReader<S> {
+    /// Trim retained pages and cap primary and auxiliary residency independently.
+    /// The open-time aggregate limit still applies. Zero disables that class.
+    /// # Errors
+    /// Full readers manage derived structures separately.
+    pub fn limit_pages(&mut self, primary: usize, auxiliary: usize) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        reader.limit_pages(primary, auxiliary);
+        Ok(())
+    }
+}

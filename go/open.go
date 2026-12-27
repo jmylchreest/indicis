@@ -257,6 +257,9 @@ func (c *CollectionReader) Trim(ctx context.Context) error {
 // PagedDiagnostics reports query-local counters. Candidates precede access
 // checks. Only expose this information to trusted operators.
 type PagedDiagnostics struct {
+	DirectoryReads                                      uint64 `json:"directory_reads"`
+	DirectoryHits                                       uint64 `json:"directory_hits"`
+	RowsExamined                                        uint64 `json:"rows_examined"`
 	Secondary                                           bool
 	BlocksSkipped                                       uint64 `json:"blocks_skipped"`
 	PostingHits                                         uint64 `json:"posting_hits"`
@@ -291,12 +294,14 @@ func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (
 }
 
 type lookupRequest struct {
-	Path   string           `json:"path,omitempty"`
-	Spec   *SecondaryFields `json:"spec,omitempty"`
-	Digest string           `json:"digest,omitempty"`
-	Key    *Key             `json:"key,omitempty"`
-	Keys   *[]Key           `json:"keys,omitempty"`
-	Fields []string         `json:"fields"`
+	Primary   uint64           `json:"primary"`
+	Auxiliary uint64           `json:"auxiliary"`
+	Path      string           `json:"path,omitempty"`
+	Spec      *SecondaryFields `json:"spec,omitempty"`
+	Digest    string           `json:"digest,omitempty"`
+	Key       *Key             `json:"key,omitempty"`
+	Keys      *[]Key           `json:"keys,omitempty"`
+	Fields    []string         `json:"fields"`
 }
 
 // Lookup projects a key on this reader's pinned v4 binary generation.
@@ -357,4 +362,17 @@ func (c *CollectionReader) LookupMany(ctx context.Context, keys []Key, fields []
 		return nil, 0, ErrInvalid
 	}
 	return out.Values, out.Generation, nil
+}
+
+// LimitPages trims cached pages and applies independent byte ceilings below
+// the open-time aggregate limit. Zero disables retention for that class.
+func (c *CollectionReader) LimitPages(ctx context.Context, primary, auxiliary uint64) error {
+	var ok bool
+	if err := c.callQuery(ctx, "limit_pages", false, nil, &lookupRequest{Primary: primary, Auxiliary: auxiliary}, &ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalid
+	}
+	return nil
 }

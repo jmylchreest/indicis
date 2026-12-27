@@ -452,6 +452,12 @@ For a durable handoff, `journal_ranges` or Go `JournalRanges` writes the changed
 
 Upgrade every writer and maintenance process first. A pending journal blocks new exclusive writers, including collection. Only one successor can be pending. Protect the entire directory and never copy a journal between stores. Recovery verifies the entire successor and may take time on large collections. This mode defers visibility and adds verification cost. It still performs the range rewrites before returning. Use a host worker to schedule publication and existing budgeted compaction separately.
 
+## Independent retention limits
+
+Rust `reader.limit_pages(primary, auxiliary)` and Go `reader.LimitPages(ctx, primary, auxiliary)` trim a paged reader and apply separate byte ceilings for decoded records and directory or posting caches. Each can use the remaining aggregate budget up to its ceiling. Zero disables retention for that class. Lazy readers keep their zero aggregate limit. Directory entries also reserve shared pool capacity. Field sidecars use bounded query workspace.
+
+Use paged diagnostics to distinguish directory reads and hits, primary blocks visited, rows examined and decoded bytes. Counts precede authorisation. Only expose them to trusted operators.
+
 ## Generation-bound field indexes
 
 For selective paged v4 searches, build a separate file with Rust `build_secondary` or Go `BuildSecondary`. Choose `SecondaryFields` with a keyword field, a numeric field, or both. Use an empty string to omit a field. The builder needs the exclusive writer lease and a private scratch area in the destination directory. It reads the current generation, checks records and externally sorts compact postings. Each distinct combination of keyword hash, number, leaf and local ordinal costs 28 bytes. Multivalued composite fields can produce a cross product.

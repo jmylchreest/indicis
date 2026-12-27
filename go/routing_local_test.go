@@ -208,6 +208,9 @@ func TestSecondary(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer r.Close()
+	if e = r.LimitPages(ctx, 0, 0); e != nil {
+		t.Fatal(e)
+	}
 	if e = r.AttachSecondary(ctx, file, spec, digest); e != nil {
 		t.Fatal(e)
 	}
