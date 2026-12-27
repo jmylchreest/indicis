@@ -4,16 +4,16 @@ use super::super::{Block, Bytes, Options, read_block};
 use super::{
     Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
 };
+use crate::engine::dictionary::Dictionary;
 use crate::engine::runs::Ranking;
 use crate::{MemoryBudget, engine::analytics::Accumulator, memory::Charge};
 use serde::Serialize;
 use std::{
-    borrow::Borrow,
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
     sync::Arc,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 enum CachedPosting {
     Primary(PostingSegment),
@@ -1156,20 +1156,6 @@ fn empty_results(q: &Request, generation: u64) -> Results {
     }
 }
 
-// Keep exact text equality across blocks without keeping any block alive.
-#[derive(Hash, Eq, PartialEq)]
-struct Text(String);
-impl Borrow<str> for Text {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-impl Drop for Text {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
 struct Winner {
     block: Arc<Block>,
     index: usize,
@@ -1222,7 +1208,7 @@ impl Eq for Winner {}
 struct Matches<'a> {
     runs: Option<Ranking<'a>>,
     total: usize,
-    ids: HashMap<Text, usize>,
+    ids: Dictionary,
     counts: Vec<usize>,
     distinct: Option<HashMap<usize, Winner>>,
     top: BinaryHeap<Winner>,
@@ -1234,7 +1220,7 @@ impl Matches<'_> {
         Self {
             total: 0,
             runs: None,
-            ids: HashMap::new(),
+            ids: Dictionary::default(),
             counts: Vec::new(),
             distinct: q.distinct.then(HashMap::new),
             top: BinaryHeap::new(),
@@ -1258,19 +1244,10 @@ impl Matches<'_> {
     ) -> Result<(), Error> {
         self.total = self.total.checked_add(1).ok_or(Error::Limit)?;
         let row = item.row;
-        let group = if let Some(&id) = self.ids.get(row.text) {
-            id
-        } else {
-            // Include the frequency slot and an allowance for the table entry.
-            self.left = self
-                .left
-                .checked_sub(96 + row.text.len())
-                .ok_or(Error::Limit)?;
-            let i = self.counts.len();
-            self.ids.insert(Text(row.text.to_owned()), i);
+        let group = self.ids.intern_charged(row.text, &mut self.left)? as usize;
+        if group == self.counts.len() {
             self.counts.push(0);
-            i
-        };
+        }
         self.counts[group] += 1;
         if self.k == 0 {
             return Ok(());

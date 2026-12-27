@@ -1943,3 +1943,41 @@ fn interrupted_weighted_publication_retries_verified_pages() -> Result<(), Error
     assert_eq!(db.publish_weighted_pages(g, 1)?, g + 1);
     Ok(())
 }
+
+#[test]
+fn compact_frequency_dictionary_preserves_exact_counts() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let rows = (0..8192).map(|i| {
+        let value = if i % 4 == 0 {
+            "item repeated".into()
+        } else {
+            format!("item {i} revision 0")
+        };
+        Ok(Record::new("n", i.to_string(), value))
+    });
+    indicis::import_stream(dir.path(), Weights::default(), rows, scratch.path(), || {
+        false
+    })?;
+    let mut query = Request::literal("item");
+    query.limit = 12;
+    let search = |workspace| {
+        PagedReader::open(
+            FileStore::open_readonly(dir.path())?,
+            PageOptions {
+                cache: 0,
+                workspace,
+                shared: None,
+            },
+        )?
+        .search_until(&query, |_, _| true, || false)
+    };
+    let result = search(512 << 10)?;
+    assert_eq!((result.total, result.unique), (8192, 6145));
+    assert_eq!(
+        serde_json::to_value(result).expect("compact"),
+        serde_json::to_value(search(4 << 20)?).expect("large")
+    );
+    assert!(matches!(search(64 << 10), Err(Error::Limit)));
+    Ok(())
+}

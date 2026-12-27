@@ -21,6 +21,8 @@ pub use analytics::*;
 mod durable;
 #[cfg(feature = "durable")]
 pub use durable::*;
+#[cfg(any(feature = "segments", feature = "durable"))]
+mod dictionary;
 mod federation;
 mod policy;
 mod query;
