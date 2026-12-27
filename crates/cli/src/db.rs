@@ -49,7 +49,7 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
 
   create DIR                  Read a batch of records
   import DIR [FILE]           Read a snapshot file or a batch from stdin
-  import-stream DIR SCRATCH   Read weights, rows and null as separate JSON lines
+  import-stream DIR SCRATCH [LEAF_ROWS]   Read weights, rows and null as separate JSON lines
   query-paged DIR WORKSPACE   Read queries by line with a workspace in bytes
   query DIR [GENERATION]      Rank records and return hits
   recent DIR                  Return the newest matching keys
@@ -88,7 +88,12 @@ EXPECTED is the current generation number. See docs/embedded.md for examples."
     );
 }
 
-fn stream(path: &Path, scratch: &Path, mut input: impl BufRead) -> Result<(), Error> {
+fn stream(
+    path: &Path,
+    scratch: &Path,
+    target: Option<usize>,
+    mut input: impl BufRead,
+) -> Result<(), Error> {
     let mut line = Zeroizing::new(Vec::new());
     let mut read = || {
         line.zeroize();
@@ -114,13 +119,11 @@ fn stream(path: &Path, scratch: &Path, mut input: impl BufRead) -> Result<(), Er
         }
     });
     fresh(path)?;
-    emit(&indicis::import_stream(
-        path,
-        weights,
-        rows,
-        scratch,
-        || false,
-    )?)
+    let generation = match target {
+        Some(n) => indicis::import_stream_with_leaf_rows(path, weights, rows, scratch, n, || false),
+        None => indicis::import_stream(path, weights, rows, scratch, || false),
+    }?;
+    emit(&generation)
 }
 
 fn paged(path: &Path, workspace: &OsString, input: impl BufRead) -> Result<(), Error> {
@@ -188,7 +191,10 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
         return snapshot(op, path, &args, input);
     }
     match (op, args.as_slice()) {
-        ("import-stream", [scratch]) => return stream(path, Path::new(scratch), input),
+        ("import-stream", [scratch]) => return stream(path, Path::new(scratch), None, input),
+        ("import-stream", [scratch, n]) => {
+            return stream(path, Path::new(scratch), Some(number(n)?), input);
+        }
         ("query-paged", [workspace]) => return paged(path, workspace, input),
         _ => (),
     }

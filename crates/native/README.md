@@ -52,4 +52,6 @@ windows, from zero to at most u32::MAX minus one. A frame holds at most
 frame only on clean end of input. Errors abort staging. Event 7 polls
 cancellation. No partial handle or resume token survives the call.
 
+The ranked action `stream_ranges` uses the same frames and callback protocol. It requires a destination path and an initial `leaf_rows` target from 1 to 4096. A separate action lets older libraries reject unsupported tuning.
+
 Use a dedicated release toolchain with the same installed components as the verification job. Installing Rust sources can change embedded standard library paths and consequently the compiled bytes. On a mismatch, CI retains the rebuilt libraries for one day. Verify the workflow revision and artifact digest before inspecting them. Only use artifacts produced from reviewed source and require a fresh successful comparison before merging.

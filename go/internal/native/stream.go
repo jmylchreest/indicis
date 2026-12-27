@@ -9,19 +9,24 @@ import (
 )
 
 // Stream pulls complete IRJ1 frames. Empty path requests a resident handle.
-func Stream(ctx context.Context, weights map[string]any, path, scratch string, next func() (LoadRow, error)) (*Resident, LoadStats, uint64, error) {
+func Stream(ctx context.Context, weights map[string]any, path, scratch string, leafRows int, next func() (LoadRow, error)) (*Resident, LoadStats, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, LoadStats{}, 0, err
 	}
 	if scratch == "" || !utf8.ValidString(scratch) || !utf8.ValidString(path) {
 		return nil, LoadStats{}, 0, ErrInvalid
 	}
+	action := "stream"
+	if leafRows != 0 {
+		action = "stream_ranges"
+	}
 	req := struct {
 		operation
-		Weights map[string]any `json:"weights,omitempty"`
-		Path    string         `json:"path,omitempty"`
-		Scratch string         `json:"scratch"`
-	}{operation{"ranked", "stream", 0}, weights, path, scratch}
+		Weights  map[string]any `json:"weights,omitempty"`
+		Path     string         `json:"path,omitempty"`
+		Scratch  string         `json:"scratch"`
+		LeafRows int            `json:"leaf_rows,omitempty"`
+	}{operation{"ranked", action, 0}, weights, path, scratch, leafRows}
 	h := &host{ctx: ctx, sensitive: true}
 	var seq uint32
 	var pending []byte

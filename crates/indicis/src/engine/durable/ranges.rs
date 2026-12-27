@@ -9,8 +9,8 @@ use super::{
     routing::{MAX_DEPTH, children, hash, marker},
 };
 use std::path::Path;
-pub use stream::import_stream;
 pub(super) use stream::stage;
+pub use stream::{import_stream, import_stream_with_leaf_rows};
 
 const BASE: u64 = 32;
 const PAGE_LIMIT: usize = 16 << 10;

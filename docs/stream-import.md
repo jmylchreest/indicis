@@ -106,3 +106,24 @@ Run `cargo test --release -p indicis --test stream resident_capacity -- --ignore
 for the same key counts in memory. With the local release library, run
 `INDICIS_STREAM_CAPACITY=1 go test -tags indicis_local -run TestStreamTransferBoundary .`
 from the Go module for 512 MiB minus one byte, exactly 512 MiB and one byte over.
+
+## Tune initial leaf size
+
+When scattered edits rewrite too much data, try a smaller leaf during
+the initial durable import. Rust offers `import_stream_with_leaf_rows`
+with the target before the cancellation predicate. Go offers
+`client.ImportStreamWithLeafRows(ctx, dir, scratch, 256, next)`.
+The CLI takes the same optional number after the scratch path.
+
+The target ranges from 1 to 4096 records per initial leaf. The default
+remains 4096. The writer splits by a further hash bit whenever the row
+or byte target is exceeded. This does not limit collection size.
+Smaller leaves mean more files, directory reads and sync operations.
+Even selective queries can visit more routing pages. Compare import
+time, edit traffic, allocated disk space and query latency before choosing.
+Measure inserts and deletes as well as updates that keep their keys.
+
+This setting affects initial packing only. Range commits preserve the
+branches and can grow leaves up to the usual thresholds. Merging leaves
+can undo the initial subdivision. The format stays v4. Existing v4 readers
+can open the result. Upgrade the native library before opting in from Go.
