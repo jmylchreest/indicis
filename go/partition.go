@@ -55,10 +55,24 @@ type PartitionPage struct {
 // SearchPartitions searches a caller-retained, pre-authorised snapshot.
 // The caller must keep all dependencies available for the traversal.
 func SearchPartitions(ctx context.Context, path string, p PartitionRequest) (PartitionPage, error) {
+	return searchPartitions(ctx, path, p, nil)
+}
+
+// SearchPartitionsWithAccess restricts scoring, counts and pages to the supplied keys.
+func SearchPartitionsWithAccess(ctx context.Context, path string, p PartitionRequest, policy KeyAccess) (PartitionPage, error) {
+	scope, access, err := policy.bind(p.Scope)
+	if err != nil {
+		return PartitionPage{}, err
+	}
+	p.Scope = scope
+	return searchPartitions(ctx, path, p, access)
+}
+
+func searchPartitions(ctx context.Context, path string, p PartitionRequest, access *native.Access) (PartitionPage, error) {
 	if path == "" || !utf8.ValidString(path) || !utf8.ValidString(p.Scope) || p.Generation == 0 || p.Workers < 1 || p.Workers > 16 {
 		return PartitionPage{}, ErrInvalid
 	}
-	page, err := native.SearchPartitions[PartitionResult](ctx, path, nil, p.wire())
+	page, err := native.SearchPartitions[PartitionResult](ctx, path, nil, p.wire(), access)
 	if err != nil {
 		return PartitionPage{}, err
 	}
@@ -127,6 +141,20 @@ type RankedBatchPage struct {
 // SearchRankedBatch returns a single page. The caller retains the pre-authorised
 // snapshot until traversal completes. Each page can fail independently.
 func SearchRankedBatch(ctx context.Context, path string, b RankedBatch) (RankedBatchPage, error) {
+	return searchRankedBatch(ctx, path, b, nil)
+}
+
+// SearchRankedBatchWithAccess restricts scoring, counts and pages to the supplied keys.
+func SearchRankedBatchWithAccess(ctx context.Context, path string, b RankedBatch, policy KeyAccess) (RankedBatchPage, error) {
+	scope, access, err := policy.bind(b.Scope)
+	if err != nil {
+		return RankedBatchPage{}, err
+	}
+	b.Scope = scope
+	return searchRankedBatch(ctx, path, b, access)
+}
+
+func searchRankedBatch(ctx context.Context, path string, b RankedBatch, access *native.Access) (RankedBatchPage, error) {
 	if path == "" || !utf8.ValidString(path) || !utf8.ValidString(b.Scope) || b.Generation == 0 {
 		return RankedBatchPage{}, ErrInvalid
 	}
@@ -134,7 +162,7 @@ func SearchRankedBatch(ctx context.Context, path string, b RankedBatch) (RankedB
 	for i := range b.Queries {
 		b.Queries[i].Query = b.Queries[i].Query.wire()
 	}
-	page, err := native.RankedBatch[RankedBatchPage](ctx, path, b)
+	page, err := native.RankedBatch[RankedBatchPage](ctx, path, b, access)
 	if err != nil {
 		return RankedBatchPage{}, err
 	}

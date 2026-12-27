@@ -4,6 +4,8 @@
 
 ### Added
 
+- Go partition, placed and ranked batch searches accept [per-key permissions](docs/embedded.md#per-key-permissions).
+
 - Rust and Go group writers report counts, cumulative times and the slowest individual file and directory syncs with their operation kinds.
 
 - Rust and Go callers can [limit pack compaction](docs/embedded.md#compacting-checkpoint-packs) by replacement count and resume between foreground writes.

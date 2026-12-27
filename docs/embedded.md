@@ -986,3 +986,9 @@ or advancing an external reader lease.
 
 Go writes reject malformed UTF-8 before JSON encoding or implicit bulk
 flush. A valid replacement character remains a distinct, addressable key.
+
+### Per-key permissions
+
+Use SearchPartitionsWithAccess, SearchPlacedWithAccess or SearchRankedBatchWithAccess with a trusted KeyAccess built by the host. Supply the complete namespace and ID allow list on every request. An empty list denies every key. Native search applies permissions before selecting hits and computing aggregates. Changing the scope, revision or membership expires existing cursors. Keep cursors private. The older methods assume the entire snapshot is authorised.
+
+The allow list is copied and serialised on every call. Account for that memory separately from search workspace. Restricted requests require an updated native library and fail on older builds.

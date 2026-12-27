@@ -228,6 +228,17 @@ pub(super) enum Action {
         destination: String,
         plan: indicis::ReplicaTransfer,
     },
+    RestrictedPartitions {
+        path: Option<String>,
+        placement: Option<serde_json::Value>,
+        access: Access,
+        request: Box<indicis::PartitionRequest>,
+    },
+    RestrictedBatch {
+        path: String,
+        access: Access,
+        request: Box<indicis::RankedBatch>,
+    },
     SearchPlaced {
         // Decode numeric JSON map keys after the tagged action has been resolved.
         placement: serde_json::Value,
@@ -962,22 +973,20 @@ fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
     }
 }
 
-fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
+type Access = std::collections::HashMap<String, std::collections::HashSet<String>>;
+
+fn search_snapshot(host: &Host, action: Action, access: Option<&Access>) -> Result<(), Error> {
+    let allow = |ns: &str, id: &str| {
+        access
+            .as_ref()
+            .is_none_or(|keys| keys.get(ns).is_some_and(|ids| ids.contains(id)))
+    };
     match action {
-        Action::StageReplica {
-            path,
-            destination,
-            plan,
-        } => match indicis::stage_replica(path, destination, &plan, || cancelled(host)) {
-            Ok(report) => host.reply(&report),
-            Err(Error::Cancelled) => failure(host, "busy"),
-            Err(e) => Err(e),
-        },
         Action::SearchPlaced { placement, request } => {
             match indicis::search_placed(
                 &serde_json::from_value(placement).map_err(|_| Error::Invalid)?,
                 &request,
-                |_, _| true,
+                allow,
                 || cancelled(host),
             ) {
                 Ok(page) => send_search(host, &page),
@@ -991,7 +1000,7 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
                 page: T,
             }
             let store = FileStore::open_readonly(path)?;
-            match indicis::search_ranked_batch(&store, *request, |_, _| true, || cancelled(host)) {
+            match indicis::search_ranked_batch(&store, *request, allow, || cancelled(host)) {
                 Ok(page) => send_search(host, &Reply { page }),
                 Err(Error::Expired) => failure(host, "expired"),
                 Err(e) => Err(e),
@@ -999,12 +1008,48 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
         }
         Action::SearchPartitions { path, request } => {
             let store = FileStore::open_readonly(path)?;
-            match indicis::search_partitions(&store, &request, |_, _| true, || cancelled(host)) {
+            match indicis::search_partitions(&store, &request, allow, || cancelled(host)) {
                 Ok(page) => send_search(host, &page),
                 Err(Error::Expired) => failure(host, "expired"),
                 Err(e) => Err(e),
             }
         }
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
+        Action::StageReplica {
+            path,
+            destination,
+            plan,
+        } => match indicis::stage_replica(path, destination, &plan, || cancelled(host)) {
+            Ok(report) => host.reply(&report),
+            Err(Error::Cancelled) => failure(host, "busy"),
+            Err(e) => Err(e),
+        },
+        Action::RestrictedPartitions {
+            path,
+            placement,
+            request,
+            access,
+        } => {
+            let search = match (path, placement) {
+                (Some(path), None) => Action::SearchPartitions { path, request },
+                (None, Some(placement)) => Action::SearchPlaced { placement, request },
+                _ => return Err(Error::Invalid),
+            };
+            search_snapshot(host, search, Some(&access))
+        }
+        Action::RestrictedBatch {
+            path,
+            request,
+            access,
+        } => search_snapshot(host, Action::RankedBatch { path, request }, Some(&access)),
+        action @ (Action::SearchPlaced { .. }
+        | Action::SearchPartitions { .. }
+        | Action::RankedBatch { .. }) => search_snapshot(host, action, None),
         Action::CreateOverlay {
             path,
             destination,
@@ -1082,6 +1127,8 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::DescribeSnapshot { .. }
         | Action::VerifyContract { .. }
         | Action::StageReplica { .. }
+        | Action::RestrictedPartitions { .. }
+        | Action::RestrictedBatch { .. }
         | Action::SearchPlaced { .. }
         | Action::RankedBatch { .. }
         | Action::SearchPartitions { .. }

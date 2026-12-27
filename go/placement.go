@@ -63,6 +63,20 @@ type PlacedPage struct {
 // SearchPlaced searches a pre-authorised snapshot across trusted file replicas.
 // Never accept a placement from an untrusted query.
 func SearchPlaced(ctx context.Context, placement Placement, p PartitionRequest) (PlacedPage, error) {
+	return searchPlaced(ctx, placement, p, nil)
+}
+
+// SearchPlacedWithAccess restricts scoring, counts and pages to the supplied keys.
+func SearchPlacedWithAccess(ctx context.Context, placement Placement, p PartitionRequest, policy KeyAccess) (PlacedPage, error) {
+	scope, access, err := policy.bind(p.Scope)
+	if err != nil {
+		return PlacedPage{}, err
+	}
+	p.Scope = scope
+	return searchPlaced(ctx, placement, p, access)
+}
+
+func searchPlaced(ctx context.Context, placement Placement, p PartitionRequest, access *native.Access) (PlacedPage, error) {
 	valid := func(paths []string) bool {
 		if len(paths) == 0 {
 			return false
@@ -85,7 +99,7 @@ func SearchPlaced(ctx context.Context, placement Placement, p PartitionRequest) 
 	if placement.Partitions == nil {
 		placement.Partitions = map[uint64][]string{}
 	}
-	page, err := native.SearchPartitions[PartitionResult](ctx, "", &placement, p.wire())
+	page, err := native.SearchPartitions[PartitionResult](ctx, "", &placement, p.wire(), access)
 	if err != nil {
 		return PlacedPage{}, err
 	}
