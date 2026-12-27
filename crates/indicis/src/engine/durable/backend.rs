@@ -329,6 +329,8 @@ impl FileStore {
         // A retry can see a previous manifest unlink whose directory sync
         // failed. Establish the barrier even if this listing has no old roots.
         barrier()?;
+        #[cfg(test)]
+        tests::interrupt("retire");
         for batch in objects.chunks(256) {
             for name in batch {
                 self.unlink(name)?;
@@ -488,6 +490,8 @@ impl Storage for FileStore {
                 io(e)
             }
         })?;
+        #[cfg(test)]
+        tests::interrupt(if self.staging_objects { "object" } else { name });
         if let Some((m, start)) = installing {
             m.installed(start, duration, bytes.len(), 1);
         }
@@ -558,6 +562,90 @@ impl Storage for FileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const POINT: &str = "INDICIS_TEST_INTERRUPT";
+    const ROOT: &str = "INDICIS_TEST_INTERRUPT_ROOT";
+
+    pub(super) fn interrupt(point: &str) {
+        if std::env::var(POINT).as_deref() == Ok(point) && std::env::var_os(ROOT).is_some() {
+            // Bypass destructors, including temporary-file and lease cleanup.
+            std::process::exit(81);
+        }
+    }
+
+    #[test]
+    fn interrupted_checkpoint_and_collection() -> Result<(), Error> {
+        use crate::{
+            Changes, Database, Options, Record, WalBudget, Weights, append_ranges, import_stream,
+            recover_ranges,
+        };
+        if let Some(path) = std::env::var_os(ROOT) {
+            recover_ranges(&path, || false)?;
+            let mut db = Database::open(FileStore::open(path)?, Options::default())?;
+            db.collect(2, 1, true)?;
+            panic!("missed interruption");
+        }
+        for point in [
+            "object",
+            super::super::ranges::PENDING,
+            "commit-2",
+            "retire",
+        ] {
+            let dir = tempfile::tempdir().expect("store");
+            let tmp = tempfile::tempdir().expect("scratch");
+            let path = dir.path();
+            import_stream(
+                path,
+                Weights::default(),
+                [Ok(Record::new("n", "1", "old"))],
+                tmp.path(),
+                || false,
+            )?;
+            append_ranges(
+                path,
+                1,
+                &Changes {
+                    records: vec![Record::new("n", "1", "new")],
+                    delete: vec![],
+                },
+                WalBudget {
+                    bytes: 8192,
+                    batches: 2,
+                },
+                || false,
+            )?;
+            let status = std::process::Command::new(std::env::current_exe().expect("test"))
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::interrupted_checkpoint_and_collection")
+                        .split_once("::")
+                        .expect("module")
+                        .1,
+                ])
+                .env(POINT, point)
+                .env(ROOT, path)
+                .status()
+                .expect("child");
+            assert_eq!(status.code(), Some(81), "{point}");
+            assert_eq!(recover_ranges(path, || false)?, 2);
+            assert_eq!(recover_ranges(path, || false)?, 2);
+            let mut db = Database::open(FileStore::open(path)?, Options::default())?;
+            db.collect(2, 1, true)?;
+            assert_eq!(db.collect(2, 1, false)?, 0);
+            assert_eq!(
+                db.walk_records(
+                    2,
+                    || false,
+                    |row| {
+                        assert_eq!(row.text, "new");
+                        Ok(())
+                    }
+                )?,
+                1
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn retirement_sync_failure_preserves_data_until_retry() -> Result<(), Error> {

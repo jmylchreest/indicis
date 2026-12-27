@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Use separate processes so the two native library versions cannot share state.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+candidate=$(realpath "${1:?pass the extracted candidate directory}")
+test -f "$candidate/go.work"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+git archive v0.2.0 go | tar -x -C "$work"
+cp scripts/qualification/upgrade.go "$work/"
+export CGO_ENABLED=0
+(cd "$work/go" && GOWORK=off go run "$work/upgrade.go" "$work/store" seed)
+(cd "$candidate/go" && GOWORK="$candidate/go.work" go run "$work/upgrade.go" "$work/store" upgrade)

@@ -271,3 +271,30 @@ func TestKeyAccessPages(t *testing.T) {
 		})
 	}
 }
+
+// Run with GOWORK=off against the pinned v0.2.0 libraries during qualification.
+func TestLegacyRestrictedSearch(t *testing.T) {
+	if os.Getenv("INDICIS_TEST_LEGACY") != "1" {
+		t.Skip("requires legacy native module")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	db, err := (NativeClient{}).CreateDatabase(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Commit(ctx, 1, Changes{Records: []Record{{Namespace: "n", ID: "1", Text: "needle"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _, err := db.Search(ctx, Query{Text: "needle", Limit: 1})
+	if err != nil || r.Total != 1 {
+		t.Fatal(err, r)
+	}
+	req := PartitionRequest{Generation: 2, Scope: "docs", Workers: 1, Workspace: 4 << 20, DecodedBytes: 4 << 20, Query: Query{Text: "needle", Limit: 1}}
+	page, err := SearchPartitionsWithAccess(ctx, root, req, KeyAccess{Revision: "empty"})
+	if err == nil || page.Result.Total != 0 || len(page.Result.Hits) != 0 {
+		t.Fatalf("legacy library did not reject restricted search: %v", err)
+	}
+}
