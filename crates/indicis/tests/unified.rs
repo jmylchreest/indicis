@@ -104,3 +104,50 @@ fn unified_automatic_keeps_directory_v2_paged() {
         2
     );
 }
+
+#[test]
+fn decoded_allowance_covers_snapshot_and_reused_live_chunks() {
+    let dir = tempfile::tempdir().expect("directory");
+    let mut db = Database::import(
+        FileStore::open(dir.path()).expect("writer"),
+        Weights::default(),
+        Options::default(),
+        vec![Record::new("a", "1", "one")],
+    )
+    .expect("import");
+    let open = |snapshot, residency, bytes| {
+        CollectionReader::open_with_decoded_limit(
+            FileStore::open_readonly(dir.path()).expect("reader"),
+            snapshot,
+            OpenOptions {
+                residency,
+                ..OpenOptions::default()
+            },
+            bytes,
+            |_, _| true,
+        )
+    };
+    assert!(matches!(
+        open(Some(1), Residency::Full, 1),
+        Err(indicis::Error::Limit)
+    ));
+    assert!(open(Some(1), Residency::Lazy, 1).is_ok());
+    let mut fixed = open(Some(1), Residency::Full, 4096).expect("snapshot");
+    let mut live = open(None, Residency::Full, 4096).expect("live");
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("a", "2", "z".repeat(8192))],
+            delete: vec![],
+        },
+    )
+    .expect("commit");
+    assert_eq!(fixed.refresh().expect("fixed"), 1);
+    assert!(matches!(live.refresh(), Err(indicis::Error::Limit)));
+    assert_eq!(
+        open(None, Residency::Full, 0)
+            .expect("default")
+            .generation(),
+        2
+    );
+}
