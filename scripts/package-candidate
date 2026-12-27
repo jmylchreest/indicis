@@ -22,6 +22,9 @@ cargo package --locked -p indicis --target-dir target
 cp "target/package/$name.crate" "$dest/"
 git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md docs/embedded.md | tar -x -C "$dest"
 cp docs/candidate.md "$dest/README.md"
+python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --prepare
+python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --install "$dest"
+cp "$INDICIS_LIB_DIR/native-release.json" "$dest/"
 printf '%s\n' "$revision" >"$dest/REVISION"
 # Keep links to shipped files offline. Pin other references to the source tree.
 python3 - "$dest" "$revision" <<'PYTHON'
@@ -44,10 +47,6 @@ printf 'go 1.22\n\nuse ./go\nuse ./embed/go\n' >go.work
 for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
     dir="lib/$platform"
     module="github.com/jmylchreest/indicis-go/$dir"
-    mkdir -p "$dir"
-    cp "$INDICIS_LIB_DIR/$platform.gz" "$dir/lib.gz"
-    printf 'module %s\n\ngo 1.21\n' "$module" >"$dir/go.mod"
-    printf 'package %s\n\nimport _ "embed"\n\n//go:embed lib.gz\nvar Library []byte\n' "$platform" >"$dir/lib.go"
     printf 'replace %s => ./%s\n' "$module" "$dir" >>go.work
 done
 mkdir -p ranked/linux_amd64

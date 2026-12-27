@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+stage = runpy.run_path("scripts/stage-native.py")
 verify = runpy.run_path("scripts/verify-native.py")["verify"]
 
 
@@ -20,28 +21,44 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(result.returncode == 0, version in {"v0.3.0", "v0.3.0-rc.2", "v12.15.20-rc.12"}, version)
 
     def test_archive_mismatch(self):
-        import hashlib
         import json
-        manifest = json.loads(Path("native-release.json").read_text())
+        version = "v0.3.0-rc.3"
+        revision = "a" * 40
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            for platform in stage["PLATFORMS"]:
+                (root / (platform + ".gz")).write_bytes(platform.encode())
+            stage["prepare"](root, version, revision)
+            dest = root / "checkout"
+            with self.assertRaisesRegex(SystemExit, "does not match"):
+                stage["install"](root, version, "b" * 40, dest)
+            stage["install"](root, version, revision, dest)
+            manifest = (root / "native-release.json").read_text()
+
             def module(*args):
                 name = args[-1]
-                return {"Path": name, "Version": manifest["version"], "Dir": directory}
-            for platform in manifest["platforms"]:
-                (root / (platform + ".gz")).write_bytes(b"expected")
-                manifest["platforms"][platform] = hashlib.sha256(b"expected").hexdigest()
-            archive = root / "lib.gz"
-            archive.write_bytes(b"expected")
-            with patch.dict(verify.__globals__, go=module), patch.object(Path, "read_text", return_value=json.dumps(manifest)):
+                target = dest / "lib" / name.split("/")[-1]
+                return {"Path": name, "Version": version, "Dir": str(target)}
+
+            with patch.dict(verify.__globals__, go=module), patch.object(Path, "read_text", return_value=manifest):
                 verify(root)
+                archive = dest / "lib/linux_amd64/lib.gz"
+                original = archive.read_bytes()
                 archive.write_bytes(b"stale")
                 with self.assertRaisesRegex(SystemExit, "lib.gz"):
                     verify(root)
-                archive.write_bytes(b"expected")
+                archive.write_bytes(original)
+                info = archive.with_name("manifest.json")
+                metadata = info.read_bytes()
+                info.write_bytes(json.dumps(dict(json.loads(metadata), engineRevision="b" * 40)).encode())
+                with self.assertRaisesRegex(SystemExit, "metadata mismatch"):
+                    verify(root)
+                info.write_bytes(metadata)
                 (root / "windows_amd64.gz").write_bytes(b"stale")
                 with self.assertRaisesRegex(SystemExit, "windows_amd64"):
                     verify(root)
+                with self.assertRaisesRegex(SystemExit, "windows_amd64"):
+                    stage["install"](root, version, revision, dest)
 
     def test_unknown_host(self):
         script = Path("scripts/github-known-hosts").read_text()

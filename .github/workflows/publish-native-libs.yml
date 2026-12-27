@@ -17,13 +17,11 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ inputs.version }}
       ORIGIN_REPO: jmylchreest/indicis-go
-      RUST_VERSION: "1.97.1"
-      ZIG_VERSION: "0.17.1"
     steps:
       - name: Validate version format
         run: |
@@ -34,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: python3 scripts/test-native-verification.py
       - name: Refuse to overwrite existing tags on indicis-go
         run: |
           for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
@@ -60,25 +59,8 @@ jobs:
           ./scripts/package-purego
       - name: Generate native-release.json
         run: |
-          python3 - "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" "$RUST_VERSION" "$ZIG_VERSION" <<'PY'
-          import hashlib, json, pathlib, sys
-          lib_dir, version, rev, rust, zig = sys.argv[1:6]
-          platforms = {}
-          for p in ["darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64"]:
-              data = (pathlib.Path(lib_dir) / f"{p}.gz").read_bytes()
-              platforms[p] = hashlib.sha256(data).hexdigest()
-          manifest = {
-              "origin": "github.com/jmylchreest/indicis-go",
-              "version": version,
-              "engineRevision": rev,
-              "rust": rust,
-              "zig": zig,
-              "platforms": platforms,
-          }
-          out = pathlib.Path(lib_dir) / "native-release.json"
-          out.write_text(json.dumps(manifest, indent=2) + "\n")
-          print(out.read_text())
-          PY
+          python3 scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" --prepare
+          cat "$RUNNER_TEMP/out/native-release.json"
       - name: Upload built native libraries and manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -87,8 +69,48 @@ jobs:
             ${{ runner.temp }}/out/*.gz
             ${{ runner.temp }}/out/native-release.json
           retention-days: 7
+
+  runtime:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: published-native-libs-${{ inputs.version }}
+          path: ${{ runner.temp }}/out
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Test the staged Go modules without a workspace
+        env:
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: python scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA"
+
+  publish:
+    needs: [build, runtime]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      ORIGIN_REPO: jmylchreest/indicis-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: published-native-libs-${{ inputs.version }}
+          path: ${{ runner.temp }}/out
       - name: Publish modules to indicis-go
-        if: ${{ !inputs.dry_run }}
         env:
           INDICIS_GO_DEPLOY_KEY: ${{ secrets.INDICIS_GO_DEPLOY_KEY }}
         run: |
@@ -106,19 +128,12 @@ jobs:
           git clone "git@github.com:${ORIGIN_REPO}.git" "$work"
           git -C "$work" config user.name "github-actions[bot]"
           git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
-            dir="$work/lib/$p"
-            mkdir -p "$dir"
-            cp "$RUNNER_TEMP/out/$p.gz" "$dir/lib.gz"
-            sha=$(sha256sum "$dir/lib.gz" | cut -d' ' -f1)
-            printf 'module github.com/jmylchreest/indicis-go/lib/%s\n\ngo 1.21\n' "$p" > "$dir/go.mod"
-            printf 'package %s\n\nimport _ "embed"\n\n// Library holds the gzip-compressed native library for %s.\n//\n//go:embed lib.gz\nvar Library []byte\n' "$p" "$p" > "$dir/lib.go"
-            printf '{\n  "platform": "%s",\n  "version": "%s",\n  "engineRevision": "%s",\n  "sha256": "%s",\n  "rust": "%s",\n  "zig": "%s"\n}\n' \
-              "$p" "$VERSION" "$GITHUB_SHA" "$sha" "$RUST_VERSION" "$ZIG_VERSION" > "$dir/manifest.json"
-          done
-          git -C "$work" add -A
+          python3 scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" --install "$work"
+          git -C "$work" add -- lib
           git -C "$work" commit -m "chore: publish $VERSION platform native libraries (${GITHUB_SHA:0:7})"
+          refs=(main)
           for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+            refs+=("refs/tags/lib/$p/$VERSION")
             git -C "$work" tag -a "lib/$p/$VERSION" -m "Release $p $VERSION (${GITHUB_SHA:0:7})"
           done
-          git -C "$work" push origin main --tags
+          git -C "$work" push --atomic origin "${refs[@]}"

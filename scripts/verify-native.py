@@ -32,7 +32,13 @@ def verify(rebuilt):
             raise SystemExit(f"unexpected selected module for {name}")
         archive = go("mod", "download", "-json", name)
         want = manifest["platforms"][platform]
-        compare(Path(archive["Dir"]) / "lib.gz", want)
+        directory = Path(archive["Dir"])
+        compare(directory / "lib.gz", want)
+        metadata = json.loads((directory / "manifest.json").read_bytes())
+        expected = {key: manifest[key] for key in ("version", "engineRevision", "rust", "zig")}
+        expected.update(platform=platform, sha256=want)
+        if metadata != expected:
+            raise SystemExit(f"module metadata mismatch for {platform}")
         compare(rebuilt / f"{platform}.gz", want)
 
 

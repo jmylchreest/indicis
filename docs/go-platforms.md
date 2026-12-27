@@ -79,6 +79,19 @@ digests. Linux amd64 and arm64 and Windows amd64 run the feature suite
 with GOWORK off. A failed job blocks both publication paths. Keep the
 development pins separate from local test builds.
 
+Before publishing native modules, run the native library workflow in
+dry-run mode on the candidate branch. It stages the five versioned modules
+in an isolated file proxy and runs the SDK with GOWORK off on Linux amd64,
+Linux arm64 and Windows amd64. It checks the embedded platform manifests
+and archive hashes. The publish job requires all three runtime jobs and
+pushes the native branch and five tags atomically.
+
+After a successful dry run, publish from the same revision. Use the
+published run's native-release.json and the matching public module versions
+to update the SDK. Run the verification workflow on that new commit.
+Keep the module source revision in the manifest. A later commit that pins
+the modules must still reproduce their exact bytes.
+
 The destination deploy key uses a temporary known_hosts file populated
 by scripts/github-known-hosts. To rotate the key, independently check
 GitHub's [published SSH keys](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints),
