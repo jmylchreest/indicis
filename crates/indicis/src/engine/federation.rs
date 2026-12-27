@@ -94,9 +94,7 @@ impl Index {
 
     fn compatible<'a>(views: &[&'a Self], q: &Request) -> Result<Map<&'a String, &'a Self>, Error> {
         let first = views.first().ok_or(Error::Invalid)?;
-        if views.len() > 256 {
-            return Err(Error::Limit);
-        }
+
         let mut owners = Map::new();
         let mut sources = Set::new();
         for db in views {
@@ -136,6 +134,9 @@ impl Index {
         let w = &views[0].weights;
         let plan = q.plan_for(w)?;
         let mut rows = Vec::new();
+        let scratch = std::env::temp_dir();
+        let mut runs = (views.len() >= 256)
+            .then(|| super::runs::Ranking::new(&scratch, 8 << 20, q, w, offset));
         // Match a unified index's accumulation order even for floating-point
         // frecency sums. Caller partition order must not affect ties.
         for (ns, db) in owners {
@@ -152,10 +153,19 @@ impl Index {
                 }
                 if allow(ns, id) {
                     Candidate::append(&mut rows, r, q, w, &plan)?;
+                    if let Some(sort) = &mut runs
+                        && let Some(row) = rows.pop()
+                    {
+                        sort.push(&row, q, w)?;
+                    }
                 }
             }
         }
-        let mut result = finish(rows, q, w, views[0].generation, offset, &plan)?;
+        let mut result = if let Some(sort) = runs {
+            sort.finish(q, w, views[0].generation, offset, &plan, &cancel)?
+        } else {
+            finish(rows, q, w, views[0].generation, offset, &plan)?
+        };
         if views.len() > 1 {
             result.generations = views.iter().map(|db| db.generation).collect();
         }

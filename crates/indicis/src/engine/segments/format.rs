@@ -4,6 +4,7 @@ use flate2::{Compression, bufread::DeflateDecoder, write::DeflateEncoder};
 use std::io::{Read, Write};
 
 mod paged;
+pub use paged::RecentMerge;
 const MAGIC: &[u8; 8] = b"INDS\x01\0\0\0";
 const MAX: usize = 128 << 20;
 type Buffer = Zeroizing<Vec<u8>>;

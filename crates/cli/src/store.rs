@@ -93,11 +93,7 @@ fn sync_directory(path: &Path) -> Result<(), Error> {
     let _ = path;
     Ok(())
 }
-fn publish(root: &Path, mut manifest: Manifest, segment: &Segment) -> Result<(), Error> {
-    if manifest.files.len() >= 256 {
-        return Err(Error::Limit);
-    }
-    manifest.generation = manifest.generation.checked_add(1).ok_or(Error::Limit)?;
+fn write_segment(root: &Path, manifest: &mut Manifest, segment: &Segment) -> Result<(), Error> {
     let mut file = Builder::new()
         .prefix("segment-")
         .rand_bytes(20)
@@ -117,13 +113,33 @@ fn publish(root: &Path, mut manifest: Manifest, segment: &Segment) -> Result<(),
             .ok_or(Error::Invalid)?
             .to_owned(),
     );
+    file.keep().map_err(unavailable)?;
+    Ok(())
+}
+fn publish(root: &Path, mut manifest: Manifest, segments: &[Segment]) -> Result<(), Error> {
+    if manifest.files.len() + segments.len() >= 256 && manifest.files.len() > 1 {
+        let packed = load(&open(root)?, &manifest, 1)?.rotated(true)?;
+        manifest.files.truncate(1);
+        if packed.len() + segments.len() >= 256 {
+            return Err(Error::Limit);
+        }
+        for segment in &packed {
+            write_segment(root, &mut manifest, segment)?;
+        }
+    }
+    if manifest.files.len() + segments.len() > 256 {
+        return Err(Error::Limit);
+    }
+    manifest.generation = manifest.generation.checked_add(1).ok_or(Error::Limit)?;
+    for segment in segments {
+        write_segment(root, &mut manifest, segment)?;
+    }
     let mut head = NamedTempFile::new_in(root).map_err(unavailable)?;
     let mut data = b"INDM\x01".to_vec();
     serde_json::to_writer(&mut data, &manifest).map_err(|_| Error::Invalid)?;
     data.extend(crc32fast::hash(&data).to_le_bytes());
     head.write_all(&data).map_err(unavailable)?;
     head.as_file().sync_all().map_err(unavailable)?;
-    file.keep().map_err(unavailable)?;
     sync_directory(root)?;
     // Exactly one writer can claim a given successor. A losing writer leaves an unreferenced object.
     head.persist_noclobber(root.join(format!("manifest-{}", manifest.generation)))
@@ -156,7 +172,7 @@ fn write(mode: &str, path: &Path, delta: Delta) -> Result<(), Error> {
     {
         return Err(Error::Cancelled);
     }
-    let seg = Segment::build(delta.records, delta.delete)?;
+    let seg = Segment::rotate(delta.records, delta.delete)?;
     if mode == "init" {
         create(path)?;
     }
@@ -214,15 +230,14 @@ pub fn execute(mode: &str, path: &Path, stdin: impl Read) -> Result<(), Error> {
             if manifest.files.len() < 3 {
                 return emit(&manifest.generation);
             }
-            let merged = load(&dir, &manifest, 1)?.merged_delta()?;
+            let merged = load(&dir, &manifest, 1)?.rotated(true)?;
             manifest.files.truncate(1);
             publish(path, manifest, &merged)
         }
         "vacuum" => {
-            let mut db = load(&dir, &manifest, 0)?;
-            db.compact()?;
+            let parts = load(&dir, &manifest, 0)?.rotated(false)?;
             manifest.files.clear();
-            publish(path, manifest, db.single().ok_or(Error::Cancelled)?)
+            publish(path, manifest, &parts)
         }
         _ => Err(Error::Invalid),
     }
@@ -269,14 +284,9 @@ fn create(path: &Path) -> Result<(), Error> {
 
 pub fn recover(root: &Path, number: u64, dest: &Path) -> Result<(), Error> {
     let dir = open(root)?;
-    let mut db = load(&dir, &generation(&dir, number)?, 0)?;
-    db.compact()?;
+    let parts = load(&dir, &generation(&dir, number)?, 0)?.rotated(false)?;
     create(dest)?;
-    publish(
-        dest,
-        Manifest::default(),
-        db.single().ok_or(Error::Cancelled)?,
-    )
+    publish(dest, Manifest::default(), &parts)
 }
 
 pub fn prune(root: &Path, apply: bool) -> Result<(), Error> {
@@ -329,13 +339,12 @@ pub fn prune(root: &Path, apply: bool) -> Result<(), Error> {
 
 pub fn many(paths: impl Iterator<Item = std::path::PathBuf>, q: &Request) -> Result<(), Error> {
     let mut stores = Vec::new();
-    let mut bases = Vec::new();
+    let scratch = std::env::temp_dir();
+    let mut merge = indicis::RecentMerge::new(q, &scratch)?;
     let mut seen = std::collections::HashSet::new();
     for path in paths {
-        if stores.len() == 256 {
-            return Err(Error::Limit);
-        }
-        if !seen.insert(fs::canonicalize(&path).map_err(unavailable)?) {
+        let canonical = fs::canonicalize(&path).map_err(unavailable)?;
+        if !seen.insert(canonical.clone()) {
             return Err(Error::Invalid);
         }
         let dir = open(&path)?;
@@ -343,16 +352,22 @@ pub fn many(paths: impl Iterator<Item = std::path::PathBuf>, q: &Request) -> Res
         if !manifest.paged {
             return Err(Error::Invalid);
         }
-        bases.push(dir.open(&manifest.files[0]).map_err(unavailable)?);
-        stores.push((load(&dir, &manifest, 1)?, dir, manifest.generation));
+        merge.add(
+            &load(&dir, &manifest, 1)?,
+            dir.open(&manifest.files[0]).map_err(unavailable)?,
+            |_, _| true,
+            || false,
+        )?;
+        stores.push((path, canonical, manifest.generation));
     }
     if stores.is_empty() {
         return Err(Error::Invalid);
     }
-    let readers = stores.iter().map(|(db, _, _)| db).zip(bases);
-    let hits = Segments::recent_many(readers, q, |_, _| true, || false)?;
-    for (_, dir, generation) in stores {
-        if current(&dir)?.generation != generation {
+    let hits = merge.finish(|| false)?;
+    for (path, canonical, generation) in stores {
+        if fs::canonicalize(&path).map_err(unavailable)? != canonical
+            || current(&open(&path)?)?.generation != generation
+        {
             return Err(Error::Cancelled);
         }
     }

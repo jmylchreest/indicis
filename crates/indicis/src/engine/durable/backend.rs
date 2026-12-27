@@ -299,6 +299,11 @@ impl Storage for FileStore {
             bytes
         };
         let path = self.path(name)?;
+        // Immutable objects often survive a sparse rewrite. The caller verifies
+        // existing content. Keep persist_noclobber for races after this check.
+        if path.try_exists().map_err(io)? {
+            return Err(Error::AlreadyExists);
+        }
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;
         file.as_file().sync_all().map_err(io)?;

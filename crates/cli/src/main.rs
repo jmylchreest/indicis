@@ -112,9 +112,6 @@ fn query_many(paths: impl Iterator<Item = std::ffi::OsString>, q: &Request) -> R
     let mut sources = Vec::new();
     let mut remaining = 64 << 20;
     for name in paths {
-        if sources.len() == 256 {
-            return Err(Error::Limit);
-        }
         sources.push(index(open_bounded(Path::new(&name), &mut remaining)?)?);
     }
     let views: Vec<_> = sources.iter().collect();
