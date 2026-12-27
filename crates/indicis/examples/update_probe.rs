@@ -5,7 +5,11 @@ use indicis::{
 };
 use std::time::Instant;
 fn main() -> Result<(), indicis::Error> {
+    if std::env::args().nth(1).as_deref() == Some("sustained") {
+        return sustained(false);
+    }
     match std::env::args().nth(1).as_deref() {
+        Some("sustained-wait") => return sustained(true),
         Some("pairs") => return pairs(None, 4096),
         Some("verify") => return pairs(Some(indicis::GroupPolicy::Journalled), 4096),
         Some("verify-pipeline") => return pairs(Some(indicis::GroupPolicy::Pipelined), 4096),
@@ -391,4 +395,190 @@ fn pairs(compare: Option<indicis::GroupPolicy>, leaf_rows: usize) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn sustained(wait: bool) -> Result<(), indicis::Error> {
+    use indicis::GroupPolicy::{Checkpointed, Journalled, Pipelined};
+    let batched = |batches| Checkpointed {
+        batches,
+        bytes: 8 << 20,
+        interval: std::time::Duration::from_secs(1),
+    };
+    let dir = tempfile::tempdir().expect("store");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    indicis::import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        (0..131_072).map(|i| Ok(Record::new("n", i.to_string(), "original"))),
+        scratch.path(),
+        512,
+        || false,
+    )?;
+    let mut head = 1;
+    let mut expected = std::collections::BTreeMap::new();
+    let mut revision = 0;
+    for hot in [false, true] {
+        for policy in [
+            Journalled,
+            Pipelined,
+            batched(2),
+            batched(4),
+            batched(8),
+            batched(8),
+            batched(4),
+            batched(2),
+            Pipelined,
+            Journalled,
+        ] {
+            let mut edits = Vec::new();
+            for i in 0..128 {
+                revision += 1;
+                let id = if hot { i % 8 } else { i * 797 % 131_072 }.to_string();
+                let text = format!("revision {revision}");
+                expected.insert(id.clone(), text.clone());
+                edits.push(Record::new("n", id, text));
+            }
+            head = stream_writes(path, head, policy, hot, &edits, wait)?;
+            verify_snapshot(path, head, || false)?;
+            let mut db = indicis::Database::open(
+                indicis::FileStore::open(path)?,
+                indicis::Options::default(),
+            )?;
+            let mut remaining = expected.clone();
+            assert_eq!(
+                db.walk_records(
+                    head,
+                    || false,
+                    |row| {
+                        assert_eq!(
+                            row.text,
+                            remaining.remove(&row.id).as_deref().unwrap_or("original")
+                        );
+                        Ok(())
+                    }
+                )?,
+                131_072
+            );
+            assert!(remaining.is_empty());
+        }
+    }
+    Ok(())
+}
+
+fn stream_writes(
+    path: &std::path::Path,
+    head: u64,
+    policy: indicis::GroupPolicy,
+    hot: bool,
+    edits: &[Record],
+    wait: bool,
+) -> Result<u64, indicis::Error> {
+    use indicis::{Error, GroupOptions, GroupTicket, GroupWriter};
+    let writer = GroupWriter::open(
+        path,
+        head,
+        GroupOptions {
+            requests: 4,
+            bytes: 1 << 20,
+            delay: std::time::Duration::from_millis(1),
+            policy,
+        },
+    )?;
+    if wait {
+        return waiting_writes(&writer, head, policy, hot, edits);
+    }
+    let mut pending = std::collections::VecDeque::<(Instant, GroupTicket)>::new();
+    let mut submitted = 0;
+    let mut rejected = 0;
+    let mut times = Vec::new();
+    let mut last = head;
+    let start = Instant::now();
+    while times.len() < edits.len() {
+        while submitted < edits.len() && pending.len() < 16 {
+            let now = Instant::now();
+            match writer.submit(Changes {
+                records: vec![edits[submitted].clone()],
+                delete: vec![],
+            }) {
+                Ok(ticket) => {
+                    submitted += 1;
+                    pending.push_back((now, ticket));
+                }
+                Err(Error::Limit) if !pending.is_empty() => {
+                    rejected += 1;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let (at, ticket) = pending.pop_front().expect("accepted");
+        let n = ticket.wait()?;
+        assert!(n == last || n == last + 1);
+        last = n;
+        times.push(at.elapsed());
+    }
+    let ack = start.elapsed();
+    assert_eq!(writer.flush()?, last);
+    let total = start.elapsed();
+    times.sort_unstable();
+    println!(
+        "{policy:?} hot {hot} generations {} retries {rejected} p50 {:?} p95 {:?} max {:?} ack {ack:?} published {total:?}",
+        last - head,
+        times[63],
+        times[121],
+        times[127]
+    );
+    Ok(last)
+}
+
+fn waiting_writes(
+    writer: &indicis::GroupWriter,
+    head: u64,
+    policy: indicis::GroupPolicy,
+    hot: bool,
+    edits: &[Record],
+) -> Result<u64, indicis::Error> {
+    let (send, receive) = std::sync::mpsc::sync_channel::<(Instant, indicis::GroupTicket)>(16);
+    let reader = std::thread::spawn(move || {
+        let mut last = head;
+        let mut times = Vec::new();
+        for (at, ticket) in receive {
+            let n = ticket.wait()?;
+            assert!(n == last || n == last + 1);
+            last = n;
+            times.push(at.elapsed());
+        }
+        Ok::<_, indicis::Error>((last, times))
+    });
+    let mut admission = Vec::new();
+    let start = Instant::now();
+    for row in edits {
+        let now = Instant::now();
+        let ticket = writer.submit_wait(
+            Changes {
+                records: vec![row.clone()],
+                delete: vec![],
+            },
+            std::time::Duration::from_secs(60),
+        )?;
+        admission.push(now.elapsed());
+        send.send((now, ticket)).expect("observer");
+    }
+    drop(send);
+    let (last, mut times) = reader.join().expect("observer")?;
+    let ack = start.elapsed();
+    assert_eq!(writer.flush()?, last);
+    let total = start.elapsed();
+    times.sort_unstable();
+    admission.sort_unstable();
+    println!(
+        "{policy:?} hot {hot} generations {} admission95 {:?} p50 {:?} p95 {:?} max {:?} ack {ack:?} published {total:?}",
+        last - head,
+        admission[121],
+        times[63],
+        times[121],
+        times[127]
+    );
+    Ok(last)
 }

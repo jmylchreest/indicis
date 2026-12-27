@@ -8,6 +8,13 @@ import (
 	"github.com/jmylchreest/indicis/go/internal/native"
 )
 
+// CheckpointOptions groups separately synced batches into one visible generation.
+type CheckpointOptions struct {
+	Batches  int           // 1..65536 durable groups
+	Bytes    int           // at least GroupOptions.Bytes and at most 63 MiB
+	Interval time.Duration // positive, up to one minute after the first sync
+}
+
 // GroupOptions bounds each of the active and waiting batches.
 type GroupOptions struct {
 	Requests   int           // 1..65536
@@ -18,6 +25,8 @@ type GroupOptions struct {
 	// Incremental verifies the base once and then checks changed paths and leaves.
 	// Requires Journalled and immutable files protected throughout the lease.
 	Incremental bool
+	// Checkpoint requires Journalled and excludes Pipelined.
+	Checkpoint *CheckpointOptions
 }
 
 // GroupWriter holds an exclusive lease until Close. Share it between producers.
@@ -39,6 +48,12 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 	}
 	action := "group_open"
 	switch {
+	case o.Checkpoint != nil:
+		c := o.Checkpoint
+		if !o.Journalled || o.Pipelined || c.Batches < 1 || c.Batches > 65536 || c.Bytes < o.Bytes || c.Bytes > 63<<20 || c.Interval <= 0 || c.Interval > time.Minute {
+			return nil, ErrInvalid
+		}
+		action = "group_checkpoint"
 	case o.Pipelined && o.Incremental:
 		action = "group_pipeline_incremental"
 	case o.Incremental:
@@ -57,6 +72,9 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 		"delay_ns":   o.Delay,
 		"journalled": o.Journalled,
 	}
+	if c := o.Checkpoint; c != nil {
+		req["checkpoint"] = map[string]any{"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval, "incremental": o.Incremental}
+	}
 	_, err := native.DatabaseCall(context.Background(), req, &w.id)
 	if err != nil {
 		return nil, err
@@ -73,6 +91,16 @@ type GroupTicket struct {
 // Submit queues edits. Cancellation is checked before admission only.
 // Later submissions override earlier edits to the same key within a group.
 func (w *GroupWriter) Submit(ctx context.Context, c Changes) (*GroupTicket, error) {
+	return w.SubmitWait(ctx, c, 0)
+}
+
+// SubmitWait waits for queue capacity for up to one minute after validation.
+// Context cancellation is checked before entering the native call. A timeout
+// leaves the edits unqueued. Bound concurrent callers to limit retained memory.
+func (w *GroupWriter) SubmitWait(ctx context.Context, c Changes, timeout time.Duration) (*GroupTicket, error) {
+	if timeout < 0 || timeout > time.Minute {
+		return nil, ErrInvalid
+	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.id == 0 {
@@ -87,6 +115,10 @@ func (w *GroupWriter) Submit(ctx context.Context, c Changes) (*GroupTicket, erro
 		"action":  "group_submit",
 		"id":      w.id,
 		"changes": c,
+	}
+	if timeout != 0 {
+		req["action"] = "group_submit_wait"
+		req["timeout_ns"] = timeout
 	}
 	_, err := native.DatabaseCall(context.Background(), req, &t.id)
 	if err != nil {

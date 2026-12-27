@@ -74,10 +74,28 @@ pub fn append_ranges(
     }
     validate_edits(&head.weights, changes, &cancel)?;
     let base = Sha256::digest(root.as_slice());
+    append_locked(
+        &mut store,
+        generation_next,
+        &base.into(),
+        changes,
+        budget,
+        &cancel,
+    )
+}
+
+pub(super) fn append_locked(
+    store: &mut FileStore,
+    generation_next: u64,
+    base: &[u8; 32],
+    changes: &Changes,
+    budget: WalBudget,
+    cancel: &dyn Fn() -> bool,
+) -> Result<WalReceipt, Error> {
     let exists = store.contains(LOG)?;
     let mut header = Zeroizing::new(vec![0; HEADER]);
     header[..8].copy_from_slice(MAGIC);
-    header[40..72].copy_from_slice(&base);
+    header[40..72].copy_from_slice(base);
     let mut bytes = 0;
     if exists {
         let prior = store.get(LOG)?;
@@ -124,7 +142,7 @@ pub fn append_ranges(
         Err(e) => return Err(e),
     }
     if exists {
-        replace_log(&store, &header, &cancel)?;
+        replace_log(store, &header, cancel)?;
     } else {
         store.create(LOG, &header)?;
     }

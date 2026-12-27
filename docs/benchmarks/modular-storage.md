@@ -359,3 +359,51 @@ Incremental verification adds a full scan at open. Consider it for long-lived
 writers on protected stores when publication is the bottleneck. The test
 for two sibling leaves checks that only the changed leaf is expanded and that
 a damaged unchanged directory is detected at open and during full recovery.
+
+## Sustained writes and queue capacity
+
+Run `cargo run --locked --release -p indicis --example update_probe -- sustained`
+and repeat with `sustained-wait`. Both probes import 131,072 records with a
+512-row initial leaf target. Each pass submits 128 edits to scattered keys
+or cycles through eight hot keys. The writer groups up to four requests
+or 1 MiB, waiting up to 1 ms. Checkpointed runs use an 8 MiB journal budget,
+a one-second interval and a limit of two, four or eight synced groups.
+Every policy uses full verification. Each pass ends with a flush and then
+an untimed snapshot check and comparison of every record against a reference
+map. Policies run in forward then reverse order within each workload.
+
+The immediate submission probe waits for the oldest ticket on rejection and
+retries the same edit. It observed 117–121 rejected attempts per pass under
+this deliberate overload. The waiting probe uses a 60-second capacity timeout
+and a separate receipt observer. Its acknowledgement clock includes queue
+admission. The probes ran separately on shared Linux Btrfs storage. Their
+different producer loops and device load preclude attributing throughput
+differences between probes solely to the waiting API.
+
+Rates below divide 256 edits by combined elapsed time through both flushes.
+Generations are per pass. The last two columns give the two p95 receipt
+times and the worst receipt in milliseconds for the waiting probe.
+
+| Keys | Policy | Generations | Immediate edits/s | Waiting edits/s | Waiting p95 ms | Max ms |
+|---|---|---:|---:|---:|---:|---:|
+| Scattered | Serial | 32 | 35.9 | 67.1 | 98 / 166 | 197 |
+| Scattered | Pipelined | 32 | 44.1 | 45.3 | 261 / 169 | 337 |
+| Scattered | 2 groups | 16 | 31.3 | 46.8 | 372 / 306 | 528 |
+| Scattered | 4 groups | 8 | 72.0 | 62.7 | 215 / 318 | 372 |
+| Scattered | 8 groups | 4 | 194.5 | 45.2 | 3189 / 240 | 3207 |
+| Hot | Serial | 32 | 73.0 | 86.5 | 141 / 71 | 154 |
+| Hot | Pipelined | 32 | 63.4 | 51.1 | 198 / 182 | 238 |
+| Hot | 2 groups | 16 | 69.5 | 32.2 | 283 / 566 | 719 |
+| Hot | 4 groups | 8 | 77.3 | 60.5 | 136 / 107 | 2352 |
+| Hot | 8 groups | 4 | 112.8 | 221.7 | 109 / 95 | 118 |
+
+All 2,560 waiting submissions succeeded on the first attempt. At eight
+groups per checkpoint, p95 admission took 9–10 ms for hot keys and 6–13 ms
+for scattered keys. Cheap admission can coexist with slow receipts. The
+worker pauses journal ingestion during checkpoint publication. Repeated
+updates to eight keys can collapse to eight replacements, while a scattered
+checkpoint can rewrite many separate leaves. Eight groups improved hot-key
+throughput in both probes. The scattered result reversed between probes,
+including a 3.2-second stall. These short runs do not establish a latency
+bound or a universal checkpoint size. Measure time to visibility, admission
+and receipt latency separately on the deployment volume.

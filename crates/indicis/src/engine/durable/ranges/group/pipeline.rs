@@ -213,6 +213,10 @@ mod tests {
         }
         assert_eq!(FileStore::open_readonly(path)?.latest_generation()?, 1);
         let queued = w.submit(Changes::default())?;
+        assert!(matches!(
+            w.submit_wait(Changes::default(), Duration::from_millis(10)),
+            Err(Error::Limit)
+        ));
         pause.send(Error::Cancelled).expect("release");
         assert_eq!(w.flush(), Err(Error::Cancelled));
         assert_eq!(queued.wait(), Err(Error::Cancelled));

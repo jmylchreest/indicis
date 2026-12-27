@@ -105,3 +105,90 @@ fn interrupted_descriptor_replacement() {
     assert_eq!(db.collect(2, 2, false), Ok(0));
     assert_eq!(segments(path), 0);
 }
+
+#[test]
+fn recover_acknowledged_groups() {
+    use indicis::{GroupOptions, GroupPolicy, GroupWriter, Key, Storage};
+    use std::time::Duration;
+    if let Some(path) = std::env::var_os(CHILD) {
+        let w = GroupWriter::open(
+            path,
+            1,
+            GroupOptions {
+                requests: 1,
+                bytes: 4096,
+                delay: Duration::ZERO,
+                policy: GroupPolicy::Checkpointed {
+                    batches: 8,
+                    bytes: 8192,
+                    interval: Duration::from_secs(60),
+                },
+            },
+        )
+        .expect("open");
+        for text in ["first", "second", "last"] {
+            assert_eq!(
+                w.commit(Changes {
+                    records: vec![Record::new("n", "2", text)],
+                    delete: vec![Key {
+                        namespace: "n".into(),
+                        id: "1".into()
+                    }]
+                }),
+                Ok(2)
+            );
+        }
+        println!("ready");
+        std::io::stdout().flush().expect("signal");
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("missed crash point");
+    }
+    let dir = tempfile::tempdir().expect("store");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    import_stream(
+        path,
+        Weights::default(),
+        [Ok(Record::new("n", "1", "old"))],
+        scratch.path(),
+        || false,
+    )
+    .expect("import");
+    let mut child = Command::new(std::env::current_exe().expect("test"))
+        .args(["--exact", "recover_acknowledged_groups", "--nocapture"])
+        .env(CHILD, path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("child");
+    let ready = BufReader::new(child.stdout.take().expect("signal"))
+        .lines()
+        .map_while(Result::ok)
+        .any(|s| s.ends_with("ready"));
+    let _ = child.kill();
+    assert!(!child.wait().expect("wait").success());
+    assert!(ready);
+    assert_eq!(
+        FileStore::open_readonly(path)
+            .expect("reader")
+            .latest_generation(),
+        Ok(1)
+    );
+    assert_eq!(segments(path), 3);
+    assert_eq!(recover_ranges(path, || false), Ok(2));
+    assert_eq!(recover_ranges(path, || false), Ok(2));
+    assert_eq!(segments(path), 0);
+    let mut db =
+        Database::open(FileStore::open(path).expect("lease"), Options::default()).expect("open");
+    assert_eq!(
+        db.walk_records(
+            2,
+            || false,
+            |row| {
+                assert_eq!(row.id, "2");
+                assert_eq!(row.text, "last");
+                Ok(())
+            }
+        ),
+        Ok(1)
+    );
+}

@@ -499,6 +499,9 @@ The delay does not bound disk time or the wait behind a preceding publication.
   waits for the second root to be staged. Each queued or logged group has
   its own request and byte limits. Allow space for both logs, the staged
   root and immutable files.
+- Rust `GroupPolicy::Checkpointed` (Go `Journalled: true` with
+  `Checkpoint` set) syncs groups separately and publishes several groups
+  in one generation. See [checkpoint limits](#checkpoint-limits).
 - `flush` (Go `Flush`) waits for publication through all prior admissions.
   Refresh readers afterwards. Rust drop drains and joins, so flush explicitly
   to observe errors. Go `Close` flushes and releases the lease.
@@ -520,11 +523,65 @@ before reporting a damaged second log. Keep the directory intact and repair
 the failure before retrying. Pending-edit views and manual journal extension
 are unavailable during pipeline recovery.
 
+#### Checkpoint limits
+
+Use this policy when multiple acknowledged groups can share a visibility
+boundary. A group can contain several submissions. Every group receives a
+durable acknowledgement after the segmented journal and its descriptor are
+synced. The worker merges all groups in admission order at publication.
+A later edit can overwrite an earlier acknowledged value before any reader
+sees that value. Receipts name the reserved generation and cannot serve as
+unique edit IDs.
+
+For example, to allow four durable groups per checkpoint with at most 8 MiB
+of encoded journal payload and 100 ms of accumulation time, use the following
+policy in Rust.
+
+```rust
+indicis::GroupPolicy::Checkpointed {
+    batches: 4,
+    bytes: 8 << 20,
+    interval: std::time::Duration::from_millis(100),
+}
+```
+
+Use the corresponding options in Go.
+
+```go
+indicis.GroupOptions{
+    Requests: 4, Bytes: 1 << 20, Delay: time.Millisecond,
+    Journalled: true,
+    Checkpoint: &indicis.CheckpointOptions{
+        Batches: 4, Bytes: 8 << 20, Interval: 100 * time.Millisecond,
+    },
+}
+```
+
+Set 1–65,536 groups, a checkpoint byte budget between the group byte limit
+and 63 MiB, and a positive interval up to one minute. The worker starts
+the clock after the first sync. It checkpoints on count, bytes, elapsed
+interval, flush or shutdown. It may publish early when the next group's
+pre-merge size would exceed the remaining space. The interval excludes
+time to complete I/O, replay, verification and publication. The byte
+limit bounds encoded payload. Decoded records, queue memory, descriptors
+and immutable files consume additional space. Recovery uses the existing
+segmented journal format. The policy supports incremental verification
+and cannot be combined with pipelining.
+
+For any group policy, `submit_wait` (Go `SubmitWait`) accepts a capacity
+timeout from zero to one minute. A blocked producer asks the worker to take
+the partial group and waits until there is room. Admission order determines
+write order. A timeout leaves the edit unqueued. An oversized request fails
+immediately. Waiting callers retain their input, so bound concurrency too.
+Go checks context cancellation before the native call. The capacity timeout
+controls waiting inside that call. A flush covers submissions already
+admitted when it begins.
+
 #### Incremental checkpoint verification
 
 For a long-lived journalled writer on protected immutable storage, use
 Rust `GroupWriter::open_incremental` or Go `GroupOptions{Journalled: true,
-Incremental: true, Requests: 8, Bytes: 1048576}`. Both serial and pipelined
+Incremental: true, Requests: 8, Bytes: 1048576}`. Serial, pipelined and checkpointed
 journalling support this option. A published-only writer rejects it.
 
 Opening the writer verifies the entire current generation under the exclusive

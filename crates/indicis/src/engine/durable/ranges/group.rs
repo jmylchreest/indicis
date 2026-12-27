@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+mod checkpoint;
 mod pipeline;
 pub(super) use pipeline::{FENCE, recover_pipeline};
 
@@ -21,6 +22,16 @@ pub enum GroupPolicy {
     Journalled,
     /// Sync one further group while the staged predecessor verifies and publishes.
     Pipelined,
+    /// Sync each group separately, publishing several groups together.
+    /// Each receipt names the same generation until checkpoint publication.
+    Checkpointed {
+        /// Maximum durable groups per generation (1..=65536).
+        batches: usize,
+        /// Replay payload limit, at least the group byte budget and at most 63 MiB.
+        bytes: usize,
+        /// Maximum accumulation time from the first sync, up to 60 seconds.
+        interval: Duration,
+    },
 }
 
 /// Bounds for each of the waiting and active batches.
@@ -58,6 +69,7 @@ struct Queue {
     generation: u64,
     closing: bool,
     force: bool,
+    barrier: u64,
     error: Option<Error>,
 }
 #[derive(Default)]
@@ -67,6 +79,7 @@ struct Shared {
     pause: Mutex<Option<mpsc::Receiver<Error>>>,
     queue: Mutex<Queue>,
     ready: Condvar,
+    space: Condvar,
 }
 
 /// Single v4 writer. Share across producers. Call flush before drop to observe
@@ -119,6 +132,18 @@ impl GroupWriter {
         {
             return Err(Error::Invalid);
         }
+        if let GroupPolicy::Checkpointed {
+            batches,
+            bytes,
+            interval,
+        } = options.policy
+            && (!(1..=65536).contains(&batches)
+                || !(options.bytes..=63 << 20).contains(&bytes)
+                || interval.is_zero()
+                || interval > Duration::from_secs(60))
+        {
+            return Err(Error::Invalid);
+        }
         let store = FileStore::open(path)?;
         if super::latest(&store, &|| false)? != expected {
             return Err(Error::Expired);
@@ -155,6 +180,7 @@ impl GroupWriter {
                     }
                     drop(q);
                     state.ready.notify_all();
+                    state.space.notify_all();
                 }
             })
             .map_err(|_| Error::Unavailable)?;
@@ -170,6 +196,18 @@ impl GroupWriter {
     /// # Errors
     /// Rejects invalid edits, an exhausted waiting budget or a failed worker.
     pub fn submit(&self, changes: Changes) -> Result<GroupTicket, Error> {
+        self.submit_wait(changes, Duration::ZERO)
+    }
+
+    /// Wait up to one minute for capacity after validation. Waiting callers
+    /// retain their own edits until admitted. Ordering starts at admission.
+    /// # Errors
+    /// Returns [`Error::Limit`] on timeout or oversized input. Other failures
+    /// match [`Self::submit`]. A timed out submission has not entered the queue.
+    pub fn submit_wait(&self, changes: Changes, timeout: Duration) -> Result<GroupTicket, Error> {
+        if timeout > Duration::from_secs(60) {
+            return Err(Error::Invalid);
+        }
         super::validate_edits(&self.weights, &changes, &|| false)?;
         let mut size = Size(0, self.options.bytes);
         serde_json::to_writer(&mut size, &changes).map_err(|e| {
@@ -180,10 +218,24 @@ impl GroupWriter {
             }
         })?;
         let mut q = self.shared.queue.lock().map_err(|_| Error::Unavailable)?;
+        let full = |q: &Queue| {
+            q.edits.len() >= self.options.requests || size.0 > self.options.bytes - q.bytes
+        };
+        if !timeout.is_zero() && full(&q) && q.error.is_none() {
+            // A byte-limited group may never fill exactly. Seal it now.
+            q.force = true;
+            self.shared.ready.notify_all();
+            q = self
+                .shared
+                .space
+                .wait_timeout_while(q, timeout, |s| s.error.is_none() && full(s))
+                .map_err(|_| Error::Unavailable)?
+                .0;
+        }
         if let Some(e) = q.error {
             return Err(e);
         }
-        if q.edits.len() >= self.options.requests || size.0 > self.options.bytes - q.bytes {
+        if full(&q) {
             return Err(Error::Limit);
         }
         q.accepted = q.accepted.checked_add(1).ok_or(Error::Limit)?;
@@ -208,8 +260,9 @@ impl GroupWriter {
     pub fn flush(&self) -> Receipt {
         let mut q = self.shared.queue.lock().map_err(|_| Error::Unavailable)?;
         let target = q.accepted;
-        if !q.edits.is_empty() {
-            q.force = true;
+        if q.published < target {
+            q.barrier = target;
+            q.force |= !q.edits.is_empty();
             self.shared.ready.notify_all();
         }
         while q.published < target && q.error.is_none() {
@@ -248,6 +301,22 @@ impl std::io::Write for Size {
 
 impl Shared {
     fn run(&self, mut store: FileStore, options: GroupOptions) -> Result<(), Error> {
+        if let GroupPolicy::Checkpointed {
+            batches,
+            bytes,
+            interval,
+        } = options.policy
+        {
+            return self.accumulate(
+                &mut store,
+                options,
+                super::WalBudget {
+                    batches,
+                    bytes: bytes as u64,
+                },
+                interval,
+            );
+        }
         if options.policy == GroupPolicy::Pipelined {
             return self.pipeline(store, options);
         }
@@ -255,6 +324,7 @@ impl Shared {
             target,
             changes,
             mut replies,
+            ..
         }) = self.take(options)?
         {
             let current = self
@@ -315,9 +385,10 @@ impl Shared {
         }
         let target = q.accepted;
         let group = std::mem::take(&mut q.edits);
-        q.bytes = 0;
+        let bytes = std::mem::take(&mut q.bytes);
         q.force = false;
         drop(q);
+        self.space.notify_all();
         let mut replies = Vec::with_capacity(group.len());
         let mut edits = Map::new();
         for (changes, reply) in group {
@@ -331,12 +402,14 @@ impl Shared {
         }
         Ok(Some(Batch {
             target,
+            bytes,
             changes: super::merge_map(edits),
             replies,
         }))
     }
 }
 struct Batch {
+    bytes: usize,
     target: u64,
     changes: Changes,
     replies: Vec<Reply>,

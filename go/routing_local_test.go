@@ -503,3 +503,46 @@ func testGroupWriter(t *testing.T, pipeline, incremental bool) {
 		t.Fatal(e)
 	}
 }
+
+func TestCheckpointGroups(t *testing.T) {
+	ctx := context.Background()
+	client := NativeClient{}
+	dir := t.TempDir()
+	sent := false
+	_, err := client.ImportStream(ctx, dir, t.TempDir(), func() (Record, error) {
+		if sent {
+			return Record{}, io.EOF
+		}
+		sent = true
+		return Record{Namespace: "n", ID: "1", Text: "old"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := GroupOptions{Requests: 1, Bytes: 4096, Journalled: true, Incremental: true, Checkpoint: &CheckpointOptions{Batches: 3, Bytes: 8192, Interval: time.Minute}}
+	w, err := client.OpenGroupWriter(ctx, dir, 1, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for i, want := range []uint64{2, 2, 2, 3} {
+		ticket, e := w.SubmitWait(ctx, Changes{Records: []Record{{Namespace: "n", ID: "1", Text: strconv.Itoa(i)}}}, time.Second)
+		if e != nil {
+			t.Fatal(e)
+		}
+		n, e := ticket.Wait()
+		if e != nil || n != want {
+			t.Fatal(n, e)
+		}
+	}
+	if n, e := w.Flush(); n != 3 || e != nil {
+		t.Fatal(n, e)
+	}
+	if e := w.Close(); e != nil {
+		t.Fatal(e)
+	}
+	opts.Pipelined = true
+	if _, e := client.OpenGroupWriter(ctx, dir, 3, opts); !errors.Is(e, ErrInvalid) {
+		t.Fatal(e)
+	}
+}

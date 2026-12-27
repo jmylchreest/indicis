@@ -1,0 +1,93 @@
+//! One immutable segment per receipt group. Only the descriptor and segment
+//! references accumulate on disk. Replay merges records once per checkpoint.
+use super::super::{WalBudget, log_base, recover_locked, wal};
+use super::{Batch, Error, FileStore, GroupOptions, Receipt, Shared, Storage, generation};
+use std::time::{Duration, Instant};
+
+impl Shared {
+    fn following(
+        &self,
+        mut options: GroupOptions,
+        deadline: Instant,
+    ) -> Result<Option<Batch>, Error> {
+        let (waiting, _) = self
+            .ready
+            .wait_timeout_while(
+                self.queue.lock().map_err(|_| Error::Unavailable)?,
+                deadline.saturating_duration_since(Instant::now()),
+                |s| s.edits.is_empty() && !s.closing && s.barrier <= s.published,
+            )
+            .map_err(|_| Error::Unavailable)?;
+        if waiting.closing
+            || waiting.barrier > waiting.published
+            || waiting.edits.is_empty()
+            || Instant::now() >= deadline
+        {
+            return Ok(None);
+        }
+        drop(waiting);
+        // No other consumer can remove the queued edits.
+        options.delay = options
+            .delay
+            .min(deadline.saturating_duration_since(Instant::now()));
+        self.take(options)
+    }
+
+    fn finish(&self, store: &FileStore, base: u64, target: u64) -> Receipt {
+        let next = recover_locked(store.share()?, base, self.verification, &|| false)?;
+        if base.checked_add(1) != Some(next) {
+            return Err(Error::Invalid);
+        }
+        self.published(next, target)?;
+        Ok(next)
+    }
+
+    pub(super) fn accumulate(
+        &self,
+        store: &mut FileStore,
+        options: GroupOptions,
+        budget: WalBudget,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        let mut base = self
+            .queue
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .generation;
+        let mut next_batch = self.take(options)?;
+        while let Some(mut batch) = next_batch.take() {
+            let next = base.checked_add(1).ok_or(Error::Limit)?;
+            let digest = log_base(&store.get(&generation(base))?);
+            let mut deadline = None;
+            let through = loop {
+                let logged =
+                    wal::append_locked(store, next, &digest, &batch.changes, budget, &|| false);
+                for reply in batch.replies {
+                    let _ = reply.send(logged.as_ref().map(|r| r.generation).map_err(|e| *e));
+                }
+                let receipt = logged?;
+                drop(batch.changes);
+                let target = batch.target;
+                let end = *deadline.get_or_insert_with(|| Instant::now() + interval);
+                if receipt.batches == budget.batches || receipt.bytes == budget.bytes {
+                    break target;
+                }
+                let Some(following) = self.following(options, end)? else {
+                    break target;
+                };
+                // Admission counts bytes before coalescing. Leave room for
+                // the whole next group before handing it to the WAL.
+                if Instant::now() >= end || following.bytes as u64 > budget.bytes - receipt.bytes {
+                    next_batch = Some(following);
+                    break target;
+                }
+                batch = following;
+            };
+            base = self.finish(store, base, through)?;
+            if next_batch.is_none() {
+                next_batch = self.take(options)?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -614,3 +614,83 @@ fn journal_receipt_survives_failed_publication() -> Result<(), Error> {
     );
     Ok(())
 }
+
+const fn checkpoint_options(
+    batches: usize,
+    bytes: usize,
+    interval: std::time::Duration,
+) -> indicis::GroupOptions {
+    indicis::GroupOptions {
+        requests: 1,
+        bytes,
+        delay: std::time::Duration::ZERO,
+        policy: indicis::GroupPolicy::Checkpointed {
+            batches,
+            bytes,
+            interval,
+        },
+    }
+}
+
+#[test]
+fn checkpoint_thresholds_and_idle_publication() -> Result<(), Error> {
+    use indicis::GroupWriter;
+    use std::time::{Duration, Instant};
+    let dir = group_fixture()?;
+    let p = dir.path();
+    let minute = Duration::from_secs(60);
+    let head = || FileStore::open_readonly(p)?.latest_generation();
+    assert!(matches!(
+        GroupWriter::open(p, 1, checkpoint_options(0, 512, minute)),
+        Err(Error::Invalid)
+    ));
+    let w = GroupWriter::open(p, 1, checkpoint_options(3, 4096, minute))?;
+    assert_eq!(w.commit(group_edit("first"))?, 2);
+    assert_eq!(w.commit(group_edit("second"))?, 2);
+    assert_eq!(head()?, 1);
+    assert_eq!(w.commit(group_edit("third"))?, 2);
+    assert_eq!(w.commit(group_edit("fourth"))?, 3);
+    assert_eq!(head()?, 2);
+    assert_eq!(w.flush()?, 3);
+    assert_eq!(head()?, 3);
+    drop(w);
+    let w = GroupWriter::open_incremental(p, 3, checkpoint_options(8, 512, minute))?;
+    assert!(matches!(
+        w.submit(group_edit(&"x".repeat(600))),
+        Err(Error::Limit)
+    ));
+    assert_eq!(w.commit(group_edit(&"x".repeat(300)))?, 4);
+    assert_eq!(w.commit(group_edit(&"y".repeat(300)))?, 5);
+    assert_eq!(head()?, 4);
+    drop(w);
+    assert_eq!(head()?, 5);
+    let w = GroupWriter::open(p, 5, checkpoint_options(8, 4096, Duration::from_millis(10)))?;
+    assert_eq!(w.commit(group_edit("idle"))?, 6);
+    let start = Instant::now();
+    while head()? == 5 {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(w.flush()?, 6);
+    Ok(())
+}
+
+#[test]
+fn wait_releases_partially_filled_group() -> Result<(), Error> {
+    use std::time::Duration;
+    let dir = group_fixture()?;
+    let mut options = checkpoint_options(4, 512, Duration::from_secs(60));
+    options.requests = 8;
+    options.delay = Duration::from_secs(60);
+    let w = indicis::GroupWriter::open(dir.path(), 1, options)?;
+    let first = w.submit(group_edit(&"x".repeat(300)))?;
+    assert!(matches!(
+        w.submit(group_edit(&"y".repeat(300))),
+        Err(Error::Limit)
+    ));
+    let second = w.submit_wait(group_edit(&"z".repeat(300)), Duration::from_secs(10))?;
+    assert_eq!(w.flush()?, 3);
+    assert_eq!(first.wait()?, 2);
+    assert_eq!(second.wait()?, 3);
+    Ok(())
+}
