@@ -18,13 +18,18 @@ all-features = true
 workspace = true
 
 [features]
-default = ["lz4", "gzip"]
+default = ["standard", "lz4", "gzip"]
+standard = ["durable", "static", "segments"]
+durable = ["segments", "dep:flate2"]
+static = ["dep:flate2", "dep:crc32fast"]
+segments = ["dep:crc32fast", "dep:flate2"]
+
 gzip = []
 secrets = []
-providers = []
+providers = ["durable",]
 lz4 = ["dep:lz4_flex"]
 zstd = ["dep:zstd"]
-encrypted = ["dep:aes-gcm","dep:hkdf","sha2/zeroize","dep:getrandom"]
+encrypted = ["durable","dep:aes-gcm","dep:hkdf","sha2/zeroize","dep:getrandom"]
 
 [dependencies]
 lz4_flex = {workspace=true,optional=true}
@@ -34,10 +39,10 @@ hkdf = {workspace=true,optional=true}
 getrandom = {workspace=true,optional=true}
 serde.workspace = true
 serde_json.workspace = true
-flate2.workspace = true
+flate2 = {workspace=true,optional=true}
 sha2.workspace = true
 tempfile.workspace = true
-crc32fast.workspace = true
+crc32fast = {workspace=true,optional=true}
 memchr.workspace = true
 hashbrown.workspace = true
 unicode-general-category.workspace = true

@@ -149,7 +149,7 @@ impl Entry {
         }
     }
     fn heap(&self) -> usize {
-        super::durable::binary::estimated_size(&self.record)
+        super::estimated_size(&self.record)
     }
     fn send(self, to: &mut Sort<'_, Self>) -> Result<(), Error> {
         let size = self.heap();

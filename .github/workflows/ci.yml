@@ -118,7 +118,7 @@ jobs:
         run: |
           cargo test --locked --workspace --no-default-features
           for codec in lz4 gzip zstd; do
-            cargo test --locked -p indicis --no-default-features --features "$codec" --test durable index_codec_tracks_successful_generations
+            cargo test --locked -p indicis --no-default-features --features "standard,$codec" --test durable index_codec_tracks_successful_generations
           done
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
@@ -295,3 +295,22 @@ jobs:
           files: lcov.info
           use_oidc: true
           fail_ci_if_error: true
+  modules:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          for modules in "" static segments durable standard; do
+            cargo run --locked --release -p indicis --no-default-features --features "$modules" --example core_search
+            exe=target/release/examples/core_search
+            if test -f "$exe.exe"; then exe="$exe.exe"; fi
+            wc -c "$exe"
+          done

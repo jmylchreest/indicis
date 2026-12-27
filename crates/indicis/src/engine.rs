@@ -17,15 +17,19 @@ mod runs;
 pub use explanation::Explanation;
 mod analytics;
 pub use analytics::*;
+#[cfg(feature = "durable")]
 mod durable;
+#[cfg(feature = "durable")]
 pub use durable::*;
 mod federation;
 mod policy;
 mod query;
 pub use federation::*;
 pub use policy::*;
+#[cfg(feature = "segments")]
 mod segments;
 pub use query::*;
+#[cfg(feature = "segments")]
 pub use segments::{CandidateQuery, RecentMerge, Segment, Segments};
 
 /// A single occurrence. Keys and attribute names must be non-secret.
@@ -991,4 +995,27 @@ fn paginate<T>(
         rows.truncate(end);
     }
     rows.sort_unstable_by(compare);
+}
+
+fn estimated_size(r: &Record) -> usize {
+    let base = 32 + r.namespace.len() + r.id.len() + r.text.len() * 2;
+    base + r
+        .fields
+        .iter()
+        .map(|(k, v)| 16 + k.len() + v.len())
+        .sum::<usize>()
+        + r.numbers.keys().map(|k| 20 + k.len()).sum::<usize>()
+        + r.tags
+            .iter()
+            .map(|(k, v)| k.len() + v.iter().map(|s| s.len() + 4).sum::<usize>())
+            .sum::<usize>()
+        + r.metrics
+            .iter()
+            .map(|(k, v)| k.len() + v.len() * 21)
+            .sum::<usize>()
+        + r.nulls.iter().map(|s| s.len() + 4).sum::<usize>()
+        + r.vectors
+            .iter()
+            .map(|(k, v)| k.len() + v.len() * 4 + 8)
+            .sum::<usize>()
 }

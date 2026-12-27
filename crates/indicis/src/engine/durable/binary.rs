@@ -75,28 +75,7 @@ fn dictionary<'a>(rows: impl Iterator<Item = &'a str>) -> Result<Zeroizing<Vec<u
     }
     Ok(data)
 }
-pub(in crate::engine) fn estimated_size(r: &Record) -> usize {
-    let base = 32 + r.namespace.len() + r.id.len() + r.text.len() * 2;
-    base + r
-        .fields
-        .iter()
-        .map(|(k, v)| 16 + k.len() + v.len())
-        .sum::<usize>()
-        + r.numbers.keys().map(|k| 20 + k.len()).sum::<usize>()
-        + r.tags
-            .iter()
-            .map(|(k, v)| k.len() + v.iter().map(|s| s.len() + 4).sum::<usize>())
-            .sum::<usize>()
-        + r.metrics
-            .iter()
-            .map(|(k, v)| k.len() + v.len() * 21)
-            .sum::<usize>()
-        + r.nulls.iter().map(|s| s.len() + 4).sum::<usize>()
-        + r.vectors
-            .iter()
-            .map(|(k, v)| k.len() + v.len() * 4 + 8)
-            .sum::<usize>()
-}
+pub(in crate::engine) use super::super::estimated_size;
 pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
     if rows.is_empty() || rows.len() > ROWS {
         return Err(Error::Limit);

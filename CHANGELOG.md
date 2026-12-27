@@ -7,6 +7,8 @@
 - [Static readers](docs/static.md#query-input-and-errors) enforce analysed query budgets across Rust, Go and the browser. Browser queries report excessive input and fuzzy expansion with `RangeError`.
 - [Ranked writers](docs/capacity.md#ranked-record-and-frame-boundaries) split oversized blocks before storage, check compressed frame sizes and build repeated fragment masks once per uniform group of 64 rows.
 
+- Rust callers can select search-only, static, segment and durable builds. Rust, Go and the CLI report compiled modules. Codec-free Rust consumers can enable `standard` to retain all modules.
+
 - [History batches](docs/segments.md) can rotate before a frame fills. Appends repack layers automatically. Recent and ranked searches can combine more than 256 partitions, and recent searches can page past 10,000 hits.
 
 - Rust, Go and CLI callers can [page ranked batches](docs/ranked-batch.md) across query, hit and explanation windows. Large rankings and statistics can spill to temporary disk. Partition searches stream v4 routing pages. Binary paged readers support grouping, statistics, frequency, hybrid scoring and explanations.

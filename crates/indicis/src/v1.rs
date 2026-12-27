@@ -49,6 +49,7 @@ fn encode(results: &[crate::Results]) -> Result<Zeroizing<Vec<u8>>, Error> {
     Ok(output.0)
 }
 
+#[cfg(feature = "durable")]
 impl crate::Resident {
     /// Run a JSON array of requests on this snapshot.
     /// # Errors
