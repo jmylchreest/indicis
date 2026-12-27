@@ -422,3 +422,22 @@ impl Lookup<'_> {
         Ok(())
     }
 }
+
+impl<S: Storage> CollectionReader<S> {
+    /// Verify one trusted immutable field index and enable it until generation refresh.
+    /// Keep the file unchanged for the entire reader lifetime.
+    /// # Errors
+    /// Rejects incompatible readers, incorrect digests, cancellation and I/O errors.
+    pub fn attach_secondary(
+        &mut self,
+        path: &std::path::Path,
+        fields: crate::SecondaryFields,
+        digest: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        reader.attach_secondary(path, fields, digest, cancel)
+    }
+}

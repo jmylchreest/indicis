@@ -257,6 +257,7 @@ func (c *CollectionReader) Trim(ctx context.Context) error {
 // PagedDiagnostics reports query-local counters. Candidates precede access
 // checks. Only expose this information to trusted operators.
 type PagedDiagnostics struct {
+	Secondary                                           bool
 	BlocksSkipped                                       uint64 `json:"blocks_skipped"`
 	PostingHits                                         uint64 `json:"posting_hits"`
 	PostingReads                                        uint64 `json:"posting_reads"`
@@ -290,9 +291,12 @@ func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (
 }
 
 type lookupRequest struct {
-	Key    *Key     `json:"key,omitempty"`
-	Keys   *[]Key   `json:"keys,omitempty"`
-	Fields []string `json:"fields"`
+	Path   string           `json:"path,omitempty"`
+	Spec   *SecondaryFields `json:"spec,omitempty"`
+	Digest string           `json:"digest,omitempty"`
+	Key    *Key             `json:"key,omitempty"`
+	Keys   *[]Key           `json:"keys,omitempty"`
+	Fields []string         `json:"fields"`
 }
 
 // Lookup projects a key on this reader's pinned v4 binary generation.

@@ -184,3 +184,35 @@ func TestJournalRanges(t *testing.T) {
 		t.Fatal(v, e)
 	}
 }
+
+func TestSecondary(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	changes := Changes{Records: []Record{{Namespace: "ns", ID: "1", Text: "new", Fields: map[string]string{"label": "one"}}}}
+	if n, e := CommitRanges(ctx, path, 1, changes); n != 2 || e != nil {
+		t.Fatal(n, e)
+	}
+	file := t.TempDir() + "/labels"
+	spec := SecondaryFields{Keyword: "label"}
+	digest, err := BuildSecondary(ctx, path, file, 2, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, e := OpenSnapshot(ctx, path, 2, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	if e = r.AttachSecondary(ctx, file, spec, digest); e != nil {
+		t.Fatal(e)
+	}
+	result, stats, e := r.SearchWithDiagnostics(ctx, Query{Text: "new", Filter: map[string]any{"eq": []string{"label", "one"}}})
+	if e != nil || result.Total != 1 || stats.Paged == nil || !stats.Paged.Secondary {
+		t.Fatal(e, result, stats)
+	}
+}

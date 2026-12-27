@@ -529,19 +529,21 @@ pub(super) struct Leaf {
 
 // A depth-first scan keeps only the pending siblings. Version four never
 // materialises the leaf map in a lazy reader, even on refresh.
-pub(super) fn leaves<'a>(
-    root: &'a Manifest,
-    store: &'a impl Storage,
-    cancel: &'a dyn Fn() -> bool,
-) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
-    leaves_for(root, store, cancel, None)
-}
 
 pub(super) fn leaves_for<'a>(
     root: &'a Manifest,
     store: &'a impl Storage,
     cancel: &'a dyn Fn() -> bool,
     prefix: Option<u64>,
+) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
+    selected_leaves(root, store, cancel, prefix, None)
+}
+pub(super) fn selected_leaves<'a>(
+    root: &'a Manifest,
+    store: &'a impl Storage,
+    cancel: &'a dyn Fn() -> bool,
+    prefix: Option<u64>,
+    paths: Option<&'a super::Set<u64>>,
 ) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
     let flat = root.directory.iter().map(|(id, entry)| {
         Ok(Leaf {
@@ -560,6 +562,9 @@ pub(super) fn leaves_for<'a>(
         .collect();
     flat.chain(std::iter::from_fn(move || {
         while let Some((id, name)) = stack.pop() {
+            if paths.is_some_and(|p| !p.contains(&id)) {
+                continue;
+            }
             if cancel() {
                 return Some(Err(Error::Cancelled));
             }

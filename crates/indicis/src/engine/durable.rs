@@ -35,6 +35,8 @@ mod routing;
 pub use routing::*;
 mod pack;
 pub use pack::{StorageHints, pack_snapshot, storage_hints};
+mod secondary;
+pub use secondary::{SecondaryFields, build_secondary};
 mod snapshot;
 pub use snapshot::*;
 mod unified;

@@ -91,7 +91,7 @@ pub fn pack_snapshot(
     Ok(report)
 }
 
-fn read(file: &File, mut offset: u64, mut data: &mut [u8]) -> Result<(), Error> {
+pub(super) fn read(file: &File, mut offset: u64, mut data: &mut [u8]) -> Result<(), Error> {
     while !data.is_empty() {
         #[cfg(unix)]
         let next = std::os::unix::fs::FileExt::read_at(file, data, offset);

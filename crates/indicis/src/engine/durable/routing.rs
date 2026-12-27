@@ -19,7 +19,7 @@ pub(super) const fn marker(id: u64) -> u64 {
     1 << (id + BASE).ilog2()
 }
 
-fn parent(id: u64) -> Option<u64> {
+pub(super) fn parent(id: u64) -> Option<u64> {
     let bit = marker(id);
     (bit > BASE).then(|| ((bit / 2) | ((id + BASE) & (bit / 2 - 1))) - BASE)
 }

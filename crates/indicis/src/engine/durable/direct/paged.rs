@@ -35,6 +35,8 @@ struct RetainedPosting {
 /// precede access checks and must not be exposed to untrusted search clients.
 #[derive(Default, Debug, Serialize)]
 pub struct PagedDiagnostics {
+    /// A generation-bound field index restricted this search.
+    pub secondary: bool,
     /// Why no posting lookup was attempted, if any.
     pub fallback: Option<&'static str>,
     /// Number of posting segments published on the pinned generation.
@@ -261,6 +263,7 @@ fn load_dir_node(
 /// Read-only, exclusive lease on a durable generation. Authorise each search.
 /// Global ranking plans may spill to anonymous temporary files.
 pub struct PagedReader<S: Storage> {
+    secondary: Option<super::super::secondary::Secondary>,
     db: Database<S>,
     pages: Pages,
     dirs: Map<String, CachedDir>,
@@ -285,6 +288,7 @@ impl<S: Storage> PagedReader<S> {
     pub(in crate::engine::durable) fn from_database(db: Database<S>, options: PageOptions) -> Self {
         Self {
             db,
+            secondary: None,
             pages: Pages {
                 options,
                 stats: PageStats::default(),
@@ -335,6 +339,7 @@ impl<S: Storage> PagedReader<S> {
         let Some(latest) = self.db.reload_root(self.lease.as_mut())? else {
             return Ok(self.db.generation());
         };
+        self.secondary = None;
         if self.db.head.version >= 2 {
             let has_tree = self.db.head.directory.values().any(|d| d.tree);
             if !has_tree {
@@ -488,6 +493,15 @@ impl<S: Storage> PagedReader<S> {
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let scratch = std::env::temp_dir();
         let workspace = self.pages.options.workspace;
+        let selection = if let Some(index) = &self.secondary {
+            index.select(&q.filter, workspace / 4, &cancel)?
+        } else {
+            None
+        };
+        if let Some(d) = &mut diagnostics {
+            d.secondary = selection.is_some();
+        }
+        let workspace = workspace - selection.as_ref().map_or(0, |s| s.bytes);
         let mut matches = Matches::new(q, workspace);
         if !is_direct && !self.general_supported(q) {
             matches.runs = Some(Ranking::new(
@@ -541,7 +555,13 @@ impl<S: Storage> PagedReader<S> {
         if self.db.head.version >= 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
             // IPST v1 posting segments first and pruning subtrees via trigram blooms.
-            for leaf in super::super::ranges::leaves(&self.db.head, &self.db.store, &cancel) {
+            for leaf in super::super::ranges::selected_leaves(
+                &self.db.head,
+                &self.db.store,
+                &cancel,
+                None,
+                selection.as_ref().map(|s| &s.paths),
+            ) {
                 let leaf = leaf?;
                 let root = leaf.directory;
                 if !root.all_binary {
@@ -564,7 +584,9 @@ impl<S: Storage> PagedReader<S> {
                 {
                     continue;
                 }
-                let candidates = if use_postings {
+                let candidates = if let Some(selected) = &selection {
+                    Some(selected.docs.get(&leaf.id).ok_or(Error::Invalid)?.clone())
+                } else if use_postings {
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
@@ -1383,5 +1405,28 @@ impl<S: Storage> PagedReader<S> {
             }
             Ok(())
         })
+    }
+}
+
+impl<S: Storage> PagedReader<S> {
+    pub(in crate::engine::durable) fn attach_secondary(
+        &mut self,
+        path: &std::path::Path,
+        fields: crate::SecondaryFields,
+        digest: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        if self.db.head.version != 4 {
+            return Err(Error::Unavailable);
+        }
+        self.secondary = Some(super::super::secondary::Secondary::open(
+            &self.db.store,
+            self.generation(),
+            path,
+            fields,
+            digest,
+            cancel,
+        )?);
+        Ok(())
     }
 }

@@ -27,6 +27,18 @@ pub(super) enum Action {
         expected: u64,
         changes: Changes,
     },
+    BuildSecondary {
+        path: String,
+        destination: String,
+        expected: u64,
+        spec: indicis::SecondaryFields,
+    },
+    AttachSecondary {
+        id: u64,
+        path: String,
+        spec: indicis::SecondaryFields,
+        digest: String,
+    },
     StorageHints {
         path: String,
     },
@@ -625,6 +637,18 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             host,
             indicis::commit_ranges(path, expected, changes, || cancelled(host)),
         ),
+        Action::BuildSecondary {
+            path,
+            destination,
+            expected,
+            spec,
+        } => host.reply(&indicis::build_secondary(
+            path.as_ref(),
+            destination.as_ref(),
+            expected,
+            &spec,
+            || cancelled(host),
+        )?),
         Action::StorageHints { path } => host.reply(&indicis::storage_hints(path)),
         Action::SnapshotCapabilities => host.reply(&indicis::snapshot_capabilities()),
         Action::DescribeSnapshot {
@@ -753,6 +777,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::JournalRanges { .. }
         | Action::RecoverRanges { .. }
         | Action::CommitRanges { .. }
+        | Action::BuildSecondary { .. }
         | Action::StorageHints { .. }
         | Action::SnapshotCapabilities
         | Action::DescribeSnapshot { .. }
@@ -794,6 +819,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
             return register(host, None, Some(view), 1, revision);
         }
         Action::PageCache { id, .. }
+        | Action::AttachSecondary { id, .. }
         | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
         | Action::ReadDiagnostics { id, .. }
@@ -1003,6 +1029,14 @@ fn unified(
             let stats = reader.page_stats().unwrap_or_default();
             drop(guard);
             host.reply(&stats)
+        }
+        Action::AttachSecondary {
+            path, spec, digest, ..
+        } => {
+            reader.attach_secondary(path.as_ref(), spec, &digest, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            host.reply(&generation)
         }
         Action::LookupMany { keys, fields, .. } => {
             #[derive(Serialize)]
