@@ -5,7 +5,7 @@ use indicis::{
 };
 use std::time::Instant;
 fn main() -> Result<(), indicis::Error> {
-    for staged in [false, true] {
+    for staged in ["sync", "prepared", "log"] {
         for hot in [false, true] {
             let dir = tempfile::tempdir().expect("store");
             let tmp = tempfile::tempdir().expect("scratch");
@@ -18,6 +18,7 @@ fn main() -> Result<(), indicis::Error> {
                 || false,
             )?;
             let mut times = Vec::new();
+            let mut ack = Vec::new();
             for n in 1..=12 {
                 let changes = Changes {
                     records: (0..8)
@@ -32,7 +33,11 @@ fn main() -> Result<(), indicis::Error> {
                     delete: vec![],
                 };
                 let t = Instant::now();
-                if staged {
+                if staged == "log" {
+                    indicis::log_ranges(path, n, &changes, || false)?;
+                    ack.push(t.elapsed());
+                    assert_eq!(recover_ranges(path, || false)?, n + 1);
+                } else if staged == "prepared" {
                     journal_ranges(path, n, changes, || false)?;
                     assert_eq!(recover_ranges(path, || false)?, n + 1);
                 } else {
@@ -41,6 +46,10 @@ fn main() -> Result<(), indicis::Error> {
                 times.push(t.elapsed());
             }
             times.sort_unstable();
+            if !ack.is_empty() {
+                ack.sort_unstable();
+                println!("log acknowledgement {:?}", (ack[5] + ack[6]) / 2);
+            }
             let report = verify_snapshot(path, 13, || false)?;
             println!(
                 "staged {staged} hot {hot} median {:?} max {:?} bytes {}",

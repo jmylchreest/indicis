@@ -448,6 +448,8 @@ Rust `storage_hints` and Go `InspectStorage` report positioned access support. T
 
 Use `commit_ranges` or Go `CommitRanges` for synchronous edits. For rebuildable input the existing bulk writer buffers operations until a threshold or explicit flush. Unflushed operations are lost on drop.
 
+For an earlier acknowledgement on a plaintext v4 directory, `log_ranges` or Go `LogRanges` syncs one immutable checksummed batch bound to the current root. The encoded log including its checksum must fit within 64 MiB. Recovery merges the batch and verifies the resulting successor. An acknowledgement confirms logging only. A failed merge requires recovery before another writer can start. Keep a compatible binary and sufficient space available.
+
 For a durable handoff, `journal_ranges` or Go `JournalRanges` writes the changed immutable objects and syncs a pending successor manifest. This reserves the returned generation. Readers continue to see the prior generation. The host calls `recover_ranges` or Go `RecoverRanges` to verify dependencies, publish the successor and remove the journal. Call recovery at startup and after uncertain I/O. It is safe to repeat following publication. With no pending journal it reports the current generation.
 
 Upgrade every writer and maintenance process first. A pending journal blocks new exclusive writers, including collection. Only one successor can be pending. Protect the entire directory and never copy a journal between stores. Recovery verifies the entire successor and may take time on large collections. This mode defers visibility and adds verification cost. It still performs the range rewrites before returning. Use a host worker to schedule publication and existing budgeted compaction separately.

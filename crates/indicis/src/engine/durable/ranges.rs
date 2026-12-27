@@ -467,11 +467,21 @@ fn apply_ranges(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let mut store = FileStore::open(path)?;
+    let store = FileStore::open(path)?;
     if latest(&store, &cancel)? != expected {
         return Err(Error::Expired);
     }
-    let head = upgrade::read(&mut store, expected, &cancel)?;
+    apply_locked(store, expected, next, changes, journal, &cancel)
+}
+fn apply_locked(
+    mut store: FileStore,
+    expected: u64,
+    next: u64,
+    changes: Changes,
+    journal: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<u64, Error> {
+    let head = upgrade::read(&mut store, expected, cancel)?;
     let mut touched = Map::<u64, Edits>::new();
     for row in changes.records {
         head.weights.check_record(&row)?;
@@ -498,7 +508,7 @@ fn apply_ranges(
 
     let mut writer = Writer {
         db: Database::from_manifest(store, head, Options::default()),
-        cancel: &cancel,
+        cancel,
     };
     for (id, edits) in touched {
         let old = writer.db.head.ranges.remove(&id);
@@ -655,6 +665,21 @@ pub fn recover_ranges(path: impl AsRef<Path>, cancel: impl Fn() -> bool) -> Resu
     if current == 0 {
         return Err(Error::Unavailable);
     }
+    let logged = store.contains(LOG)?;
+    if logged && !store.contains(PENDING)? {
+        let bytes = store.get(LOG)?;
+        let (digest, payload) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
+        if Sha256::digest(payload)[..] != *digest {
+            return Err(Error::Invalid);
+        }
+        let (base, changes): ([u8; 32], Changes) =
+            serde_json::from_slice(payload).map_err(|_| Error::Invalid)?;
+        if Sha256::digest(store.get(&generation(current))?.as_slice())[..] != base {
+            return Err(Error::Expired);
+        }
+        let next = current.checked_add(1).ok_or(Error::Limit)?;
+        apply_locked(store.share()?, current, next, changes, true, &cancel)?;
+    }
     if !store.contains(PENDING)? {
         return Ok(current);
     }
@@ -677,6 +702,89 @@ pub fn recover_ranges(path: impl AsRef<Path>, cancel: impl Fn() -> bool) -> Resu
     } else {
         store.create(&name, &bytes)?;
     }
+    // Keep the edit log through verification and durable publication. Either
+    // marker blocks ordinary writers if recovery stops between removals.
+    if logged {
+        store.remove(LOG)?;
+    }
     store.remove(PENDING)?;
     Ok(next)
+}
+
+pub(super) const LOG: &str = "pending-edits-v1";
+
+/// Sync a single bounded batch of v4 edits before rewriting any range.
+/// Call [`recover_ranges`] to merge and publish. Only the committed state is visible.
+/// # Errors
+/// Rejects unsupported stores, invalid edits, conflicts, cancellation and I/O errors.
+pub fn log_ranges(
+    path: impl AsRef<Path>,
+    expected: u64,
+    changes: &Changes,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
+    if expected == 0 {
+        return Err(Error::Invalid);
+    }
+    let next = expected.checked_add(1).ok_or(Error::Limit)?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let mut store = FileStore::open(path)?;
+    if latest(&store, &cancel)? != expected {
+        return Err(Error::Expired);
+    }
+    let root = store.get(&generation(expected))?;
+    let head = super::decode_root(&root, expected)?;
+    if head.version != 4 || store.base.is_some() {
+        return Err(Error::Unavailable);
+    }
+    for row in &changes.records {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        head.weights.check_record(row)?;
+        if binary::encode(&[row])?.len() as u64 > super::LIMIT {
+            return Err(Error::Limit);
+        }
+    }
+    for key in &changes.delete {
+        if key.namespace.is_empty()
+            || key.namespace.len() > 256
+            || key.id.is_empty()
+            || key.id.len() > 1024
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    let base: [u8; 32] = Sha256::digest(root.as_slice()).into();
+    let mut bytes = Zeroizing::new(vec![0; 32]);
+    serde_json::to_writer(LogBuffer(&mut bytes), &(base, changes)).map_err(|e| {
+        if e.is_io() {
+            Error::Limit
+        } else {
+            Error::Invalid
+        }
+    })?;
+    let digest = Sha256::digest(&bytes[32..]);
+    bytes[..32].copy_from_slice(&digest);
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    store.create(LOG, &bytes)?;
+    Ok(next)
+}
+
+struct LogBuffer<'a>(&'a mut Vec<u8>);
+impl std::io::Write for LogBuffer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().saturating_add(buf.len()) as u64 > super::LIMIT {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

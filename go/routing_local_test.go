@@ -185,6 +185,26 @@ func TestJournalRanges(t *testing.T) {
 	}
 }
 
+func TestLogRanges(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, e := (NativeClient{}).CreateWriter(ctx, path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	db.Close()
+	if n, e := CommitRanges(ctx, path, 1, Changes{}); n != 2 || e != nil {
+		t.Fatal(n, e)
+	}
+	changes := Changes{Records: []Record{{Namespace: "ns", ID: "1", Text: "new"}}}
+	if n, e := LogRanges(ctx, path, 2, changes); n != 3 || e != nil {
+		t.Fatal(n, e)
+	}
+	if n, e := RecoverRanges(ctx, path); n != 3 || e != nil {
+		t.Fatal(n, e)
+	}
+}
+
 func TestSecondary(t *testing.T) {
 	ctx := context.Background()
 	path := t.TempDir()

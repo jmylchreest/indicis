@@ -14,6 +14,11 @@ pub(super) enum Action {
         path: String,
         expected: u64,
     },
+    LogRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+    },
     JournalRanges {
         path: String,
         expected: u64,
@@ -623,6 +628,14 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     }
     match action {
         Action::WalkRecords { path, expected } => walk_records(host, &path, expected),
+        Action::LogRanges {
+            path,
+            expected,
+            changes,
+        } => reply_ranges(
+            host,
+            indicis::log_ranges(path, expected, &changes, || cancelled(host)),
+        ),
         Action::JournalRanges {
             path,
             expected,
@@ -779,6 +792,7 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
         Action::WalkRecords { .. }
+        | Action::LogRanges { .. }
         | Action::JournalRanges { .. }
         | Action::RecoverRanges { .. }
         | Action::CommitRanges { .. }

@@ -52,3 +52,50 @@ fn published_or_pending() {
     assert!(!pending.exists());
     assert_eq!(stage(1), Err(Error::Expired));
 }
+
+#[test]
+fn logged_edits_replay_after_reopen() {
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    let tmp = tempfile::tempdir().expect("scratch");
+    import_stream(
+        path,
+        Weights::default(),
+        [Ok(Record::new("n", "1", "old"))],
+        tmp.path(),
+        || false,
+    )
+    .expect("import");
+    let changes = Changes {
+        records: vec![Record::new("n", "2", "new")],
+        delete: vec![indicis::Key {
+            namespace: "n".into(),
+            id: "1".into(),
+        }],
+    };
+    assert_eq!(indicis::log_ranges(path, 1, &changes, || false), Ok(2));
+    assert!(matches!(FileStore::open(path), Err(Error::Cancelled)));
+    let log = path.join("pending-edits-v1");
+    let bytes = std::fs::read(&log).expect("read");
+    std::fs::write(&log, &bytes[..33]).expect("truncate");
+    assert_eq!(recover_ranges(path, || false), Err(Error::Invalid));
+    std::fs::write(&log, bytes).expect("restore");
+    assert_eq!(recover_ranges(path, || false), Ok(2));
+    assert!(!log.exists());
+    let mut db = indicis::Database::open(
+        FileStore::open(path).expect("writer"),
+        indicis::Options::default(),
+    )
+    .expect("db");
+    let count = db
+        .walk_records(
+            2,
+            || false,
+            |r| {
+                assert_eq!(r.id, "2");
+                Ok(())
+            },
+        )
+        .expect("walk");
+    assert_eq!(count, 1);
+}

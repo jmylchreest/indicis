@@ -112,3 +112,9 @@ func runRanges(ctx context.Context, action, path string, expected uint64, change
 	}
 	return 0, ErrInvalid
 }
+
+// LogRanges syncs one pending v4 batch before merging. Call RecoverRanges
+// to publish it. Readers see the prior committed state until publication.
+func LogRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
+	return runRanges(ctx, "log_ranges", path, expected, changes)
+}

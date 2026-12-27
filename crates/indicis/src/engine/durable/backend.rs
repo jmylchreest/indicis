@@ -149,7 +149,7 @@ impl FileStore {
     /// Fails when a lease is held or the directory is unavailable.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
         let store = Self::lock_for_recovery(root.as_ref())?;
-        if store.contains(super::ranges::PENDING)? {
+        if store.contains(super::ranges::PENDING)? || store.contains(super::ranges::LOG)? {
             return Err(Error::Cancelled);
         }
         Ok(store)

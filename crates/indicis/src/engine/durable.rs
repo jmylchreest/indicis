@@ -29,7 +29,7 @@ pub use partition::*;
 pub mod postings;
 mod ranges;
 mod resident;
-pub use ranges::{commit_ranges, journal_ranges, recover_ranges};
+pub use ranges::{commit_ranges, journal_ranges, log_ranges, recover_ranges};
 pub use ranges::{import_stream, import_stream_with_leaf_rows};
 mod routing;
 pub use routing::*;
