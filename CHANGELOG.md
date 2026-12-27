@@ -33,6 +33,8 @@
 
 ### Changed
 
+- Ranked imports [reuse common text prefixes](docs/benchmarks/skew.md#shared-prefix-optimisation) when indexing records with varying suffixes. Existing indexes and readers remain compatible.
+
 - Durable ranked generations can exceed four million rows. Upgrade all readers and maintenance tools before crossing that boundary. See [capacity and resource limits](docs/capacity.md).
 - Writers retire fingerprints for replaced blocks and stream weighted posting pages to reduce memory use.
 
