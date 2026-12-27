@@ -72,6 +72,15 @@ fn sparse_posting_projection_preserves_original_page_positions() {
     assert!(want.total > 30);
     db.publish_postings().expect("publish");
     reader.refresh().expect("refresh");
+    let legacy = run(&mut reader);
+    assert_eq!(legacy.total, want.total);
+    assert_eq!(
+        serde_json::to_value(legacy.hits).expect("hits"),
+        serde_json::to_value(&want.hits).expect("hits")
+    );
+    db.publish_weighted_pages(db.generation(), 32)
+        .expect("upgrade");
+    reader.refresh().expect("refresh");
     let got = run(&mut reader);
     assert_eq!(got.total, want.total);
     assert_eq!(
@@ -256,6 +265,7 @@ fn immutable_reader_never_lists_writes_or_advances() {
 
 #[derive(Clone)]
 struct CountingStore {
+    fail_post: std::sync::Arc<std::sync::atomic::AtomicBool>,
     inner: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     dir_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -265,6 +275,7 @@ struct CountingStore {
 impl CountingStore {
     fn new() -> Self {
         Self {
+            fail_post: std::sync::Arc::default(),
             inner: std::sync::Arc::default(),
             reads: std::sync::Arc::default(),
             dir_reads: std::sync::Arc::default(),
@@ -310,6 +321,9 @@ impl indicis::Storage for CountingStore {
             .ok_or(Error::Unavailable)
     }
     fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        if name.starts_with("post-") && self.fail_post.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Unavailable);
+        }
         let mut map = self.inner.lock().expect("lock");
         if map.contains_key(name) {
             return Err(Error::AlreadyExists);
@@ -1775,7 +1789,12 @@ fn failed_lease_advance_keeps_the_readers_generation() {
 
 #[test]
 fn bounded_publication_preserves_results_across_partial_generations() {
-    for weighted in [false, true] {
+    for (weighted, runs) in [(false, false), (true, false), (true, true)] {
+        let publish = if runs {
+            Database::<CountingStore>::publish_weighted_pages
+        } else {
+            Database::<CountingStore>::publish_postings_batch
+        };
         let store = CountingStore::new();
         let mut weights = Weights::default();
         if weighted {
@@ -1803,8 +1822,9 @@ fn bounded_publication_preserves_results_across_partial_generations() {
             )
             .expect("reader");
             ["alpha", "alpha beta", "absent", "changed"].map(|term| {
+                let q = Request::literal(term);
                 let result = reader
-                    .search_until(&Request::literal(term), |_, id| id != "2", || false)
+                    .search_until(&q, |_, id| id != "2", || false)
                     .expect("query");
                 (
                     result.total,
@@ -1813,11 +1833,18 @@ fn bounded_publication_preserves_results_across_partial_generations() {
             })
         };
         let before = results();
+        let mut grouped = Request::literal("alpha");
+        grouped.group = Some("title".into());
+        let groups = db.search(&grouped, |_, _| true).expect("group").groups;
         let first = db.generation();
-        assert_eq!(db.publish_postings_batch(first, 0), Err(Error::Invalid));
-        let partial = db.publish_postings_batch(first, 1).expect("partial");
+        assert_eq!(publish(&mut db, first, 0), Err(Error::Invalid));
+        let partial = publish(&mut db, first, 1).expect("partial");
         assert_eq!(partial, first + 1);
-        assert_eq!(db.publish_postings_batch(first, 1), Err(Error::Cancelled));
+        assert_eq!(
+            db.search(&grouped, |_, _| true).expect("group").groups,
+            groups
+        );
+        assert_eq!(publish(&mut db, first, 1), Err(Error::Cancelled));
         assert_eq!(results(), before);
         drop(db);
         let mut db = Database::open(store.clone(), Options::default()).expect("resume");
@@ -1838,7 +1865,7 @@ fn bounded_publication_preserves_results_across_partial_generations() {
         assert_eq!(expected[3].0, 1);
         let mut steps = 0;
         loop {
-            let next = db.publish_postings_batch(g, 4).expect("resume publication");
+            let next = publish(&mut db, g, 4).expect("resume publication");
             assert_eq!(results(), expected);
             if next == g {
                 break;
@@ -1853,4 +1880,69 @@ fn bounded_publication_preserves_results_across_partial_generations() {
         db.publish_postings().expect("full publication");
         assert_eq!(results(), expected);
     }
+}
+
+#[test]
+fn weighted_snapshot_and_damaged_pages() -> Result<(), Error> {
+    let src = tempfile::tempdir().expect("source");
+    let dst = tempfile::tempdir().expect("copy");
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let mut db = Database::import(
+        FileStore::open(src.path())?,
+        weights,
+        Options::default(),
+        vec![Record::new("n", "id", "abcdef")],
+    )?;
+    let g = db.publish_weighted_pages(db.generation(), 1)?;
+    drop(db);
+    indicis::export_snapshot(src.path(), dst.path(), g, || false)?;
+    indicis::verify_snapshot(dst.path(), g, || false)?;
+    let mut count = 0;
+    for file in std::fs::read_dir(dst.path()).expect("list") {
+        let file = file.expect("file");
+        if file.file_name().to_string_lossy().starts_with("plist-") {
+            let bytes = std::fs::read(file.path()).expect("read");
+            std::fs::write(file.path(), b"broken").expect("damage");
+            assert!(indicis::verify_snapshot(dst.path(), g, || false).is_err());
+            std::fs::write(file.path(), bytes).expect("restore");
+            count += 1;
+        }
+    }
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
+fn interrupted_weighted_publication_retries_verified_pages() -> Result<(), Error> {
+    use std::sync::atomic::Ordering;
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options::default(),
+        vec![Record::new("n", "id", "abcdef")],
+    )?;
+    let g = db.generation();
+    store.fail_post.store(true, Ordering::Relaxed);
+    assert_eq!(db.publish_weighted_pages(g, 1), Err(Error::Unavailable));
+    drop(db);
+    let mut db = Database::open(store.clone(), Options::default())?;
+    assert_eq!(db.generation(), g);
+    store.fail_post.store(false, Ordering::Relaxed);
+    let damage = || {
+        let mut files = store.inner.lock().expect("files");
+        files
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("plist-"))
+            .expect("orphan")
+            .1[0] ^= 1;
+    };
+    damage();
+    assert_eq!(db.publish_weighted_pages(g, 1), Err(Error::Invalid));
+    damage();
+    assert_eq!(db.publish_weighted_pages(g, 1)?, g + 1);
+    Ok(())
 }

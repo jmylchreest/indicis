@@ -33,10 +33,10 @@ The on-disk encoding is unchanged.
 - [Generation summaries](pages.md) are optional. The writer can skip a
   catalogue when the frequency column would exceed one 64 MiB object or
   the decoded inputs exceed 512 MiB. Exact queries can do more work.
-- Weighted posting construction currently rejects more than 64 MiB of
-  encoded lists plus dictionary and header **per bucket**, even when
-  list data would be published in separate pages. This limits publication
-  of the accelerator. The latest primary generation remains readable.
+- Default weighted posting publication limits each bucket to 64 MiB of
+  encoded lists, dictionary and header. [IMFP3](weighted-pages.md) lets
+  writers opt into bounded runs and separate dictionary pages. Its
+  per-bucket document count remains a u32.
 - Direct searches have a 512 MiB candidate block budget. Paged reads
   allow a working set smaller than the collection. High-cardinality
   grouping, exact counts and wide result windows may exhaust workspace.

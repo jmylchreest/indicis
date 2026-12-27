@@ -2,11 +2,13 @@
 //! Keep the sorted dictionary packed even while cached. Each seven-byte entry
 //! holds three literal bytes and the absolute end of one delta-varint list.
 //! Scores, field boundaries and permissions remain the exact verifier's job.
+mod runs;
 use super::{
     Cursor, Error, LIMIT, PostingEntry, Storage, Zeroizing, codec, posting_id, read_varint,
     write_varint,
 };
 use crate::{Record, Weights};
+pub(in crate::engine::durable) use runs::Runs;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 
@@ -199,13 +201,25 @@ impl Segment {
         let mut c = Cursor(&raw);
         let magic = c.fixed::<5>()?;
         let paged = &magic == PAGED;
-        if (!paged && &magic != MAGIC)
+        if (!paged && &magic != MAGIC && &magic != runs::MAGIC)
             || c.u32()? != entry.doc_count
             || c.u32()? != entry.term_count
         {
             return Err(Error::Invalid);
         }
         let terms = entry.term_count as usize;
+        if &magic == runs::MAGIC {
+            let segment = Self {
+                raw,
+                docs: entry.doc_count,
+                paged: false,
+                compressed: entry.compressed,
+                end: 0,
+                terms,
+            };
+            segment.validate_runs()?;
+            return Ok(Some(segment));
+        }
         if terms > c.0.len() / STRIDE {
             return Err(Error::Invalid);
         }
@@ -243,8 +257,8 @@ impl Segment {
         self.raw.capacity()
     }
 
-    pub(in crate::engine::durable) const fn current(&self) -> bool {
-        self.paged || self.end - (HEADER + self.terms * STRIDE) <= PAGE
+    pub(in crate::engine::durable) fn current(&self) -> bool {
+        self.runs() || self.paged || self.end - (HEADER + self.terms * STRIDE) <= PAGE
     }
 
     pub(in crate::engine::durable) fn retain_pages(&self, live: &mut BTreeSet<String>) {
@@ -333,6 +347,9 @@ impl Segment {
         workspace: usize,
         reads: &mut usize,
     ) -> Result<Option<Vec<u32>>, Error> {
+        if self.runs() {
+            return self.candidates(store, terms, workspace, reads);
+        }
         let mut lists = Vec::new();
         for gram in terms.iter().flat_map(|t| t.as_bytes().windows(3)) {
             let bytes = self.list(gram)?;

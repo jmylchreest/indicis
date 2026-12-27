@@ -53,3 +53,25 @@ func TestBoundedPostingsResume(t *testing.T) {
 		t.Fatal(got.Total, err)
 	}
 }
+
+func TestPublishWeightedPages(t *testing.T) {
+	ctx := context.Background()
+	c := NativeClient{Weights: map[string]any{"fields": map[string]int{"text": 1, "title": 2}}}
+	db, err := c.CreateWriter(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st, err := db.Commit(ctx, 1, Changes{Records: []Record{{Namespace: "n", ID: "id", Text: "example"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := db.PublishWeightedPages(ctx, st.Generation, 1)
+	if err != nil || next.Generation != st.Generation+1 {
+		t.Fatal(next, err)
+	}
+	done, err := db.PublishWeightedPages(ctx, next.Generation, 1)
+	if err != nil || done.Generation != next.Generation {
+		t.Fatal(done, err)
+	}
+}

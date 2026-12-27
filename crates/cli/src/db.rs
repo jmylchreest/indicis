@@ -75,6 +75,7 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   routing DIR                 Show current partition IDs and counts
   split DIR EXPECTED LEAF     Split one leaf and enable adaptive routing
   merge DIR EXPECTED PARENT   Merge two leaf siblings
+  weighted-pages DIR EXPECTED BUCKETS  Publish IMFP3 weighted postings
   compact DIR EXPECTED        Rewrite live records
   rollback DIR EXPECTED N     Restore generation N
   recover DIR EXPECTED N      Recover from a damaged head using generation N
@@ -163,6 +164,7 @@ pub fn execute(mut args: impl Iterator<Item = OsString>, input: impl BufRead) ->
         ("routing", []) => emit(&db.routing()),
         ("split", [n, id]) => emit(&db.split_partition(number(n)?, number(id)?)?),
         ("merge", [n, id]) => emit(&db.merge_partition(number(n)?, number(id)?)?),
+        ("weighted-pages", [n, b]) => emit(&db.publish_weighted_pages(number(n)?, number(b)?)?),
         ("compact", [n]) => emit(&db.compact(number(n)?)?),
         ("rollback", [n, target]) => emit(&db.rollback(number(n)?, number(target)?)?),
         ("gc", [n, keep]) => emit(&db.collect(number(n)?, number(keep)?, false)?),

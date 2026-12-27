@@ -4,6 +4,7 @@
 
 ### Added
 
+- Rust, Go and CLI writers can [publish weighted postings](docs/weighted-pages.md) exceeding 64 MiB per bucket using opt-in IMFP3 pages. Upgrade readers and maintenance tools first.
 - Rust, Go and CLI hosts can opt into [version 4 range commits](docs/range-commits.md) to page ranked routing metadata and edit only affected ranges. Upgrade all storage tools first.
 - Rust, Go and CLI hosts can [describe and verify retained snapshots](docs/snapshot-contract.md) with versioned object references, checked lengths and reader capability negotiation.
 - Rust, Go and CLI hosts can [place ranked partitions across file stores](docs/placement.md), cap replica transfers and retry verified copies during search.

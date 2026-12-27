@@ -202,7 +202,7 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 	var n int
 	var err error
 	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
-	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_postings_batch" || req.Action == "publish_directory" || req.Action == "split_partition" || req.Action == "merge_partition" || req.Action == "partition_summaries") {
+	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_weighted_pages" || req.Action == "publish_postings_batch" || req.Action == "publish_directory" || req.Action == "split_partition" || req.Action == "merge_partition" || req.Action == "partition_summaries") {
 		if err := check(); err != nil {
 			return Result{}, DatabaseStats{}, err
 		}
@@ -284,6 +284,16 @@ func (d *Database) PublishPostings(ctx context.Context, expected uint64) (Databa
 // This requires native support. Older libraries reject the action rather
 // than silently performing an unbounded publication.
 func (d *Database) PublishPostingsBatch(ctx context.Context, expected uint64, buckets int) (DatabaseStats, error) {
+	return d.publishBatch(ctx, expected, buckets, "publish_postings_batch")
+}
+
+// PublishWeightedPages opts into IMFP3 for weighted databases. Upgrade all
+// readers first. Repeat until the returned generation no longer advances.
+func (d *Database) PublishWeightedPages(ctx context.Context, expected uint64, buckets int) (DatabaseStats, error) {
+	return d.publishBatch(ctx, expected, buckets, "publish_weighted_pages")
+}
+
+func (d *Database) publishBatch(ctx context.Context, expected uint64, buckets int, action string) (DatabaseStats, error) {
 	if buckets < 1 {
 		return DatabaseStats{}, ErrInvalid
 	}
@@ -291,7 +301,7 @@ func (d *Database) PublishPostingsBatch(ctx context.Context, expected uint64, bu
 		d.state.writer.Lock()
 		defer d.state.writer.Unlock()
 	}
-	_, s, err := d.run(ctx, dbRequest{Action: "publish_postings_batch", Expected: expected, Buckets: buckets})
+	_, s, err := d.run(ctx, dbRequest{Action: action, Expected: expected, Buckets: buckets})
 	return s, err
 }
 
