@@ -65,3 +65,58 @@ python3 scripts/skew-capacity.py target/release/indicis --rows 20000
 Hot edits measured 13.130/22.034 ms p50/p95 and added 389,924 bytes. Uniform edits measured 14.662/31.488 ms and added 3,450,003 bytes. The broad query took 66.361 ms hot and 33.142 ms uniform. Locality reduced write cost while the broad query remained sensitive to skew.
 
 The range probe pruned 1,023 of 1,024 partitions with four workers, reading one directory and one block (80 decoded bytes). A 64-byte edit added nine files totalling 6,578 bytes. The import probe took 0.2545 s for repeated text, 0.2743 s for unique suffixes and 0.4108 s for diverse text. These are local partition results. Multi-host scaling, power-loss durability and cold-cache latency still need separate qualification.
+
+## Follow-up qualification
+
+These Linux measurements use the same commands above plus the hot-leaf probe below. Some capacity runs overlapped compilation and other filesystem activity. Timings describe this host under load. Compare counts, bytes and exact result checks first. The probes use synthetic inputs.
+
+### Multiple indexes and publication
+
+The 32,768-row field probe took 14.163 ms scanning and 0.849 ms indexed with lazy reads. The corresponding budgeted times were 10.124 and 0.290 ms. Blocks visited fell from 99 to 15. A one-row commit with posting reuse took 26.414 ms and produced the same digest as a separate 50.324 ms full index build. Both paths still write all posting bytes. The coordinated commit test attaches two indexes in decreasing selectivity, checks at most two block visits, compares results with a scan and compares both digests with independent rebuilds.
+
+### Grouped log
+
+For twelve batches of eight changes, full recovery after the final batch took 152.354 ms scattered and 29.732 ms hot. Including all acknowledgements, the totals were 171.649 and 41.995 ms respectively. Median acknowledgements were 1.528 and 1.008 ms. The trusted-base variant took 129.191 and 49.348 ms in total. Another run showed substantial filesystem jitter. There is no consistent latency win for trusted-base recovery. Keep full verification by default. The grouped workload publishes one successor. Per-batch publication advances the generation twelve times and offers different visibility.
+
+### Read budgets
+
+A pack with 114 objects has a 9,120-byte table. With no table reservation the host provider made 448 range requests per repeat batch. With a 16 KiB ceiling it made 113. Directory and block verification still run on every cold read. On local files lazy batch medians were 2.233 ms on demand and 2.267 ms preloaded. The request reduction alone does not justify enabling preloading by default.
+
+### Hot leaves
+
+Run `cargo run --locked --release -p indicis --example hot_probe`. Each store starts with 32,768 records. One key is replaced 21 times. Wide rows start with 256 deterministic hexadecimal characters. The key is always replaced with short revision text. Added bytes are logical file lengths including retained generations. The first edit includes splitting. Later edits use the resulting tree.
+
+| Input | Row target | First edit added bytes | Following 20 added bytes | Median following edit |
+| --- | ---: | ---: | ---: | ---: |
+| Short | 4,096 | 4,401 | 87,813 | 10.15 ms |
+| Short | 256 | 23,262 | 143,972 | 11.09 ms |
+| Short | 64 | 34,786 | 94,328 | 13.09 ms |
+| Wide | 4,096 | 20,659 | 413,401 | 53.65 ms |
+| Wide | 256 | 282,923 | 1,429,321 | 26.48 ms |
+| Wide | 64 | 304,009 | 295,942 | 13.33 ms |
+
+For wide records a 64-row target reduced subsequent edit bytes by 28%. The first split still outweighed those savings across the measured run. Smaller leaves added overhead on short records. Keep the 4,096-row default and measure the actual edit distribution before splitting.
+
+### Failure and maintenance checks
+
+The restart test exits during replay. A separate test injects cancellation at each successive callback and recovers twice. The mixed mutation test compares 576 operations across twelve published generations against an independent map. These tests exercise recovery and process interruption. Device power loss, disk-full recovery and platform-specific flush guarantees need separate tests.
+
+An 80-edit Go maintenance run on 5,000 rows completed 80 publications while two readers made 19,547 reads. Read p50/p95/p99 measured 0.030/0.121/9.485 ms. Collection respected a pinned reader and reclaimed 7,930,565 bytes after release. The test checked the latest marker after reopening. Repeat with `INDICIS_SOAK_EDITS=80 INDICIS_SOAK_ROWS=5000 go test -tags indicis_local -count=1 -run '^TestMaintenanceSoak$' -v .` in the Go module with the matching local native build.
+
+### Million-row broad queries
+
+`python3 scripts/shard-capacity.py target/release/indicis 1000000 80` originally failed to return a total with 64 MiB query workspace. The paged frequency map charged 96 bytes plus text per distinct value, which exceeded that budget even before accounting for text. The revised path shares the timeline dictionary, compares complete strings and charges pooled string capacity plus 40 bytes per entry for metadata. Workspace is a planning estimate. It does not bound process RSS. The dictionary uses 32-bit ordinals and exact counting still scales with distinct text.
+
+Both reruns checked the generation, one million matches and a known edited key. On the shared test host, hot edits added 436,978 bytes and measured 106.811/309.291 ms p50/p95. Uniform edits added 4,684,350 bytes and measured 54.236/204.758 ms. The broad query took 1.989 s hot and 3.004 s uniform. The runs overlapped substantial filesystem work. Repeat on isolated hardware for latency comparisons.
+
+`python3 scripts/skew-capacity.py target/release/indicis --rows 100000` checked exact totals, unique counts and top hits for identical, related and diverse text. Import user CPU times were 0.691, 1.027 and 1.801 seconds. Stored bytes were 658,330, 1,450,603 and 12,107,899 respectively. The paged regression test also checks the same complete response for 6,145 distinct texts in 512 KiB and 4 MiB workspaces, plus explicit limit failure at 64 KiB.
+
+### Large manifest migration
+
+Run `python3 scripts/range-capacity.py target/release/indicis 14` on Linux. The fixture has 16,384 possible slots and hits the manifest byte limit before populating all of them. The CLI rejected a manifest one byte over 64 MiB without publishing and upgraded the exact-limit input. Generation three stored 212,860,995 bytes across 56,991 objects with a 2,709-byte root. The 66-byte edit added 13 files and 7,289 bytes. The four-worker query pruned 13,545 of 13,546 populated partitions, visited one directory and one block and decoded 82 bytes.
+
+The initial upgrade took 372.619 seconds with other work on the same device. A four-row addition took 0.377 seconds, full verification took 28.529 seconds, and the later single edit took 5.795 seconds. Repeat partition requests took 1.859 and 0.145 seconds. These results warrant a migration rehearsal with the intended filesystem and concurrent workload. The small root alone gives no guarantee about publication latency or filesystem metadata costs.
+
+### Native profiles
+
+On this Linux x86-64 host the default standalone native build measured 9,602,208 bytes before compression. The separately remapped `scripts/build-purego` builds with `INDICIS_DEVICE_HINTS=1` measured 3,010,442 gzip bytes for `INDICIS_ENGINES=scan`, 3,028,055 for `terms,equality` and 3,038,839 for `default`. The scan profile saves less than 1% here, because the native ABI still includes durable storage, history and static readers. The Rust durable feature now uses the same hash table dependency as timeline indexing. A core-only build continues to omit it.

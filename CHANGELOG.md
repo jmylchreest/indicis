@@ -4,6 +4,11 @@
 
 ### Added
 
+- Paged searches share the compact string dictionary with timeline indexing to track exact text frequencies in less workspace. Local Go library builds can select resident engines and device hints independently. The standalone Rust durable module omits flate2 unless gzip or another module needs it.
+- Rust and Go can [commit matching field indexes](docs/embedded.md#coordinated-field-file-publication), reuse unchanged postings and plan across several attached indexes. Place field outputs outside the store directory to avoid collisions with storage metadata.
+- [Grouped range edits](docs/embedded.md#deferred-range-publication) support durable coalescing and optional smaller leaves for hot updates. Rust adds a pending key view and recovery against a verified base.
+- Rust pack readers can preload the immutable object table within a separate [byte budget](docs/embedded.md#immutable-snapshot-packs).
+
 - Paged readers can [limit primary and auxiliary pages separately](docs/embedded.md#independent-retention-limits) and report directory activity and rows examined.
 - [Field indexes](docs/embedded.md#generation-bound-field-indexes) narrow exact keyword, numeric and composite filters on paged v4 generations.
 - [Deferred range publication](docs/embedded.md#deferred-range-publication) reserves a single durable successor for explicit verification and recovery in Rust and Go.
