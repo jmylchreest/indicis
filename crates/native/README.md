@@ -6,7 +6,12 @@ The [internal Go transport](../../go/internal/native) selects a compressed libra
 
 ## Updating libraries
 
-Run `./scripts/build-purego` at the repository root on each target, or pass a Rust target triple with a compatible linker configured. Use the same locked source revision for all five files in `go/internal/native/lib`. Include these files in the Go release commit. The platform CI jobs exercise the packaged copies with CGO disabled. Linux and macOS additionally exercise a fresh local build.
+The Go SDK selects five platform modules published separately in
+`jmylchreest/indicis-go`. For local changes run `scripts/build-purego`
+with INDICIS_LIB_DIR set to a build directory and use a Go workspace
+to select that archive, as in the [CI job](../../.github/workflows/ci.yml).
+For an unpublished test bundle use `scripts/package-candidate` and the
+[testing instructions](../../docs/candidate.md).
 
 | Go target | Rust target |
 | --- | --- |
@@ -16,16 +21,13 @@ Run `./scripts/build-purego` at the repository root on each target, or pass a Ru
 | darwin/arm64 | aarch64-apple-darwin |
 | windows/amd64 | x86_64-pc-windows-gnullvm |
 
-For release builds use Linux amd64 with Rust 1.97.1, the Rust standard libraries for all five targets, the official Zig 0.17.1 distribution and LLVM tools on PATH. The [CI job](../../.github/workflows/ci.yml) pins and verifies the Zig archive. Run [the packaging script](../../scripts/package-purego) from the root. It invokes the [Zig linker adapter](../../scripts/zig-link) for each target.
-
-```sh
-./scripts/package-purego
-./scripts/package-purego --check
-```
-
-The first command updates the packaged libraries. The second rebuilds into a separate directory and fails on any missing, extra or different file. A host-only development build can change the packaged bytes. Regenerate with the pinned tools before committing.
-
-Run `(cd go && CGO_ENABLED=0 go test -count=1 ./...)`. See [runtime requirements](../../docs/embedded.md#embedded-rust-with-cgo-disabled) and [benchmark instructions](../../docs/static.md#benchmark-static-indexing).
+For release builds use Linux amd64 with Rust 1.97.1, the Rust standard libraries for all five targets, the official Zig 0.17.1 distribution and LLVM tools on PATH. The [native workflow](../../.github/workflows/publish-native-libs.yml)
+can build the five targets in dry-run mode. It creates the candidate
+manifest. After publishing the native modules, update native-release.json
+and the Go requirements and checksums. Verify the matching source revision
+with `scripts/package-purego --check` before tagging the SDK. The
+[verification workflow](../../.github/workflows/verify-native.yml)
+also compares the downloaded module bytes.
 
 ## Resident frames
 

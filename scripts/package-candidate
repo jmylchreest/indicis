@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Produce a local test distribution without changing published module pins.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test -z "$(git status --porcelain)" || { echo 'Commit changes before packaging' >&2; exit 1; }
+version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="indicis"))')
+revision=$(git rev-parse HEAD)
+name=indicis-$version
+out="$PWD/target/candidates/$revision"
+mkdir -p "$out"
+stage=$(mktemp -d "$out/build.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+dest="$stage/$name"
+mkdir "$dest"
+export RUSTUP_TOOLCHAIN=1.97.1
+unset INDICIS_PROFILE INDICIS_ENGINES INDICIS_DEVICE_HINTS INDICIS_RANKED_CODECS
+export INDICIS_LIB_DIR="$stage/native"
+scripts/package-purego
+INDICIS_ZIG=1 INDICIS_RANKED_CODECS=1 INDICIS_LIB_DIR="$stage/ranked" \
+    scripts/build-purego x86_64-unknown-linux-gnu
+cargo package --locked -p indicis --target-dir target
+cp "target/package/$name.crate" "$dest/"
+git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md docs/embedded.md | tar -x -C "$dest"
+cp docs/candidate.md "$dest/README.md"
+printf '%s\n' "$revision" >"$dest/REVISION"
+cd "$dest"
+printf 'go 1.22\n\nuse ./go\nuse ./embed/go\n' >go.work
+for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+    dir="lib/$platform"
+    module="github.com/jmylchreest/indicis-go/$dir"
+    mkdir -p "$dir"
+    cp "$INDICIS_LIB_DIR/$platform.gz" "$dir/lib.gz"
+    printf 'module %s\n\ngo 1.21\n' "$module" >"$dir/go.mod"
+    printf 'package %s\n\nimport _ "embed"\n\n//go:embed lib.gz\nvar Library []byte\n' "$platform" >"$dir/lib.go"
+    printf 'replace %s => ./%s\n' "$module" "$dir" >>go.work
+done
+mkdir -p ranked/linux_amd64
+cp lib/linux_amd64/{lib.go,go.mod} ranked/linux_amd64/
+cp "$stage/ranked/linux_amd64.gz" ranked/linux_amd64/lib.gz
+sed 's|=> ./lib/linux_amd64|=> ./ranked/linux_amd64|' go.work >go-ranked.work
+find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+cd "$stage"
+tar -czf "$name.tar.gz" "$name"
+mv "$name.tar.gz" "$out/"
+cd "$out"
+sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+echo "$out/$name.tar.gz"

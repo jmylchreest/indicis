@@ -20,7 +20,7 @@ ranked-codecs = ["indicis/lz4", "indicis/gzip"]
 device-hints = ["indicis/device-hints"]
 
 [dependencies]
-indicis = { default-features = false, features = ["durable","static","segments"], path = "../indicis", version = "0.2.0" }
+indicis = { default-features = false, features = ["durable","static","segments"], path = "../indicis", version = "0.3.0-rc.1" }
 zeroize.workspace = true
 serde_json.workspace = true
 serde.workspace = true

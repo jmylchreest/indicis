@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0-rc.1
+
 ### Added
 
 - Rust and Go can build [compact ordered covers](docs/embedded.md#compact-ordered-covers) with direct key access and shared labels. Existing writers keep their original format.
