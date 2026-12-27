@@ -11,11 +11,12 @@ import (
 
 // CheckpointOptions groups separately synced batches into one visible generation.
 type CheckpointOptions struct {
-	Packed   bool          // store small objects in shared files, requires hard links and compatible readers
-	Parallel bool          // allow two independent ranges to be constructed concurrently
-	Batches  int           // 1..65536 durable groups
-	Bytes    int           // at least GroupOptions.Bytes and at most 63 MiB
-	Interval time.Duration // positive, up to one minute after the first sync
+	InlineJournal bool          // replace a single coalesced journal on each durable receipt
+	Packed        bool          // store small objects in shared files, requires hard links and compatible readers
+	Parallel      bool          // allow two independent ranges to be constructed concurrently
+	Batches       int           // 1..65536 durable groups
+	Bytes         int           // at least GroupOptions.Bytes and at most 63 MiB
+	Interval      time.Duration // positive, up to one minute after the first sync
 }
 
 // GroupOptions bounds each of the active and waiting batches.
@@ -79,7 +80,14 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 		"journalled": o.Journalled,
 	}
 	if c := o.Checkpoint; c != nil {
-		req["checkpoint"] = map[string]any{"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval, "incremental": o.Incremental, "parallel": c.Parallel, "packed": c.Packed}
+		mode := "segmented"
+		if c.InlineJournal {
+			mode = "inline"
+		}
+		req["checkpoint"] = map[string]any{
+			"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval,
+			"incremental": o.Incremental, "parallel": c.Parallel, "packed": c.Packed, "journal_mode": mode,
+		}
 	}
 	_, err := native.DatabaseCall(context.Background(), req, &w.id)
 	if err != nil {
@@ -227,6 +235,8 @@ type GroupStats struct {
 	PeakBacklog     uint64 `json:"peak_backlog"`
 	PeakQueueBytes  uint64 `json:"peak_queue_bytes"`
 	QueueNS         uint64 `json:"queue_ns"`
+	JournalFiles    uint64 `json:"journal_files"`
+	JournalBytes    uint64 `json:"journal_bytes"`
 	JournalGroups   uint64 `json:"journal_groups"`
 	JournalNS       uint64 `json:"journal_ns"`
 	StageNS         uint64 `json:"stage_ns"`

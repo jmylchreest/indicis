@@ -617,3 +617,70 @@ store retained 38% more bytes by length while occupying 48% fewer
 allocated file blocks on this volume. A copied snapshot drops retired
 members. Measure both figures over longer update and retention cycles
 before enabling packing for space-sensitive workloads.
+
+## Inline checkpoint journals
+
+Use `python3 scripts/checkpoint-capacity.py target/release/examples/update_probe inline`
+after a release build. Both modes use packed checkpoint objects, one
+construction worker and full verification. The probe compares segmented
+journals with atomic replacement of a single coalesced journal in the
+same alternating sequence as the packing probe. Each 128-edit pass
+checks every record against the expected state after flush.
+
+Idle and load rows combine eight passes each on the shared Linux host,
+in idle, load, load and idle order. The competitor uses the same 4 KiB
+file sync loop as the construction probe. The checkpoint limit was
+four groups, 8 MiB and one second. One scattered baseline pass hit
+nine generations and a 3.4-second maximum receipt time. The other
+63 passes published eight generations each. Whole-run peak RSS ranged
+from 19,184 to 20,816 KiB.
+
+The large rows use a separate `inline-large` run without a deliberate
+competitor. Those rows combine four passes each, with 4,096 extra
+repeated text bytes per edit and up to 16 groups per checkpoint.
+Both payload size and checkpoint size changed. Compare journals within
+each row pair.
+
+Throughput includes flush. Receipt is the mean of per-pass p95s from
+submission through receipt in ms. Groups, file installations and KiB
+are per-pass journal averages including replacements. Stage, directory
+sync and journalling are cumulative ms averaged across passes. Directory
+sync overlaps both other timers. Inline journal time includes decoding
+and coalescing. Segmented journal time starts after encoding.
+
+| Run | Keys | Journal | Edits/s | Receipt ms | Groups | Files | KiB | Stage | Dir sync | Journal ms |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle | scattered | segmented | 261 | 66 | 32 | 64 | 18.2 | 159.0 | 181.3 | 191.1 |
+| idle | scattered | inline | 374 | 45 | 32 | 32 | 36.7 | 154.8 | 94.8 | 85.8 |
+| idle | hot | segmented | 187 | 119 | 32 | 64 | 17.9 | 175.4 | 358.0 | 292.5 |
+| idle | hot | inline | 267 | 54 | 32 | 32 | 26.7 | 140.7 | 195.3 | 158.3 |
+| load | scattered | segmented | 148 | 168 | 32 | 64 | 18.2 | 401.7 | 403.3 | 322.1 |
+| load | scattered | inline | 265 | 72 | 32 | 32 | 36.7 | 204.0 | 150.1 | 135.1 |
+| load | hot | segmented | 480 | 34 | 32 | 64 | 17.9 | 75.6 | 93.3 | 89.3 |
+| load | hot | inline | 598 | 27 | 32 | 32 | 26.7 | 75.9 | 61.0 | 46.2 |
+| large | scattered | segmented | 581 | 10 | 32 | 64 | 536.2 | 103.8 | 49.5 | 85.3 |
+| large | scattered | inline | 677 | 9 | 32 | 32 | 4463.5 | 99.4 | 29.3 | 63.4 |
+| large | hot | segmented | 111 | 350 | 32 | 64 | 535.4 | 71.8 | 547.4 | 1017.2 |
+| large | hot | inline | 381 | 45 | 32 | 32 | 1021.0 | 43.4 | 150.9 | 251.9 |
+
+The inline journal halved file installations and improved measured
+throughput. Storage stalls varied widely between passes. For large
+scattered edits, inline journal bytes grew 8.3 times for a 17% throughput
+gain. Keep segmented logging as the default and evaluate both write
+volume and tail latency on the intended storage.
+
+## Reclaiming retired pack members
+
+Run `target/release/examples/update_probe compact` for the same 32,768-row
+fixture as the packed read comparison. After collection, pin the head,
+preview and apply compaction using surviving names, then confirm the
+next preview finds no work. The probe checks the generation digest
+against an unpacked export and reads all 128 changed keys.
+
+The Linux run selected 21 packs with 351 surviving members. Preview
+took 4.4 ms and application took 67 ms. Combined selected file lengths
+fell from 284,630 to 189,710 bytes. Across the store, lengths fell from
+469,222 to 374,302 bytes and allocated blocks from 1,499,136 to 1,404,928
+bytes. The equivalent loose export used 338,926 bytes by length and
+2,904,064 bytes by allocation. These measurements exclude directory
+metadata. Hard-linked overlays can retain the old files separately.

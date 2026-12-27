@@ -91,6 +91,7 @@ struct Queue {
 }
 #[derive(Default)]
 struct Shared {
+    inline: bool,
     monitor: Arc<Monitor>,
     verification: Verification,
     #[cfg(test)]
@@ -131,6 +132,7 @@ impl GroupWriter {
             options,
             Verification::Full,
             CheckpointLayout::default(),
+            false,
         )
     }
 
@@ -154,6 +156,7 @@ impl GroupWriter {
             options,
             Verification::Incremental,
             CheckpointLayout::default(),
+            false,
         )
     }
 
@@ -191,6 +194,32 @@ impl GroupWriter {
         incremental: bool,
         layout: CheckpointLayout,
     ) -> Result<Self, Error> {
+        Self::checkpoint(path.as_ref(), expected, options, incremental, layout, false)
+    }
+
+    /// Atomically replace a single coalesced journal per checkpoint slot.
+    /// Best for small groups. The same bounds and verification contract
+    /// apply as for [`Self::open_with_layout`].
+    /// # Errors
+    /// Rejects non-checkpoint policies and all errors of [`Self::open`].
+    pub fn open_inline(
+        path: impl AsRef<Path>,
+        expected: u64,
+        options: GroupOptions,
+        incremental: bool,
+        layout: CheckpointLayout,
+    ) -> Result<Self, Error> {
+        Self::checkpoint(path.as_ref(), expected, options, incremental, layout, true)
+    }
+
+    fn checkpoint(
+        path: &Path,
+        expected: u64,
+        options: GroupOptions,
+        incremental: bool,
+        layout: CheckpointLayout,
+        inline: bool,
+    ) -> Result<Self, Error> {
         if !matches!(
             options.policy,
             GroupPolicy::Checkpointed { .. } | GroupPolicy::AsyncCheckpointed { .. }
@@ -202,7 +231,7 @@ impl GroupWriter {
         } else {
             Verification::Full
         };
-        Self::start(path.as_ref(), expected, options, verification, layout)
+        Self::start(path, expected, options, verification, layout, inline)
     }
 
     fn start(
@@ -211,6 +240,7 @@ impl GroupWriter {
         options: GroupOptions,
         verification: Verification,
         layout: CheckpointLayout,
+        inline: bool,
     ) -> Result<Self, Error> {
         if expected == 0
             || !(1..=65536).contains(&options.requests)
@@ -251,6 +281,7 @@ impl GroupWriter {
             super::super::snapshot::verify_pending(store.share()?, head.clone(), None, &|| false)?;
         }
         let shared = Arc::new(Shared {
+            inline,
             monitor: Arc::new(Monitor::new(layout)),
             verification,
             queue: Mutex::new(Queue {
@@ -557,7 +588,7 @@ fn publish(
     if policy == GroupPolicy::Journalled {
         let root = store.get(&generation(current))?;
         let start = std::time::Instant::now();
-        super::write_log(
+        let bytes = super::write_log(
             store,
             super::log_base(&root),
             &changes,
@@ -566,7 +597,7 @@ fn publish(
             &|| false,
         )?;
         if let Some(m) = &store.monitor {
-            m.logged(next, start);
+            m.logged(next, start, 1, bytes);
         }
         respond(Ok(next));
         super::recover_locked(store.share()?, current, verification, &|| false)

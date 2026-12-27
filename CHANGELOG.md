@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go writers can [coalesce small checkpoint journals](docs/embedded.md#inline-checkpoint-journals) before each durable receipt and report journal file and byte counts. [Pack compaction](docs/embedded.md#compacting-checkpoint-packs) can reclaim retired members after collection without changing generation identities.
+
 - Rust and Go checkpoint writers can [pack small immutable objects](docs/embedded.md#packed-checkpoint-objects) into shared files to reduce file syncs. This opt-in layout requires hard links and updated readers. Writer statistics distinguish physical files from logical objects.
 
 - Rust and Go [checkpoint writers](docs/embedded.md#checkpoint-limits) can build two independent ranges concurrently. Writer statistics now report routing, leaf reads, encoding, compression and immutable file sync costs.

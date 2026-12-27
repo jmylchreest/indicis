@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -545,6 +546,7 @@ func TestCheckpointGroups(t *testing.T) {
 	opts.Pipelined = true
 	opts.Checkpoint.Parallel = true
 	opts.Checkpoint.Packed = true
+	opts.Checkpoint.InlineJournal = true
 	opts.Bytes = 512
 	opts.Requests = 8
 	opts.Delay = time.Minute
@@ -579,12 +581,97 @@ func TestCheckpointGroups(t *testing.T) {
 		t.Fatal(e)
 	}
 	stats, e := async.Stats()
-	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.ObjectFiles == 0 || stats.ObjectFiles >= stats.Objects || stats.ObjectBytes == 0 || stats.ObjectNS < stats.ObjectSyncNS || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 {
+	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.JournalFiles != 2 || stats.JournalBytes == 0 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.ObjectFiles == 0 || stats.ObjectFiles >= stats.Objects || stats.ObjectBytes == 0 || stats.ObjectNS < stats.ObjectSyncNS || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 {
 		t.Fatal(stats, e)
 	}
 	for _, ticket := range []*GroupTicket{a, b} {
 		if _, e = ticket.Wait(); e != nil {
 			t.Fatal(e)
 		}
+	}
+	if e = async.Close(); e != nil {
+		t.Fatal(e)
+	}
+	entries, e := os.ReadDir(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if report, e := CompactPacks(ctx, dir, names, false); e != nil || report.Packs != 0 {
+		t.Fatal(report, e)
+	}
+	if _, e := CompactPacks(cancelled, dir, names, true); !errors.Is(e, context.Canceled) {
+		t.Fatal(e)
+	}
+
+}
+
+func TestCompactPacks(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	client := NativeClient{}
+	db, err := client.CreateWriter(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if _, err = CommitRanges(ctx, dir, 1, Changes{}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := client.OpenGroupWriter(ctx, dir, 2, GroupOptions{
+		Requests: 1, Bytes: 65536, Journalled: true,
+		Checkpoint: &CheckpointOptions{Packed: true, InlineJournal: true, Batches: 1, Bytes: 65536, Interval: time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var edits Changes
+	for i := 0; i < 128; i++ {
+		edits.Records = append(edits.Records, Record{Namespace: "n", ID: strconv.Itoa(i), Text: "before"})
+	}
+	if _, err = w.Commit(ctx, edits); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	edits.Records = edits.Records[:1]
+	edits.Records[0].Text = "after"
+	if _, err = CommitRanges(ctx, dir, 3, edits); err != nil {
+		t.Fatal(err)
+	}
+	db, err = OpenWriter(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Collect(ctx, 4, 1, true)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := VerifySnapshot(ctx, dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	plan, err := CompactPacks(ctx, dir, names, false)
+	if err != nil || plan.Packs == 0 || plan.BeforeBytes <= plan.AfterBytes {
+		t.Fatal(plan, err)
+	}
+	if applied, e := CompactPacks(ctx, dir, names, true); e != nil || applied != plan {
+		t.Fatal(applied, e)
+	}
+	if after, e := VerifySnapshot(ctx, dir, 4); e != nil || before.RootDigest != after.RootDigest {
+		t.Fatal(after, e)
 	}
 }

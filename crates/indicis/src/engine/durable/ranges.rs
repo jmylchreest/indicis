@@ -41,7 +41,7 @@ enum Node {
     },
 }
 
-const LOG_STAGE: &str = "staged-edits-v1-";
+pub(super) const LOG_STAGE: &str = "staged-edits-v1-";
 pub(super) fn journal_object(name: &str) -> bool {
     content_name(name, "wal-")
         || content_name(name, "wal-a-")
@@ -1090,13 +1090,17 @@ fn decode_log(
     if bytes.starts_with(wal::MAGIC) {
         return wal::replay(store, root, bytes, cancel);
     }
+    decode_inline(bytes, &log_base(root))
+}
+
+fn decode_inline(bytes: &[u8], binding: &[u8; 32]) -> Result<Changes, Error> {
     let (digest, payload) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
     if Sha256::digest(payload)[..] != *digest {
         return Err(Error::Invalid);
     }
     let (base, changes): ([u8; 32], Changes) =
         serde_json::from_slice(payload).map_err(|_| Error::Invalid)?;
-    if Sha256::digest(root)[..] != base {
+    if *binding != base {
         return Err(Error::Expired);
     }
     Ok(changes)
@@ -1257,7 +1261,7 @@ fn write_log(
     replace: bool,
     name: &str,
     cancel: &dyn Fn() -> bool,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let mut bytes = Zeroizing::new(vec![0; 32]);
     serde_json::to_writer(LogBuffer(&mut bytes), &(base, changes)).map_err(|e| {
         if e.is_io() {
@@ -1272,11 +1276,11 @@ fn write_log(
         return Err(Error::Cancelled);
     }
     if replace {
-        replace_log(store, LOG, &bytes, cancel)?;
+        replace_log(store, name, &bytes, cancel)?;
     } else {
         store.create(name, &bytes)?;
     }
-    Ok(())
+    Ok(bytes.len())
 }
 
 fn replace_log(

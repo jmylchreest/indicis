@@ -1,7 +1,9 @@
 //! Each logical name links to one bounded, synced pack. Existing reachability
 //! and reader leases protect its inode through the final surviving name.
+mod compact;
 use super::{Error, File, FileStore, Read, Zeroizing, fs, io};
 use crate::engine::durable::{directory, pack, ranges, valid_block};
+pub use compact::*;
 use std::time::Instant;
 
 pub(super) const MAGIC: &[u8; 8] = b"IOBJ0001";
@@ -18,7 +20,9 @@ pub(super) fn packed(file: &mut File) -> Result<bool, Error> {
     Ok(&prefix == MAGIC)
 }
 
-pub(super) fn member(file: File, size: u64, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+pub(super) fn member(file: File, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    // A concurrent compactor may have swapped the path after the type check.
+    let size = file.metadata().map_err(io)?.len();
     pack::Pack::member(file, size, COUNT as u64, MAX_BYTES as u64, name)
 }
 

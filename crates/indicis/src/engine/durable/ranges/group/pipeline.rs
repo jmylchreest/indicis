@@ -149,11 +149,11 @@ impl Shared {
                         slot(next),
                         &|| false,
                     );
-                    if logged.is_ok() {
-                        self.monitor.logged(next, start);
+                    if let Ok(bytes) = logged {
+                        self.monitor.logged(next, start, 1, bytes);
                     }
                     for reply in batch.replies {
-                        let _ = reply.send(logged.map(|()| next));
+                        let _ = reply.send(logged.map(|_| next));
                     }
                     logged?;
                     drop(batch.changes);

@@ -19,7 +19,16 @@ pub(super) struct Writer {
 }
 impl Writer {
     pub(super) fn new(parent: &Path, magic: &[u8]) -> Result<Self, Error> {
-        let mut file = NamedTempFile::new_in(parent).map_err(io)?;
+        let mut file = if magic.is_empty() {
+            NamedTempFile::new_in(parent)
+        } else {
+            // Reuse the orphan namespace collected under the writer lease.
+            tempfile::Builder::new()
+                .prefix(super::ranges::LOG_STAGE)
+                .rand_bytes(16)
+                .tempfile_in(parent)
+        }
+        .map_err(io)?;
         file.write_all(magic).map_err(io)?;
         Ok(Self {
             file,

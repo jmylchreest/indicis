@@ -1,10 +1,40 @@
-//! One immutable segment per receipt group. Only the descriptor and segment
-//! references accumulate on disk. Replay merges records once per checkpoint.
+//! A checkpoint keeps either immutable receipt segments or a single
+//! atomically replaced journal bound to its predecessor.
 use super::super::{LOG, WalBudget, log_base, recover_locked, wal};
 use super::{Batch, Error, FileStore, GroupOptions, Receipt, Shared, Storage, generation};
 use std::time::{Duration, Instant};
 
 impl Shared {
+    fn inline_group(
+        &self,
+        store: &mut FileStore,
+        log: &str,
+        next: u64,
+        digest: &[u8; 32],
+        batch: &Batch,
+        previous: Option<&super::super::WalReceipt>,
+    ) -> Result<super::super::WalReceipt, Error> {
+        use super::super::{WalReceipt, coalesce, decode_inline, write_log};
+        let start = Instant::now();
+        let merged;
+        let (changes, bytes, batches) = if let Some(prior) = previous {
+            let old = decode_inline(&store.get(log)?, digest)?;
+            merged = coalesce(old, &batch.changes);
+            (&merged, prior.bytes, prior.batches)
+        } else {
+            (&batch.changes, 0, 0)
+        };
+        let installed = write_log(store, *digest, changes, previous.is_some(), log, &|| false)?;
+        self.monitor.logged(next, start, 1, installed);
+        // Charge pre-merge admission bytes, even when a replacement cancels
+        // earlier work. The ordinary checkpoint bounds still force progress.
+        Ok(WalReceipt {
+            generation: next,
+            bytes: bytes + batch.bytes as u64,
+            batches: batches + 1,
+        })
+    }
+
     fn following(
         &self,
         mut options: GroupOptions,
@@ -73,11 +103,13 @@ impl Shared {
                 LOG
             };
             let mut deadline = None;
+            let mut previous = None;
             let through = loop {
-                let logged =
-                    wal::append_locked(store, log, next, &digest, &batch.changes, budget, &|| {
-                        false
-                    });
+                let logged = if self.inline {
+                    self.inline_group(store, log, next, &digest, &batch, previous.as_ref())
+                } else {
+                    wal::append_locked(store, log, next, &digest, &batch.changes, budget, &|| false)
+                };
                 for reply in batch.replies {
                     let _ = reply.send(logged.as_ref().map(|r| r.generation).map_err(|e| *e));
                 }
@@ -97,6 +129,7 @@ impl Shared {
                     next_batch = Some(following);
                     break target;
                 }
+                previous = Some(receipt);
                 batch = following;
             };
             if let Some(send) = jobs {

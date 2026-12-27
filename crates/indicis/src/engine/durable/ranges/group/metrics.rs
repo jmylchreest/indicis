@@ -17,6 +17,10 @@ pub struct GroupStats {
     pub queue_ns: u64,
     /// Durable groups journalled.
     pub journal_groups: u64,
+    /// New journal files and descriptor replacements synced before receipts.
+    pub journal_files: u64,
+    /// Encoded bytes installed for journal receipts, including replacements.
+    pub journal_bytes: u64,
     /// Journal file installation and sync, including descriptor updates.
     pub journal_ns: u64,
     /// Constructing immutable objects and staging the successor.
@@ -110,13 +114,21 @@ impl Monitor {
         *value = value.saturating_add(elapsed(start));
         drop(state);
     }
-    pub(in super::super::super) fn logged(&self, next: u64, start: Instant) {
+    pub(in super::super::super) fn logged(
+        &self,
+        next: u64,
+        start: Instant,
+        files: u64,
+        bytes: usize,
+    ) {
         let mut state = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.first.entry(next).or_insert_with(Instant::now);
         state.stats.journal_groups += 1;
+        state.stats.journal_files = state.stats.journal_files.saturating_add(files);
+        state.stats.journal_bytes = state.stats.journal_bytes.saturating_add(bytes as u64);
         state.stats.journal_ns = state.stats.journal_ns.saturating_add(elapsed(start));
     }
     pub(in super::super::super) fn visible(&self, next: u64, start: Instant) {

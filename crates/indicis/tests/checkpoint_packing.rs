@@ -106,7 +106,21 @@ fn transfer_and_collect_shared_files() -> Result<(), Error> {
         drop(lease);
         db.collect(3, 1, true)?;
         assert!(!src.join("commit-2").exists());
-        verify_snapshot(src, 3, || false)?;
+        drop(db);
+        let pinned = store.acquire_lease(3)?;
+        let digest = verify_snapshot(src, 3, || false)?.root_digest;
+        let names = store.list()?;
+        let compact = |apply| indicis::compact_packs(src, &names, apply, || false);
+        let plan = compact(false)?;
+        assert!(plan.packs > 0 && plan.before_bytes > plan.after_bytes);
+        assert_eq!(
+            indicis::compact_packs(src, &names, true, || true),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(compact(true)?, plan);
+        assert_eq!(compact(false)?.packs, 0);
+        assert_eq!(verify_snapshot(src, 3, || false)?.root_digest, digest);
+        drop(pinned);
         search(src, 3, 127)?;
         search(exported.path(), 2, 128)?;
         search(&pack, 2, 128)?;

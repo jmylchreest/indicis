@@ -7,6 +7,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod objects;
+pub use objects::{PackCompaction, compact_packs};
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
@@ -159,7 +160,7 @@ impl FileStore {
         if objects::eligible(name) && m.len() >= 8 {
             let mut file = File::open(self.read_path(name)?).map_err(io)?;
             if objects::packed(&mut file)? {
-                return Ok(objects::member(file, m.len(), name)?.len() as u64);
+                return Ok(objects::member(file, name)?.len() as u64);
             }
         }
         Ok(m.len())
@@ -338,7 +339,7 @@ impl Storage for FileStore {
             data.resize(8, 0);
             file.read_exact(&mut data).map_err(io)?;
             if data.as_slice() == objects::MAGIC {
-                return objects::member(file, meta.len(), name);
+                return objects::member(file, name);
             }
         }
         file.take(LIMIT + 1 - data.len() as u64)

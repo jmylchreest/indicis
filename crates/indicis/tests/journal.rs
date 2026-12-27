@@ -694,3 +694,31 @@ fn wait_releases_partially_filled_group() -> Result<(), Error> {
     assert_eq!(second.wait()?, 3);
     Ok(())
 }
+
+#[test]
+fn inline_checkpoints_charge_repeated_edits_and_reject_damage() -> Result<(), Error> {
+    use indicis::{CheckpointLayout, GroupWriter};
+    let dir = group_fixture()?;
+    let path = dir.path();
+    let change = || group_edit("replace");
+    let bytes = 2 * serde_json::to_vec(&change()).expect("payload").len();
+    let options = checkpoint_options(8, bytes, std::time::Duration::from_secs(60));
+    let writer = GroupWriter::open_inline(path, 1, options, false, CheckpointLayout::default())?;
+    for generation in [2, 2, 3] {
+        assert_eq!(writer.commit(change())?, generation);
+    }
+    let stats = writer.stats();
+    assert_eq!((stats.journal_groups, stats.journal_files), (3, 3));
+    assert!(stats.journal_bytes > 0);
+    let log = path.join("pending-edits-v1");
+    let original = std::fs::read(&log).expect("read");
+    std::fs::write(&log, b"bad").expect("damage");
+    assert_eq!(writer.commit(change()), Err(Error::Invalid));
+    assert_eq!(writer.flush(), Err(Error::Invalid));
+    drop(writer);
+    assert!(recover_ranges(path, || false).is_err());
+    assert_eq!(FileStore::open_readonly(path)?.latest_generation()?, 2);
+    std::fs::write(log, original).expect("restore");
+    assert_eq!(recover_ranges(path, || false)?, 3);
+    Ok(())
+}

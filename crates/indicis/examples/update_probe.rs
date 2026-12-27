@@ -10,8 +10,10 @@ fn main() -> Result<(), indicis::Error> {
     }
     match std::env::args().nth(1).as_deref() {
         Some("sustained-wait") => return sustained(true, false),
-        Some("construction" | "workers" | "packing") => return sustained(true, true),
-        Some("packing-reads") => return packing_reads(),
+        Some("construction" | "workers" | "packing" | "inline" | "inline-large") => {
+            return sustained(true, true);
+        }
+        Some("packing-reads" | "compact") => return packing_reads(),
         Some("pairs") => return pairs(None, 4096),
         Some("verify") => return pairs(Some(indicis::GroupPolicy::Journalled), 4096),
         Some("verify-pipeline") => return pairs(Some(indicis::GroupPolicy::Pipelined), 4096),
@@ -420,7 +422,9 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
     let mut head = 1;
     let mut expected = std::collections::BTreeMap::new();
     let mut revision = 0;
-    let packing = std::env::args().nth(1).as_deref() == Some("packing");
+    let large = std::env::args().nth(1).as_deref() == Some("inline-large");
+    let inline = large || std::env::args().nth(1).as_deref() == Some("inline");
+    let packing = inline || std::env::args().nth(1).as_deref() == Some("packing");
     let workers = packing || std::env::args().nth(1).as_deref() == Some("workers");
     for hot in [false, true] {
         let modes = if construction {
@@ -445,18 +449,33 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
             let alternate = workers && matches!(index, 1 | 2 | 4 | 7);
             let layout = indicis::CheckpointLayout {
                 parallel: alternate && !packing,
-                packed: alternate && packing,
+                packed: inline || alternate && packing,
             };
-            let policy = if workers { batched(4) } else { policy };
+            let policy = if workers {
+                batched(if large { 16 } else { 4 })
+            } else {
+                policy
+            };
             let mut edits = Vec::new();
             for i in 0..128 {
                 revision += 1;
                 let id = if hot { i % 8 } else { i * 797 % 131_072 }.to_string();
-                let text = format!("revision {revision}");
+                let mut text = format!("revision {revision}");
+                if large {
+                    text.push_str(&"x".repeat(4096));
+                }
                 expected.insert(id.clone(), text.clone());
                 edits.push(Record::new("n", id, text));
             }
-            head = stream_writes(path, head, policy, hot, &edits, wait, layout)?;
+            head = stream_writes(
+                path,
+                head,
+                policy,
+                hot,
+                &edits,
+                wait,
+                (layout, inline && alternate),
+            )?;
             verify_snapshot(path, head, || false)?;
             let mut db = indicis::Database::open(
                 indicis::FileStore::open(path)?,
@@ -490,7 +509,7 @@ fn stream_writes(
     hot: bool,
     edits: &[Record],
     wait: bool,
-    layout: indicis::CheckpointLayout,
+    (layout, inline): (indicis::CheckpointLayout, bool),
 ) -> Result<u64, indicis::Error> {
     use indicis::{Error, GroupOptions, GroupTicket, GroupWriter};
     let options = GroupOptions {
@@ -499,7 +518,10 @@ fn stream_writes(
         delay: std::time::Duration::from_millis(1),
         policy,
     };
-    let writer = if layout.parallel || layout.packed {
+    let writer = if inline {
+        print!("inline ");
+        GroupWriter::open_inline(path, head, options, false, layout)?
+    } else if layout.parallel || layout.packed {
         print!(
             "{} ",
             if layout.parallel {
@@ -661,15 +683,21 @@ fn packing_reads() -> Result<(), indicis::Error> {
         false,
         &edits,
         true,
-        CheckpointLayout {
-            packed: true,
-            parallel: false,
-        },
+        (
+            CheckpointLayout {
+                packed: true,
+                parallel: false,
+            },
+            false,
+        ),
     )?;
     let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
     db.collect(head, 1, true)?;
     drop(db);
     let digest = indicis::export_snapshot(path, loose.path(), head, || false)?.root_digest;
+    if std::env::args().nth(1).as_deref() == Some("compact") {
+        measure_compaction(path, head)?;
+    }
     let keys: Vec<_> = edits
         .into_iter()
         .map(|row| Key {
@@ -717,5 +745,23 @@ fn packing_reads() -> Result<(), indicis::Error> {
             }
         }
     }
+    Ok(())
+}
+
+fn measure_compaction(path: &std::path::Path, head: u64) -> Result<(), indicis::Error> {
+    use indicis::{FileStore, Storage, compact_packs};
+    let store = FileStore::open_readonly(path)?;
+    let _lease = store.acquire_lease(head)?;
+    let names = store.list()?;
+    #[cfg(unix)]
+    footprint(path);
+    let start = Instant::now();
+    let report = compact_packs(path, &names, false, || false)?;
+    let preview = start.elapsed();
+    let start = Instant::now();
+    assert_eq!(compact_packs(path, &names, true, || false)?, report);
+    let applied = start.elapsed();
+    assert_eq!(compact_packs(path, &names, false, || false)?.packs, 0);
+    println!("{report:?} preview {preview:?} apply {applied:?}");
     Ok(())
 }

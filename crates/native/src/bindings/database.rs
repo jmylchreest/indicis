@@ -27,8 +27,18 @@ pub(super) struct GroupConfig {
     checkpoint: Option<CheckpointConfig>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JournalMode {
+    #[default]
+    Segmented,
+    Inline,
+}
+
 #[derive(Deserialize)]
 struct CheckpointConfig {
+    #[serde(default)]
+    journal_mode: JournalMode,
     #[serde(default)]
     parallel: bool,
     #[serde(default)]
@@ -115,6 +125,11 @@ pub(super) enum Action {
         expected: u64,
         changes: Changes,
         rows: usize,
+    },
+    CompactPacks {
+        path: String,
+        names: Vec<String>,
+        apply: bool,
     },
     ConfigurePages {
         path: String,
@@ -861,6 +876,11 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
     match action {
+        Action::CompactPacks { path, names, apply } => {
+            host.reply(&indicis::compact_packs(path, &names, apply, || {
+                cancelled(host)
+            })?)
+        }
         Action::ConfigurePages { path, pages } => {
             indicis::configure_pages(path, &pages)?;
             host.reply(&true)
@@ -1033,6 +1053,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CommitRanges { .. }
         | Action::CommitIndexed { .. }
         | Action::CommitSplit { .. }
+        | Action::CompactPacks { .. }
         | Action::ConfigurePages { .. }
         | Action::ConfigureBlockRows { .. }
         | Action::BuildCover { .. }
@@ -1675,9 +1696,12 @@ fn open_group(
     expected: u64,
     options: indicis::GroupOptions,
     incremental: bool,
-    layout: Option<indicis::CheckpointLayout>,
+    layout: Option<(indicis::CheckpointLayout, JournalMode)>,
 ) -> Result<indicis::GroupWriter, Error> {
-    if let Some(layout) = layout {
+    if let Some((layout, mode)) = layout {
+        if matches!(mode, JournalMode::Inline) {
+            return indicis::GroupWriter::open_inline(path, expected, options, incremental, layout);
+        }
         indicis::GroupWriter::open_with_layout(path, expected, options, incremental, layout)
     } else if incremental {
         indicis::GroupWriter::open_incremental(path, expected, options)
@@ -1716,9 +1740,14 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
             if checkpointed != checkpoint.is_some() || (checkpointed && !journalled) {
                 return Err(Error::Invalid);
             }
-            let layout = checkpoint.as_ref().map(|c| indicis::CheckpointLayout {
-                parallel: c.parallel,
-                packed: c.packed,
+            let layout = checkpoint.as_ref().map(|c| {
+                (
+                    indicis::CheckpointLayout {
+                        parallel: c.parallel,
+                        packed: c.packed,
+                    },
+                    c.journal_mode,
+                )
             });
             let incremental = incremental || checkpoint.as_ref().is_some_and(|c| c.incremental);
             if (pipeline || incremental) && !journalled {

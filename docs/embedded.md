@@ -526,9 +526,9 @@ are unavailable during pipeline recovery.
 #### Checkpoint limits
 
 Use this policy when multiple acknowledged groups can share a visibility
-boundary. A group can contain several submissions. Every group receives a
-durable acknowledgement after the segmented journal and its descriptor are
-synced. The worker merges all groups in admission order at publication.
+boundary. A group can contain several submissions. By default, every group receives
+a durable acknowledgement after its journal segment and descriptor are
+synced. The worker merges those groups in admission order at publication.
 A later edit can overwrite an earlier acknowledged value before any reader
 sees that value. Receipts name the reserved generation and cannot serve as
 unique edit IDs.
@@ -564,8 +564,8 @@ interval, flush or shutdown. It may publish early when the next group's
 pre-merge size would exceed the remaining space. The interval excludes
 time to complete I/O, replay, verification and publication. The byte
 limit bounds encoded payload. Decoded records, queue memory, descriptors
-and immutable files consume additional space. Recovery uses the existing
-segmented journal format. The policy supports incremental verification
+and immutable files consume additional space. The default journal uses
+immutable segments. The policy supports incremental verification
 in both serial and background modes.
 
 For background construction, use `GroupPolicy::AsyncCheckpointed` with
@@ -630,6 +630,39 @@ binary encoding, codec work, record block installation and fingerprints.
 Object counts and bytes cover newly installed immutable files, excluding
 journals and publication markers. Object time includes file sync. These
 measurements overlap and can exceed elapsed stage time.
+
+#### Inline checkpoint journals
+
+For small checkpoints, Rust `GroupWriter::open_inline(path, generation,
+options, incremental, layout)` takes the same arguments as
+`open_with_layout`. In Go set `CheckpointOptions.InlineJournal` to true.
+This option works with both checkpoint policies, independently of object
+packing, verification and parallel construction.
+
+The first group creates a journal. Each subsequent group validates the
+previous checksum and predecessor binding, merges edits in admission
+order, syncs a replacement and atomically installs it. The same directory
+barrier as other journal writes precedes acknowledgement. The byte limit
+counts the original submissions even if later edits overwrite them.
+Flush still waits for publication. A failed receipt may cover durable work.
+Recover before deciding what to retry.
+
+The serial journal uses the existing single-log encoding. Each background
+slot can now contain that encoding instead of a segmented descriptor.
+Its first 32 bytes are the SHA-256 of the remaining JSON tuple containing
+the predecessor binding and coalesced changes. The first slot binds the
+published root. A following slot binds the exact previous journal bytes.
+Use a recovery build supporting inline slots before enabling background
+inline journalling. Recovery recognises each slot independently.
+
+Compare `journal_files` and `journal_bytes` (Go `JournalFiles` and
+`JournalBytes`) through flush. These count file installations and encoded
+bytes for acknowledged groups, including descriptor replacements.
+They exclude publication, retirement and background anchor updates.
+Inline mode reduces file syncs but repeatedly decodes and rewrites live
+edits. With distinct keys the total bytes can grow quadratically in the
+number of groups per checkpoint. Keep the segmented default for large
+or long-running checkpoints. See the [journal comparison](benchmarks/modular-storage.md#inline-checkpoint-journals).
 
 #### Packed checkpoint objects
 
@@ -697,6 +730,32 @@ retains its existing format. An ordinary object has no envelope.
 The executable vector in `backend/objects.rs` constructs the expected
 bytes independently for payloads `abc` and `defg` at offsets 8 and 11
 with the table at 15. Run `cargo test -p indicis --lib framing_and_independent_members`.
+
+#### Compacting checkpoint packs
+
+After generation collection, close the writer and pass a bounded batch
+of directory entry names to Rust `compact_packs(path, &names, apply,
+cancel)` or Go `CompactPacks(ctx, path, names, apply)`. Stream names with
+Rust `read_dir` or Go `File.Readdirnames` to limit work per call. Any
+surviving member selects its pack. Duplicate members within the same
+call, loose files, non-object entries and missing names are skipped.
+Each supplied name selects at most one pack of up to 32 members.
+Deduplication memory scales with the batch. A later directory sweep
+can pick up entries missed during concurrent directory changes.
+
+Use `apply=false` to preview. The report counts selected packs, surviving
+members and combined file lengths before and after rewriting. These are
+estimates of storage savings. Other links, including overlays, can keep
+the previous file allocated. The operation takes the exclusive writer
+lease on a plain directory. Readers with pinned generations can continue.
+
+For each partial pack the compactor checks the table and surviving
+payloads, syncs the new pack, atomically replaces each surviving name
+and syncs the directory. Cancellation can stop work before a pack's
+first replacement. An I/O failure can leave links split between two
+files. Both provide the same logical payloads. Retry with all surviving
+names to compact both sides. No generation changes and no retired name
+is recreated. See [the compaction probe](benchmarks/modular-storage.md#reclaiming-retired-pack-members).
 
 #### Incremental checkpoint verification
 

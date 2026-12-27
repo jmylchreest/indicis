@@ -147,20 +147,26 @@ pub(super) fn append_locked(
     }
     let start = store.clock();
     let key = name(log, &id);
-    match store.create(&key, &payload) {
-        Ok(()) => (),
+    let installed = match store.create(&key, &payload) {
+        Ok(()) => payload.len(),
         Err(Error::AlreadyExists) if store.get(&key)?.as_slice() == payload.as_slice() => {
             store.sync()?;
+            0
         }
         Err(e) => return Err(e),
-    }
+    };
     if exists {
         replace_log(store, log, &header, cancel)?;
     } else {
         store.create(log, &header)?;
     }
     if let Some((m, at)) = start {
-        m.logged(generation_next, at);
+        m.logged(
+            generation_next,
+            at,
+            1 + u64::from(installed > 0),
+            header.len() + installed,
+        );
     }
     Ok(WalReceipt {
         generation: generation_next,
@@ -185,6 +191,12 @@ pub(super) fn replay_from(
     data: &[u8],
     cancel: &dyn Fn() -> bool,
 ) -> Result<Changes, Error> {
+    if matches!(log, A | B) && !data.starts_with(MAGIC) {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        return super::decode_inline(data, binding);
+    }
     let (base, mut remaining, entries) = descriptor(data)?;
     if base != binding {
         return Err(Error::Expired);

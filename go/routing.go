@@ -124,3 +124,32 @@ func ExtendRanges(ctx context.Context, path string, expected uint64, changes Cha
 func LogRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
 	return runRanges(ctx, "log_ranges", path, expected, changes)
 }
+
+// PackCompaction reports file lengths for the selected packs. External
+// hard links or open readers can keep the original files allocated.
+type PackCompaction struct {
+	Packs       uint64 `json:"packs"`
+	Members     uint64 `json:"members"`
+	BeforeBytes uint64 `json:"before_bytes"`
+	AfterBytes  uint64 `json:"after_bytes"`
+}
+
+// CompactPacks checks a batch of directory names after generation collection.
+// One surviving name selects its entire pack. Use apply=false for a preview.
+// A partial run can be retried without changing generation identities.
+func CompactPacks(ctx context.Context, path string, names []string, apply bool) (PackCompaction, error) {
+	var report PackCompaction
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	if path == "" || !utf8.ValidString(path) {
+		return report, ErrInvalid
+	}
+	if len(names) == 0 {
+		return report, nil
+	}
+	_, err := native.DatabaseCall(ctx, map[string]any{
+		"op": "database_v1", "action": "compact_packs", "path": path, "names": names, "apply": apply,
+	}, &report)
+	return report, err
+}

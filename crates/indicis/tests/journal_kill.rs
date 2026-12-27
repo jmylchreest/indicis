@@ -108,40 +108,57 @@ fn interrupted_descriptor_replacement() {
 
 #[test]
 fn recover_acknowledged_groups() {
-    kill_group("recover_acknowledged_groups", false);
+    kill_group("recover_acknowledged_groups", false, false);
 }
 
 #[test]
 fn recover_background_groups() {
-    kill_group("recover_background_groups", true);
+    kill_group("recover_background_groups", true, false);
 }
 
-fn kill_group(test: &str, background: bool) {
+#[test]
+fn recover_inline_groups() {
+    kill_group("recover_inline_groups", false, true);
+}
+
+#[test]
+fn recover_background_inline() {
+    kill_group("recover_background_inline", true, true);
+}
+
+fn kill_group(test: &str, background: bool, inline: bool) {
     use indicis::{GroupOptions, GroupPolicy, GroupWriter, Key, Storage};
     use std::time::Duration;
     if let Some(path) = std::env::var_os(CHILD) {
-        let w = GroupWriter::open(
-            path,
-            1,
-            GroupOptions {
-                requests: 1,
-                bytes: 4096,
-                delay: Duration::ZERO,
-                policy: if background {
-                    GroupPolicy::AsyncCheckpointed {
-                        batches: 8,
-                        bytes: 8192,
-                        interval: Duration::from_secs(60),
-                    }
-                } else {
-                    GroupPolicy::Checkpointed {
-                        batches: 8,
-                        bytes: 8192,
-                        interval: Duration::from_secs(60),
-                    }
-                },
+        let options = GroupOptions {
+            requests: 1,
+            bytes: 4096,
+            delay: Duration::ZERO,
+            policy: if background {
+                GroupPolicy::AsyncCheckpointed {
+                    batches: 8,
+                    bytes: 8192,
+                    interval: Duration::from_secs(60),
+                }
+            } else {
+                GroupPolicy::Checkpointed {
+                    batches: 8,
+                    bytes: 8192,
+                    interval: Duration::from_secs(60),
+                }
             },
-        )
+        };
+        let w = if inline {
+            GroupWriter::open_inline(
+                path,
+                1,
+                options,
+                false,
+                indicis::CheckpointLayout::default(),
+            )
+        } else {
+            GroupWriter::open(path, 1, options)
+        }
         .expect("open");
         for text in ["first", "second", "last"] {
             assert_eq!(
@@ -190,7 +207,7 @@ fn kill_group(test: &str, background: bool) {
             .latest_generation(),
         Ok(1)
     );
-    assert_eq!(segments(path), 3);
+    assert_eq!(segments(path), if inline { 0 } else { 3 });
     assert_eq!(recover_ranges(path, || false), Ok(2));
     assert_eq!(recover_ranges(path, || false), Ok(2));
     assert_eq!(segments(path), 0);
