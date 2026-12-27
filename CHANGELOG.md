@@ -12,6 +12,7 @@
 - [Ranked writers](docs/capacity.md#ranked-record-and-frame-boundaries) split oversized blocks before storage, check compressed frame sizes and build repeated fragment masks once per uniform group of 64 rows.
 
 - Rust callers can select search-only, static, segment and durable builds. Rust, Go and the CLI report compiled modules. Codec-free Rust consumers can enable `standard` to retain all modules.
+- Database administrators can [walk live records](docs/embedded.md#walk-live-records-for-offline-migration) in Rust and Go without collecting all decoded rows in memory.
 
 - [History batches](docs/segments.md) can rotate before a frame fills. Appends repack layers automatically. Recent and ranked searches can combine more than 256 partitions, and recent searches can page past 10,000 hits.
 

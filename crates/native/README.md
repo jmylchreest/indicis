@@ -75,3 +75,11 @@ Upgrade every reader and maintenance tool before publishing compressed
 objects. Stage new data separately. Retain the prior store and compatible
 binary together for rollback. A minimal reader cannot decode LZ4 or gzip.
 The flag does not change published Go modules or enable encryption.
+## Administrative record walk
+
+The `database_v1` action `walk_records` takes a file path and expected
+generation. Use only on fully authorised plaintext data. Event 5 sends
+newline-delimited JSON records after the buffer reaches 512 KiB or at
+end of input. Each record stays within one callback. Return nonzero to
+abort. Event 4 polls cancellation. A successful final response contains
+`generation` and `count`. A failure invalidates the entire stream.
