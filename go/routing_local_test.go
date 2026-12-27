@@ -243,3 +243,34 @@ func TestSecondary(t *testing.T) {
 		t.Fatal(e, result, stats)
 	}
 }
+
+func TestCoordinatedOutputs(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, err := (NativeClient{}).CreateWriter(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	changes := Changes{Records: []Record{{Namespace: "n", ID: "a", Text: "text", Fields: map[string]string{"label": "abc"}}}}
+	if n, e := CommitRangesWithLeafRows(ctx, path, 1, changes, 32); e != nil || n != 2 {
+		t.Fatal(n, e)
+	}
+	spec := SecondaryFields{Keyword: "label"}
+	out := IndexOutput{Destination: t.TempDir() + "/fields", Fields: spec}
+	n, d, e := CommitIndexed(ctx, path, 2, changes, []IndexOutput{out})
+	if e != nil || n != 3 || len(d) != 1 {
+		t.Fatal(n, d, e)
+	}
+	out.Previous = out.Destination
+	out.Digest = d[0]
+	out.Destination = t.TempDir() + "/fields"
+	n, d, e = CommitIndexed(ctx, path, 3, Changes{}, []IndexOutput{out})
+	if e != nil || n != 4 || len(d) != 1 {
+		t.Fatal(n, d, e)
+	}
+	digest, e := BuildSecondary(ctx, path, t.TempDir()+"/rebuild", n, spec)
+	if e != nil || digest != d[0] {
+		t.Fatal(digest, e)
+	}
+}

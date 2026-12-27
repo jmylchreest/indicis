@@ -231,6 +231,7 @@ fn divide(id: u64, edits: Edits) -> [Edits; 2] {
 }
 
 struct Writer<'a> {
+    leaf_rows: usize,
     db: Database<FileStore>,
     cancel: &'a dyn Fn() -> bool,
 }
@@ -248,7 +249,7 @@ impl Writer<'_> {
         if rows.is_empty() {
             return Ok(None);
         }
-        let node = if rows.len() > binary::ROWS || (rows.len() > 1 && size(&rows) > TARGET) {
+        let node = if rows.len() > self.leaf_rows || (rows.len() > 1 && size(&rows) > TARGET) {
             if marker(id).ilog2() >= MAX_DEPTH {
                 return Err(Error::Limit);
             }
@@ -434,7 +435,13 @@ pub fn commit_ranges(
     changes: Changes,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
-    apply_ranges(path.as_ref(), expected, changes, false, cancel)
+    apply_ranges(
+        path.as_ref(),
+        expected,
+        changes,
+        Publication::Commit(binary::ROWS),
+        cancel,
+    )
 }
 pub(super) const PENDING: &str = "pending-ranges-v1";
 
@@ -450,14 +457,45 @@ pub fn journal_ranges(
     changes: Changes,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
-    apply_ranges(path.as_ref(), expected, changes, true, cancel)
+    apply_ranges(path.as_ref(), expected, changes, Publication::Stage, cancel)
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    Commit(usize),
+    Stage,
+}
+
+/// Split only the touched v4 leaves to the supplied row target.
+///
+/// Hosts can apply a smaller target to frequent updates and keep cold regions
+/// compact. Existing splits persist across subsequent ordinary commits.
+/// # Errors
+/// Rejects targets outside 1..=4096 and failures from [`commit_ranges`].
+pub fn commit_ranges_with_leaf_rows(
+    path: impl AsRef<Path>,
+    expected: u64,
+    changes: Changes,
+    leaf_rows: usize,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
+    if !(1..=binary::ROWS).contains(&leaf_rows) {
+        return Err(Error::Invalid);
+    }
+    apply_ranges(
+        path.as_ref(),
+        expected,
+        changes,
+        Publication::Commit(leaf_rows),
+        cancel,
+    )
 }
 
 fn apply_ranges(
     path: &Path,
     expected: u64,
     changes: Changes,
-    journal: bool,
+    publication: Publication,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
     if expected == 0 {
@@ -471,9 +509,15 @@ fn apply_ranges(
     if latest(&store, &cancel)? != expected {
         return Err(Error::Expired);
     }
-    apply_locked(store, expected, next, changes, journal, &cancel, |_, _| {
-        Ok(())
-    })
+    apply_locked(
+        store,
+        expected,
+        next,
+        changes,
+        publication,
+        &cancel,
+        |_, _| Ok(()),
+    )
 }
 /// Sync all requested immutable field files before making a new v4 head visible.
 ///
@@ -499,7 +543,7 @@ pub fn commit_indexed(
         expected,
         next,
         changes,
-        false,
+        Publication::Commit(binary::ROWS),
         &cancel,
         |store, head| {
             digests = super::secondary::stage(store, head, outputs, &cancel)?;
@@ -513,7 +557,7 @@ fn apply_locked(
     expected: u64,
     next: u64,
     changes: Changes,
-    journal: bool,
+    publication: Publication,
     cancel: &dyn Fn() -> bool,
     stage: impl FnOnce(&FileStore, &Manifest) -> Result<(), Error>,
 ) -> Result<u64, Error> {
@@ -543,6 +587,10 @@ fn apply_locked(
     }
 
     let mut writer = Writer {
+        leaf_rows: match publication {
+            Publication::Commit(n) => n,
+            Publication::Stage => binary::ROWS,
+        },
         db: Database::from_manifest(store, head, Options::default()),
         cancel,
     };
@@ -557,7 +605,7 @@ fn apply_locked(
     writer.check()?;
     stage(&writer.db.store, &writer.db.head)?;
     writer.check()?;
-    if journal {
+    if matches!(publication, Publication::Stage) {
         // All referenced immutable objects have already been synced. Keeping
         // the exact root makes recovery independent of compression defaults.
         let bytes = super::encode_root(&writer.db.head)?;
@@ -729,7 +777,7 @@ fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64,
             current,
             next,
             changes,
-            true,
+            Publication::Stage,
             &cancel,
             |_, _| Ok(()),
         )?;

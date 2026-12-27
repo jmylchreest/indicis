@@ -8,6 +8,15 @@ use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IndexOutput {
+    destination: String,
+    fields: indicis::SecondaryFields,
+    previous: Option<String>,
+    digest: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
     WalkRecords {
@@ -42,6 +51,18 @@ pub(super) enum Action {
         path: String,
         expected: u64,
         changes: Changes,
+    },
+    CommitIndexed {
+        path: String,
+        expected: u64,
+        changes: Changes,
+        outputs: Vec<IndexOutput>,
+    },
+    CommitSplit {
+        path: String,
+        expected: u64,
+        changes: Changes,
+        rows: usize,
     },
     BuildSecondary {
         path: String,
@@ -680,6 +701,23 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             host,
             indicis::commit_ranges(path, expected, changes, || cancelled(host)),
         ),
+        Action::CommitSplit {
+            path,
+            expected,
+            changes,
+            rows,
+        } => reply_ranges(
+            host,
+            indicis::commit_ranges_with_leaf_rows(path, expected, changes, rows, || {
+                cancelled(host)
+            }),
+        ),
+        Action::CommitIndexed {
+            path,
+            expected,
+            changes,
+            outputs,
+        } => commit_indexed(host, &path, expected, changes, &outputs),
         Action::BuildSecondary {
             path,
             destination,
@@ -823,6 +861,8 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::JournalRanges { .. }
         | Action::RecoverRanges { .. }
         | Action::CommitRanges { .. }
+        | Action::CommitIndexed { .. }
+        | Action::CommitSplit { .. }
         | Action::BuildSecondary { .. }
         | Action::StorageHints { .. }
         | Action::SnapshotCapabilities
@@ -1221,6 +1261,36 @@ fn open_snapshot(host: &Host, generation: u64, options: OpenUnifiedReq) -> Resul
         |_, _| true,
     )?;
     store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
+}
+
+fn commit_indexed(
+    host: &Host,
+    path: &str,
+    expected: u64,
+    changes: Changes,
+    outputs: &[IndexOutput],
+) -> Result<(), Error> {
+    let specs = outputs
+        .iter()
+        .map(|spec| {
+            let previous = match (&spec.previous, &spec.digest) {
+                (None, None) => None,
+                (Some(file), Some(hash)) => Some((file.as_ref(), hash.as_str())),
+                _ => return Err(Error::Invalid),
+            };
+            Ok(indicis::IndexOutput {
+                destination: spec.destination.as_ref(),
+                fields: &spec.fields,
+                previous,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match indicis::commit_indexed(path.as_ref(), expected, changes, &specs, || cancelled(host)) {
+        Ok((generation, digests)) => {
+            host.reply(&serde_json::json!({"generation":generation,"digests":digests}))
+        }
+        Err(e) => reply_ranges(host, Err(e)),
+    }
 }
 
 fn reply_ranges(host: &Host, result: Result<u64, Error>) -> Result<(), Error> {

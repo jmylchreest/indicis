@@ -233,3 +233,46 @@ fn coalesced_log_preserves_last_edits() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn change_leaf_target_without_reimport() -> Result<(), Error> {
+    use indicis::commit_ranges_with_leaf_rows;
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    import_stream(
+        path,
+        Weights::default(),
+        (0..1024).map(|n| Ok(Record::new("n", n.to_string(), "base"))),
+        tmp.path(),
+        || false,
+    )?;
+    for invalid in [0, 4097] {
+        assert_eq!(
+            commit_ranges_with_leaf_rows(path, 1, Changes::default(), invalid, || false),
+            Err(Error::Invalid)
+        );
+    }
+    let edits = || Changes {
+        records: vec![Record::new("n", "0", "changed")],
+        delete: vec![],
+    };
+    commit_ranges_with_leaf_rows(path, 1, edits(), 4, || false)?;
+    indicis::commit_ranges(path, 2, edits(), || false)?;
+    let base = indicis::verify_snapshot(path, 1, || false)?;
+    let split = indicis::verify_snapshot(path, 3, || false)?;
+    assert!(split.verified_objects > base.verified_objects);
+    let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
+    assert_eq!(
+        db.walk_records(
+            3,
+            || false,
+            |r| {
+                assert_eq!(r.text, if r.id == "0" { "changed" } else { "base" });
+                Ok(())
+            }
+        )?,
+        1024
+    );
+    Ok(())
+}

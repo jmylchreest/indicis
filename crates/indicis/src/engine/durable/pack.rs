@@ -115,6 +115,7 @@ pub(super) struct Pack<F = File> {
     fetch: fn(&F, u64, &mut [u8]) -> Result<(), Error>,
     start: u64,
     count: u64,
+    table: Vec<u8>,
 }
 fn number(bytes: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(bytes.try_into().map_err(io)?))
@@ -147,7 +148,20 @@ impl<F> Pack<F> {
             fetch,
             start,
             count: (end - start) / ENTRY,
+            table: Vec::new(),
         })
+    }
+    fn preload(mut self, budget: usize) -> Result<Self, Error> {
+        let size = self.count * ENTRY;
+        if size <= budget as u64 {
+            let len = usize::try_from(size).map_err(io)?;
+            self.table
+                .try_reserve_exact(len)
+                .map_err(|_| Error::Limit)?;
+            self.table.resize(len, 0);
+            (self.fetch)(&self.file, self.start, &mut self.table)?;
+        }
+        Ok(self)
     }
     pub(super) fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
         let key = digest(name.as_bytes());
@@ -156,14 +170,17 @@ impl<F> Pack<F> {
         let mut window = [0; 40 * 80];
         let mut base = None;
         while lo < hi {
-            if base.is_none() && hi - lo <= 40 {
+            if self.table.is_empty() && base.is_none() && hi - lo <= 40 {
                 let size = usize::try_from((hi - lo) * ENTRY).map_err(io)?;
                 (self.fetch)(&self.file, self.start + lo * ENTRY, &mut window[..size])?;
                 base = Some(lo);
             }
             let pos = lo + (hi - lo) / 2;
             let mut e = [0; 80];
-            if let Some(first) = base {
+            if !self.table.is_empty() {
+                let i = usize::try_from(pos * ENTRY).map_err(io)?;
+                e.copy_from_slice(&self.table[i..i + 80]);
+            } else if let Some(first) = base {
                 let i = usize::try_from((pos - first) * ENTRY).map_err(io)?;
                 e.copy_from_slice(&window[i..i + 80]);
             } else {
@@ -195,12 +212,19 @@ impl FileStore {
     /// # Errors
     /// Rejects inaccessible files and malformed pack footers.
     pub fn open_snapshot_source(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_snapshot_with_budget(path, 0)
+    }
+    /// Preload the complete immutable pack table if it fits the explicit byte budget.
+    /// Directory sources and larger tables retain ordinary on-demand reads.
+    /// # Errors
+    /// As for [`Self::open_snapshot_source`], including failed table reads.
+    pub fn open_snapshot_with_budget(path: impl AsRef<Path>, budget: usize) -> Result<Self, Error> {
         let p = path.as_ref();
         if p.is_dir() {
             return Self::open_readonly(p);
         }
         let mut store = Self::plain(p.to_owned());
-        store.pack = Some(std::sync::Arc::new(Pack::open(p)?));
+        store.pack = Some(std::sync::Arc::new(Pack::open(p)?.preload(budget)?));
         Ok(store)
     }
 }
@@ -262,7 +286,17 @@ pub fn snapshot_from_ranges(
     size: u64,
     fetch: impl Fn(u64, &mut [u8]) -> Result<(), Error>,
 ) -> Result<impl super::Storage, Error> {
-    Pack::from_source(fetch, size, |source, pos, buf| source(pos, buf))
+    snapshot_from_ranges_with_budget(size, 0, fetch)
+}
+/// Fetch the sorted pack table once when it fits the host-provided byte budget.
+/// # Errors
+/// As for [`snapshot_from_ranges`], including failed table reads.
+pub fn snapshot_from_ranges_with_budget(
+    size: u64,
+    budget: usize,
+    fetch: impl Fn(u64, &mut [u8]) -> Result<(), Error>,
+) -> Result<impl super::Storage, Error> {
+    Pack::from_source(fetch, size, |source, pos, buf| source(pos, buf))?.preload(budget)
 }
 impl<F> super::Storage for Pack<F> {
     fn list(&self) -> Result<Vec<String>, Error> {

@@ -25,35 +25,48 @@ fn main() -> Result<(), indicis::Error> {
         pack.metadata().expect("pack").len()
     );
     let data = std::fs::read(&pack).expect("pack");
-    let host = indicis::snapshot_from_ranges(data.len() as u64, |pos, buf| {
-        let offset = usize::try_from(pos).map_err(|_| indicis::Error::Limit)?;
-        buf.copy_from_slice(&data[offset..offset + buf.len()]);
-        Ok(())
-    })?;
-    let mut source = CollectionReader::open_snapshot(
-        host,
-        1,
-        OpenOptions {
-            residency: Residency::Lazy,
-            ..OpenOptions::default()
-        },
-        |_, _| true,
-    )?;
-    for _ in 0..3 {
-        let start = Instant::now();
-        assert!(
-            source
-                .lookup_many_until(&keys, &[], || false)?
-                .iter()
-                .all(Option::is_some)
-        );
-        println!("host bytes batch {:?}", start.elapsed());
+    for budget in [0, 16384] {
+        let calls = std::cell::Cell::new(0u64);
+        let host =
+            indicis::snapshot_from_ranges_with_budget(data.len() as u64, budget, |pos, buf| {
+                calls.set(calls.get() + 1);
+                let offset = usize::try_from(pos).map_err(|_| indicis::Error::Limit)?;
+                buf.copy_from_slice(&data[offset..offset + buf.len()]);
+                Ok(())
+            })?;
+        let mut source = CollectionReader::open_snapshot(
+            host,
+            1,
+            OpenOptions {
+                residency: Residency::Lazy,
+                ..OpenOptions::default()
+            },
+            |_, _| true,
+        )?;
+        for _ in 0..3 {
+            let start = Instant::now();
+            assert!(
+                source
+                    .lookup_many_until(&keys, &[], || false)?
+                    .iter()
+                    .all(Option::is_some)
+            );
+            println!(
+                "host table budget {budget} batch {:?} calls {}",
+                start.elapsed(),
+                calls.replace(0)
+            );
+        }
     }
-    for source in [dir.path(), pack.as_path()] {
-        println!("packed {}", source.is_file());
+    for (source, table) in [
+        (dir.path(), 0),
+        (pack.as_path(), 0),
+        (pack.as_path(), 16384),
+    ] {
+        println!("packed {} table {table}", source.is_file());
         for mode in [Residency::Lazy, Residency::Budgeted, Residency::Full] {
             let mut reader = CollectionReader::open_snapshot(
-                FileStore::open_snapshot_source(source)?,
+                FileStore::open_snapshot_with_budget(source, table)?,
                 1,
                 OpenOptions {
                     residency: mode,

@@ -214,3 +214,7 @@ required-features = ["engines"]
 [[example]]
 name = "residency_ratios"
 required-features = ["engines"]
+
+[[example]]
+name = "hot_probe"
+required-features = ["durable"]

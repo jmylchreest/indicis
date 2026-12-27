@@ -156,6 +156,7 @@ pub fn import_stream_with_leaf_rows(
         postings: Map::new(),
     };
     let mut writer = Writer {
+        leaf_rows,
         db: Database::from_manifest(store, head, Options::default()),
         cancel: &cancel,
     };

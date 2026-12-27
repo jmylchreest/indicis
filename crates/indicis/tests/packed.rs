@@ -21,22 +21,28 @@ fn pack_integrity() {
     assert!(!pack.exists());
     write(false).expect("pack");
     assert!(matches!(write(false), Err(Error::AlreadyExists)));
-    let search = || {
+    let search = |budget| {
         let mut reader = CollectionReader::open_snapshot(
-            FileStore::open_snapshot_source(&pack)?,
+            FileStore::open_snapshot_with_budget(&pack, budget)?,
             1,
             OpenOptions::default(),
             |_, _| true,
         )?;
         reader.search(&Request::literal("hello"))
     };
-    assert_eq!(search().expect("read").total, 1);
+    for budget in [0, 1, 16384] {
+        assert_eq!(search(budget).expect("read").total, 1);
+    }
     let mut bytes = std::fs::read(&pack).expect("read");
     bytes[0] ^= 1;
     std::fs::write(&pack, &bytes).expect("damage");
-    assert!(search().is_err());
+    for budget in [0, 16384] {
+        assert!(search(budget).is_err());
+    }
     std::fs::write(&pack, &bytes[..12]).expect("truncate");
-    assert!(search().is_err());
+    for budget in [0, 16384] {
+        assert!(search(budget).is_err());
+    }
 }
 
 #[test]

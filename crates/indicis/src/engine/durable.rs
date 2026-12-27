@@ -30,14 +30,17 @@ pub mod postings;
 mod ranges;
 mod resident;
 pub use ranges::{
-    PendingEdits, commit_indexed, commit_ranges, extend_ranges, journal_ranges, log_ranges,
-    pending_edits, recover_changed_ranges, recover_ranges,
+    PendingEdits, commit_indexed, commit_ranges, commit_ranges_with_leaf_rows, extend_ranges,
+    journal_ranges, log_ranges, pending_edits, recover_changed_ranges, recover_ranges,
 };
 pub use ranges::{import_stream, import_stream_with_leaf_rows};
 mod routing;
 pub use routing::*;
 mod pack;
-pub use pack::{StorageHints, pack_snapshot, snapshot_from_ranges, storage_hints};
+pub use pack::{
+    StorageHints, pack_snapshot, snapshot_from_ranges, snapshot_from_ranges_with_budget,
+    storage_hints,
+};
 mod secondary;
 pub use secondary::{IndexOutput, SecondaryFields, build_secondary};
 mod snapshot;
