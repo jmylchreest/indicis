@@ -643,14 +643,48 @@ impl<S: Storage> Database<S> {
         Ok(index)
     }
 
+    /// Visit every live record in storage order for a fully authorised administrator.
+    ///
+    /// This exposes all fields, irrespective of search projection permissions.
+    /// Discard staged output on any error, including a late verification failure.
+    /// Memory includes manifest metadata and exact keys for one partition.
+    ///
+    /// # Errors
+    /// Rejects stale generations, corruption and cancellation. Propagates visitor errors.
+    pub fn walk_records(
+        &mut self,
+        expected: u64,
+        cancel: impl Fn() -> bool,
+        visit: impl FnMut(&Record) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        if expected != self.generation() {
+            return Err(Error::Expired);
+        }
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        self.clear_cache();
+        let root = manifest(&self.store, expected)?;
+        self.walk_manifest(&root, &cancel, visit)
+    }
+
+    fn verify_manifest(&mut self, m: &Manifest) -> Result<usize, Error> {
+        self.walk_manifest(m, &|| false, |_| Ok(()))
+    }
+
     // Records are checked against their deterministic bucket before visiting.
     // Equal keys cannot cross buckets, so retain exact keys for only one slot.
-    fn verify_manifest(&mut self, m: &Manifest) -> Result<usize, Error> {
+    fn walk_manifest(
+        &mut self,
+        m: &Manifest,
+        cancel: &impl Fn() -> bool,
+        mut visit: impl FnMut(&Record) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
         Index::new(m.weights.clone())?;
         let mut keys = std::collections::HashSet::new();
         let mut current = None;
         let mut count = 0;
-        self.visit_checked(m, &[], usize::MAX, &|| false, |slot, r| {
+        self.visit_checked(m, &[], usize::MAX, cancel, |slot, r| {
             if current != Some(slot) {
                 keys.clear();
                 current = Some(slot);
@@ -658,9 +692,13 @@ impl<S: Storage> Database<S> {
             if !keys.insert((r.namespace.clone(), r.id.clone())) {
                 return Err(Error::Invalid);
             }
+            visit(&r)?;
             count += 1;
             Ok(())
         })?;
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
         Ok(count)
     }
     fn visit_checked(

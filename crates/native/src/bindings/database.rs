@@ -10,6 +10,10 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    WalkRecords {
+        path: String,
+        expected: u64,
+    },
     CommitRanges {
         path: String,
         expected: u64,
@@ -536,11 +540,46 @@ fn open_paged(
     store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))))
 }
 
+fn walk_records(host: &Host, path: &str, expected: u64) -> Result<(), Error> {
+    let store = match FileStore::open(path) {
+        Err(Error::Cancelled) => return failure(host, "busy"),
+        other => other?,
+    };
+    let mut db = Database::open(store, Options::default())?;
+    if db.generation() != expected {
+        return failure(host, "stale");
+    }
+    let mut buffer = Zeroizing::new(Vec::new());
+    let flush = |data: &mut Zeroizing<Vec<u8>>| -> Result<(), Error> {
+        if !data.is_empty() && host.send(5, "", data) != 0 {
+            return Err(Error::Cancelled);
+        }
+        zeroize::Zeroize::zeroize(data.as_mut_slice());
+        data.clear();
+        Ok(())
+    };
+    let count = db.walk_records(
+        expected,
+        || cancelled(host),
+        |row| {
+            serde_json::to_writer(&mut *buffer, row).map_err(|_| Error::Invalid)?;
+            buffer.push(b'\n');
+            if buffer.len() >= 512 << 10 {
+                flush(&mut buffer)?;
+            }
+            Ok(())
+        },
+    )?;
+    flush(&mut buffer)?;
+    host.reply(&serde_json::json!({"generation":expected,"count":count}))
+}
+
 pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     if cancelled(host) {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::WalkRecords { path, expected } => walk_records(host, &path, expected),
         Action::CommitRanges {
             path,
             expected,
@@ -680,7 +719,8 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::CommitRanges { .. }
+        Action::WalkRecords { .. }
+        | Action::CommitRanges { .. }
         | Action::SnapshotCapabilities
         | Action::DescribeSnapshot { .. }
         | Action::VerifyContract { .. }
