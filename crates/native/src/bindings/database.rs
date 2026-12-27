@@ -10,6 +10,10 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
+    WalkRecords {
+        path: String,
+        expected: u64,
+    },
     CommitRanges {
         path: String,
         expected: u64,
@@ -64,7 +68,9 @@ pub(super) enum Action {
         path: String,
         generation: u64,
     },
+    #[serde(alias = "open_unified_decoded")]
     OpenUnified(OpenUnifiedReq),
+    #[serde(alias = "open_snapshot_decoded")]
     OpenSnapshot {
         generation: u64,
         #[serde(flatten)]
@@ -410,8 +416,9 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
             let candidate = latest_commit(&lease_store)?;
             let lease = lease_store.acquire_lease(candidate)?;
             let files = FileStore::open_readonly(&req.path)?;
-            match indicis::CollectionReader::open(
+            match indicis::CollectionReader::open_with_decoded_limit(
                 files,
+                None,
                 indicis::OpenOptions {
                     residency: req.residency,
                     engines: req.engines.clone(),
@@ -420,6 +427,7 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
                     workspace: req.workspace,
                     shared: shared.clone(),
                 },
+                req.resident_decoded_bytes,
                 |_, _| true,
             ) {
                 Ok(reader) => {
@@ -448,8 +456,9 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
             Err(Error::Cancelled) => return failure(host, "busy"),
             other => other?,
         };
-        indicis::CollectionReader::open(
+        indicis::CollectionReader::open_with_decoded_limit(
             files,
+            None,
             indicis::OpenOptions {
                 residency: req.residency,
                 engines: req.engines,
@@ -458,6 +467,7 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
                 workspace: req.workspace,
                 shared,
             },
+            req.resident_decoded_bytes,
             |_, _| true,
         )?
     };
@@ -466,6 +476,8 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
 
 #[derive(Deserialize)]
 pub(super) struct OpenUnifiedReq {
+    #[serde(default)]
+    resident_decoded_bytes: usize,
     path: String,
     residency: indicis::Residency,
     #[serde(default)]
@@ -536,11 +548,46 @@ fn open_paged(
     store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))))
 }
 
+fn walk_records(host: &Host, path: &str, expected: u64) -> Result<(), Error> {
+    let store = match FileStore::open(path) {
+        Err(Error::Cancelled) => return failure(host, "busy"),
+        other => other?,
+    };
+    let mut db = Database::open(store, Options::default())?;
+    if db.generation() != expected {
+        return failure(host, "stale");
+    }
+    let mut buffer = Zeroizing::new(Vec::new());
+    let flush = |data: &mut Zeroizing<Vec<u8>>| -> Result<(), Error> {
+        if !data.is_empty() && host.send(5, "", data) != 0 {
+            return Err(Error::Cancelled);
+        }
+        zeroize::Zeroize::zeroize(data.as_mut_slice());
+        data.clear();
+        Ok(())
+    };
+    let count = db.walk_records(
+        expected,
+        || cancelled(host),
+        |row| {
+            serde_json::to_writer(&mut *buffer, row).map_err(|_| Error::Invalid)?;
+            buffer.push(b'\n');
+            if buffer.len() >= 512 << 10 {
+                flush(&mut buffer)?;
+            }
+            Ok(())
+        },
+    )?;
+    flush(&mut buffer)?;
+    host.reply(&serde_json::json!({"generation":expected,"count":count}))
+}
+
 pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     if cancelled(host) {
         return Err(Error::Cancelled);
     }
     match action {
+        Action::WalkRecords { path, expected } => walk_records(host, &path, expected),
         Action::CommitRanges {
             path,
             expected,
@@ -652,9 +699,9 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
             generation,
             options,
         } => {
-            let reader = indicis::CollectionReader::open_snapshot(
+            let reader = indicis::CollectionReader::open_with_decoded_limit(
                 FileStore::open_readonly(&options.path)?,
-                generation,
+                Some(generation),
                 indicis::OpenOptions {
                     residency: options.residency,
                     engines: options.engines,
@@ -663,6 +710,7 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
                     workspace: options.workspace,
                     shared: options.pool.map(super::ranked::Pool::resolve).transpose()?,
                 },
+                options.resident_decoded_bytes,
                 |_, _| true,
             )?;
             store(host, Object::Unified(Box::new(Mutex::new(Some(reader)))))
@@ -680,7 +728,8 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
-        Action::CommitRanges { .. }
+        Action::WalkRecords { .. }
+        | Action::CommitRanges { .. }
         | Action::SnapshotCapabilities
         | Action::DescribeSnapshot { .. }
         | Action::VerifyContract { .. }

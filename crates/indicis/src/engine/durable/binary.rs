@@ -22,10 +22,15 @@ fn postings<'a>(texts: impl Iterator<Item = &'a str>, count: usize) -> Vec<(u16,
         return Vec::new();
     }
     let mut masks = Zeroizing::new(vec![0u64; 16384]);
+    let mut previous: &[u8] = &[];
     for (i, s) in texts.enumerate() {
-        for t in s.as_bytes().windows(3) {
+        if i % PAGE == 0 {
+            previous = &[];
+        }
+        for t in super::new_trigrams(previous, s.as_bytes()) {
             masks[gram(t)] |= 1 << (i / PAGE);
         }
+        previous = s.as_bytes();
     }
     let all = count.div_ceil(PAGE);
     masks
@@ -577,6 +582,29 @@ impl<'a> Page<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_trigrams_match_full_page_scan() {
+        let mut texts = vec!["unrelated"; 257];
+        texts[62] = "common λtext";
+        texts[63] = "common μtext";
+        texts[64] = "common μtext";
+        texts[65] = "common μ";
+        texts[192] = "common λtext";
+        texts[256] = "";
+        let mut masks = Map::new();
+        for (i, text) in texts.iter().enumerate() {
+            for window in text.as_bytes().windows(3) {
+                *masks
+                    .entry(u16::try_from(gram(window)).expect("slot"))
+                    .or_insert(0u64) |= 1 << (i / PAGE);
+            }
+        }
+        let expected = masks
+            .into_iter()
+            .filter(|(_, m)| m.count_ones() <= 2)
+            .collect::<Vec<_>>();
+        assert_eq!(postings(texts.iter().copied(), texts.len()), expected);
+    }
     #[test]
     fn read_irb3_without_fragment_column() {
         let r = Record::new("ns", "id", "git");

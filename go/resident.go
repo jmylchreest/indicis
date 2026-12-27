@@ -125,7 +125,7 @@ func (c NativeClient) OpenStream(ctx context.Context, scratch string, next func(
 	if next == nil {
 		return nil, LoadStats{}, ErrInvalid
 	}
-	state, stats, _, err := native.Stream(ctx, c.Weights, "", scratch, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
+	state, stats, _, err := native.Stream(ctx, c.Weights, "", scratch, 0, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
 	if err != nil {
 		return nil, LoadStats{}, err
 	}
@@ -139,6 +139,18 @@ func (c NativeClient) ImportStream(ctx context.Context, path, scratch string, ne
 	if path == "" || next == nil {
 		return 0, ErrInvalid
 	}
-	_, _, generation, err := native.Stream(ctx, c.Weights, path, scratch, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
+	_, _, generation, err := native.Stream(ctx, c.Weights, path, scratch, 0, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
+	return generation, err
+}
+
+// ImportStreamWithLeafRows sets the initial v4 leaf target (1 to 4096).
+// Smaller leaves reduce scattered rewrite costs at the expense of more
+// routing pages. Subsequent commits can grow leaves. Requires a matching
+// native library. See ImportStream for staging and recovery requirements.
+func (c NativeClient) ImportStreamWithLeafRows(ctx context.Context, path, scratch string, leafRows int, next func() (Record, error)) (uint64, error) {
+	if path == "" || next == nil || leafRows < 1 || leafRows > 4096 {
+		return 0, ErrInvalid
+	}
+	_, _, generation, err := native.Stream(ctx, c.Weights, path, scratch, leafRows, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
 	return generation, err
 }

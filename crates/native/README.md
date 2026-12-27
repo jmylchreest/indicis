@@ -52,6 +52,8 @@ windows, from zero to at most u32::MAX minus one. A frame holds at most
 frame only on clean end of input. Errors abort staging. Event 7 polls
 cancellation. No partial handle or resume token survives the call.
 
+The ranked action `stream_ranges` uses the same frames and callback protocol. It requires a destination path and an initial `leaf_rows` target from 1 to 4096. A separate action lets older libraries reject unsupported tuning.
+
 Use a dedicated release toolchain with the same installed components as the verification job. Installing Rust sources can change embedded standard library paths and consequently the compiled bytes. On a mismatch, CI retains the rebuilt libraries for one day. Verify the workflow revision and artifact digest before inspecting them. Only use artifacts produced from reviewed source and require a fresh successful comparison before merging.
 
 ## Ranked storage codecs
@@ -73,3 +75,12 @@ Upgrade every reader and maintenance tool before publishing compressed
 objects. Stage new data separately. Retain the prior store and compatible
 binary together for rollback. A minimal reader cannot decode LZ4 or gzip.
 The flag does not change published Go modules or enable encryption.
+
+## Administrative record walk
+
+The `database_v1` action `walk_records` takes a file path and expected
+generation. Use only on fully authorised plaintext data. Event 5 sends
+newline-delimited JSON records after the buffer reaches 512 KiB or at
+end of input. Each record stays within one callback. Return nonzero to
+abort. Event 4 polls cancellation. A successful final response contains
+`generation` and `count`. A failure invalidates the entire stream.

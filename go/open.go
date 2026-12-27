@@ -21,13 +21,17 @@ const (
 
 // OpenOptions configures the unified Open entry point across residency modes.
 type OpenOptions struct {
-	Residency Residency
-	Engines   []Engine
-	Prepare   bool
-	Budget    uint64
-	Workspace uint64
-	Shared    *MemoryBudget
-	ReadOnly  bool
+	// ResidentDecodedBytes limits decoded blocks on full open and refresh.
+	// Zero uses 512 MiB. This is independent of Budget and process RSS.
+	// Requires a matching native library. Paged readers ignore this option.
+	ResidentDecodedBytes uint64
+	Residency            Residency
+	Engines              []Engine
+	Prepare              bool
+	Budget               uint64
+	Workspace            uint64
+	Shared               *MemoryBudget
+	ReadOnly             bool
 }
 
 // CollectionReader provides a uniform reader surface backed by Rust's
@@ -82,33 +86,39 @@ func openCollection(ctx context.Context, path string, opts OpenOptions, generati
 		return nil, err
 	}
 	req := struct {
-		Generation uint64    `json:"generation,omitempty"`
-		Op         string    `json:"op"`
-		Action     string    `json:"action"`
-		Path       string    `json:"path"`
-		Residency  Residency `json:"residency"`
-		Engines    []Engine  `json:"engines,omitempty"`
-		Prepare    bool      `json:"prepare,omitempty"`
-		Budget     uint64    `json:"budget"`
-		Workspace  uint64    `json:"workspace"`
-		Pool       any       `json:"pool,omitempty"`
-		ReadOnly   bool      `json:"read_only,omitempty"`
+		Generation           uint64    `json:"generation,omitempty"`
+		Op                   string    `json:"op"`
+		Action               string    `json:"action"`
+		Path                 string    `json:"path"`
+		Residency            Residency `json:"residency"`
+		Engines              []Engine  `json:"engines,omitempty"`
+		Prepare              bool      `json:"prepare,omitempty"`
+		Budget               uint64    `json:"budget"`
+		Workspace            uint64    `json:"workspace"`
+		ResidentDecodedBytes uint64    `json:"resident_decoded_bytes,omitempty"`
+		Pool                 any       `json:"pool,omitempty"`
+		ReadOnly             bool      `json:"read_only,omitempty"`
 	}{
-		Op:        "database_v1",
-		Action:    "open_unified",
-		Path:      path,
-		Residency: residency,
-		Engines:   opts.Engines,
-		Prepare:   opts.Prepare,
-		Budget:    opts.Budget,
-		Workspace: workspace,
-		Pool:      pool,
-		ReadOnly:  opts.ReadOnly,
+		Op:                   "database_v1",
+		Action:               "open_unified",
+		Path:                 path,
+		Residency:            residency,
+		Engines:              opts.Engines,
+		Prepare:              opts.Prepare,
+		Budget:               opts.Budget,
+		Workspace:            workspace,
+		ResidentDecodedBytes: opts.ResidentDecodedBytes,
+		Pool:                 pool,
+		ReadOnly:             opts.ReadOnly,
 	}
 	if generation != 0 {
 		req.Action = "open_snapshot"
 		req.Generation = generation
 		req.ReadOnly = true
+	}
+	// Older libraries must reject a custom allowance instead of ignoring it.
+	if opts.ResidentDecodedBytes != 0 {
+		req.Action += "_decoded"
 	}
 	var id native.DatabaseID
 	n, err := native.DatabaseCall(ctx, req, &id)
