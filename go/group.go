@@ -11,12 +11,13 @@ import (
 
 // CheckpointOptions groups separately synced batches into one visible generation.
 type CheckpointOptions struct {
-	InlineJournal bool          // replace a single coalesced journal on each durable receipt
-	Packed        bool          // store small objects in shared files, requires hard links and compatible readers
-	Parallel      bool          // allow two independent ranges to be constructed concurrently
-	Batches       int           // 1..65536 durable groups
-	Bytes         int           // at least GroupOptions.Bytes and at most 63 MiB
-	Interval      time.Duration // positive, up to one minute after the first sync
+	AdaptiveJournal bool          // choose inline or segmented per checkpoint, incompatible with InlineJournal
+	InlineJournal   bool          // replace a single coalesced journal on each durable receipt
+	Packed          bool          // store small objects in shared files, requires hard links and compatible readers
+	Parallel        bool          // allow two independent ranges to be constructed concurrently
+	Batches         int           // 1..65536 durable groups
+	Bytes           int           // at least GroupOptions.Bytes and at most 63 MiB
+	Interval        time.Duration // positive, up to one minute after the first sync
 }
 
 // GroupOptions bounds each of the active and waiting batches.
@@ -54,7 +55,7 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 	switch {
 	case o.Checkpoint != nil:
 		c := o.Checkpoint
-		if !o.Journalled || c.Batches < 1 || c.Batches > 65536 || c.Bytes < o.Bytes || c.Bytes > 63<<20 || c.Interval <= 0 || c.Interval > time.Minute {
+		if (c.InlineJournal && c.AdaptiveJournal) || !o.Journalled || c.Batches < 1 || c.Batches > 65536 || c.Bytes < o.Bytes || c.Bytes > 63<<20 || c.Interval <= 0 || c.Interval > time.Minute {
 			return nil, ErrInvalid
 		}
 		action = "group_checkpoint"
@@ -83,6 +84,8 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 		mode := "segmented"
 		if c.InlineJournal {
 			mode = "inline"
+		} else if c.AdaptiveJournal {
+			mode = "adaptive"
 		}
 		req["checkpoint"] = map[string]any{
 			"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval,
@@ -230,32 +233,34 @@ func (w *GroupWriter) Close() error {
 // GroupStats contains cumulative wall times and queue counts for one lease.
 // Directory sync is included in enclosing operations. Concurrent times overlap.
 type GroupStats struct {
-	Accepted        uint64 `json:"accepted"`
-	Published       uint64 `json:"published"`
-	PeakBacklog     uint64 `json:"peak_backlog"`
-	PeakQueueBytes  uint64 `json:"peak_queue_bytes"`
-	QueueNS         uint64 `json:"queue_ns"`
-	JournalFiles    uint64 `json:"journal_files"`
-	JournalBytes    uint64 `json:"journal_bytes"`
-	JournalGroups   uint64 `json:"journal_groups"`
-	JournalNS       uint64 `json:"journal_ns"`
-	StageNS         uint64 `json:"stage_ns"`
-	RoutingNS       uint64 `json:"routing_ns"`
-	LeafReadNS      uint64 `json:"leaf_read_ns"`
-	PackNS          uint64 `json:"pack_ns"`
-	EncodeNS        uint64 `json:"encode_ns"`
-	CodecNS         uint64 `json:"codec_ns"`
-	ObjectNS        uint64 `json:"object_ns"`
-	ObjectSyncNS    uint64 `json:"object_sync_ns"`
-	ObjectFiles     uint64 `json:"object_files"`
-	Objects         uint64 `json:"objects"`
-	ObjectBytes     uint64 `json:"object_bytes"`
-	VerifyNS        uint64 `json:"verify_ns"`
-	DirectorySyncNS uint64 `json:"directory_sync_ns"`
-	PublicationNS   uint64 `json:"publication_ns"`
-	Generations     uint64 `json:"generations"`
-	LagNS           uint64 `json:"lag_ns"`
-	MaxLagNS        uint64 `json:"max_lag_ns"`
+	Accepted          uint64 `json:"accepted"`
+	Published         uint64 `json:"published"`
+	PeakBacklog       uint64 `json:"peak_backlog"`
+	PeakQueueBytes    uint64 `json:"peak_queue_bytes"`
+	QueueNS           uint64 `json:"queue_ns"`
+	InlineGroups      uint64 `json:"inline_groups"`
+	JournalPromotions uint64 `json:"journal_promotions"`
+	JournalFiles      uint64 `json:"journal_files"`
+	JournalBytes      uint64 `json:"journal_bytes"`
+	JournalGroups     uint64 `json:"journal_groups"`
+	JournalNS         uint64 `json:"journal_ns"`
+	StageNS           uint64 `json:"stage_ns"`
+	RoutingNS         uint64 `json:"routing_ns"`
+	LeafReadNS        uint64 `json:"leaf_read_ns"`
+	PackNS            uint64 `json:"pack_ns"`
+	EncodeNS          uint64 `json:"encode_ns"`
+	CodecNS           uint64 `json:"codec_ns"`
+	ObjectNS          uint64 `json:"object_ns"`
+	ObjectSyncNS      uint64 `json:"object_sync_ns"`
+	ObjectFiles       uint64 `json:"object_files"`
+	Objects           uint64 `json:"objects"`
+	ObjectBytes       uint64 `json:"object_bytes"`
+	VerifyNS          uint64 `json:"verify_ns"`
+	DirectorySyncNS   uint64 `json:"directory_sync_ns"`
+	PublicationNS     uint64 `json:"publication_ns"`
+	Generations       uint64 `json:"generations"`
+	LagNS             uint64 `json:"lag_ns"`
+	MaxLagNS          uint64 `json:"max_lag_ns"`
 }
 
 // Stats samples the writer without flushing it.

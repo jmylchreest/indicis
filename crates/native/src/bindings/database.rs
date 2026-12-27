@@ -33,6 +33,7 @@ enum JournalMode {
     #[default]
     Segmented,
     Inline,
+    Adaptive,
 }
 
 #[derive(Deserialize)]
@@ -1699,6 +1700,15 @@ fn open_group(
     layout: Option<(indicis::CheckpointLayout, JournalMode)>,
 ) -> Result<indicis::GroupWriter, Error> {
     if let Some((layout, mode)) = layout {
+        if matches!(mode, JournalMode::Adaptive) {
+            return indicis::GroupWriter::open_adaptive(
+                path,
+                expected,
+                options,
+                incremental,
+                layout,
+            );
+        }
         if matches!(mode, JournalMode::Inline) {
             return indicis::GroupWriter::open_inline(path, expected, options, incremental, layout);
         }

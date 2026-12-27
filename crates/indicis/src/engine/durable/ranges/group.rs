@@ -89,9 +89,17 @@ struct Queue {
     barrier: u64,
     error: Option<Error>,
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Journal {
+    #[default]
+    Segmented,
+    Inline,
+    Adaptive,
+}
+
 #[derive(Default)]
 struct Shared {
-    inline: bool,
+    journal: Journal,
     monitor: Arc<Monitor>,
     verification: Verification,
     #[cfg(test)]
@@ -132,7 +140,7 @@ impl GroupWriter {
             options,
             Verification::Full,
             CheckpointLayout::default(),
-            false,
+            Journal::Segmented,
         )
     }
 
@@ -156,7 +164,7 @@ impl GroupWriter {
             options,
             Verification::Incremental,
             CheckpointLayout::default(),
-            false,
+            Journal::Segmented,
         )
     }
 
@@ -194,7 +202,14 @@ impl GroupWriter {
         incremental: bool,
         layout: CheckpointLayout,
     ) -> Result<Self, Error> {
-        Self::checkpoint(path.as_ref(), expected, options, incremental, layout, false)
+        Self::checkpoint(
+            path.as_ref(),
+            expected,
+            options,
+            incremental,
+            layout,
+            Journal::Segmented,
+        )
     }
 
     /// Atomically replace a single coalesced journal per checkpoint slot.
@@ -209,7 +224,36 @@ impl GroupWriter {
         incremental: bool,
         layout: CheckpointLayout,
     ) -> Result<Self, Error> {
-        Self::checkpoint(path.as_ref(), expected, options, incremental, layout, true)
+        Self::checkpoint(
+            path.as_ref(),
+            expected,
+            options,
+            incremental,
+            layout,
+            Journal::Inline,
+        )
+    }
+
+    /// Start small checkpoints inline and switch to segments as rewrite costs grow.
+    /// Each new checkpoint selects independently. Verification and layout
+    /// follow [`Self::open_with_layout`].
+    /// # Errors
+    /// Rejects non-checkpoint policies and all errors of [`Self::open`].
+    pub fn open_adaptive(
+        path: impl AsRef<Path>,
+        expected: u64,
+        options: GroupOptions,
+        incremental: bool,
+        layout: CheckpointLayout,
+    ) -> Result<Self, Error> {
+        Self::checkpoint(
+            path.as_ref(),
+            expected,
+            options,
+            incremental,
+            layout,
+            Journal::Adaptive,
+        )
     }
 
     fn checkpoint(
@@ -218,7 +262,7 @@ impl GroupWriter {
         options: GroupOptions,
         incremental: bool,
         layout: CheckpointLayout,
-        inline: bool,
+        journal: Journal,
     ) -> Result<Self, Error> {
         if !matches!(
             options.policy,
@@ -231,7 +275,7 @@ impl GroupWriter {
         } else {
             Verification::Full
         };
-        Self::start(path, expected, options, verification, layout, inline)
+        Self::start(path, expected, options, verification, layout, journal)
     }
 
     fn start(
@@ -240,7 +284,7 @@ impl GroupWriter {
         options: GroupOptions,
         verification: Verification,
         layout: CheckpointLayout,
-        inline: bool,
+        journal: Journal,
     ) -> Result<Self, Error> {
         if expected == 0
             || !(1..=65536).contains(&options.requests)
@@ -281,7 +325,7 @@ impl GroupWriter {
             super::super::snapshot::verify_pending(store.share()?, head.clone(), None, &|| false)?;
         }
         let shared = Arc::new(Shared {
-            inline,
+            journal,
             monitor: Arc::new(Monitor::new(layout)),
             verification,
             queue: Mutex::new(Queue {

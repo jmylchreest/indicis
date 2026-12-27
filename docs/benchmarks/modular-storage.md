@@ -684,3 +684,70 @@ fell from 284,630 to 189,710 bytes. Across the store, lengths fell from
 bytes. The equivalent loose export used 338,926 bytes by length and
 2,904,064 bytes by allocation. These measurements exclude directory
 metadata. Hard-linked overlays can retain the old files separately.
+
+## Adaptive checkpoint journals
+
+Build the release example and run the Linux harness from the repository root.
+
+```sh
+cargo build --locked --release -p indicis --example update_probe
+for mode in adaptive adaptive-large inline-large mixed
+do
+    python3 scripts/checkpoint-capacity.py target/release/examples/update_probe "$mode"
+done
+```
+
+The first three modes use the inline comparison fixture. Each alternates
+four passes per policy for each key distribution. Rates include flush.
+The table gives throughput over 512 edits, mean pass receipt p95 and
+mean journal KiB per 128 edits. Each cell gives segmented followed by
+adaptive. Small passes allow four groups per checkpoint and large passes
+allow sixteen with 4 KiB of extra text per edit.
+
+| Edits | Edits/s | p95 ms | Journal KiB |
+| --- | ---: | ---: | ---: |
+| Small scattered | 432 / 525 | 36 / 31 | 18.2 / 36.7 |
+| Small hot | 539 / 665 | 29 / 24 | 17.9 / 26.7 |
+| Large scattered | 692 / 700 | 10 / 10 | 536.2 / 730.5 |
+| Large hot | 869 / 1194 | 11 / 8 | 535.9 / 1021.0 |
+
+Large scattered passes promoted twice each, after three inline groups
+per checkpoint. Forced inline used 4,463.5 KiB in a separate run.
+Adaptive saved 84% of those bytes while still writing 36% more than
+segmented. Both hot workloads stayed inline. All passes verified the
+snapshot and checked every row. Process peak RSS was below 21 MiB.
+Storage contention varied between runs. Compare rates within each pair.
+
+## Mixed reads, writes and compaction
+
+Run the `mixed` probe again with `--load` to add a competing 4 KiB write
+and sync loop. Two independent 16,384-row stores exchange roles over 32
+rounds. Each round pins both heads for lazy point reads, submits 128
+edits to one store and collects and compacts the other. The exclusive
+writer lease prevents simultaneous maintenance and writes in one store.
+Each reader checks 64 keys with a 1 ms pause between requests. Half
+the edits target eight hot keys and half scatter across the store.
+Each adds 1 KiB of repeated text. The packed writer uses asynchronous
+publication, eight groups per checkpoint and full verification.
+
+Receipt times include admission and waiting for the durable ticket.
+Lookup times exclude opening and the pause between requests. Elapsed
+time includes writer reopening, publication and maintenance during
+the rounds. A final collection, compaction, snapshot verification and
+comparison of every row with the expected state run outside the timer.
+
+Each Linux run sampled 4,096 durable receipts and 4,096 lookups.
+
+| Load | Elapsed s | Receipt p50 / p95 / p99 ms | Max receipt ms | Lookup p50 / p95 / p99 µs | Peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| No added syncs | 33.8 | 9 / 53 / 93 | 154 | 93 / 163 / 190 | 16,748 |
+| Competing syncs | 55.3 | 14 / 82 / 248 | 1,278 | 103 / 180 / 204 | 16,192 |
+
+The runs promoted 128 and 127 journals respectively and compacted
+1,370 and 1,375 packs, counting repeat work. Combined file lengths
+grew from 414,628 to 672,986 bytes in both runs. Allocated file blocks
+fell from 5,906,432 to 1,167,360 bytes as packed updates replaced loose
+objects. These figures count each inode once per store and exclude
+directory metadata. The short runs with compressible values do not
+establish steady-state growth or a production latency bound. Competing
+syncs pushed the slowest receipt past one second.

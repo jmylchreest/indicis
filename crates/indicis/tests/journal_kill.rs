@@ -9,6 +9,10 @@ use std::{
     process::{Command, Stdio},
 };
 
+// A sibling fork can briefly inherit a fixture's exclusive file lock
+// before exec closes it. Isolate parent fixtures during crash tests.
+static FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const CHILD: &str = "INDICIS_KILL_TEST_DIR";
 
 fn segments(path: &Path) -> usize {
@@ -55,6 +59,7 @@ fn interrupted_descriptor_replacement() {
         writer(Path::new(&path));
         return;
     }
+    let _fixture = FIXTURE.lock().expect("fixture");
     let dir = tempfile::tempdir().expect("store");
     let tmp = tempfile::tempdir().expect("scratch");
     let path = dir.path();
@@ -108,75 +113,109 @@ fn interrupted_descriptor_replacement() {
 
 #[test]
 fn recover_acknowledged_groups() {
-    kill_group("recover_acknowledged_groups", false, false);
+    kill_group("recover_acknowledged_groups", false, Mode::Segmented);
 }
 
 #[test]
 fn recover_background_groups() {
-    kill_group("recover_background_groups", true, false);
+    kill_group("recover_background_groups", true, Mode::Segmented);
 }
 
 #[test]
 fn recover_inline_groups() {
-    kill_group("recover_inline_groups", false, true);
+    kill_group("recover_inline_groups", false, Mode::Inline);
 }
 
 #[test]
 fn recover_background_inline() {
-    kill_group("recover_background_inline", true, true);
+    kill_group("recover_background_inline", true, Mode::Inline);
 }
 
-fn kill_group(test: &str, background: bool, inline: bool) {
-    use indicis::{GroupOptions, GroupPolicy, GroupWriter, Key, Storage};
+#[test]
+fn recover_promoted_groups() {
+    kill_group("recover_promoted_groups", true, Mode::Adaptive);
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Inline,
+    Segmented,
+    Adaptive,
+}
+
+fn child_group(path: std::ffi::OsString, background: bool, mode: Mode) -> ! {
+    use indicis::{GroupOptions, GroupPolicy, GroupWriter, Key};
     use std::time::Duration;
-    if let Some(path) = std::env::var_os(CHILD) {
-        let options = GroupOptions {
-            requests: 1,
-            bytes: 4096,
-            delay: Duration::ZERO,
-            policy: if background {
-                GroupPolicy::AsyncCheckpointed {
-                    batches: 8,
-                    bytes: 8192,
-                    interval: Duration::from_secs(60),
-                }
-            } else {
-                GroupPolicy::Checkpointed {
-                    batches: 8,
-                    bytes: 8192,
-                    interval: Duration::from_secs(60),
-                }
-            },
-        };
-        let w = if inline {
-            GroupWriter::open_inline(
-                path,
-                1,
-                options,
-                false,
-                indicis::CheckpointLayout::default(),
-            )
+    let options = GroupOptions {
+        requests: 1,
+        bytes: 65536,
+        delay: Duration::ZERO,
+        policy: if background {
+            GroupPolicy::AsyncCheckpointed {
+                batches: 8,
+                bytes: 256 << 10,
+                interval: Duration::from_secs(60),
+            }
         } else {
-            GroupWriter::open(path, 1, options)
-        }
-        .expect("open");
-        for text in ["first", "second", "last"] {
-            assert_eq!(
-                w.commit(Changes {
-                    records: vec![Record::new("n", "2", text)],
-                    delete: vec![Key {
-                        namespace: "n".into(),
-                        id: "1".into()
-                    }]
-                }),
-                Ok(2)
-            );
-        }
-        println!("ready");
-        std::io::stdout().flush().expect("signal");
-        std::thread::sleep(Duration::from_secs(20));
-        panic!("missed crash point");
+            GroupPolicy::Checkpointed {
+                batches: 8,
+                bytes: 256 << 10,
+                interval: Duration::from_secs(60),
+            }
+        },
+    };
+    let w = if matches!(mode, Mode::Adaptive) {
+        GroupWriter::open_adaptive(
+            path,
+            1,
+            options,
+            false,
+            indicis::CheckpointLayout::default(),
+        )
+    } else if matches!(mode, Mode::Inline) {
+        GroupWriter::open_inline(
+            path,
+            1,
+            options,
+            false,
+            indicis::CheckpointLayout::default(),
+        )
+    } else {
+        GroupWriter::open(path, 1, options)
     }
+    .expect("open");
+    let repeats = if matches!(mode, Mode::Adaptive) {
+        8000
+    } else {
+        1
+    };
+    for text in [
+        "first".repeat(repeats),
+        "second".repeat(repeats),
+        "last".to_string(),
+    ] {
+        assert_eq!(
+            w.commit(Changes {
+                records: vec![Record::new("n", "2", text)],
+                delete: vec![Key {
+                    namespace: "n".into(),
+                    id: "1".into()
+                }]
+            }),
+            Ok(2)
+        );
+    }
+    println!("ready");
+    std::io::stdout().flush().expect("signal");
+    std::thread::sleep(Duration::from_secs(20));
+    panic!("missed crash point");
+}
+fn kill_group(test: &str, background: bool, mode: Mode) {
+    use indicis::Storage;
+    if let Some(path) = std::env::var_os(CHILD) {
+        child_group(path, background, mode);
+    }
+    let _fixture = FIXTURE.lock().expect("fixture");
     let dir = tempfile::tempdir().expect("store");
     let scratch = tempfile::tempdir().expect("scratch");
     let path = dir.path();
@@ -207,7 +246,14 @@ fn kill_group(test: &str, background: bool, inline: bool) {
             .latest_generation(),
         Ok(1)
     );
-    assert_eq!(segments(path), if inline { 0 } else { 3 });
+    assert_eq!(
+        segments(path),
+        match mode {
+            Mode::Inline => 0,
+            Mode::Adaptive => 2,
+            Mode::Segmented => 3,
+        }
+    );
     assert_eq!(recover_ranges(path, || false), Ok(2));
     assert_eq!(recover_ranges(path, || false), Ok(2));
     assert_eq!(segments(path), 0);

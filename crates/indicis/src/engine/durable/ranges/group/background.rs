@@ -234,12 +234,13 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Journal;
     use super::*;
     use crate::{
         Changes, Database, GroupPolicy, GroupWriter, Options, Record, Weights, import_stream,
         recover_ranges,
     };
-    fn interrupted(inline: bool) -> Result<tempfile::TempDir, Error> {
+    fn interrupted(mode: Journal) -> Result<tempfile::TempDir, Error> {
         let dir = tempfile::tempdir().expect("store");
         let scratch = tempfile::tempdir().expect("scratch");
         let path = dir.path();
@@ -252,15 +253,17 @@ mod tests {
         )?;
         let options = GroupOptions {
             requests: 1,
-            bytes: 4096,
+            bytes: 65536,
             delay: Duration::ZERO,
             policy: GroupPolicy::AsyncCheckpointed {
                 batches: 2,
-                bytes: 8192,
+                bytes: 131_072,
                 interval: Duration::from_secs(60),
             },
         };
-        let writer = if inline {
+        let writer = if mode == Journal::Adaptive {
+            GroupWriter::open_adaptive(path, 1, options, true, crate::CheckpointLayout::default())?
+        } else if mode == Journal::Inline {
             GroupWriter::open_inline(path, 1, options, true, crate::CheckpointLayout::default())?
         } else {
             GroupWriter::open_incremental(path, 1, options)?
@@ -269,11 +272,23 @@ mod tests {
         *writer.shared.pause.lock().expect("gate") = Some(rx);
         for (id, n) in [("1", 2), ("2", 2), ("1", 3), ("3", 3)] {
             let edit = Changes {
-                records: vec![Record::new("n", id, "same")],
+                records: vec![Record::new(
+                    "n",
+                    id,
+                    if mode == Journal::Adaptive && n == 2 {
+                        "x".repeat(40000)
+                    } else {
+                        "same".to_string()
+                    },
+                )],
                 delete: vec![],
             };
             let t = writer.submit(edit)?;
             assert_eq!(t.0.recv_timeout(Duration::from_secs(30)), Ok(Ok(n)));
+        }
+        if mode == Journal::Adaptive {
+            assert_eq!(writer.stats().journal_promotions, 1);
+            assert_eq!(writer.stats().inline_groups, 3);
         }
         assert!(!path.join(STAGED).exists());
         assert_eq!(FileStore::open_readonly(path)?.latest_generation()?, 1);
@@ -286,7 +301,7 @@ mod tests {
         assert!(matches!(
             writer.try_submit_wait(
                 Changes {
-                    records: vec![Record::new("n", "id", "x".repeat(5000))],
+                    records: vec![Record::new("n", "id", "x".repeat(70000))],
                     delete: vec![]
                 },
                 Duration::ZERO
@@ -341,11 +356,11 @@ mod tests {
     }
     #[test]
     fn recover_two_slots_at_each_handoff() -> Result<(), Error> {
-        for (inline, step) in [true, false]
+        for (mode, step) in [Journal::Inline, Journal::Segmented, Journal::Adaptive]
             .into_iter()
             .flat_map(|inline| (0..=6).map(move |step| (inline, step)))
         {
-            let d = interrupted(inline)?;
+            let d = interrupted(mode)?;
             let path = d.path();
             interrupt_after(&mut FileStore::lock_for_recovery(path)?, step)?;
             assert_eq!(recover_ranges(path, || false), Ok(3), "step {step}");
@@ -358,6 +373,13 @@ mod tests {
                 3,
                 || false,
                 |r| {
+                    if mode == Journal::Adaptive && r.id != "0" {
+                        if r.id == "2" {
+                            assert_eq!(r.text, "x".repeat(40000));
+                        } else {
+                            assert_eq!(r.text, "same");
+                        }
+                    }
                     ids.push(r.id.clone());
                     Ok(())
                 },
@@ -369,7 +391,7 @@ mod tests {
     }
     #[test]
     fn corrupt_tail_stays_fenced() -> Result<(), Error> {
-        let d = interrupted(false)?;
+        let d = interrupted(Journal::Segmented)?;
         let p = d.path();
         let tail = p.join(wal::B);
         let original = std::fs::read(&tail).expect("tail");

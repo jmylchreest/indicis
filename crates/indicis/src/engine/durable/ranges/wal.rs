@@ -89,10 +89,16 @@ pub fn append_ranges(
         LOG,
         generation_next,
         &base.into(),
-        changes,
+        Input::Append(changes),
         budget,
         &cancel,
     )
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Append(&'a Changes),
+    Promote(&'a Changes),
 }
 
 pub(super) fn append_locked(
@@ -100,7 +106,7 @@ pub(super) fn append_locked(
     log: &str,
     generation_next: u64,
     base: &[u8; 32],
-    changes: &Changes,
+    input: Input<'_>,
     budget: WalBudget,
     cancel: &dyn Fn() -> bool,
 ) -> Result<WalReceipt, Error> {
@@ -109,18 +115,31 @@ pub(super) fn append_locked(
     header[..8].copy_from_slice(MAGIC);
     header[40..72].copy_from_slice(base);
     let mut bytes = 0;
-    if exists {
-        let prior = store.get(log)?;
-        if !prior.starts_with(MAGIC) {
-            return Err(Error::Cancelled);
+    let merged;
+    let changes = match input {
+        Input::Promote(batch) => {
+            // The complete old journal remains reachable until both the
+            // merged segment and its replacement descriptor have been synced.
+            let prior = super::decode_inline(&store.get(log)?, base)?;
+            merged = super::coalesce(prior, batch);
+            &merged
         }
-        let (binding, total, entries) = descriptor(&prior)?;
-        if binding != base.as_slice() {
-            return Err(Error::Expired);
+        Input::Append(batch) => {
+            if exists {
+                let prior = store.get(log)?;
+                if !prior.starts_with(MAGIC) {
+                    return Err(Error::Cancelled);
+                }
+                let (binding, total, entries) = descriptor(&prior)?;
+                if binding != base.as_slice() {
+                    return Err(Error::Expired);
+                }
+                bytes = total;
+                header.extend_from_slice(entries);
+            }
+            batch
         }
-        bytes = total;
-        header.extend_from_slice(entries);
-    }
+    };
     let batches = (header.len() - HEADER) / 32 + 1;
     if batches > budget.batches || (header.len() + 32) as u64 > super::super::LIMIT {
         return Err(Error::Limit);
@@ -300,4 +319,64 @@ pub fn search_pending_ranges(
     }
     let db = Database::from_manifest(store, root, Options::default());
     PagedReader::from_database(db, options).search_until(q, allow, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_promotion_preserves_receipt() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut store = FileStore::open(dir.path())?;
+        let base = [7; 32];
+        let prior = Changes {
+            records: vec![crate::Record::new("n", "1", "accepted")],
+            delete: vec![],
+        };
+        let remove = Changes {
+            records: vec![],
+            delete: vec![crate::Key {
+                namespace: "n".into(),
+                id: "1".into(),
+            }],
+        };
+        super::super::write_log(&mut store, base, &prior, false, LOG, &|| false)?;
+        let budget = WalBudget {
+            batches: 8,
+            bytes: 65536,
+        };
+        let segment = dir.path().join(name(
+            LOG,
+            &Sha256::digest(serde_json::to_vec(&remove).expect("payload")),
+        ));
+        assert!(matches!(
+            append_locked(
+                &mut store,
+                LOG,
+                2,
+                &base,
+                Input::Promote(&remove),
+                budget,
+                &|| segment.exists()
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert!(segment.exists());
+        let retained = super::super::decode_inline(&store.get(LOG)?, &base)?;
+        assert_eq!(retained.records[0].text, "accepted");
+        append_locked(
+            &mut store,
+            LOG,
+            2,
+            &base,
+            Input::Promote(&remove),
+            budget,
+            &|| false,
+        )?;
+        let replayed = replay_from(&store, LOG, &base, &store.get(LOG)?, &|| false)?;
+        assert!(replayed.records.is_empty());
+        assert_eq!(replayed.delete[0].id, "1");
+        Ok(())
+    }
 }

@@ -664,6 +664,33 @@ edits. With distinct keys the total bytes can grow quadratically in the
 number of groups per checkpoint. Keep the segmented default for large
 or long-running checkpoints. See the [journal comparison](benchmarks/modular-storage.md#inline-checkpoint-journals).
 
+#### Adaptive checkpoint journals
+
+Rust `GroupWriter::open_adaptive` accepts the same arguments as
+`open_inline`. In Go enable `CheckpointOptions.AdaptiveJournal` and
+leave `InlineJournal` false. Both serial and background checkpoints
+support this option. Upgrade recovery tools to support inline slots first.
+
+Each checkpoint starts inline unless the first group exceeds 64 KiB.
+The writer switches to segments when the current journal length plus
+the next group's admitted bytes exceeds 64 KiB. After at least four
+groups it also switches if cumulative inline writes exceed three times
+the admitted bytes. These are estimates for selecting a format.
+Use the checkpoint limits to bound admission. Repeated edits to a few
+keys tend to stay inline because they replace earlier values.
+
+On switching, the writer validates the existing journal, merges the
+incoming group, syncs one immutable segment and atomically replaces the
+journal with its descriptor. Subsequent groups append segments until
+publication. All original admissions still count towards both limits.
+The next checkpoint makes a fresh choice. Segmented logging remains
+the default. Use it to minimise rewrites of large, distinct edits.
+
+Writer statistics count inline receipts in `inline_groups` and switches
+in `journal_promotions` (Go `InlineGroups` and `JournalPromotions`).
+Compare `journal_bytes` and receipt latency under your workload using
+the [adaptive journal probe](benchmarks/modular-storage.md#adaptive-checkpoint-journals).
+
 #### Packed checkpoint objects
 
 Enable packing per writer with Go `CheckpointOptions.Packed` or Rust

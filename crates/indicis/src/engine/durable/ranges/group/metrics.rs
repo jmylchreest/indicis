@@ -17,6 +17,10 @@ pub struct GroupStats {
     pub queue_ns: u64,
     /// Durable groups journalled.
     pub journal_groups: u64,
+    /// Checkpoint groups installed inline.
+    pub inline_groups: u64,
+    /// Successful inline-to-segmented transitions.
+    pub journal_promotions: u64,
     /// New journal files and descriptor replacements synced before receipts.
     pub journal_files: u64,
     /// Encoded bytes installed for journal receipts, including replacements.
@@ -113,6 +117,20 @@ impl Monitor {
         let value = field(&mut state.stats);
         *value = value.saturating_add(elapsed(start));
         drop(state);
+    }
+    pub(super) fn inline(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats
+            .inline_groups += 1;
+    }
+    pub(super) fn transition(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats
+            .journal_promotions += 1;
     }
     pub(in super::super::super) fn logged(
         &self,

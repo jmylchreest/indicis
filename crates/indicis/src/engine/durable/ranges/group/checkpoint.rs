@@ -1,40 +1,82 @@
 //! A checkpoint keeps either immutable receipt segments or a single
 //! atomically replaced journal bound to its predecessor.
 use super::super::{LOG, WalBudget, log_base, recover_locked, wal};
-use super::{Batch, Error, FileStore, GroupOptions, Receipt, Shared, Storage, generation};
+use super::{Batch, Error, FileStore, GroupOptions, Journal, Receipt, Shared, Storage, generation};
 use std::time::{Duration, Instant};
 
-impl Shared {
-    fn inline_group(
-        &self,
+// Limit replacement size even when early groups are unrepresentative.
+// Allow four samples before charging amplification against admitted bytes.
+const INLINE_LIMIT: usize = 64 << 10;
+
+#[derive(Default)]
+struct Progress {
+    batches: usize,
+    bytes: u64,
+    written: u64,
+    live: usize,
+    segmented: bool,
+}
+
+impl Progress {
+    fn append(
+        &mut self,
         store: &mut FileStore,
         log: &str,
         next: u64,
         digest: &[u8; 32],
         batch: &Batch,
-        previous: Option<&super::super::WalReceipt>,
-    ) -> Result<super::super::WalReceipt, Error> {
-        use super::super::{WalReceipt, coalesce, decode_inline, write_log};
-        let start = Instant::now();
-        let merged;
-        let (changes, bytes, batches) = if let Some(prior) = previous {
-            let old = decode_inline(&store.get(log)?, digest)?;
-            merged = coalesce(old, &batch.changes);
-            (&merged, prior.bytes, prior.batches)
+        config: (Journal, WalBudget),
+    ) -> Result<(), Error> {
+        use super::super::{coalesce, decode_inline, write_log};
+        let (mode, budget) = config;
+        let adaptive_limit = self.live.saturating_add(batch.bytes) > INLINE_LIMIT
+            || (self.batches >= 4 && self.written > 3 * self.bytes);
+        if self.segmented
+            || mode == Journal::Segmented
+            || (mode == Journal::Adaptive && adaptive_limit)
+        {
+            let promote = mode == Journal::Adaptive && !self.segmented && self.batches != 0;
+            let input = if promote {
+                wal::Input::Promote(&batch.changes)
+            } else {
+                wal::Input::Append(&batch.changes)
+            };
+            let receipt = wal::append_locked(store, log, next, digest, input, budget, &|| false)?;
+            if mode == Journal::Segmented {
+                self.batches = receipt.batches;
+                self.bytes = receipt.bytes;
+                return Ok(());
+            }
+            if promote && let Some(m) = &store.monitor {
+                m.transition();
+            }
+            self.segmented = true;
         } else {
-            (&batch.changes, 0, 0)
-        };
-        let installed = write_log(store, *digest, changes, previous.is_some(), log, &|| false)?;
-        self.monitor.logged(next, start, 1, installed);
-        // Charge pre-merge admission bytes, even when a replacement cancels
-        // earlier work. The ordinary checkpoint bounds still force progress.
-        Ok(WalReceipt {
-            generation: next,
-            bytes: bytes + batch.bytes as u64,
-            batches: batches + 1,
-        })
+            let start = Instant::now();
+            let merged;
+            let changes = if self.batches > 0 {
+                let old = decode_inline(&store.get(log)?, digest)?;
+                merged = coalesce(old, &batch.changes);
+                &merged
+            } else {
+                &batch.changes
+            };
+            self.live = write_log(store, *digest, changes, self.batches > 0, log, &|| false)?;
+            self.written += self.live as u64;
+            if let Some(m) = &store.monitor {
+                m.logged(next, start, 1, self.live);
+                m.inline();
+            }
+        }
+        // Promotion collapses several groups into one physical segment.
+        // Keep charging the original admissions for the checkpoint limits.
+        self.bytes += batch.bytes as u64;
+        self.batches += 1;
+        Ok(())
     }
+}
 
+impl Shared {
     fn following(
         &self,
         mut options: GroupOptions,
@@ -103,21 +145,18 @@ impl Shared {
                 LOG
             };
             let mut deadline = None;
-            let mut previous = None;
+            let mut progress = Progress::default();
             let through = loop {
-                let logged = if self.inline {
-                    self.inline_group(store, log, next, &digest, &batch, previous.as_ref())
-                } else {
-                    wal::append_locked(store, log, next, &digest, &batch.changes, budget, &|| false)
-                };
+                let logged =
+                    progress.append(store, log, next, &digest, &batch, (self.journal, budget));
                 for reply in batch.replies {
-                    let _ = reply.send(logged.as_ref().map(|r| r.generation).map_err(|e| *e));
+                    let _ = reply.send(logged.map(|()| next));
                 }
-                let receipt = logged?;
+                logged?;
                 drop(batch.changes);
                 let target = batch.target;
                 let end = *deadline.get_or_insert_with(|| Instant::now() + interval);
-                if receipt.batches == budget.batches || receipt.bytes == budget.bytes {
+                if progress.batches == budget.batches || progress.bytes == budget.bytes {
                     break target;
                 }
                 let Some(following) = self.following(options, end)? else {
@@ -125,11 +164,10 @@ impl Shared {
                 };
                 // Admission counts bytes before coalescing. Leave room for
                 // the whole next group before handing it to the WAL.
-                if Instant::now() >= end || following.bytes as u64 > budget.bytes - receipt.bytes {
+                if Instant::now() >= end || following.bytes as u64 > budget.bytes - progress.bytes {
                     next_batch = Some(following);
                     break target;
                 }
-                previous = Some(receipt);
                 batch = following;
             };
             if let Some(send) = jobs {

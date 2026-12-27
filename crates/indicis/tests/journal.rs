@@ -722,3 +722,51 @@ fn inline_checkpoints_charge_repeated_edits_and_reject_damage() -> Result<(), Er
     assert_eq!(recover_ranges(path, || false)?, 3);
     Ok(())
 }
+
+#[test]
+fn adaptive_rewrite_limit_preserves_checkpoint_accounting() -> Result<(), Error> {
+    let dir = group_fixture()?;
+    let writer = indicis::GroupWriter::open_adaptive(
+        dir.path(),
+        1,
+        checkpoint_options(9, 65536, std::time::Duration::from_secs(60)),
+        false,
+        indicis::CheckpointLayout::default(),
+    )?;
+    for i in 0..10 {
+        let changes = Changes {
+            records: vec![Record::new("n", i.to_string(), "x".repeat(1024))],
+            delete: vec![],
+        };
+        assert_eq!(writer.submit(changes)?.wait()?, if i < 9 { 2 } else { 3 });
+    }
+    assert_eq!(writer.flush()?, 3);
+    let stats = writer.stats();
+    assert_eq!(stats.journal_promotions, 1);
+    assert!((5..=7).contains(&stats.inline_groups));
+    drop(writer);
+    indicis::verify_snapshot(dir.path(), 3, || false)?;
+    Ok(())
+}
+
+#[test]
+fn promotion_keeps_original_byte_charges() -> Result<(), Error> {
+    let dir = group_fixture()?;
+    let change = || group_edit(&"x".repeat(40000));
+    let bytes = 3 * serde_json::to_vec(&change()).expect("payload").len();
+    let options = checkpoint_options(8, bytes, std::time::Duration::from_secs(60));
+    let writer = indicis::GroupWriter::open_adaptive(
+        dir.path(),
+        1,
+        options,
+        false,
+        indicis::CheckpointLayout::default(),
+    )?;
+    for generation in [2, 2, 2, 3] {
+        assert_eq!(writer.commit(change())?, generation);
+    }
+    assert_eq!(writer.flush()?, 3);
+    let stats = writer.stats();
+    assert_eq!((stats.journal_promotions, stats.inline_groups), (1, 2));
+    Ok(())
+}

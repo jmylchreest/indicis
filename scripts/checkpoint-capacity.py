@@ -37,7 +37,7 @@ def measure(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
-    parser.add_argument("mode", choices=["construction", "workers", "packing", "inline", "inline-large"])
+    parser.add_argument("mode", choices=["construction", "workers", "packing", "inline", "inline-large", "adaptive", "adaptive-large", "mixed"])
     parser.add_argument("--load", action="store_true")
     if sys.platform != "linux":
         parser.error("this benchmark reports Linux wait4 memory units")

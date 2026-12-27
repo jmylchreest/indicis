@@ -506,6 +506,57 @@ func testGroupWriter(t *testing.T, pipeline, incremental bool) {
 	}
 }
 
+func TestAdaptiveJournal(t *testing.T) {
+	ctx := context.Background()
+	client := NativeClient{}
+	dir := t.TempDir()
+	sent := false
+	_, err := client.ImportStream(ctx, dir, t.TempDir(), func() (Record, error) {
+		if sent {
+			return Record{}, io.EOF
+		}
+		sent = true
+		return Record{Namespace: "n", ID: "1", Text: "old"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := GroupOptions{Requests: 1, Bytes: 128 << 10, Journalled: true, Checkpoint: &CheckpointOptions{AdaptiveJournal: true, InlineJournal: true, Batches: 8, Bytes: 1 << 20, Interval: time.Minute}}
+	if _, err = client.OpenGroupWriter(ctx, dir, 1, opts); err == nil {
+		t.Fatal("accepted conflicting journal modes")
+	}
+	opts.Checkpoint.InlineJournal = false
+	w, err := client.OpenGroupWriter(ctx, dir, 1, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for i := 0; i < 17; i++ {
+		id := "1"
+		size := 1024
+		if i >= 8 {
+			id = strconv.Itoa(i)
+			size = 12000
+		}
+		if i == 16 {
+			size = 70000
+		}
+		ticket, e := w.SubmitWait(ctx, Changes{Records: []Record{{Namespace: "n", ID: id, Text: strings.Repeat("x", size)}}}, time.Second)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if n, e := ticket.Wait(); e != nil || n != uint64(2+i/8) {
+			t.Fatal(n, e)
+		}
+	}
+	if n, e := w.Flush(); e != nil || n != 4 {
+		t.Fatal(n, e)
+	}
+	if stats, e := w.Stats(); e != nil || stats.JournalPromotions != 1 || stats.InlineGroups != 13 || stats.JournalGroups != 17 {
+		t.Fatal(stats, e)
+	}
+}
+
 func TestCheckpointGroups(t *testing.T) {
 	ctx := context.Background()
 	client := NativeClient{}

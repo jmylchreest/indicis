@@ -4,13 +4,19 @@ use indicis::{
     verify_snapshot,
 };
 use std::time::Instant;
+#[path = "update_probe/mixed.rs"]
+mod mixed;
 fn main() -> Result<(), indicis::Error> {
     if std::env::args().nth(1).as_deref() == Some("sustained") {
         return sustained(false, false);
     }
     match std::env::args().nth(1).as_deref() {
+        Some("mixed") => return mixed::run(),
         Some("sustained-wait") => return sustained(true, false),
-        Some("construction" | "workers" | "packing" | "inline" | "inline-large") => {
+        Some(
+            "construction" | "workers" | "packing" | "inline" | "inline-large" | "adaptive"
+            | "adaptive-large",
+        ) => {
             return sustained(true, true);
         }
         Some("packing-reads" | "compact") => return packing_reads(),
@@ -422,8 +428,10 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
     let mut head = 1;
     let mut expected = std::collections::BTreeMap::new();
     let mut revision = 0;
-    let large = std::env::args().nth(1).as_deref() == Some("inline-large");
-    let inline = large || std::env::args().nth(1).as_deref() == Some("inline");
+    let mode = std::env::args().nth(1);
+    let large = matches!(mode.as_deref(), Some("inline-large" | "adaptive-large"));
+    let adaptive = matches!(mode.as_deref(), Some("adaptive" | "adaptive-large"));
+    let inline = large || adaptive || mode.as_deref() == Some("inline");
     let packing = inline || std::env::args().nth(1).as_deref() == Some("packing");
     let workers = packing || std::env::args().nth(1).as_deref() == Some("workers");
     for hot in [false, true] {
@@ -467,15 +475,14 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
                 expected.insert(id.clone(), text.clone());
                 edits.push(Record::new("n", id, text));
             }
-            head = stream_writes(
-                path,
-                head,
-                policy,
-                hot,
-                &edits,
-                wait,
-                (layout, inline && alternate),
-            )?;
+            let log = if !inline || !alternate {
+                LogMode::Segmented
+            } else if adaptive {
+                LogMode::Adaptive
+            } else {
+                LogMode::Inline
+            };
+            head = stream_writes(path, head, policy, hot, &edits, wait, (layout, log))?;
             verify_snapshot(path, head, || false)?;
             let mut db = indicis::Database::open(
                 indicis::FileStore::open(path)?,
@@ -502,6 +509,12 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
     Ok(())
 }
 
+enum LogMode {
+    Segmented,
+    Inline,
+    Adaptive,
+}
+
 fn stream_writes(
     path: &std::path::Path,
     head: u64,
@@ -509,7 +522,7 @@ fn stream_writes(
     hot: bool,
     edits: &[Record],
     wait: bool,
-    (layout, inline): (indicis::CheckpointLayout, bool),
+    (layout, log): (indicis::CheckpointLayout, LogMode),
 ) -> Result<u64, indicis::Error> {
     use indicis::{Error, GroupOptions, GroupTicket, GroupWriter};
     let options = GroupOptions {
@@ -518,7 +531,10 @@ fn stream_writes(
         delay: std::time::Duration::from_millis(1),
         policy,
     };
-    let writer = if inline {
+    let writer = if matches!(log, LogMode::Adaptive) {
+        print!("adaptive ");
+        GroupWriter::open_adaptive(path, head, options, false, layout)?
+    } else if matches!(log, LogMode::Inline) {
         print!("inline ");
         GroupWriter::open_inline(path, head, options, false, layout)?
     } else if layout.parallel || layout.packed {
@@ -593,34 +609,8 @@ fn waiting_writes(
     hot: bool,
     edits: &[Record],
 ) -> Result<u64, indicis::Error> {
-    let (send, receive) = std::sync::mpsc::sync_channel::<(Instant, indicis::GroupTicket)>(16);
-    let reader = std::thread::spawn(move || {
-        let mut last = head;
-        let mut times = Vec::new();
-        for (at, ticket) in receive {
-            let n = ticket.wait()?;
-            assert!(n == last || n == last + 1);
-            last = n;
-            times.push(at.elapsed());
-        }
-        Ok::<_, indicis::Error>((last, times))
-    });
-    let mut admission = Vec::new();
     let start = Instant::now();
-    for row in edits {
-        let now = Instant::now();
-        let ticket = writer.submit_wait(
-            Changes {
-                records: vec![row.clone()],
-                delete: vec![],
-            },
-            std::time::Duration::from_secs(60),
-        )?;
-        admission.push(now.elapsed());
-        send.send((now, ticket)).expect("observer");
-    }
-    drop(send);
-    let (last, mut times) = reader.join().expect("observer")?;
+    let (last, mut times, mut admission) = observe(writer, head, edits)?;
     let ack = start.elapsed();
     assert_eq!(writer.flush()?, last);
     let total = start.elapsed();
@@ -635,6 +625,46 @@ fn waiting_writes(
         times[127]
     );
     Ok(last)
+}
+
+type Timings = (u64, Vec<std::time::Duration>, Vec<std::time::Duration>);
+fn observe(
+    writer: &indicis::GroupWriter,
+    head: u64,
+    edits: &[Record],
+) -> Result<Timings, indicis::Error> {
+    let (send, receive) = std::sync::mpsc::sync_channel::<(Instant, indicis::GroupTicket)>(16);
+    let reader = std::thread::spawn(move || {
+        let mut last = head;
+        let mut times = Vec::new();
+        for (at, ticket) in receive {
+            let n = ticket.wait()?;
+            assert!(n == last || n == last + 1);
+            last = n;
+            times.push(at.elapsed());
+        }
+        Ok::<_, indicis::Error>((last, times))
+    });
+    let mut admission = Vec::new();
+
+    for row in edits {
+        let now = Instant::now();
+        let ticket = writer.submit_wait(
+            Changes {
+                records: vec![row.clone()],
+                delete: vec![],
+            },
+            std::time::Duration::from_secs(60),
+        )?;
+        admission.push(now.elapsed());
+        if send.send((now, ticket)).is_err() {
+            break;
+        }
+    }
+    drop(send);
+    let (last, times) = reader.join().expect("observer")?;
+    assert_eq!(times.len(), edits.len());
+    Ok((last, times, admission))
 }
 
 #[cfg(unix)]
@@ -688,7 +718,7 @@ fn packing_reads() -> Result<(), indicis::Error> {
                 packed: true,
                 parallel: false,
             },
-            false,
+            LogMode::Segmented,
         ),
     )?;
     let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
