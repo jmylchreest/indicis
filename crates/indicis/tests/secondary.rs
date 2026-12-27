@@ -956,7 +956,7 @@ fn sparse_subpages_share_a_tight_directory_budget() -> Result<(), Error> {
     let expected = reader.search(&query)?;
     assert_eq!(expected.total, 31);
     reader.trim();
-    reader.attach_secondary(&path, spec, &digest, || false)?;
+    reader.attach_secondary(&path, spec.clone(), &digest, || false)?;
     for cold in [true, false] {
         let (result, diagnostics) = reader.search_with_diagnostics(&query)?;
         let d = diagnostics.paged.expect("paged");
@@ -973,5 +973,33 @@ fn sparse_subpages_share_a_tight_directory_budget() -> Result<(), Error> {
     assert_eq!(diagnostics.paged.expect("paged").primary_bytes, 0);
     reader.trim();
     assert_eq!(pool.used(), 0);
+
+    let mut indexed = CollectionReader::open(
+        FileStore::open_readonly(dir.path())?,
+        OpenOptions {
+            residency: indicis::Residency::Budgeted,
+            budget: 1 << 20,
+            ..OpenOptions::default()
+        },
+        |_, id| id != "0",
+    )?;
+    indexed.attach_secondary(&path, spec, &digest, || false)?;
+    // The first and last labels occupy different blocks within a leaf.
+    // A full scan must still see every block after both selective reads.
+    for (label, warm) in [("0", false), ("99", false), ("0", true), ("99", true)] {
+        query.filter = Filter::Eq("label".into(), label.into());
+        let (result, diag) = indexed.search_with_diagnostics(&query)?;
+        let stats = diag.paged.expect("paged");
+        assert_eq!(stats.directory_reads == 0, warm);
+        assert_eq!(result.total, if label == "0" { 31 } else { 32 });
+        if label == "0" {
+            assert_eq!(
+                serde_json::to_value(result).expect("indexed"),
+                serde_json::to_value(&expected).expect("expected")
+            );
+        }
+    }
+    query.filter = Filter::AnyRecord;
+    assert_eq!(indexed.search(&query)?.total, 4095);
     Ok(())
 }

@@ -330,6 +330,7 @@ enum CachedDir {
         node: Box<ranges::Node>,
     },
     Leaf(Vec<Block>),
+    Selected(Vec<(usize, Block)>),
     Node(Vec<super::super::directory::DirChild>),
 }
 
@@ -365,6 +366,10 @@ impl CachedDir {
                     }
             }
             Self::Leaf(blocks) => dir_size(blocks),
+            Self::Selected(blocks) => blocks
+                .iter()
+                .map(|(_, b)| size_of::<usize>() + dir_size(std::slice::from_ref(b)))
+                .sum(),
             Self::Node(children) => children
                 .iter()
                 .map(|c| {
@@ -460,8 +465,93 @@ fn load_dir(
     }
     pages.directory_reads = pages.directory_reads.saturating_add(1);
     let loaded = super::super::directory::read(store, entry)?;
-    cache_dir(pages, &entry.name, CachedDir::Leaf(loaded.clone()));
+    if !pages.dirs.contains_key(&entry.name) {
+        cache_dir(pages, &entry.name, CachedDir::Leaf(loaded.clone()));
+    }
     Ok(loaded)
+}
+
+// Offsets are relative to the immutable directory, even if a later
+// generation reaches it with a different leaf offset.
+fn offsets(blocks: Vec<Block>) -> impl Iterator<Item = (usize, Block)> {
+    let mut start = 0;
+    blocks.into_iter().map(move |block| {
+        let pos = start;
+        start += block.count;
+        (pos, block)
+    })
+}
+
+fn ranked_directory<S: Storage>(
+    store: &S,
+    pages: &mut Pages,
+    entry: &super::super::directory::DirEntry,
+    base: u32,
+    selected: Option<&[u32]>,
+) -> Result<impl Iterator<Item = (usize, Block)> + use<S>, Error> {
+    let (all, subset) = if let Some(docs) = selected
+        && entry.count > 1
+        && pages.options.cache > 0
+        && pages.auxiliary_limit > 0
+        && !matches!(pages.dirs.get(&entry.name), Some((CachedDir::Leaf(_), _)))
+    {
+        (
+            Vec::new(),
+            selected_blocks(store, pages, entry, base, docs)?,
+        )
+    } else {
+        (load_dir(store, pages, entry)?, Vec::new())
+    };
+    Ok(offsets(all).chain(subset))
+}
+
+fn selected_blocks(
+    store: &impl Storage,
+    pages: &mut Pages,
+    entry: &super::super::directory::DirEntry,
+    base: u32,
+    docs: &[u32],
+) -> Result<Vec<(usize, Block)>, Error> {
+    let base = base as usize;
+    let lo = docs.partition_point(|&d| (d as usize) < base);
+    let hi = docs.partition_point(|&d| (d as usize) < base.saturating_add(entry.rows));
+    let docs = &docs[lo..hi];
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cached = match pages.dirs.get(&entry.name) {
+        Some((CachedDir::Selected(blocks), _)) => blocks.as_slice(),
+        _ => &[],
+    };
+    if docs.iter().all(|&d| {
+        let pos = d as usize - base;
+        let i = cached.partition_point(|(start, _)| *start <= pos);
+        i > 0 && pos - cached[i - 1].0 < cached[i - 1].1.count
+    }) {
+        pages.directory_hits += 1;
+        return Ok(cached
+            .iter()
+            .filter(|(start, b)| contains_doc(Some(docs), base.saturating_add(*start), b.count))
+            .cloned()
+            .collect());
+    }
+    pages.directory_reads += 1;
+    let loaded = super::super::directory::read(store, entry)?;
+    // Retain previously selected descriptors as well so alternating filters
+    // can reuse the same directory. Every descriptor keeps its exact bloom.
+    let blocks: Vec<_> = offsets(loaded)
+        .filter(|(start, b)| {
+            contains_doc(Some(docs), base.saturating_add(*start), b.count)
+                || cached
+                    .binary_search_by_key(start, |(offset, _)| *offset)
+                    .is_ok()
+        })
+        .collect();
+    if let Some((old, _)) = pages.dirs.remove(&entry.name) {
+        pages.dir_bytes -= old.charge(&entry.name);
+    }
+    cache_dir(pages, &entry.name, CachedDir::Selected(blocks.clone()));
+    Ok(blocks)
 }
 
 fn load_dir_node(
@@ -888,18 +978,25 @@ impl<S: Storage> PagedReader<S> {
                         }
                         continue;
                     }
-                    let blocks = load_dir(&self.db.store, &mut self.pages, &entry)?;
-                    for block in blocks {
-                        let end = doc_offset
-                            .saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
-                        let start = doc_offset;
+                    let base = doc_offset;
+                    let blocks = ranked_directory(
+                        &self.db.store,
+                        &mut self.pages,
+                        &entry,
+                        base,
+                        selection.as_ref().and(candidates.as_deref()),
+                    )?;
+                    doc_offset = base.saturating_add(u32::try_from(entry.rows).unwrap_or(u32::MAX));
+                    for (offset, block) in blocks {
+                        let start = base.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
+                        let end =
+                            start.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
                         let hit_candidate = candidates.as_ref().is_none_or(|docs| {
-                            while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
+                            while cand_idx < docs.len() && docs[cand_idx] < start {
                                 cand_idx += 1;
                             }
                             cand_idx < docs.len() && docs[cand_idx] < end
                         });
-                        doc_offset = end;
                         if !hit_candidate || !block.possible(q, w) {
                             continue;
                         }

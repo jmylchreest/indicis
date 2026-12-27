@@ -1049,8 +1049,14 @@ pages when the first read is the main cost.
 
 When filters alternate, the reader can keep rows from both selections in
 one entry if the combined selection still meets the size and row limits.
-Selective searches also reuse verified range nodes under the auxiliary
-page limit. When metadata crowds out selected rows, the reader can
+For a secondary search, the reader can retain only the block descriptors
+that cover the candidate positions in each directory. Each descriptor
+keeps its original offset and trigram filter. A new position outside
+those blocks causes a directory read. Full scans and primary lookups
+still use complete directories.
+
+These descriptors share the auxiliary limit with verified range nodes.
+When metadata crowds out selected rows, the reader can
 evict directory or routing entries to make room for primary data up
 to half the total budget. This is a limit on reclaiming space. Either
 class can still use spare capacity within its configured ceiling.
