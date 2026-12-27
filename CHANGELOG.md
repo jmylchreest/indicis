@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.3.0-rc.2
+
+### Added
+
+- Paged readers can rank exact text matches from a [compact cover](docs/embedded.md#compact-ordered-covers) ordered by text and time. They check permissions before counting and decode projections only for the returned page.
+- Release qualification now exercises upgrades from v0.2.0, interrupted checkpoint publication and collection, and restricted queries with legacy libraries.
+
+### Fixed
+
+- The native library workflow accepts numbered release candidates. The testing bundle links omitted documentation to its source revision.
+
 ## 0.3.0-rc.1
 
 ### Added
