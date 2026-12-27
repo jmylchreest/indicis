@@ -887,7 +887,6 @@ fn general_paged_plans_match_reference() {
         .iter()
         .map(|q| serde_json::to_value(db.search(q, |_, _| true).expect("ref")).expect("json"))
         .collect();
-    drop(db);
 
     let mut reader = PagedReader::open(
         store,
@@ -905,29 +904,27 @@ fn general_paged_plans_match_reference() {
         assert_eq!(serde_json::to_value(got).expect("json"), *want);
     }
 
-    // Still-unsupported plans must fail explicitly with Error::Unavailable.
     let mut explain = Request::literal("alpha");
     explain.explain = true;
-    assert!(matches!(
-        reader.search_until(&explain, |_, _| true, || false),
-        Err(Error::Unavailable)
-    ));
     let mut freq = Request::literal("alpha");
     freq.order = Order::Frequency;
-    assert!(matches!(
-        reader.search_until(&freq, |_, _| true, || false),
-        Err(Error::Unavailable)
-    ));
     let mut hybrid = Request::literal("alpha");
     hybrid.vector = Some(Vector {
         field: "v".into(),
         values: vec![1.0, 0.0],
         metric: Metric::Dot,
     });
-    assert!(matches!(
-        reader.search_until(&hybrid, |_, _| true, || false),
-        Err(Error::Unavailable)
-    ));
+
+    for q in [explain, freq, hybrid] {
+        let got = reader
+            .search_until(&q, |_, _| true, || false)
+            .expect("global rank");
+        let want = db.search(&q, |_, _| true).expect("reference");
+        assert_eq!(
+            serde_json::to_value(got).expect("page"),
+            serde_json::to_value(want).expect("oracle")
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines)]

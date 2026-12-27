@@ -36,6 +36,10 @@ pub(super) enum Action {
         placement: serde_json::Value,
         request: Box<indicis::PartitionRequest>,
     },
+    RankedBatch {
+        path: String,
+        request: Box<indicis::RankedBatch>,
+    },
     SearchPartitions {
         path: String,
         request: Box<indicis::PartitionRequest>,
@@ -595,6 +599,18 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
                 Err(e) => Err(e),
             }
         }
+        Action::RankedBatch { path, request } => {
+            #[derive(Serialize)]
+            struct Reply<T> {
+                page: T,
+            }
+            let store = FileStore::open_readonly(path)?;
+            match indicis::search_ranked_batch(&store, *request, |_, _| true, || cancelled(host)) {
+                Ok(page) => send_search(host, &Reply { page }),
+                Err(Error::Expired) => failure(host, "expired"),
+                Err(e) => Err(e),
+            }
+        }
         Action::SearchPartitions { path, request } => {
             let store = FileStore::open_readonly(path)?;
             match indicis::search_partitions(&store, &request, |_, _| true, || cancelled(host)) {
@@ -670,6 +686,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::VerifyContract { .. }
         | Action::StageReplica { .. }
         | Action::SearchPlaced { .. }
+        | Action::RankedBatch { .. }
         | Action::SearchPartitions { .. }
         | Action::CreateOverlay { .. }
         | Action::ExportSnapshot { .. }

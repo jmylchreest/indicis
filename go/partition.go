@@ -96,3 +96,50 @@ func (d *Database) PartitionSummaries(ctx context.Context, expected uint64, enab
 	_, stats, err := d.run(ctx, dbRequest{Action: "partition_summaries", Expected: expected, Enabled: &enabled})
 	return stats, err
 }
+
+// RankedQuery accepts a total limit over multiple pages, plus legacy analytics.
+type RankedQuery struct {
+	Query
+	Group string `json:"group,omitempty"`
+	Stats string `json:"stats,omitempty"`
+	Width int64  `json:"width,omitempty"`
+}
+
+// RankedBatch describes a fixed, ordered set of queries against a retained
+// generation. Keep Scope and Queries unchanged until Next is empty.
+type RankedBatch struct {
+	Generation   uint64        `json:"generation"`
+	Scope        string        `json:"scope"`
+	Queries      []RankedQuery `json:"queries"`
+	PageSize     int           `json:"page_size"`
+	Workers      int           `json:"workers"`
+	DecodedBytes uint64        `json:"decoded_bytes"`
+	Workspace    uint64        `json:"workspace"`
+	Cursor       string        `json:"cursor,omitempty"`
+}
+
+// RankedBatchPage carries one query fragment with global counts.
+type RankedBatchPage struct {
+	Index int
+	PartitionPage
+}
+
+// SearchRankedBatch returns a single page. The caller retains the pre-authorised
+// snapshot until traversal completes. Each page can fail independently.
+func SearchRankedBatch(ctx context.Context, path string, b RankedBatch) (RankedBatchPage, error) {
+	if path == "" || !utf8.ValidString(path) || !utf8.ValidString(b.Scope) || b.Generation == 0 {
+		return RankedBatchPage{}, ErrInvalid
+	}
+	b.Queries = append([]RankedQuery(nil), b.Queries...)
+	for i := range b.Queries {
+		b.Queries[i].Query = b.Queries[i].Query.wire()
+	}
+	page, err := native.RankedBatch[RankedBatchPage](ctx, path, b)
+	if err != nil {
+		return RankedBatchPage{}, err
+	}
+	if page.Result.Generation != b.Generation || page.Index < 0 || page.Index >= len(b.Queries) {
+		return RankedBatchPage{}, ErrInvalid
+	}
+	return page, nil
+}

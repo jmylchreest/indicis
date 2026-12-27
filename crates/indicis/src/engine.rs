@@ -13,6 +13,7 @@ use std::{
 };
 use zeroize::Zeroize;
 mod explanation;
+mod runs;
 pub use explanation::Explanation;
 mod analytics;
 pub use analytics::*;
@@ -420,6 +421,26 @@ struct Candidate<'a> {
     frequency: usize,
 }
 impl Candidate<'_> {
+    #[allow(clippy::cast_precision_loss)]
+    fn set_score(&mut self, q: &Request, w: &Weights, hybrid: bool, n: usize, decay: f64) {
+        self.score = match &q.order {
+            Order::Relevance if hybrid => self.score,
+            Order::Relevance => self
+                .similarity
+                .unwrap_or_default()
+                .mul_add(w.vector, self.lexical.unwrap_or_default() * w.lexical),
+            Order::Recent => self.r.time as f64,
+            Order::Desc(key) => self.r.number(key).unwrap_or_default() as f64,
+            Order::Frequency => n as f64,
+            Order::Frecency(_) => decay,
+        };
+        if let Some(ctx) = w.ranking(q) {
+            self.score += ctx
+                .contributions(self.r, n, w.half_life, self.proximity)
+                .total();
+        }
+    }
+
     fn hit(
         &self,
         q: &Request,
@@ -525,32 +546,6 @@ fn rank(
     }
     Ok(())
 }
-#[allow(clippy::cast_precision_loss)] // Floating metrics are approximate. Counts, order keys and sums stay integral.
-fn summary(mut values: zeroize::Zeroizing<Vec<i64>>, width: i64) -> Option<Summary> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable();
-    let count = values.len();
-    let sum = values.iter().copied().map(i128::from).sum::<i128>();
-    let mut buckets = Map::new();
-    let size = i128::from(width);
-    for &n in values.iter() {
-        *buckets
-            .entry(i128::from(n).div_euclid(size) * size)
-            .or_default() += 1;
-    }
-    Some(Summary {
-        count,
-        sum,
-        mean: sum as f64 / count as f64,
-        min: values[0],
-        max: values[count - 1],
-        p50: values[(count - 1) / 2],
-        p95: values[count - 1 - count / 20],
-        buckets,
-    })
-}
 #[allow(clippy::cast_precision_loss)] // Exponential decay and display scores use f64.
 fn finish(
     mut rows: Vec<Candidate<'_>>,
@@ -563,7 +558,8 @@ fn finish(
     let (facets, aggregate) = analytics::compute(&rows, q)?;
     let mut counts = std::collections::HashMap::new();
     let mut groups = Map::new();
-    let mut values = zeroize::Zeroizing::new(Vec::new());
+    let scratch = std::env::temp_dir();
+    let mut values = runs::Distribution::new(&scratch, 8 << 20);
     for c in &rows {
         let pair = counts
             .entry(c.r.text)
@@ -573,10 +569,7 @@ fn finish(
             pair.1 += (-(now.saturating_sub(c.r.time).max(0) as f64) / w.half_life).exp2();
         }
         if let Some(k) = &q.stats {
-            values.extend(c.r.measurements(k));
-            if values.len() > 4_000_000 {
-                return Err(Error::Limit);
-            }
+            values.add(c.r.measurements(k))?;
         }
         if let Some(v) = q.group.as_ref().and_then(|s| c.r.attrs.fields.get(s)) {
             *groups.entry(v.clone()).or_default() += 1;
@@ -590,20 +583,7 @@ fn finish(
     for c in &mut rows {
         let (n, decay, _) = counts[c.r.text];
         c.frequency = n;
-        c.score = match &q.order {
-            Order::Relevance if hybrid => c.score,
-            Order::Relevance => c
-                .similarity
-                .unwrap_or_default()
-                .mul_add(w.vector, c.lexical.unwrap_or_default() * w.lexical),
-            Order::Recent => c.r.time as f64,
-            Order::Desc(key) => c.r.number(key).unwrap_or_default() as f64,
-            Order::Frequency => n as f64,
-            Order::Frecency(_) => decay,
-        };
-        if let Some(ctx) = w.ranking(q) {
-            c.score += ctx.contributions(c.r, n, w.half_life, c.proximity).total();
-        }
+        c.set_score(q, w, hybrid, n, decay);
     }
     let compare = |a: &Candidate<'_>, b: &Candidate<'_>| {
         (match &q.order {
@@ -656,7 +636,7 @@ fn finish(
         total,
         unique: counts.len(),
         hits,
-        summary: summary(values, q.width),
+        summary: values.finish(q.width, &|| false)?,
         groups,
     })
 }
@@ -904,7 +884,7 @@ impl Index {
             generation: self.generation,
         })
     }
-    /// Evaluate a bounded batch in one pass with a single stable access predicate.
+    /// Evaluate a batch with one access decision per eligible key.
     /// # Errors
     /// Fails atomically on invalid input, excess candidates or a stale snapshot.
     pub fn search_batch(
@@ -934,43 +914,59 @@ impl Index {
                 q.plan_for(&self.weights)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut candidates: Vec<_> = queries.iter().map(|_| Vec::new()).collect();
-        let mut budget = 4_000_000usize;
+        // Share access decisions across requests, never their match vectors.
+        let mut authorised = Vec::new();
         for (ns, data) in self.data.iter() {
-            let active: Vec<_> = queries
+            if !queries
                 .iter()
-                .enumerate()
-                .filter(|(_, q)| q.namespaces.as_ref().is_none_or(|set| set.contains(ns)))
-                .collect();
-            if active.is_empty() {
+                .any(|q| q.namespaces.as_ref().is_none_or(|set| set.contains(ns)))
+            {
                 continue;
             }
             for (id, r) in data {
                 if cancel() || !self.current(self.generation) {
                     return Err(Error::Cancelled);
                 }
-                if !allow(ns, id) {
-                    continue;
-                }
-                for &(i, q) in &active {
-                    let rows = &mut candidates[i];
-                    let before = rows.len();
-                    Candidate::append(rows, r, q, &self.weights, &plans[i])?;
-                    budget = budget
-                        .checked_sub(rows.len() - before)
-                        .ok_or(Error::Limit)?;
+                if allow(ns, id) {
+                    authorised.push(r.as_ref());
                 }
             }
         }
-        let out = candidates
-            .into_iter()
-            .zip(queries)
+        let scratch = std::env::temp_dir();
+        let out = queries
+            .iter()
             .zip(&plans)
-            .map(|((rows, q), plan)| {
-                if cancel() {
-                    return Err(Error::Cancelled);
+            .map(|(q, plan)| {
+                let mut rows = Vec::new();
+                let mut spilled = None;
+                for &r in &authorised {
+                    if cancel() || !self.current(self.generation) {
+                        return Err(Error::Cancelled);
+                    }
+                    if q.namespaces
+                        .as_ref()
+                        .is_some_and(|set| !set.contains(&r.namespace))
+                    {
+                        continue;
+                    }
+                    Candidate::append(&mut rows, r, q, &self.weights, plan)?;
+                    if rows.len() >= 32768 {
+                        let runs = spilled.get_or_insert_with(|| {
+                            runs::Ranking::new(&scratch, 8 << 20, q, &self.weights, q.offset)
+                        });
+                        for row in std::mem::take(&mut rows) {
+                            runs.push(&row, q, &self.weights)?;
+                        }
+                    }
                 }
-                finish(rows, q, &self.weights, self.generation, q.offset, plan)
+                if let Some(mut runs) = spilled {
+                    for row in &rows {
+                        runs.push(row, q, &self.weights)?;
+                    }
+                    runs.finish(q, &self.weights, self.generation, q.offset, plan, &cancel)
+                } else {
+                    finish(rows, q, &self.weights, self.generation, q.offset, plan)
+                }
             })
             .collect();
         if cancel() || !self.current(self.generation) {

@@ -13,6 +13,7 @@ pub struct Sort<'a, T> {
     levels: Vec<Option<File>>,
     buffer: Vec<T>,
     bytes: usize,
+    limit: usize,
 }
 
 fn io(_: std::io::Error) -> Error {
@@ -31,15 +32,52 @@ impl<'a, T: Serialize + DeserializeOwned + Ord> Sort<'a, T> {
             levels: Vec::new(),
             buffer: Vec::new(),
             bytes: 0,
+            limit: 8 << 20,
         }
     }
+    pub(crate) const fn bounded(dir: &'a Path, limit: usize) -> Self {
+        let mut sort = Self::new(dir);
+        sort.limit = limit;
+        sort
+    }
+
+    pub(crate) fn ordered(
+        mut self,
+    ) -> Result<impl Iterator<Item = Result<T, Error>> + use<T>, Error> {
+        let mut memory = Vec::new();
+        if self.levels.is_empty() {
+            memory = std::mem::take(&mut self.buffer);
+            memory.sort_unstable();
+        }
+        Ok(memory.into_iter().map(Ok).chain(self.finish()?))
+    }
+    // Discard only rows already beaten by k entries within this run.
+    // Larger windows fall through to the same bounded external merge.
+    pub(crate) fn push_top(
+        &mut self,
+        value: T,
+        k: usize,
+        heap: impl Fn(&T) -> usize,
+    ) -> Result<(), Error> {
+        if k == 0 {
+            return Ok(());
+        }
+        if self.buffer.len() >= k.saturating_mul(2) {
+            self.buffer.select_nth_unstable(k);
+            self.buffer.truncate(k);
+            self.bytes = self.buffer.iter().map(|v| heap(v) + size_of::<T>()).sum();
+        }
+        let size = heap(&value);
+        self.push(value, size)
+    }
+
     pub(crate) fn push(&mut self, value: T, heap: usize) -> Result<(), Error> {
         self.bytes = self
             .bytes
             .saturating_add(heap)
             .saturating_add(size_of::<T>());
         self.buffer.push(value);
-        if self.bytes >= 8 << 20 {
+        if self.bytes >= self.limit {
             self.flush()?;
         }
         Ok(())

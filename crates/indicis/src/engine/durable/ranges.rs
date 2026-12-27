@@ -210,7 +210,7 @@ pub(super) fn pack(
 
 type Edits = Map<(String, String), Option<Arc<Record>>>;
 
-const fn belongs(id: u64, bits: u64) -> bool {
+pub(super) const fn belongs(id: u64, bits: u64) -> bool {
     let bit = marker(id);
     (bit | (bits & (bit - 1))) - BASE == id
 }
@@ -488,6 +488,7 @@ pub fn commit_ranges(
 }
 
 pub(super) struct Leaf {
+    pub id: u64,
     pub directory: directory::DirEntry,
     pub summary: Option<Vec<u64>>,
     pub posting: Option<postings::PostingEntry>,
@@ -500,8 +501,18 @@ pub(super) fn leaves<'a>(
     store: &'a impl Storage,
     cancel: &'a dyn Fn() -> bool,
 ) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
+    leaves_for(root, store, cancel, None)
+}
+
+pub(super) fn leaves_for<'a>(
+    root: &'a Manifest,
+    store: &'a impl Storage,
+    cancel: &'a dyn Fn() -> bool,
+    prefix: Option<u64>,
+) -> impl Iterator<Item = Result<Leaf, Error>> + 'a {
     let flat = root.directory.iter().map(|(id, entry)| {
         Ok(Leaf {
+            id: *id,
             directory: entry.clone(),
             posting: root.postings.get(id).cloned(),
             summary: root.summaries.as_ref().map(|m| m[id].clone()),
@@ -511,6 +522,7 @@ pub(super) fn leaves<'a>(
         .ranges
         .iter()
         .rev()
+        .filter(|&(id, _)| prefix.is_none_or(|p| p == *id))
         .map(|(&id, name)| (id, name.clone()))
         .collect();
     flat.chain(std::iter::from_fn(move || {
@@ -536,6 +548,7 @@ pub(super) fn leaves<'a>(
                     posting,
                 }) => {
                     return Some(Ok(Leaf {
+                        id,
                         directory,
                         summary,
                         posting,

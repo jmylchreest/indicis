@@ -1,10 +1,12 @@
 //! Parallel, exact search over a single retained logical generation.
-use super::super::{Candidate, Record, finish, query::Plan};
+mod batch;
+use super::super::{Candidate, query::Plan, runs::Ranking};
 use super::{
-    Arc, Block, Database, Deserialize, Digest, Error, Manifest, Request, Results, Serialize,
-    Sha256, Storage, binary, decode, decode_root, directory, generation, grams_possible,
-    read_block,
+    Block, Database, Deserialize, Digest, Error, Manifest, Request, Results, Serialize, Sha256,
+    Storage, binary, decode, decode_root, directory, generation, grams_possible, read_block,
 };
+pub use batch::*;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 pub(super) fn summary(blocks: &[Block]) -> Vec<u64> {
@@ -117,6 +119,8 @@ fn continuation(request: &PartitionRequest, root: &[u8]) -> Result<(Sha256, usiz
 struct Work<'a, 's, S, F> {
     resolve: &'a (dyn Fn(u64) -> Result<&'s S, Error> + Sync),
     root: &'a Manifest,
+    store: &'a S,
+    ranking: Mutex<Ranking<'a>>,
     request: &'a PartitionRequest,
     allow: &'a F,
     slots: Vec<u64>,
@@ -126,30 +130,8 @@ struct Work<'a, 's, S, F> {
     workspace: AtomicUsize,
 }
 
-struct Match {
-    record: Arc<Record>,
-    lexical: Option<f64>,
-    proximity: f64,
-    similarity: Option<f64>,
-}
-
-impl Match {
-    fn candidate(&self) -> Candidate<'_> {
-        Candidate {
-            r: self.record.as_ref().into(),
-            lexical: self.lexical,
-            similarity: self.similarity,
-            proximity: self.proximity,
-            frequency: 0,
-            score: 0.,
-            ranks: [0; 2],
-        }
-    }
-}
-
 #[derive(Default)]
 struct Output {
-    matches: Vec<Match>,
     stats: PartitionStats,
 }
 
@@ -174,37 +156,58 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, '_, S, F> {
             if self.stop.load(Relaxed) {
                 break;
             }
-            let store = (self.resolve)(slot)?;
-            if let Some(blocks) = self.root.blocks.get(&slot) {
-                self.blocks(store, slot, blocks, &plan, &mut out)?;
-                continue;
-            }
-            let mut todo = vec![self.root.directory[&slot].clone()];
-            while let Some(entry) = todo.pop() {
-                if self.stop.load(Relaxed) {
-                    break;
-                }
-                out.stats.directories += 1;
-                if entry.tree {
-                    for child in directory::read_node(store, &entry)? {
-                        if child.possible(q, w) {
-                            todo.push(child.entry);
-                        } else {
-                            out.stats.subtrees_pruned += 1;
-                        }
+            if self.root.version == 4 {
+                let stop = || self.stop.load(Relaxed);
+                for leaf in super::ranges::leaves_for(self.root, self.store, &stop, Some(slot)) {
+                    let leaf = leaf?;
+                    out.stats.partitions += 1;
+                    if leaf
+                        .summary
+                        .as_ref()
+                        .is_some_and(|bits| !grams_possible(bits, q, w))
+                    {
+                        out.stats.pruned += 1;
+                        continue;
                     }
-                } else {
-                    self.blocks(
-                        store,
-                        slot,
-                        &directory::read(store, &entry)?,
-                        &plan,
-                        &mut out,
-                    )?;
+                    self.directory(leaf.id, leaf.directory, &plan, &mut out)?;
                 }
+            } else if let Some(blocks) = self.root.blocks.get(&slot) {
+                self.blocks((self.resolve)(slot)?, slot, blocks, &plan, &mut out)?;
+            } else {
+                self.directory(slot, self.root.directory[&slot].clone(), &plan, &mut out)?;
             }
         }
         Ok(out)
+    }
+    fn directory(
+        &self,
+        slot: u64,
+        root: directory::DirEntry,
+        plan: &Plan,
+        out: &mut Output,
+    ) -> Result<(), Error> {
+        let q = &self.request.query;
+        let w = &self.root.weights;
+        let store = (self.resolve)(slot)?;
+        let mut todo = vec![root];
+        while let Some(entry) = todo.pop() {
+            if self.stop.load(Relaxed) {
+                break;
+            }
+            out.stats.directories += 1;
+            if entry.tree {
+                for child in directory::read_node(store, &entry)? {
+                    if child.possible(q, w) {
+                        todo.push(child.entry);
+                    } else {
+                        out.stats.subtrees_pruned += 1;
+                    }
+                }
+            } else {
+                self.blocks(store, slot, &directory::read(store, &entry)?, plan, out)?;
+            }
+        }
+        Ok(())
     }
 
     fn blocks(
@@ -236,7 +239,12 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, '_, S, F> {
                 }
                 let (ns, id) = (&record.namespace, &record.id);
                 w.check_record(record)?;
-                if self.root.route(ns, id) != slot {
+                let valid = if self.root.version == 4 {
+                    super::ranges::belongs(slot, super::routing::hash(ns, id))
+                } else {
+                    self.root.route(ns, id) == slot
+                };
+                if !valid {
                     return Err(Error::Invalid);
                 }
                 if q.namespaces.as_ref().is_some_and(|set| !set.contains(ns))
@@ -246,18 +254,23 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, '_, S, F> {
                 }
                 Candidate::append(&mut scratch, record, q, w, plan)?;
                 if let Some(c) = scratch.pop() {
-                    // Charge retained attributes, both candidate representations
-                    // and space for the global text and ranking tables.
-                    charge(
-                        &self.workspace,
-                        binary::estimated_size(record).saturating_add(1024),
-                    )?;
-                    out.matches.push(Match {
-                        record: Arc::clone(record),
-                        lexical: c.lexical,
-                        similarity: c.similarity,
-                        proximity: c.proximity,
-                    });
+                    // Small workspaces cannot support a merge. Above the
+                    // minimum, reuse the run allowance after flushing it.
+                    let size = binary::estimated_size(record).saturating_add(1024);
+                    if self.request.workspace < 1 << 20 {
+                        charge(&self.workspace, size)?;
+                    } else {
+                        if size > self.request.workspace {
+                            return Err(Error::Limit);
+                        }
+                        if charge(&self.workspace, size).is_err() {
+                            self.workspace.store(0, Relaxed);
+                        }
+                    }
+                    self.ranking
+                        .lock()
+                        .map_err(|_| Error::Unavailable)?
+                        .push(&c, q, w)?;
                 }
             }
         }
@@ -305,7 +318,8 @@ fn execute<S: Storage + Sync, F: Fn(&str, &str) -> bool + Sync>(
             out.stats.directories += part.stats.directories;
             out.stats.subtrees_pruned += part.stats.subtrees_pruned;
             out.stats.blocks += part.stats.blocks;
-            out.matches.extend(part.matches);
+            out.stats.partitions += part.stats.partitions;
+            out.stats.pruned += part.stats.pruned;
         }
         Ok(out)
     })
@@ -350,12 +364,8 @@ pub(super) fn routed<'a, S: Storage + Sync + 'a>(
     allow: impl Fn(&str, &str) -> bool + Sync,
     cancel: impl Fn() -> bool,
 ) -> Result<PartitionPage, Error> {
-    let root = super::ranges::expand(decode_root(bytes, request.generation)?, |name| {
-        if cancel() {
-            return Err(Error::Cancelled);
-        }
-        store.get(name)
-    })?;
+    let root = decode_root(bytes, request.generation)?;
+    let scratch = std::env::temp_dir();
     let q = &request.query;
     let plan = q.plan_for(&root.weights)?;
     if !q.minimum_revisions.is_empty() {
@@ -366,14 +376,25 @@ pub(super) fn routed<'a, S: Storage + Sync + 'a>(
         .blocks
         .keys()
         .chain(root.directory.keys())
+        .chain(root.ranges.keys())
         .copied()
         .filter(|id| {
-            root.summaries
-                .as_ref()
-                .is_none_or(|s| grams_possible(&s[id], q, &root.weights))
+            root.version == 4
+                || root
+                    .summaries
+                    .as_ref()
+                    .is_none_or(|s| grams_possible(&s[id], q, &root.weights))
         })
         .collect();
     let work = Work {
+        store,
+        ranking: Mutex::new(Ranking::new(
+            &scratch,
+            (request.workspace / 4).clamp(1, 8 << 20),
+            q,
+            &root.weights,
+            offset,
+        )),
         resolve: &resolve,
         root: &root,
         request,
@@ -384,32 +405,21 @@ pub(super) fn routed<'a, S: Storage + Sync + 'a>(
         decoded: AtomicUsize::new(request.decoded_bytes),
         workspace: AtomicUsize::new(request.workspace),
     };
-    let Output {
-        mut matches,
-        mut stats,
-    } = execute(&work, &cancel)?;
+    let Output { mut stats } = execute(&work, &cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
-    stats.partitions = root.blocks.len() + root.directory.len();
-    stats.pruned = stats.partitions - work.slots.len();
+    if root.version != 4 {
+        stats.partitions = root.blocks.len() + root.directory.len();
+        stats.pruned = stats.partitions - work.slots.len();
+    }
     stats.decoded_bytes = request.decoded_bytes - work.decoded.load(Relaxed);
     stats.workspace = request.workspace - work.workspace.load(Relaxed);
-    // Match the scan oracle's accumulation order, including frecency sums.
-    matches.sort_unstable_by(|a, b| {
-        a.record
-            .namespace
-            .cmp(&b.record.namespace)
-            .then_with(|| a.record.id.cmp(&b.record.id))
-    });
-    if matches.windows(2).any(|pair| {
-        pair[0].record.namespace == pair[1].record.namespace
-            && pair[0].record.id == pair[1].record.id
-    }) {
-        return Err(Error::Invalid);
-    }
-    let rows = matches.iter().map(Match::candidate).collect();
-    let result = finish(rows, q, &root.weights, root.generation, offset, &plan)?;
+    let result = work
+        .ranking
+        .into_inner()
+        .map_err(|_| Error::Unavailable)?
+        .finish(q, &root.weights, root.generation, offset, &plan, &cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
     }

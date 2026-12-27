@@ -53,3 +53,30 @@ func SearchPartitions[R any](ctx context.Context, path string, placement *Placem
 	}
 	return reply, nil
 }
+
+func RankedBatch[R any](ctx context.Context, path string, request any) (R, error) {
+	var zero R
+	var reply struct {
+		Failure string
+		Page    R `json:"page"`
+	}
+	req := struct {
+		Op      string `json:"op"`
+		Action  string `json:"action"`
+		Path    string `json:"path"`
+		Request any    `json:"request"`
+	}{"database_v1", "ranked_batch", path, request}
+	if _, err := DatabaseCall(ctx, req, &reply); err != nil {
+		return zero, err
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if reply.Failure == "expired" {
+		return zero, ErrExpiredCursor
+	}
+	if reply.Failure != "" {
+		return zero, ErrInvalid
+	}
+	return reply.Page, nil
+}

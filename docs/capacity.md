@@ -48,9 +48,12 @@ The on-disk encoding is unchanged.
   must fit in memory. Choose paged storage for larger collections.
 - A ranked request accepts 4,096 bytes of query text, up to 10,000
   requested hits or 128 with explanations. The batch path allows 128
-  requests, 10,000 total requested hits and four million candidate
-  matches. The legacy statistics path limits values to four million.
-  These are request limits. They do not count stored records.
+  requests and 10,000 total requested hits per atomic response.
+  [Ranked batch pages](ranked-batch.md) cross these windows on a
+  retained generation. Batch candidates and legacy statistics can spill
+  to anonymous plaintext files. Allow space for merges. Legacy histogram
+  output is limited to 32 MiB of estimated buckets at 64 bytes each.
+  Large result maps can still return a resource error.
 - The block identity cache stops admitting new entries at four million cached
   keys or 32,768 blocks and retires rewritten blocks. Direct search can limit speculative preallocation
   to four million entries. Neither operation discards indexed rows.
