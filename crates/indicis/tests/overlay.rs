@@ -358,3 +358,53 @@ fn check_sharing(source: &Path, path: &Path) {
         assert_eq!((base.dev(), base.ino()), (link.dev(), link.ino()));
     }
 }
+
+#[test]
+fn stream_private_upgrade_preserves_overrides_and_tombstones() -> Result<(), Error> {
+    for paged in [false, true] {
+        let src = tempfile::tempdir().expect("source");
+        let mut writer = Database::import(
+            FileStore::open(src.path())?,
+            Weights::default(),
+            Options::default(),
+            vec![
+                row("a", "needle first", "red"),
+                row("b", "needle second", "red"),
+                row("c", "needle third", "blue"),
+            ],
+        )?;
+        if paged {
+            writer.split_partition(1, 0)?;
+            writer.partition_summaries(2, true)?;
+        }
+        writer.publish_postings()?;
+        let private = fork(src.path(), writer.generation());
+        let path = private.path();
+        let mut db = open(path);
+        db.commit(
+            1,
+            Changes {
+                records: vec![
+                    row("a", "private", "blue"),
+                    row("d", "needle fourth", "green"),
+                ],
+                delete: vec![key("b")],
+            },
+        )?;
+        check(&mut db);
+        drop(db);
+        assert_eq!(
+            indicis::commit_ranges(path, 2, Changes::default(), || false)?,
+            3
+        );
+        assert_eq!(
+            indicis::commit_ranges(path, 3, Changes::default(), || false)?,
+            4
+        );
+        let mut db = open(path);
+        check(&mut db);
+        db.rollback(4, 2)?;
+        check(&mut db);
+    }
+    Ok(())
+}

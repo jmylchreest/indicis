@@ -44,8 +44,12 @@ the last split.
   with room for the runs and their merge. The writer joins directory
   entries, postings and summaries in depth-first order, converting
   inline descriptors in groups of 64. It retains the header and active
-  path. Existing large leaves split when edited. Private overlays still
-  resolve the retained base and delta before promotion.
+  path. Existing large leaves split when edited.
+- Private overlay upgrades also stream the retained base and the private
+  delta. A replacement or tombstone suppresses the entire inherited leaf.
+  After promotion, opening still hashes the base to verify its identity
+  without decoding its original routing map. Ordinary access to older
+  overlay generations still resolves their inherited descriptors.
 - Later calls read the root and follow the edited hash paths. A changed
   leaf is repacked. Other leaf references are reused. Each updated path
   copies its ancestors. The writer drops the optional generation-wide

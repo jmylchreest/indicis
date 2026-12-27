@@ -3,8 +3,8 @@
 mod upgrade;
 use super::{
     Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
-    Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, decode, decode_root, directory,
-    generation, partition, postings, publish, read_block,
+    Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, decode, directory, generation,
+    partition, postings, publish, read_block,
     routing::{MAX_DEPTH, children, hash, marker},
 };
 use std::path::Path;
@@ -417,37 +417,6 @@ pub(super) fn latest(store: &FileStore, cancel: &dyn Fn() -> bool) -> Result<u64
     Ok(head)
 }
 
-fn promote(
-    store: &mut FileStore,
-    mut root: Manifest,
-    cancel: &dyn Fn() -> bool,
-) -> Result<Manifest, Error> {
-    if root.version == 4 {
-        return Ok(root);
-    }
-    for (id, blocks) in std::mem::take(&mut root.blocks) {
-        if cancel() {
-            return Err(Error::Cancelled);
-        }
-        for b in &blocks {
-            b.validate()?;
-        }
-        let entry = directory::write_tree(
-            store,
-            &blocks,
-            root.compression.unwrap_or(super::codec::DEFAULT),
-        )?;
-        if directory::read_all(store, &entry)? != blocks {
-            return Err(Error::Invalid);
-        }
-        root.directory.insert(id, entry);
-    }
-    for p in root.postings.values() {
-        p.validate()?;
-    }
-    pack(store, &root, cancel)
-}
-
 /// Atomically edit a file store using version four routing pages.
 ///
 /// Close other writers first. Even an empty batch opts into the new format.
@@ -473,14 +442,10 @@ pub fn commit_ranges(
     if latest(&store, &cancel)? != expected {
         return Err(Error::Expired);
     }
-    let mut root = if store.base.is_some() {
-        decode_root(&store.get(&generation(expected))?, expected)?
-    } else {
-        upgrade::read(&mut store, expected, &cancel)?
-    };
+    let head = upgrade::read(&mut store, expected, &cancel)?;
     let mut touched = Map::<u64, Edits>::new();
     for row in changes.records {
-        root.weights.check_record(&row)?;
+        head.weights.check_record(&row)?;
         let id = hash(&row.namespace, &row.id) & (BASE - 1);
         touched
             .entry(id)
@@ -501,8 +466,7 @@ pub fn commit_ranges(
             .or_default()
             .insert((key.namespace, key.id), None);
     }
-    root.catalogue = None;
-    let head = promote(&mut store, root, &cancel)?;
+
     let mut writer = Writer {
         db: Database::from_manifest(store, head, Options::default()),
         cancel: &cancel,

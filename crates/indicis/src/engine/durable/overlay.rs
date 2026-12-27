@@ -4,10 +4,10 @@ use super::{
     Arc, Deserialize, Digest, Error, FileStore, LIMIT, Manifest, Map, Serialize, Sha256, Storage,
     Zeroizing, encode_root, parse_root,
 };
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path, sync::OnceLock};
 
 pub(super) const BASE: &str = ".indicis-base";
-const MAGIC: &[u8] = b"IOV1";
+pub(super) const MAGIC: &[u8] = b"IOV1";
 
 pub(super) fn shared(name: &str) -> bool {
     ["range-", "block-", "dir-", "post-", "plist-"]
@@ -17,8 +17,8 @@ pub(super) fn shared(name: &str) -> bool {
 
 pub(super) struct Base {
     pub files: FileStore,
-    root: Manifest,
-    digest: String,
+    root: OnceLock<Result<Manifest, Error>>,
+    pub digest: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,9 +38,28 @@ impl Base {
             _ => return Err(Error::Unavailable),
         }
         let files = FileStore::plain(dir);
-        let bytes = files.get("root")?;
-        let root = parse_root(&bytes)?;
-        let digest = crate::digest_path("", &Sha256::digest(&bytes), "");
+        // Even a v4 overlay binds the identity of its retained base. Hash
+        // the original bytes without hydrating legacy routing metadata.
+        if files.size("root")? > LIMIT {
+            return Err(Error::Limit);
+        }
+        let mut input = fs::File::open(files.path("root")?)
+            .map_err(|_| Error::Unavailable)?
+            .take(LIMIT + 1);
+        let mut digest = Sha256::new();
+        let mut buf = vec![0; 65536];
+        loop {
+            let n = input.read(&mut buf).map_err(|_| Error::Unavailable)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        if input.limit() == 0 {
+            return Err(Error::Limit);
+        }
+        let digest = crate::digest_path("", &digest.finalize(), "");
+        let root = OnceLock::new();
         Ok(Some(Arc::new(Self {
             files,
             root,
@@ -48,14 +67,27 @@ impl Base {
         })))
     }
 
+    fn legacy(&self) -> Result<&Manifest, Error> {
+        self.root
+            .get_or_init(|| {
+                let bytes = self.files.get("root")?;
+                if crate::digest_path("", &Sha256::digest(&bytes), "") != self.digest {
+                    return Err(Error::Invalid);
+                }
+                parse_root(&bytes)
+            })
+            .as_ref()
+            .map_err(|e| *e)
+    }
+
     pub fn delta(&self, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
         let mut head = parse_root(bytes)?;
         // A changed leaf fully replaces its base leaf, including deleted keys.
         // Explicit tombstones suppress leaves emptied by deletion or rerouting.
-        let tombstones = if self.root.version == 1 && head.version == 1 {
-            diff(&self.root.blocks, &mut head.blocks)
-        } else if (2..=3).contains(&self.root.version) && (2..=3).contains(&head.version) {
-            diff(&self.root.directory, &mut head.directory)
+        let tombstones = if head.version == 1 && self.legacy()?.version == 1 {
+            diff(&self.legacy()?.blocks, &mut head.blocks)
+        } else if (2..=3).contains(&head.version) && (2..=3).contains(&self.legacy()?.version) {
+            diff(&self.legacy()?.directory, &mut head.directory)
         } else {
             // Crossing between inline and paged roots replaces all descriptors.
             Vec::new()
@@ -92,10 +124,10 @@ impl Base {
         if base != self.digest || tombstones.windows(2).any(|w| w[0] >= w[1]) {
             return Err(Error::Invalid);
         }
-        if self.root.version == 1 && head.version == 1 {
-            inherit(&self.root.blocks, &mut head.blocks, &tombstones)?;
-        } else if (2..=3).contains(&self.root.version) && (2..=3).contains(&head.version) {
-            inherit(&self.root.directory, &mut head.directory, &tombstones)?;
+        if head.version == 1 && self.legacy()?.version == 1 {
+            inherit(&self.legacy()?.blocks, &mut head.blocks, &tombstones)?;
+        } else if (2..=3).contains(&head.version) && (2..=3).contains(&self.legacy()?.version) {
+            inherit(&self.legacy()?.directory, &mut head.directory, &tombstones)?;
         } else if !tombstones.is_empty() {
             return Err(Error::Invalid);
         }

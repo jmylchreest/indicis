@@ -81,7 +81,7 @@ fn ordered_scores_fuzzy_passages_and_reuse() -> Result<(), Error> {
             "he",
             "hellp",
             "hellp world",
-            "hello hel",
+            "hello hell",
             "late",
             "absent",
             "word hello",

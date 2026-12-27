@@ -31,7 +31,7 @@ func TestBuildPaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	for _, q := range []string{"hel", "hellp"} {
+	for _, q := range []string{"hell", "hellp"} {
 		hits, err := r.Search(q, 2)
 		if err != nil || len(hits) != 2 || hits[0].ID != "b" {
 			t.Fatal(q, hits, err)

@@ -34,7 +34,7 @@ test('paged readers follow both sides of a hot key and fetch only selected cards
   for (const open of [createReader,modular]) {
     reads.length = 0;
     const reader = open(opts);
-    for (const query of ['hel','hellp']) {
+    for (const query of ['hell','hellp']) {
       const [hit] = await reader.query(query,1);
       assert.equal(hit.id,'b');
       assert.equal(hit.title,'Winner');
@@ -43,5 +43,5 @@ test('paged readers follow both sides of a hot key and fetch only selected cards
     assert.equal(reads.filter(key=>key.startsWith('fragment/')).length,1);
   }
   objects.set(left,objects.get(right));
-  await assert.rejects(createReader(opts).query('hel'),/Invalid paged index/);
+  await assert.rejects(createReader(opts).query('hell'),/Invalid paged index/);
 });

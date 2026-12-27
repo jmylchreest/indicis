@@ -5,7 +5,7 @@
 ### Added
 
 - Rust, Go and CLI publishers can [stream static v4 indexes](docs/static-pages.md) with external sorting and paged manifests. The Rust, Go and browser readers fetch matching pages on demand.
-- [Ranked range upgrades](docs/range-commits.md) stream ordinary legacy file roots. Lazy and budgeted readers now traverse version 4 routing pages during search.
+- [Ranked range upgrades](docs/range-commits.md) stream legacy file roots and private overlays. Lazy and budgeted readers now traverse version 4 routing pages during search.
 
 - Rust, Go and CLI writers can [publish weighted postings](docs/weighted-pages.md) exceeding 64 MiB per bucket using opt-in IMFP3 pages. Upgrade readers and maintenance tools first.
 - Rust, Go and CLI hosts can opt into [version 4 range commits](docs/range-commits.md) to page ranked routing metadata and edit only affected ranges. Upgrade all storage tools first.
