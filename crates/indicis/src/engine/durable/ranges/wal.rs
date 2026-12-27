@@ -27,8 +27,18 @@ pub struct WalReceipt {
     pub batches: usize,
 }
 
-fn name(digest: &[u8]) -> String {
-    crate::digest_path("wal-", digest, "")
+pub(super) const A: &str = "checkpoint-a-v1";
+pub(super) const B: &str = "checkpoint-b-v1";
+fn name(log: &str, digest: &[u8]) -> String {
+    crate::digest_path(
+        match log {
+            A => "wal-a-",
+            B => "wal-b-",
+            _ => "wal-",
+        },
+        digest,
+        "",
+    )
 }
 fn descriptor(data: &[u8]) -> Result<(&[u8], u64, &[u8]), Error> {
     if data.len() < HEADER + 32
@@ -76,6 +86,7 @@ pub fn append_ranges(
     let base = Sha256::digest(root.as_slice());
     append_locked(
         &mut store,
+        LOG,
         generation_next,
         &base.into(),
         changes,
@@ -86,19 +97,20 @@ pub fn append_ranges(
 
 pub(super) fn append_locked(
     store: &mut FileStore,
+    log: &str,
     generation_next: u64,
     base: &[u8; 32],
     changes: &Changes,
     budget: WalBudget,
     cancel: &dyn Fn() -> bool,
 ) -> Result<WalReceipt, Error> {
-    let exists = store.contains(LOG)?;
+    let exists = store.contains(log)?;
     let mut header = Zeroizing::new(vec![0; HEADER]);
     header[..8].copy_from_slice(MAGIC);
     header[40..72].copy_from_slice(base);
     let mut bytes = 0;
     if exists {
-        let prior = store.get(LOG)?;
+        let prior = store.get(log)?;
         if !prior.starts_with(MAGIC) {
             return Err(Error::Cancelled);
         }
@@ -133,7 +145,8 @@ pub(super) fn append_locked(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let key = name(&id);
+    let start = store.clock();
+    let key = name(log, &id);
     match store.create(&key, &payload) {
         Ok(()) => (),
         Err(Error::AlreadyExists) if store.get(&key)?.as_slice() == payload.as_slice() => {
@@ -142,9 +155,12 @@ pub(super) fn append_locked(
         Err(e) => return Err(e),
     }
     if exists {
-        replace_log(store, &header, cancel)?;
+        replace_log(store, log, &header, cancel)?;
     } else {
-        store.create(LOG, &header)?;
+        store.create(log, &header)?;
+    }
+    if let Some((m, at)) = start {
+        m.logged(generation_next, at);
     }
     Ok(WalReceipt {
         generation: generation_next,
@@ -159,8 +175,18 @@ pub(super) fn replay(
     data: &[u8],
     cancel: &dyn Fn() -> bool,
 ) -> Result<Changes, Error> {
+    replay_from(store, LOG, &super::log_base(root), data, cancel)
+}
+
+pub(super) fn replay_from(
+    store: &FileStore,
+    log: &str,
+    binding: &[u8; 32],
+    data: &[u8],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Changes, Error> {
     let (base, mut remaining, entries) = descriptor(data)?;
-    if base != Sha256::digest(root).as_slice() {
+    if base != binding {
         return Err(Error::Expired);
     }
     let mut state = Map::new();
@@ -168,7 +194,7 @@ pub(super) fn replay(
         if cancel() {
             return Err(Error::Cancelled);
         }
-        let raw = store.get(&name(id))?;
+        let raw = store.get(&name(log, id))?;
         remaining = remaining
             .checked_sub(raw.len() as u64)
             .ok_or(Error::Invalid)?;
@@ -200,10 +226,13 @@ pub(super) fn replay(
 // Removal may be interrupted after publication. The pending root remains a
 // fence until every referenced segment and then the descriptor are retired.
 pub(super) fn retire(store: &FileStore) -> Result<(), Error> {
-    let data = store.get(LOG)?;
+    retire_from(store, LOG)
+}
+pub(super) fn retire_from(store: &FileStore, log: &str) -> Result<(), Error> {
+    let data = store.get(log)?;
     if data.starts_with(MAGIC) {
         for id in descriptor(&data)?.2.as_chunks::<32>().0 {
-            let key = name(id);
+            let key = name(log, id);
             if store.contains(&key)? {
                 std::fs::remove_file(store.path(&key)?).map_err(|_| Error::Unavailable)?;
             }

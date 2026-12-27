@@ -108,6 +108,15 @@ fn interrupted_descriptor_replacement() {
 
 #[test]
 fn recover_acknowledged_groups() {
+    kill_group("recover_acknowledged_groups", false);
+}
+
+#[test]
+fn recover_background_groups() {
+    kill_group("recover_background_groups", true);
+}
+
+fn kill_group(test: &str, background: bool) {
     use indicis::{GroupOptions, GroupPolicy, GroupWriter, Key, Storage};
     use std::time::Duration;
     if let Some(path) = std::env::var_os(CHILD) {
@@ -118,10 +127,18 @@ fn recover_acknowledged_groups() {
                 requests: 1,
                 bytes: 4096,
                 delay: Duration::ZERO,
-                policy: GroupPolicy::Checkpointed {
-                    batches: 8,
-                    bytes: 8192,
-                    interval: Duration::from_secs(60),
+                policy: if background {
+                    GroupPolicy::AsyncCheckpointed {
+                        batches: 8,
+                        bytes: 8192,
+                        interval: Duration::from_secs(60),
+                    }
+                } else {
+                    GroupPolicy::Checkpointed {
+                        batches: 8,
+                        bytes: 8192,
+                        interval: Duration::from_secs(60),
+                    }
                 },
             },
         )
@@ -155,7 +172,7 @@ fn recover_acknowledged_groups() {
     )
     .expect("import");
     let mut child = Command::new(std::env::current_exe().expect("test"))
-        .args(["--exact", "recover_acknowledged_groups", "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env(CHILD, path)
         .stdout(Stdio::piped())
         .spawn()

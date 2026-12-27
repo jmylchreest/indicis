@@ -1,6 +1,7 @@
 //! Version four keeps only the first five routing bits in the commit.
 //! The incremental writer never expands the complete tree.
 mod group;
+pub(super) use group::Monitor;
 pub use group::*;
 mod layout;
 mod stream;
@@ -43,6 +44,8 @@ enum Node {
 const LOG_STAGE: &str = "staged-edits-v1-";
 pub(super) fn journal_object(name: &str) -> bool {
     content_name(name, "wal-")
+        || content_name(name, "wal-a-")
+        || content_name(name, "wal-b-")
         || name
             .strip_prefix(LOG_STAGE)
             .is_some_and(|tail| tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -624,6 +627,7 @@ pub(super) fn apply_locked(
     cancel: &dyn Fn() -> bool,
     stage: impl FnOnce(&FileStore, &Manifest) -> Result<(), Error>,
 ) -> Result<u64, Error> {
+    let staging = store.clock();
     let head = upgrade::read(&mut store, expected, cancel)?;
     let mut touched = Map::<u64, Edits>::new();
     for row in changes.records {
@@ -683,7 +687,18 @@ pub(super) fn apply_locked(
         let bytes = super::encode_root(&writer.db.head)?;
         writer.db.store.create(marker, &bytes)?;
     } else {
+        if let Some((m, at)) = &staging {
+            m.add(*at, |s| &mut s.stage_ns);
+        }
+        let publishing = writer.db.store.clock();
         publish(&mut writer.db.store, &writer.db.head)?;
+        if let Some((m, at)) = publishing {
+            m.visible(next, at);
+        }
+        return Ok(next);
+    }
+    if let Some((m, at)) = staging {
+        m.add(at, |s| &mut s.stage_ns);
     }
     Ok(next)
 }
@@ -843,6 +858,12 @@ fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64,
     {
         return group::recover_pipeline(store, current, cancel);
     }
+    if store.contains(LOG)?
+        && store.size(LOG)? == group::ANCHOR_SIZE
+        && store.get(LOG)?.starts_with(group::MAGIC)
+    {
+        return group::recover_async(store, current, cancel);
+    }
     let verification = if trusted {
         Verification::ChangedRanges
     } else {
@@ -904,6 +925,27 @@ fn recover_one(
     if !store.contains(marker)? {
         return Ok(current);
     }
+    let next = publish_staged(&mut store, current, verification, cancel, marker, staged)?;
+    // Keep the edit log through verification and durable publication. Either
+    // marker blocks ordinary writers if recovery stops between removals.
+    if logged {
+        if log == LOG {
+            wal::retire(&store)?;
+        }
+        store.remove(log)?;
+    }
+    store.remove(marker)?;
+    Ok(next)
+}
+
+fn publish_staged(
+    store: &mut FileStore,
+    current: u64,
+    verification: Verification,
+    cancel: &dyn Fn() -> bool,
+    marker: &str,
+    staged: impl FnOnce(&[u8]) -> Result<(), Error>,
+) -> Result<u64, Error> {
     let bytes = store.get(marker)?;
     let mut root = super::parse_root(&bytes)?;
     let next = root.generation;
@@ -915,7 +957,7 @@ fn recover_one(
         return Err(Error::Expired);
     }
     let prior = if current != next && verification != Verification::Full {
-        let prior = super::paged_root(&store, current)?;
+        let prior = super::paged_root(store, current)?;
         if verification == Verification::ChangedRanges && prior.version == 4 {
             root.ranges
                 .retain(|id, name| prior.ranges.get(id) != Some(name));
@@ -925,24 +967,23 @@ fn recover_one(
         None
     };
     staged(&bytes)?;
+    let verification = store.clock();
     super::snapshot::verify_pending(store.share()?, root, prior.as_ref(), cancel)?;
+    if let Some((m, at)) = verification {
+        m.add(at, |s| &mut s.verify_ns);
+    }
     if cancel() {
         return Err(Error::Cancelled);
     }
     if current == next {
         store.sync()?;
     } else {
+        let publishing = store.clock();
         store.create(&name, &bytes)?;
-    }
-    // Keep the edit log through verification and durable publication. Either
-    // marker blocks ordinary writers if recovery stops between removals.
-    if logged {
-        if log == LOG {
-            wal::retire(&store)?;
+        if let Some((m, at)) = publishing {
+            m.visible(next, at);
         }
-        store.remove(log)?;
     }
-    store.remove(marker)?;
     Ok(next)
 }
 
@@ -1172,14 +1213,19 @@ fn write_log(
         return Err(Error::Cancelled);
     }
     if replace {
-        replace_log(store, &bytes, cancel)?;
+        replace_log(store, LOG, &bytes, cancel)?;
     } else {
         store.create(name, &bytes)?;
     }
     Ok(())
 }
 
-fn replace_log(store: &FileStore, bytes: &[u8], cancel: &dyn Fn() -> bool) -> Result<(), Error> {
+fn replace_log(
+    store: &FileStore,
+    name: &str,
+    bytes: &[u8],
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), Error> {
     // Keep the original acknowledgement recoverable until the complete
     // replacement has reached stable storage. Never truncate a live log.
     use std::io::Write;
@@ -1194,7 +1240,7 @@ fn replace_log(store: &FileStore, bytes: &[u8], cancel: &dyn Fn() -> bool) -> Re
     if cancel() {
         return Err(Error::Cancelled);
     }
-    file.persist(store.path(LOG)?)
+    file.persist(store.path(name)?)
         .map_err(|_| Error::Unavailable)?;
     store.sync()?;
     Ok(())

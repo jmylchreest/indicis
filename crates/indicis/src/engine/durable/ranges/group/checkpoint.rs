@@ -1,6 +1,6 @@
 //! One immutable segment per receipt group. Only the descriptor and segment
 //! references accumulate on disk. Replay merges records once per checkpoint.
-use super::super::{WalBudget, log_base, recover_locked, wal};
+use super::super::{LOG, WalBudget, log_base, recover_locked, wal};
 use super::{Batch, Error, FileStore, GroupOptions, Receipt, Shared, Storage, generation};
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,17 @@ impl Shared {
             .wait_timeout_while(
                 self.queue.lock().map_err(|_| Error::Unavailable)?,
                 deadline.saturating_duration_since(Instant::now()),
-                |s| s.edits.is_empty() && !s.closing && s.barrier <= s.published,
+                |s| {
+                    s.error.is_none()
+                        && s.edits.is_empty()
+                        && !s.closing
+                        && s.barrier <= s.published
+                },
             )
             .map_err(|_| Error::Unavailable)?;
+        if let Some(e) = waiting.error {
+            return Err(e);
+        }
         if waiting.closing
             || waiting.barrier > waiting.published
             || waiting.edits.is_empty()
@@ -48,20 +56,28 @@ impl Shared {
         options: GroupOptions,
         budget: WalBudget,
         interval: Duration,
+        jobs: Option<&std::sync::mpsc::SyncSender<(u64, u64)>>,
     ) -> Result<(), Error> {
         let mut base = self
             .queue
             .lock()
             .map_err(|_| Error::Unavailable)?
             .generation;
+        let mut digest = log_base(&store.get(&generation(base))?);
         let mut next_batch = self.take(options)?;
         while let Some(mut batch) = next_batch.take() {
             let next = base.checked_add(1).ok_or(Error::Limit)?;
-            let digest = log_base(&store.get(&generation(base))?);
+            let log = if jobs.is_some() {
+                super::background::slot(next)
+            } else {
+                LOG
+            };
             let mut deadline = None;
             let through = loop {
                 let logged =
-                    wal::append_locked(store, next, &digest, &batch.changes, budget, &|| false);
+                    wal::append_locked(store, log, next, &digest, &batch.changes, budget, &|| {
+                        false
+                    });
                 for reply in batch.replies {
                     let _ = reply.send(logged.as_ref().map(|r| r.generation).map_err(|e| *e));
                 }
@@ -83,7 +99,15 @@ impl Shared {
                 }
                 batch = following;
             };
-            base = self.finish(store, base, through)?;
+            if let Some(send) = jobs {
+                digest = log_base(&store.get(log)?);
+                // Rendezvous only after the previous slot has been retired.
+                send.send((base, through)).map_err(|_| Error::Unavailable)?;
+                base = next;
+            } else {
+                base = self.finish(store, base, through)?;
+                digest = log_base(&store.get(&generation(base))?);
+            }
             if next_batch.is_none() {
                 next_batch = self.take(options)?;
             }

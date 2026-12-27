@@ -9,6 +9,11 @@ use std::{
     time::Duration,
 };
 
+mod metrics;
+pub use metrics::GroupStats;
+pub(in super::super) use metrics::Monitor;
+mod background;
+pub(super) use background::{ANCHOR_SIZE, MAGIC, recover_async};
 mod checkpoint;
 mod pipeline;
 pub(super) use pipeline::{FENCE, recover_pipeline};
@@ -25,6 +30,15 @@ pub enum GroupPolicy {
     /// Sync each group separately, publishing several groups together.
     /// Each receipt names the same generation until checkpoint publication.
     Checkpointed {
+        /// Maximum durable groups per generation (1..=65536).
+        batches: usize,
+        /// Replay payload limit, at least the group byte budget and at most 63 MiB.
+        bytes: usize,
+        /// Maximum accumulation time from the first sync, up to 60 seconds.
+        interval: Duration,
+    },
+    /// Accumulate one further checkpoint while the publisher constructs its predecessor.
+    AsyncCheckpointed {
         /// Maximum durable groups per generation (1..=65536).
         batches: usize,
         /// Replay payload limit, at least the group byte budget and at most 63 MiB.
@@ -64,6 +78,9 @@ impl GroupTicket {
 struct Queue {
     edits: Vec<(Changes, Reply)>,
     bytes: usize,
+    enqueued: Option<std::time::Instant>,
+    peak_queue_bytes: usize,
+    peak_backlog: u64,
     accepted: u64,
     published: u64,
     generation: u64,
@@ -74,6 +91,7 @@ struct Queue {
 }
 #[derive(Default)]
 struct Shared {
+    monitor: Arc<Monitor>,
     verification: Verification,
     #[cfg(test)]
     pause: Mutex<Option<mpsc::Receiver<Error>>>,
@@ -136,6 +154,11 @@ impl GroupWriter {
             batches,
             bytes,
             interval,
+        }
+        | GroupPolicy::AsyncCheckpointed {
+            batches,
+            bytes,
+            interval,
         } = options.policy
             && (!(1..=65536).contains(&batches)
                 || !(options.bytes..=63 << 20).contains(&bytes)
@@ -144,7 +167,7 @@ impl GroupWriter {
         {
             return Err(Error::Invalid);
         }
-        let store = FileStore::open(path)?;
+        let mut store = FileStore::open(path)?;
         if super::latest(&store, &|| false)? != expected {
             return Err(Error::Expired);
         }
@@ -163,6 +186,7 @@ impl GroupWriter {
             }),
             ..Shared::default()
         });
+        store.monitor = Some(shared.monitor.clone());
         let state = shared.clone();
         let worker = thread::Builder::new()
             .spawn(move || {
@@ -205,6 +229,17 @@ impl GroupWriter {
     /// Returns [`Error::Limit`] on timeout or oversized input. Other failures
     /// match [`Self::submit`]. A timed out submission has not entered the queue.
     pub fn submit_wait(&self, changes: Changes, timeout: Duration) -> Result<GroupTicket, Error> {
+        self.try_submit_wait(changes, timeout)?.ok_or(Error::Limit)
+    }
+
+    /// Return None only for temporary saturation. The edits have not been admitted.
+    /// # Errors
+    /// Oversized edits return [`Error::Limit`]. Never retry a failed ticket automatically.
+    pub fn try_submit_wait(
+        &self,
+        changes: Changes,
+        timeout: Duration,
+    ) -> Result<Option<GroupTicket>, Error> {
         if timeout > Duration::from_secs(60) {
             return Err(Error::Invalid);
         }
@@ -236,15 +271,18 @@ impl GroupWriter {
             return Err(e);
         }
         if full(&q) {
-            return Err(Error::Limit);
+            return Ok(None);
         }
         q.accepted = q.accepted.checked_add(1).ok_or(Error::Limit)?;
         let (tx, rx) = mpsc::channel();
         q.bytes += size.0;
+        q.peak_queue_bytes = q.peak_queue_bytes.max(q.bytes);
+        q.peak_backlog = q.peak_backlog.max(q.accepted - q.published);
+        q.enqueued.get_or_insert_with(std::time::Instant::now);
         q.edits.push((changes, tx));
         drop(q);
         self.shared.ready.notify_all();
-        Ok(GroupTicket(rx))
+        Ok(Some(GroupTicket(rx)))
     }
 
     /// Submit and wait for the configured acknowledgement.
@@ -313,6 +351,23 @@ impl Shared {
                 super::WalBudget {
                     batches,
                     bytes: bytes as u64,
+                },
+                interval,
+                None,
+            );
+        }
+        if let GroupPolicy::AsyncCheckpointed {
+            batches,
+            bytes,
+            interval,
+        } = options.policy
+        {
+            return self.background(
+                store,
+                options,
+                super::WalBudget {
+                    bytes: bytes as u64,
+                    batches,
                 },
                 interval,
             );
@@ -384,6 +439,9 @@ impl Shared {
             return Ok(None);
         }
         let target = q.accepted;
+        if let Some(at) = q.enqueued.take() {
+            self.monitor.add(at, |s| &mut s.queue_ns);
+        }
         let group = std::mem::take(&mut q.edits);
         let bytes = std::mem::take(&mut q.bytes);
         q.force = false;
@@ -425,6 +483,7 @@ fn publish(
     let next = current.checked_add(1).ok_or(Error::Limit)?;
     if policy == GroupPolicy::Journalled {
         let root = store.get(&generation(current))?;
+        let start = std::time::Instant::now();
         super::write_log(
             store,
             super::log_base(&root),
@@ -433,6 +492,9 @@ fn publish(
             super::LOG,
             &|| false,
         )?;
+        if let Some(m) = &store.monitor {
+            m.logged(next, start);
+        }
         respond(Ok(next));
         super::recover_locked(store.share()?, current, verification, &|| false)
     } else {

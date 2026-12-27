@@ -1,0 +1,111 @@
+//! Aggregate wall times. Directory sync is nested in the enclosing operations.
+use super::{GroupWriter, Map, Mutex};
+use std::time::Instant;
+
+/// Cumulative diagnostics for one writer lease. Times overlap across workers.
+#[derive(Clone, Copy, Default, Debug, serde::Serialize)]
+pub struct GroupStats {
+    /// Submissions admitted since open.
+    pub accepted: u64,
+    /// Submissions through the last completed publication barrier.
+    pub published: u64,
+    /// Largest number of admitted submissions awaiting publication.
+    pub peak_backlog: u64,
+    /// Largest encoded waiting queue.
+    pub peak_queue_bytes: usize,
+    /// Time from first admission to dequeue, summed over groups.
+    pub queue_ns: u64,
+    /// Durable groups journalled.
+    pub journal_groups: u64,
+    /// Journal file installation and sync, including descriptor updates.
+    pub journal_ns: u64,
+    /// Constructing immutable objects and staging the successor.
+    pub stage_ns: u64,
+    /// Verifying successors, excluding initial verification at open.
+    pub verify_ns: u64,
+    /// Directory sync time, also included in enclosing operations.
+    pub directory_sync_ns: u64,
+    /// Installation and sync of visible generation files.
+    pub publication_ns: u64,
+    /// Published generations.
+    pub generations: u64,
+    /// Time from first journal sync to durable visibility summed over generations.
+    pub lag_ns: u64,
+    /// Longest first-sync to durable visibility interval.
+    pub max_lag_ns: u64,
+}
+
+#[derive(Default)]
+pub(in super::super::super) struct Monitor(Mutex<State>);
+#[derive(Default)]
+struct State {
+    stats: GroupStats,
+    first: Map<u64, Instant>,
+}
+
+fn elapsed(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+impl Monitor {
+    pub(in super::super::super) fn add(
+        &self,
+        start: Instant,
+        field: impl FnOnce(&mut GroupStats) -> &mut u64,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = field(&mut state.stats);
+        *value = value.saturating_add(elapsed(start));
+        drop(state);
+    }
+    pub(in super::super::super) fn logged(&self, next: u64, start: Instant) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.first.entry(next).or_insert_with(Instant::now);
+        state.stats.journal_groups += 1;
+        state.stats.journal_ns = state.stats.journal_ns.saturating_add(elapsed(start));
+    }
+    pub(in super::super::super) fn visible(&self, next: u64, start: Instant) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = state.first.remove(&next) {
+            let lag = elapsed(at);
+            state.stats.lag_ns = state.stats.lag_ns.saturating_add(lag);
+            state.stats.max_lag_ns = state.stats.max_lag_ns.max(lag);
+        }
+        state.stats.generations += 1;
+        state.stats.publication_ns = state.stats.publication_ns.saturating_add(elapsed(start));
+    }
+}
+
+impl GroupWriter {
+    /// Return a snapshot without forcing publication.
+    #[must_use]
+    pub fn stats(&self) -> GroupStats {
+        let q = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stats = self
+            .shared
+            .monitor
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats;
+        GroupStats {
+            accepted: q.accepted,
+            published: q.published,
+            peak_queue_bytes: q.peak_queue_bytes,
+            peak_backlog: q.peak_backlog,
+            ..stats
+        }
+    }
+}

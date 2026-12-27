@@ -407,3 +407,72 @@ throughput in both probes. The scattered result reversed between probes,
 including a 3.2-second stall. These short runs do not establish a latency
 bound or a universal checkpoint size. Measure time to visibility, admission
 and receipt latency separately on the deployment volume.
+
+## Overlapping checkpoint construction
+
+Run `cargo run --locked --release -p indicis --example update_probe -- construction`.
+The probe imports 131,072 records and applies 128 replacements per pass
+to eight hot keys or to keys spaced 797 apart. Each case runs forward
+and in reverse policy order. The group limit is four requests or 1 MiB
+with a 1 ms delay. Both checkpoint modes allow four groups, 8 MiB and
+one second per generation. The writer uses default verification.
+After each pass the probe verifies the snapshot and compares every
+record with the expected state outside the timed interval.
+
+On a shared Linux host we ran idle, load, load and idle in sequence.
+Idle means no deliberate competitor. Load adds one thread overwriting
+4 KiB of random data at offset zero in a separate temporary file on
+the same volume, flushing and calling fsync after each 20 ms wait.
+Each row combines four passes. Throughput divides 512 edits by total
+time through flush. Admit and receipt show the range of per-pass p95s
+in ms. Receipt starts before admission and includes observer delay.
+Published acknowledges visibility. Other policies acknowledge durable
+journal installation. Backlog is the peak count of outstanding edits.
+Lag is the longest time in ms from first journal sync to publication.
+
+The remaining columns average cumulative phase times in ms per pass.
+Queue measures the wait of the first admitted request in each group.
+Journal includes file installation and sync. Stage covers construction.
+Verify measures separate successor verification. Dir counts directory
+syncs across the writer and Publish counts generation installation.
+Times overlap. Zero lag for Published means there is no journal.
+
+| Run | Keys | Policy | Edits/s | Admit | Receipt | Backlog | Lag | Queue | Journal | Stage | Verify | Dir | Publish |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle | scattered | Published | 45 | 52–264 | 159–1260 | 8 | 0 | 2773 | 0 | 2722 | 0 | 398 | 127 |
+| idle | scattered | Journalled | 36 | 37–183 | 76–435 | 8 | 929 | 3466 | 156 | 2676 | 423 | 515 | 87 |
+| idle | scattered | Pipelined | 40 | 36–125 | 75–259 | 12 | 3144 | 3095 | 122 | 2566 | 382 | 369 | 88 |
+| idle | scattered | Checkpointed | 66 | 64–110 | 78–634 | 20 | 674 | 1811 | 223 | 1479 | 94 | 258 | 87 |
+| idle | scattered | AsyncCheckpointed | 70 | 5–61 | 86–713 | 36 | 1580 | 1551 | 364 | 1610 | 91 | 298 | 14 |
+| idle | hot | Published | 57 | 56–130 | 174–377 | 8 | 0 | 2192 | 0 | 2111 | 0 | 172 | 149 |
+| idle | hot | Journalled | 40 | 65–219 | 140–482 | 8 | 1630 | 2701 | 123 | 2406 | 417 | 438 | 106 |
+| idle | hot | Pipelined | 42 | 31–193 | 63–606 | 12 | 611 | 2990 | 158 | 2448 | 319 | 483 | 139 |
+| idle | hot | Checkpointed | 164 | 38–119 | 66–177 | 20 | 180 | 694 | 157 | 490 | 79 | 155 | 18 |
+| idle | hot | AsyncCheckpointed | 103 | 5–60 | 48–415 | 36 | 932 | 1050 | 448 | 980 | 84 | 358 | 23 |
+| load | scattered | Published | 45 | 49–257 | 146–759 | 8 | 0 | 2782 | 0 | 2639 | 0 | 230 | 192 |
+| load | scattered | Journalled | 18 | 44–278 | 90–887 | 8 | 8349 | 6902 | 182 | 6000 | 412 | 562 | 188 |
+| load | scattered | Pipelined | 101 | 33–42 | 68–89 | 12 | 126 | 1194 | 55 | 719 | 438 | 162 | 48 |
+| load | scattered | Checkpointed | 74 | 74–297 | 87–383 | 20 | 1251 | 1384 | 184 | 1370 | 113 | 185 | 28 |
+| load | scattered | AsyncCheckpointed | 41 | 19–164 | 270–558 | 36 | 2459 | 2699 | 432 | 2539 | 119 | 359 | 52 |
+| load | hot | Published | 101 | 24–58 | 72–531 | 8 | 0 | 1179 | 0 | 1175 | 0 | 114 | 90 |
+| load | hot | Journalled | 27 | 46–298 | 93–620 | 8 | 3955 | 4623 | 123 | 3816 | 483 | 503 | 122 |
+| load | hot | Pipelined | 42 | 46–222 | 97–570 | 12 | 570 | 2921 | 161 | 2284 | 417 | 520 | 163 |
+| load | hot | Checkpointed | 48 | 105–122 | 291–816 | 20 | 886 | 2321 | 508 | 1856 | 104 | 522 | 61 |
+| load | hot | AsyncCheckpointed | 94 | 15–80 | 120–474 | 36 | 1066 | 1145 | 414 | 1055 | 121 | 377 | 37 |
+
+Overlapping construction reduced the worst observed admission p95 in
+each comparison with serial checkpoints. Under load, hot throughput
+nearly doubled while scattered throughput fell from 74 to 41 edits/s.
+The idle scattered result changed direction on repetition. Peak backlog
+rose from 20 to 36 and worst visibility lag increased in all four cases.
+Keep the choice explicit. For scattered writes, measure construction
+before adding concurrency. In one loaded Journalled pass, staging took
+12.46 s of 13.52 s through flush, including any filesystem waits within
+staging. Journal installation took 0.20 s. Further profiling should
+separate leaf reconstruction, encoding and file persistence.
+
+The second pair sampled Linux process VmHWM every 50 ms, including
+import and parity checks. Peaks were 20,356 KiB loaded and 21,508 KiB
+idle. The first pair reported 20,700 KiB idle and 1,003,432 KiB loaded
+via child resource usage. The high outlier remains unexplained. These
+are whole runs across policies and cannot establish a memory bound.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -542,7 +543,46 @@ func TestCheckpointGroups(t *testing.T) {
 		t.Fatal(e)
 	}
 	opts.Pipelined = true
-	if _, e := client.OpenGroupWriter(ctx, dir, 3, opts); !errors.Is(e, ErrInvalid) {
+	opts.Bytes = 512
+	opts.Requests = 8
+	opts.Delay = time.Minute
+	async, e := client.OpenGroupWriter(ctx, dir, 3, opts)
+	if e != nil {
 		t.Fatal(e)
+	}
+	defer async.Close()
+	change := func(n int) Changes {
+		return Changes{Records: []Record{{Namespace: "n", ID: "1", Text: strings.Repeat("x", n)}}}
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, e = async.TrySubmit(cancelled, change(300), 0); !errors.Is(e, context.Canceled) {
+		t.Fatal(e)
+	}
+	if _, e = async.TrySubmit(ctx, change(600), 0); !errors.Is(e, ErrLimit) || errors.Is(e, ErrQueueFull) {
+		t.Fatal(e)
+	}
+	a, e := async.TrySubmit(ctx, change(300), 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = async.TrySubmit(ctx, change(300), 0); !errors.Is(e, ErrQueueFull) || !errors.Is(e, ErrLimit) {
+		t.Fatal(e)
+	}
+	b, e := async.TrySubmit(ctx, change(300), time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = async.Flush(); e != nil {
+		t.Fatal(e)
+	}
+	stats, e := async.Stats()
+	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 {
+		t.Fatal(stats, e)
+	}
+	for _, ticket := range []*GroupTicket{a, b} {
+		if _, e = ticket.Wait(); e != nil {
+			t.Fatal(e)
+		}
 	}
 }

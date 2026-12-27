@@ -2,6 +2,7 @@ package indicis
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -25,7 +26,7 @@ type GroupOptions struct {
 	// Incremental verifies the base once and then checks changed paths and leaves.
 	// Requires Journalled and immutable files protected throughout the lease.
 	Incremental bool
-	// Checkpoint requires Journalled and excludes Pipelined.
+	// Checkpoint requires Journalled. Pipelined overlaps construction with the next journal.
 	Checkpoint *CheckpointOptions
 }
 
@@ -50,10 +51,13 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 	switch {
 	case o.Checkpoint != nil:
 		c := o.Checkpoint
-		if !o.Journalled || o.Pipelined || c.Batches < 1 || c.Batches > 65536 || c.Bytes < o.Bytes || c.Bytes > 63<<20 || c.Interval <= 0 || c.Interval > time.Minute {
+		if !o.Journalled || c.Batches < 1 || c.Batches > 65536 || c.Bytes < o.Bytes || c.Bytes > 63<<20 || c.Interval <= 0 || c.Interval > time.Minute {
 			return nil, ErrInvalid
 		}
 		action = "group_checkpoint"
+		if o.Pipelined {
+			action = "group_background"
+		}
 	case o.Pipelined && o.Incremental:
 		action = "group_pipeline_incremental"
 	case o.Incremental:
@@ -98,6 +102,20 @@ func (w *GroupWriter) Submit(ctx context.Context, c Changes) (*GroupTicket, erro
 // Context cancellation is checked before entering the native call. A timeout
 // leaves the edits unqueued. Bound concurrent callers to limit retained memory.
 func (w *GroupWriter) SubmitWait(ctx context.Context, c Changes, timeout time.Duration) (*GroupTicket, error) {
+	return w.admit(ctx, c, timeout, false)
+}
+
+// ErrQueueFull means the submission was not admitted. It also matches ErrLimit.
+var ErrQueueFull = fmt.Errorf("indicis: writer queue full: %w", ErrLimit)
+
+// TrySubmit distinguishes queue saturation from oversized edits. Only an
+// ErrQueueFull admission failure is safe to retry. Cancellation is checked
+// before the native call. The timeout bounds waiting for queue capacity.
+func (w *GroupWriter) TrySubmit(ctx context.Context, c Changes, timeout time.Duration) (*GroupTicket, error) {
+	return w.admit(ctx, c, timeout, true)
+}
+
+func (w *GroupWriter) admit(ctx context.Context, c Changes, timeout time.Duration, distinguish bool) (*GroupTicket, error) {
 	if timeout < 0 || timeout > time.Minute {
 		return nil, ErrInvalid
 	}
@@ -120,9 +138,16 @@ func (w *GroupWriter) SubmitWait(ctx context.Context, c Changes, timeout time.Du
 		req["action"] = "group_submit_wait"
 		req["timeout_ns"] = timeout
 	}
+	if distinguish {
+		req["action"] = "group_try_submit"
+		req["timeout_ns"] = timeout
+	}
 	_, err := native.DatabaseCall(context.Background(), req, &t.id)
 	if err != nil {
 		return nil, err
+	}
+	if distinguish && t.id == 0 {
+		return nil, ErrQueueFull
 	}
 	return t, nil
 }
@@ -190,4 +215,35 @@ func (w *GroupWriter) Close() error {
 	native.DropDatabase(w.id)
 	w.id = 0
 	return err
+}
+
+// GroupStats contains cumulative wall times and queue counts for one lease.
+// Directory sync is included in enclosing operations. Concurrent times overlap.
+type GroupStats struct {
+	Accepted        uint64 `json:"accepted"`
+	Published       uint64 `json:"published"`
+	PeakBacklog     uint64 `json:"peak_backlog"`
+	PeakQueueBytes  uint64 `json:"peak_queue_bytes"`
+	QueueNS         uint64 `json:"queue_ns"`
+	JournalGroups   uint64 `json:"journal_groups"`
+	JournalNS       uint64 `json:"journal_ns"`
+	StageNS         uint64 `json:"stage_ns"`
+	VerifyNS        uint64 `json:"verify_ns"`
+	DirectorySyncNS uint64 `json:"directory_sync_ns"`
+	PublicationNS   uint64 `json:"publication_ns"`
+	Generations     uint64 `json:"generations"`
+	LagNS           uint64 `json:"lag_ns"`
+	MaxLagNS        uint64 `json:"max_lag_ns"`
+}
+
+// Stats samples the writer without flushing it.
+func (w *GroupWriter) Stats() (GroupStats, error) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	var stats GroupStats
+	if w.id == 0 {
+		return stats, ErrClosed
+	}
+	_, err := native.DatabaseCall(context.Background(), map[string]any{"op": "database_v1", "action": "group_stats", "id": w.id}, &stats)
+	return stats, err
 }

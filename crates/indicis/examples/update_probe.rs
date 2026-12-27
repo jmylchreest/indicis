@@ -6,10 +6,11 @@ use indicis::{
 use std::time::Instant;
 fn main() -> Result<(), indicis::Error> {
     if std::env::args().nth(1).as_deref() == Some("sustained") {
-        return sustained(false);
+        return sustained(false, false);
     }
     match std::env::args().nth(1).as_deref() {
-        Some("sustained-wait") => return sustained(true),
+        Some("sustained-wait") => return sustained(true, false),
+        Some("construction") => return sustained(true, true),
         Some("pairs") => return pairs(None, 4096),
         Some("verify") => return pairs(Some(indicis::GroupPolicy::Journalled), 4096),
         Some("verify-pipeline") => return pairs(Some(indicis::GroupPolicy::Pipelined), 4096),
@@ -397,7 +398,7 @@ fn pairs(compare: Option<indicis::GroupPolicy>, leaf_rows: usize) -> Result<(), 
     Ok(())
 }
 
-fn sustained(wait: bool) -> Result<(), indicis::Error> {
+fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
     use indicis::GroupPolicy::{Checkpointed, Journalled, Pipelined};
     let batched = |batches| Checkpointed {
         batches,
@@ -419,18 +420,22 @@ fn sustained(wait: bool) -> Result<(), indicis::Error> {
     let mut expected = std::collections::BTreeMap::new();
     let mut revision = 0;
     for hot in [false, true] {
-        for policy in [
-            Journalled,
-            Pipelined,
-            batched(2),
-            batched(4),
-            batched(8),
-            batched(8),
-            batched(4),
-            batched(2),
-            Pipelined,
-            Journalled,
-        ] {
+        let modes = if construction {
+            [
+                indicis::GroupPolicy::Published,
+                Journalled,
+                Pipelined,
+                batched(4),
+                indicis::GroupPolicy::AsyncCheckpointed {
+                    batches: 4,
+                    bytes: 8 << 20,
+                    interval: std::time::Duration::from_secs(1),
+                },
+            ]
+        } else {
+            [Journalled, Pipelined, batched(2), batched(4), batched(8)]
+        };
+        for policy in modes.into_iter().chain(modes.into_iter().rev()) {
             let mut edits = Vec::new();
             for i in 0..128 {
                 revision += 1;
@@ -486,7 +491,12 @@ fn stream_writes(
         },
     )?;
     if wait {
-        return waiting_writes(&writer, head, policy, hot, edits);
+        let next = waiting_writes(&writer, head, policy, hot, edits)?;
+        let stats = writer.stats();
+        assert_eq!(stats.accepted, stats.published);
+        assert_eq!(stats.generations, next - head);
+        println!("{}", serde_json::to_string(&stats).expect("stats"));
+        return Ok(next);
     }
     let mut pending = std::collections::VecDeque::<(Instant, GroupTicket)>::new();
     let mut submitted = 0;

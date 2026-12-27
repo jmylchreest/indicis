@@ -40,6 +40,12 @@ struct CheckpointConfig {
 pub(super) enum Action {
     GroupOpen(GroupConfig),
     GroupCheckpoint(GroupConfig),
+    GroupBackground(GroupConfig),
+    GroupTrySubmit {
+        id: u64,
+        changes: Changes,
+        timeout_ns: u64,
+    },
     GroupPipeline(GroupConfig),
     GroupIncremental(GroupConfig),
     GroupPipelineIncremental(GroupConfig),
@@ -53,6 +59,9 @@ pub(super) enum Action {
         changes: Changes,
     },
     GroupWait {
+        id: u64,
+    },
+    GroupStats {
         id: u64,
     },
     GroupFlush {
@@ -1045,12 +1054,15 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         }
         Action::GroupOpen(_)
         | Action::GroupCheckpoint(_)
+        | Action::GroupBackground(_)
+        | Action::GroupTrySubmit { .. }
         | Action::GroupPipeline(_)
         | Action::GroupIncremental(_)
         | Action::GroupPipelineIncremental(_)
         | Action::GroupSubmitWait { .. }
         | Action::GroupSubmit { .. }
         | Action::GroupWait { .. }
+        | Action::GroupStats { .. }
         | Action::GroupFlush { .. } => return run_group(host, action),
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
         Action::Open {
@@ -1630,7 +1642,8 @@ fn search_packed(
 }
 
 fn run_group(host: &Host, action: Action) -> Result<(), Error> {
-    let checkpointed = matches!(action, Action::GroupCheckpoint(_));
+    let background = matches!(action, Action::GroupBackground(_));
+    let checkpointed = background || matches!(action, Action::GroupCheckpoint(_));
     let pipeline = matches!(
         action,
         Action::GroupPipeline(_) | Action::GroupPipelineIncremental(_)
@@ -1642,6 +1655,7 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
     match action {
         Action::GroupOpen(config)
         | Action::GroupCheckpoint(config)
+        | Action::GroupBackground(config)
         | Action::GroupPipeline(config)
         | Action::GroupIncremental(config)
         | Action::GroupPipelineIncremental(config) => {
@@ -1666,6 +1680,11 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
                 bytes,
                 delay: std::time::Duration::from_nanos(delay_ns),
                 policy: match checkpoint {
+                    Some(c) if background => indicis::GroupPolicy::AsyncCheckpointed {
+                        batches: c.batches,
+                        bytes: c.bytes,
+                        interval: std::time::Duration::from_nanos(c.interval_ns),
+                    },
                     Some(c) => indicis::GroupPolicy::Checkpointed {
                         batches: c.batches,
                         bytes: c.bytes,
@@ -1683,12 +1702,17 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
             };
             store(host, Object::Group(Box::new(writer)))
         }
-        Action::GroupSubmit { id, changes } => submit_group(host, id, changes, 0),
+        Action::GroupTrySubmit {
+            id,
+            changes,
+            timeout_ns,
+        } => submit_group(host, id, changes, timeout_ns, true),
+        Action::GroupSubmit { id, changes } => submit_group(host, id, changes, 0, false),
         Action::GroupSubmitWait {
             id,
             changes,
             timeout_ns,
-        } => submit_group(host, id, changes, timeout_ns),
+        } => submit_group(host, id, changes, timeout_ns, false),
         Action::GroupWait { id } => {
             let obj = object(id)?;
             let Object::Ticket(ticket) = obj.as_ref() else {
@@ -1701,6 +1725,13 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
                 .ok_or(Error::Invalid)?;
             host.reply(&pending.wait()?)
         }
+        Action::GroupStats { id } => {
+            let obj = object(id)?;
+            let Object::Group(writer) = obj.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            host.reply(&writer.stats())
+        }
         Action::GroupFlush { id } => {
             let obj = object(id)?;
             let Object::Group(writer) = obj.as_ref() else {
@@ -1712,11 +1743,24 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
     }
 }
 
-fn submit_group(host: &Host, id: u64, changes: Changes, timeout_ns: u64) -> Result<(), Error> {
+fn submit_group(
+    host: &Host,
+    id: u64,
+    changes: Changes,
+    timeout_ns: u64,
+    distinguish: bool,
+) -> Result<(), Error> {
     let obj = object(id)?;
     let Object::Group(writer) = obj.as_ref() else {
         return Err(Error::Invalid);
     };
-    let ticket = writer.submit_wait(changes, std::time::Duration::from_nanos(timeout_ns))?;
+    let Some(ticket) =
+        writer.try_submit_wait(changes, std::time::Duration::from_nanos(timeout_ns))?
+    else {
+        if distinguish {
+            return host.reply(&0u64);
+        }
+        return Err(Error::Limit);
+    };
     store(host, Object::Ticket(Mutex::new(Some(ticket))))
 }

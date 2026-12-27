@@ -566,7 +566,24 @@ time to complete I/O, replay, verification and publication. The byte
 limit bounds encoded payload. Decoded records, queue memory, descriptors
 and immutable files consume additional space. Recovery uses the existing
 segmented journal format. The policy supports incremental verification
-and cannot be combined with pipelining.
+in both serial and background modes.
+
+For background construction, use `GroupPolicy::AsyncCheckpointed` with
+the same limits or set `Pipelined: true` in the Go example above. One
+thread constructs, verifies and publishes the sealed checkpoint while
+another syncs groups for its successor. Budget for two checkpoints plus
+the admission queue and the group being processed. When both slots are
+full the producer must wait for publication to release a slot. Prefer
+serial checkpoints unless measurements justify the extra concurrency.
+Use flush for reader visibility even after receiving a durable receipt.
+
+This mode reserves `checkpoint-a-v1`, `checkpoint-b-v1` and
+`checkpoint-root-v1`. The anchor in `pending-edits-v1` binds a published
+root to the preceding journal descriptor. A successor references that
+descriptor so it can sync before the preceding root exists. Use a build
+supporting this format for recovery, including after an idle crash.
+Recovery verifies and publishes in order. A damaged second slot can
+leave the first published and the writer blocked pending repair.
 
 For any group policy, `submit_wait` (Go `SubmitWait`) accepts a capacity
 timeout from zero to one minute. A blocked producer asks the worker to take
@@ -576,6 +593,21 @@ immediately. Waiting callers retain their input, so bound concurrency too.
 Go checks context cancellation before the native call. The capacity timeout
 controls waiting inside that call. A flush covers submissions already
 admitted when it begins.
+
+Use Rust `try_submit_wait` or Go `TrySubmit` for selective retries.
+Only `Ok(None)` or `ErrQueueFull` signals transient capacity failure.
+Go's `ErrQueueFull` also matches `ErrLimit` via `errors.Is`, so check
+the specific error first. Never automatically resubmit a failed receipt.
+
+Rust `stats()` and Go `Stats()` sample the current writer without a flush.
+Queue time starts at the first admission of each group. Journal time
+includes durable installation and descriptor updates. Stage time covers
+construction, verification measures subsequent checks and publication
+measures installing the generation. Maximum lag runs from the first
+journal sync per generation through durable publication. Unix directory
+sync time overlaps these phases. Backlog counts accepted submissions
+through completion of publication and cleanup. Queue bytes measure
+encoded admission cost. These counters exclude caller-side retries.
 
 #### Incremental checkpoint verification
 

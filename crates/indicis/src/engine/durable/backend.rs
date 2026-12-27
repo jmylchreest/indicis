@@ -103,6 +103,7 @@ impl Drop for ReaderLease {
 
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
+    pub(super) monitor: Option<Arc<super::ranges::Monitor>>,
     pub(super) pack: Option<Arc<super::pack::Pack>>,
     pub(super) root: PathBuf,
     pub(super) base: Option<Arc<Base>>,
@@ -117,6 +118,11 @@ fn io<T>(_: T) -> Error {
 }
 
 impl FileStore {
+    pub(super) fn clock(&self) -> Option<(Arc<super::ranges::Monitor>, std::time::Instant)> {
+        self.monitor
+            .as_ref()
+            .map(|m| (m.clone(), std::time::Instant::now()))
+    }
     pub(super) fn share(&self) -> Result<Self, Error> {
         let lease = match &self.lease {
             Some(f) => Some(f.try_clone().map_err(io)?),
@@ -128,6 +134,7 @@ impl FileStore {
             base: self.base.clone(),
             lease,
             remaining: None,
+            monitor: self.monitor.clone(),
             staging_objects: false,
             read_only: self.read_only,
         })
@@ -174,6 +181,7 @@ impl FileStore {
             root,
             lease: Some(lease),
             remaining: None,
+            monitor: None,
             staging_objects: false,
             read_only: false,
         })
@@ -203,6 +211,7 @@ impl FileStore {
             root,
             lease: None,
             remaining: None,
+            monitor: None,
             staging_objects: false,
             read_only: true,
         }
@@ -271,9 +280,15 @@ impl FileStore {
     }
     pub(super) fn sync(&self) -> Result<(), Error> {
         #[cfg(unix)]
+        let at = self.clock();
+        #[cfg(unix)]
         File::open(&self.root)
             .and_then(|dir| dir.sync_all())
             .map_err(io)?;
+        #[cfg(unix)]
+        if let Some((m, start)) = at {
+            m.add(start, |s| &mut s.directory_sync_ns);
+        }
         Ok(())
     }
 }

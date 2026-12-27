@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go group writers can [journal the next checkpoint during construction](docs/embedded.md#checkpoint-limits), distinguish queue pressure from oversized requests and report write timings and backlog.
+
 - Rust and Go group writers can [publish multiple durable groups together](docs/embedded.md#checkpoint-limits) with batch, byte and time limits. Producers can wait for queue capacity with a timeout.
 - Rust and Go journalled group writers can [verify changed range paths](docs/embedded.md#incremental-checkpoint-verification) after checking the full base once under the writer lease.
 - Rust and Go v4 writers can [group concurrent edits](docs/embedded.md#group-commit) with a bounded queue and wait for journal sync or publication. Optional pipelining lets the next group sync during verification of its predecessor.

@@ -140,6 +140,7 @@ impl Shared {
             let result = (|| {
                 while let Some(batch) = self.take(options)? {
                     let next = current.checked_add(1).ok_or(Error::Limit)?;
+                    let start = std::time::Instant::now();
                     let logged = write_log(
                         &mut store,
                         digest,
@@ -148,6 +149,9 @@ impl Shared {
                         slot(next),
                         &|| false,
                     );
+                    if logged.is_ok() {
+                        self.monitor.logged(next, start);
+                    }
                     for reply in batch.replies {
                         let _ = reply.send(logged.map(|()| next));
                     }
