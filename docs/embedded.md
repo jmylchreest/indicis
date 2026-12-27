@@ -382,3 +382,24 @@ The [contract suite](../crates/indicis/tests/contract.rs) rebuilds three pinned 
 ## Measurement
 
 Run `python3 benches/ranked.py --rows 100000 --runs 5` after the release build. It compares ranked responses against the gzip scan oracle and reports build, update, size and query costs. See the [comparison suite](benchmarks/comparison.md) for additional engines and workload differences.
+
+## Read a record by key
+
+For binary v4 stores, use a lazy or budgeted collection reader.
+Call `reader.lookup_until(&key, &fields, cancel)` in Rust or
+`values, generation, err := reader.Lookup(ctx, key, fields)` in Go.
+Go needs a native library with the `lookup` action and a
+pre-authorised store. Use a read-only reader to follow live writes.
+
+Use a namespace and ID together. The reader follows the key's hash path
+and checks the binary blocks in the selected leaf. It shares the primary
+page cache with search. Each selected field requires projection permission.
+An empty selection tests existence. A present record can have no selected
+values. Rust returns None for denied or missing keys. Go returns a nil
+map for absence and a non-nil map for a hit. Check errors before using
+the result. Unsupported modes and damaged dependencies fail explicitly.
+
+Each call uses the pinned generation. To combine separate calls use a
+fixed snapshot or coordinate refresh and check generation numbers. For a
+page of ranked hits prefer selecting fields during search. Individual
+lookups can repeatedly decode the same leaf.

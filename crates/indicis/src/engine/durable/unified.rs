@@ -317,3 +317,37 @@ impl<S: Storage> CollectionReader<S> {
         }
     }
 }
+
+impl<S: Storage> CollectionReader<S> {
+    /// Project a key directly from a paged v4 binary snapshot.
+    ///
+    /// Missing and unauthorised keys both return None. The projection uses
+    /// the same field permissions as search. An empty projection tests existence.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible layouts, disallowed fields, corrupt
+    /// dependencies, cancellation or exhausted projection budget.
+    pub fn lookup_until(
+        &mut self,
+        key: &crate::Key,
+        fields: &[String],
+        cancel: impl Fn() -> bool,
+    ) -> Result<Option<super::Map<String, crate::Value>>, Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Invalid);
+        };
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        if !(self.allow)(&key.namespace, &key.id) {
+            return Ok(None);
+        }
+        let mut q = Request::literal("");
+        q.select = fields.iter().cloned().collect();
+        let out = reader.lookup_key(key, &q, &cancel)?;
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        Ok(out)
+    }
+}

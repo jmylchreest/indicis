@@ -166,3 +166,48 @@ fn resident_capacity() {
         assert_eq!(result.hits[0].frequency, count);
     }
 }
+
+#[test]
+fn lookup_checks_scope_and_selected_path() {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..300).map(|i| Ok(Record::new("n", format!("{i}"), "demo")));
+    import_stream(dir.path(), Weights::default(), rows, tmp.path(), || false).expect("import");
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(dir.path()).expect("store"),
+        OpenOptions {
+            residency: Residency::Lazy,
+            ..OpenOptions::default()
+        },
+        |_, id| id != "7",
+    )
+    .expect("open");
+    let key = |id: &str| Key {
+        namespace: "n".into(),
+        id: id.into(),
+    };
+    let mut read = |id: &str| reader.lookup_until(&key(id), &[], || false);
+    assert!(read("7").expect("hidden").is_none());
+    assert!(read("9").expect("present").is_some());
+    assert!(read("missing").expect("missing").is_none());
+    assert!(matches!(
+        reader.lookup_until(&key("9"), &[], || true),
+        Err(Error::Cancelled)
+    ));
+    for entry in dir.path().read_dir().expect("list") {
+        let path = entry.expect("entry").path();
+        if path
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .starts_with("range-")
+        {
+            std::fs::write(path, b"invalid").expect("corrupt");
+        }
+    }
+    assert!(matches!(
+        reader.lookup_until(&key("9"), &[], || false),
+        Err(Error::Invalid)
+    ));
+}
