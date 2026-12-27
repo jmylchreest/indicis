@@ -574,3 +574,50 @@ fn streamed_upgrade_rejects_damaged_or_unreachable_metadata() -> Result<(), Erro
     }
     Ok(())
 }
+
+#[test]
+fn smaller_stream_leaves_preserve_rank_and_edits() {
+    use indicis::{commit_ranges, import_stream_with_leaf_rows};
+    let dir = tempfile::tempdir().expect("db");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let import = |n| {
+        import_stream_with_leaf_rows(
+            dir.path(),
+            Weights::default(),
+            records().into_iter().map(Ok),
+            scratch.path(),
+            n,
+            || false,
+        )
+    };
+    for bad in [0, 4097] {
+        assert_eq!(import(bad), Err(Error::Invalid));
+    }
+    assert_eq!(import(12), Ok(1));
+    let open = || {
+        Database::open(
+            FileStore::open(dir.path()).expect("file"),
+            Options::default(),
+        )
+        .expect("reader")
+    };
+    let q = Request::literal("needle");
+    {
+        let mut db = open();
+        assert!(db.routing().partitions.iter().all(|p| p.rows <= 12));
+        assert_eq!(
+            result(db.search(&q, |_, _| true).expect("search")),
+            oracle(&q)
+        );
+    }
+    let edits = Changes {
+        records: vec![Record::new("ns", "new", "edit")],
+        delete: vec![Key {
+            namespace: "ns".into(),
+            id: "0000".into(),
+        }],
+    };
+    assert_eq!(commit_ranges(dir.path(), 1, edits, || false), Ok(2));
+    let mut db = open();
+    assert_eq!(db.search(&q, |_, _| true).expect("search").total, 1199);
+}

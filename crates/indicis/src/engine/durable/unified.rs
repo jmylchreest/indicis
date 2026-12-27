@@ -92,8 +92,7 @@ impl<S: Storage> CollectionReader<S> {
         options: OpenOptions,
         allow: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let latest = store.latest_generation()?;
-        Self::open_generation(store, latest, options, Arc::new(allow), false)
+        Self::open_with_decoded_limit(store, None, options, 0, allow)
     }
 
     /// Open a fixed generation in a caller-retained immutable store.
@@ -110,19 +109,32 @@ impl<S: Storage> CollectionReader<S> {
         options: OpenOptions,
         allow: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        if generation == 0 {
-            return Err(Error::Invalid);
-        }
-        Self::open_generation(store, generation, options, Arc::new(allow), true)
+        Self::open_with_decoded_limit(store, Some(generation), options, 0, allow)
     }
 
-    fn open_generation(
+    /// Open a live reader (None) or a caller-retained snapshot (Some).
+    /// For snapshots the authentication and retention rules of
+    /// [`Self::open_snapshot`] apply. In full mode the limit counts decoded
+    /// block bytes at open and refresh, including reused chunks. Zero preserves
+    /// the 512 MiB default. Paged modes ignore this setting. This is independent
+    /// of the accelerator budget and does not bound process memory.
+    ///
+    /// # Errors
+    /// As for [`Self::open`] and [`Self::open_snapshot`].
+    pub fn open_with_decoded_limit(
         store: S,
-        generation: u64,
+        snapshot: Option<u64>,
         options: OpenOptions,
-        allow: Allow,
-        immutable: bool,
+        decoded_limit: usize,
+        allow: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
     ) -> Result<Self, Error> {
+        let immutable = snapshot.is_some();
+        let generation = match snapshot {
+            Some(0) => return Err(Error::Invalid),
+            Some(n) => n,
+            None => store.latest_generation()?,
+        };
+        let allow: Allow = Arc::new(allow);
         let root = paged_root(&store, generation)?;
         let effective = match options.residency {
             Residency::Automatic if options.budget == 0 => Residency::Lazy,
@@ -157,9 +169,12 @@ impl<S: Storage> CollectionReader<S> {
                     budget: options.budget,
                 };
                 let allow_ref = Arc::clone(&allow);
-                let view = db.resident_with(resident_opts, options.shared, move |ns, id| {
-                    allow_ref(ns, id)
-                })?;
+                let view = db.resident_budgeted(
+                    resident_opts,
+                    options.shared,
+                    decoded_limit,
+                    move |ns, id| allow_ref(ns, id),
+                )?;
                 Inner::Full {
                     db: Box::new(db),
                     view: Box::new(view),

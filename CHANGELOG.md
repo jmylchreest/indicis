@@ -5,9 +5,12 @@
 ### Added
 
 - Lazy and budgeted readers can [project a record by key](docs/embedded.md#read-a-record-by-key) from a pinned v4 binary snapshot in Rust and Go.
+- [Stream imports](docs/stream-import.md#tune-initial-leaf-size) can create smaller initial leaves to reduce bytes rewritten by scattered edits. Rust, Go and the CLI keep the existing default.
 
 - [Static readers](docs/static.md#query-input-and-errors) enforce analysed query budgets across Rust, Go and the browser. Browser queries report excessive input and fuzzy expansion with `RangeError`.
 - [Ranked writers](docs/capacity.md#ranked-record-and-frame-boundaries) split oversized blocks before storage, check compressed frame sizes and build repeated fragment masks once per uniform group of 64 rows.
+
+- Database administrators can [walk live records](docs/embedded.md#walk-live-records-for-offline-migration) in Rust and Go without collecting all decoded rows in memory.
 
 - [History batches](docs/segments.md) can rotate before a frame fills. Appends repack layers automatically. Recent and ranked searches can combine more than 256 partitions, and recent searches can page past 10,000 hits.
 
@@ -34,6 +37,8 @@
 - Go bulk writers can overlap one commit with the next batch. Rust and Go writers can publish missing posting buckets incrementally.
 
 ### Changed
+
+- Ranked imports [reuse common text prefixes](docs/benchmarks/skew.md#shared-prefix-optimisation) when indexing records with varying suffixes. Existing indexes and readers remain compatible.
 
 - Durable ranked generations can exceed four million rows. Upgrade all readers and maintenance tools before crossing that boundary. See [capacity and resource limits](docs/capacity.md).
 - Writers retire fingerprints for replaced blocks and stream weighted posting pages to reduce memory use.

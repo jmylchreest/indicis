@@ -146,3 +146,44 @@ func TestLookupProjection(t *testing.T) {
 		t.Fatal(v, n, e)
 	}
 }
+
+func TestStreamLeafRows(t *testing.T) {
+	ctx := context.Background()
+	dir, scratch := t.TempDir(), t.TempDir()
+	i := 0
+	next := func() (Record, error) {
+		if i == 200 {
+			return Record{}, io.EOF
+		}
+		i++
+		return Record{Namespace: "n", ID: strings.Repeat("x", i), Text: "needle"}, nil
+	}
+	c := NativeClient{}
+	for _, n := range []int{-1, 0, 4097} {
+		if _, err := c.ImportStreamWithLeafRows(ctx, dir, scratch, n, next); !errors.Is(err, ErrInvalid) || i != 0 {
+			t.Fatal(n, err, i)
+		}
+	}
+	if gen, err := c.ImportStreamWithLeafRows(ctx, dir, scratch, 3, next); err != nil || gen != 1 {
+		t.Fatal(gen, err)
+	}
+	db, err := OpenDatabase(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r, err := db.Routing(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count uint64
+	for _, p := range r.Partitions {
+		if p.Rows > 3 {
+			t.Fatal(p)
+		}
+		count += p.Rows
+	}
+	if count != 200 {
+		t.Fatal(count)
+	}
+}

@@ -30,7 +30,7 @@ pub mod postings;
 mod ranges;
 mod resident;
 pub use ranges::commit_ranges;
-pub use ranges::import_stream;
+pub use ranges::{import_stream, import_stream_with_leaf_rows};
 mod routing;
 pub use routing::*;
 mod snapshot;
@@ -123,8 +123,27 @@ struct Block {
 fn gram(w: &[u8]) -> usize {
     w.iter().fold(0usize, |h, &b| h * 257 + usize::from(b)) % 16384
 }
+// Compare whole chunks so unrelated texts need just one comparison.
+// A partial final chunk is cheap enough to rescan.
+fn shared_bytes(left: &[u8], right: &[u8]) -> usize {
+    left.as_chunks::<8>()
+        .0
+        .iter()
+        .zip(right.as_chunks::<8>().0)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * 8
+}
+
+// The first two bytes before a change can start a new trigram. Skip
+// only windows wholly contained in the previously indexed prefix.
+fn new_trigrams<'a>(previous: &[u8], next: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let skip = shared_bytes(previous, next).saturating_sub(2);
+    next[skip..].windows(3)
+}
 fn fingerprint<'a>(rows: impl Iterator<Item = &'a Record>, weights: &Weights) -> Vec<u64> {
     let mut bits = vec![0; 256];
+    let mut previous: &[u8] = &[];
     for row in rows {
         for key in weights.fields.keys() {
             if let Some(value) = if key == "text" {
@@ -132,10 +151,11 @@ fn fingerprint<'a>(rows: impl Iterator<Item = &'a Record>, weights: &Weights) ->
             } else {
                 row.fields.get(key)
             } {
-                for w in value.as_bytes().windows(3) {
+                for w in new_trigrams(previous, value.as_bytes()) {
                     let bit = gram(w);
                     bits[bit / 64] |= 1 << (bit % 64);
                 }
+                previous = value.as_bytes();
             }
         }
     }
@@ -623,14 +643,48 @@ impl<S: Storage> Database<S> {
         Ok(index)
     }
 
+    /// Visit every live record in storage order for a fully authorised administrator.
+    ///
+    /// This exposes all fields, irrespective of search projection permissions.
+    /// Discard staged output on any error, including a late verification failure.
+    /// Memory includes manifest metadata and exact keys for one partition.
+    ///
+    /// # Errors
+    /// Rejects stale generations, corruption and cancellation. Propagates visitor errors.
+    pub fn walk_records(
+        &mut self,
+        expected: u64,
+        cancel: impl Fn() -> bool,
+        visit: impl FnMut(&Record) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        if expected != self.generation() {
+            return Err(Error::Expired);
+        }
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        self.clear_cache();
+        let root = manifest(&self.store, expected)?;
+        self.walk_manifest(&root, &cancel, visit)
+    }
+
+    fn verify_manifest(&mut self, m: &Manifest) -> Result<usize, Error> {
+        self.walk_manifest(m, &|| false, |_| Ok(()))
+    }
+
     // Records are checked against their deterministic bucket before visiting.
     // Equal keys cannot cross buckets, so retain exact keys for only one slot.
-    fn verify_manifest(&mut self, m: &Manifest) -> Result<usize, Error> {
+    fn walk_manifest(
+        &mut self,
+        m: &Manifest,
+        cancel: &impl Fn() -> bool,
+        mut visit: impl FnMut(&Record) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
         Index::new(m.weights.clone())?;
         let mut keys = std::collections::HashSet::new();
         let mut current = None;
         let mut count = 0;
-        self.visit_checked(m, &[], usize::MAX, &|| false, |slot, r| {
+        self.visit_checked(m, &[], usize::MAX, cancel, |slot, r| {
             if current != Some(slot) {
                 keys.clear();
                 current = Some(slot);
@@ -638,9 +692,13 @@ impl<S: Storage> Database<S> {
             if !keys.insert((r.namespace.clone(), r.id.clone())) {
                 return Err(Error::Invalid);
             }
+            visit(&r)?;
             count += 1;
             Ok(())
         })?;
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
         Ok(count)
     }
     fn visit_checked(
@@ -1424,6 +1482,24 @@ impl Cache {
 #[cfg(test)]
 mod legacy {
     use super::*;
+    #[test]
+    fn trigram_union_includes_every_boundary_window() {
+        let a = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        for n in 0..=a.len() {
+            for end in [b"".as_slice(), b"Z", b"XYZ"] {
+                let b = [&a[..n], end].concat();
+                let got = a
+                    .windows(3)
+                    .chain(new_trigrams(a, &b))
+                    .collect::<std::collections::BTreeSet<_>>();
+                let want = a
+                    .windows(3)
+                    .chain(b.windows(3))
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(got, want);
+            }
+        }
+    }
     #[test]
     fn split_chunk_at_row_boundary() {
         let dir = tempfile::tempdir().expect("directory");

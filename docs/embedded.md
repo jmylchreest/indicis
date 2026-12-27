@@ -2,6 +2,33 @@
 
 Use `Index` for caller-owned memory, `Database<S>` for a durable ranked collection and [paged timelines](segments.md) for literal history lookup. All three run synchronously. The ranked store is experimental. CLI storage is **plaintext**. Rust applications can opt into the encrypted adapter below. Use a private directory, screened data and a trusted client policy. Only expose a collection the caller may access.
 
+## Walk live records for offline migration
+
+Use this administrative operation only when the caller may read every
+record and every stored field. It does not apply search permissions or
+project fields. Keep plaintext output in a private staging location.
+
+Rust callers use `db.walk_records(expected, cancel, visit)`. The expected
+generation must match the open database. A Rust visitor borrows a record
+and returns a result. Go callers use
+`indicis.WalkRecords(ctx, path, expected, visit)` with a matching native
+library. Go opens a plaintext store under the exclusive writer lease and
+checks its current head. Close active writers first. Go visitors receive
+owned records and return an error to stop. Avoid reentering the store.
+
+Records arrive in physical traversal order. Do not assume stable order
+across generations. The walker validates primary blocks, placement,
+duplicate keys and catalogue consistency as it goes. Hold all output
+as provisional until the walk returns the final record count without
+error. Discard staged output on cancellation or failure. This operation
+does not copy weights, history, indexes or permissions. Use snapshot
+export to transfer a complete retained generation.
+
+Memory includes expanded manifest metadata, a decoded block, duplicate
+keys for the largest partition and any visitor allocations. Native
+callbacks deliver batches of complete records. Large rows can exceed the
+batch target. There is no collection-wide array of decoded records.
+
 ## Open a fixed snapshot
 
 Use a [snapshot contract](snapshot-contract.md) to check a trusted root, object inventory and reader capabilities before opening a shared copy.

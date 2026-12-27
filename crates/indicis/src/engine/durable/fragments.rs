@@ -23,6 +23,23 @@ fn windows(text: &str, mut visit: impl FnMut(u64)) {
         }
     }
 }
+// Include only complete words. A shared prefix may end within a Unicode
+// scalar or a word whose final windows depend on the varying suffix.
+fn shared_words(group: &[&str]) -> usize {
+    let first = group[0].as_bytes();
+    let mut len = first.len();
+    for text in &group[1..] {
+        len = super::shared_bytes(&first[..len], text.as_bytes());
+        if len == 0 {
+            return 0;
+        }
+    }
+    first[..len]
+        .iter()
+        .rposition(u8::is_ascii_whitespace)
+        .map_or(0, |i| i + 1)
+}
+
 impl Fragments {
     pub fn build(texts: &[&str]) -> Self {
         Self::select(texts, true)
@@ -92,15 +109,7 @@ impl Fragments {
             table[pos] = Some((*k, i));
         }
         for (i, group) in texts.chunks(64).enumerate() {
-            // A repeated page has identical membership for every fragment.
-            // Populate its word in one pass, masking the unused tail bits.
-            let uniform = group[1..].iter().all(|text| *text == group[0]);
-            for (bit, text) in group.iter().enumerate() {
-                let mask = if uniform {
-                    u64::MAX >> (64 - group.len())
-                } else {
-                    1 << bit
-                };
+            let mut add = |text: &str, mask: u64| {
                 windows(text, |k| {
                     let mut pos = hash(k);
                     while let Some((candidate, j)) = table[pos] {
@@ -111,9 +120,18 @@ impl Fragments {
                         pos = (pos + 1) % 128;
                     }
                 });
-                if uniform {
-                    break;
-                }
+            };
+            let full = u64::MAX >> (64 - group.len());
+            if group[1..].iter().all(|text| *text == group[0]) {
+                add(group[0], full);
+                continue;
+            }
+            let prefix = shared_words(group);
+            if prefix > 0 {
+                add(&group[0][..prefix], full);
+            }
+            for (bit, text) in group.iter().enumerate() {
+                add(&text[prefix..], 1 << bit);
             }
         }
         // High-entropy lists cost nearly a bit per row even after compression.
@@ -231,5 +249,41 @@ fn repeated_words_keep_exact_tail_bits() {
             bits.iter().map(|v| v.count_ones() as usize).sum::<usize>(),
             n - 1
         );
+    }
+}
+
+#[test]
+fn shared_word_masks_match_independent_scans() {
+    let texts: Vec<_> = (0..193)
+        .map(|i| {
+            let suffix = match i % 4 {
+                0 => "λtip",
+                1 => "μtip",
+                2 => "λ",
+                _ => "μother",
+            };
+            match i / 64 {
+                0 => format!("one two three\t{suffix}"),
+                1 => format!("no-space-{suffix}"),
+                2 => format!("common\u{2003}phrase {suffix}"),
+                _ => String::from("one two"),
+            }
+        })
+        .collect();
+    let rows = texts.iter().map(String::as_str).collect::<Vec<_>>();
+    for adaptive in [false, true] {
+        let fragments = Fragments::select(&rows, adaptive);
+        assert!(fragments.lists.iter().any(|(k, _)| *k == key(b"o")));
+        for (key, bits) in &fragments.lists {
+            for (i, row) in rows.iter().enumerate() {
+                let mut hit = false;
+                windows(row, |k| hit |= k == *key);
+                assert_eq!(
+                    (bits[i / 64] >> (i % 64)) & 1,
+                    u64::from(hit),
+                    "row {i} key {key}"
+                );
+            }
+        }
     }
 }
