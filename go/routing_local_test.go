@@ -351,12 +351,19 @@ func TestCoverPages(t *testing.T) {
 	if e != nil || len(first.Hits) != 2 || first.Hits[0].ID != "z" {
 		t.Fatal(first, e)
 	}
-	q.Cursor = first.Next
+	cols, err := r.ReadCoverColumns(ctx, q, nil)
+	if err != nil || string(cols.Next) != string(first.Next) || cols.Keys[0].ID != "z" {
+		t.Fatal(cols, err)
+	}
+	q.Cursor = cols.Next
 	last, e := r.ReadCover(ctx, q)
 	if e != nil || last.Count != 1 || last.Hits[0].ID != "b" {
 		t.Fatal(last, e)
 	}
 	q.Scope = "changed"
+	if _, err = r.ReadCoverColumns(ctx, q, nil); err == nil {
+		t.Fatal("typed stale cursor accepted")
+	}
 	if _, e = r.ReadCover(ctx, q); e == nil {
 		t.Fatal("stale cursor accepted")
 	}

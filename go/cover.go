@@ -83,22 +83,27 @@ func (c *CollectionReader) AttachCover(ctx context.Context, path string, spec Co
 
 // ReadCover retrieves one page. Reattach after changing generations.
 func (c *CollectionReader) ReadCover(ctx context.Context, q CoverQuery) (CoverPage, error) {
-	if !utf8.ValidString(q.Scope) || !utf8.ValidString(q.Label) || q.Scope == "" || q.Limit < 0 || q.Limit > 10000 || q.From > q.Through {
-		return CoverPage{}, ErrInvalid
-	}
 	var page CoverPage
-	err := c.callQuery(ctx, "cover_page", false, nil, &lookupRequest{CoverQuery: &q, Frames: true}, native.ResponseDecoder(func(data []byte) error { return page.decode(data, q.Limit) }))
+	err := c.readCover(ctx, q, func(data []byte) error { return page.decode(data, q.Limit) })
 	if err != nil {
 		return CoverPage{}, err
 	}
 	return page, nil
 }
-
+func (c *CollectionReader) readCover(ctx context.Context, q CoverQuery, decode native.ResponseDecoder) error {
+	if !utf8.ValidString(q.Scope) || !utf8.ValidString(q.Label) || q.Scope == "" || q.Limit < 0 || q.Limit > 10000 || q.From > q.Through {
+		return ErrInvalid
+	}
+	return c.callQuery(ctx, "cover_page", false, nil, &lookupRequest{CoverQuery: &q, Frames: true}, decode)
+}
 func (p *CoverPage) decode(data []byte, limit int) error {
 	if !bytes.HasPrefix(data, []byte("ICPG1")) {
 		return json.Unmarshal(data, p)
 	}
-	if len(data) < 17 {
+	return p.frames(data, limit, nil)
+}
+func (p *CoverPage) frames(data []byte, limit int, cols *CoverColumns) error {
+	if len(data) < 17 || string(data[:5]) != "ICPG1" {
 		return ErrInvalid
 	}
 	p.Count = binary.LittleEndian.Uint64(data[5:])
@@ -129,27 +134,60 @@ func (p *CoverPage) decode(data []byte, limit int) error {
 		return ErrInvalid
 	}
 	p.Next = bytes.Clone(cursor)
-	p.Hits = make([]struct {
-		Namespace, ID string
-		Fields        map[string]json.RawMessage
-	}, n)
-	for i := range p.Hits {
+	var seen map[string]*uint32
+	if cols != nil {
+		cols.Next, cols.Count = p.Next, p.Count
+		cols.Keys = make([]Key, n)
+		seen = make(map[string]*uint32)
+		for name := range cols.Columns {
+			cols.Columns[name] = make([]CoverScalar, n)
+		}
+	} else {
+		p.Hits = make([]struct {
+			Namespace, ID string
+			Fields        map[string]json.RawMessage
+		}, n)
+	}
+	for i := uint32(0); i < n; i++ {
 		ns, id := read(), read()
 		count, ok := readSize()
 		if !ok || len(ns) == 0 || len(id) == 0 || !utf8.Valid(ns) || !utf8.Valid(id) || uint64(count) > uint64(len(data)/9) {
 			return ErrInvalid
 		}
-		hit := &p.Hits[i]
-		hit.Namespace, hit.ID = string(ns), string(id)
-		hit.Fields = make(map[string]json.RawMessage, min(count, 64))
+		if cols != nil {
+			cols.Keys[i] = Key{string(ns), string(id)}
+		} else {
+			hit := &p.Hits[i]
+			hit.Namespace, hit.ID = string(ns), string(id)
+			hit.Fields = make(map[string]json.RawMessage, min(count, 64))
+		}
 		for j := uint32(0); j < count; j++ {
 			key, v := read(), read()
-			if key == nil || !utf8.Valid(key) || !json.Valid(v) {
+			if key == nil || !utf8.Valid(key) || !utf8.Valid(v) || !json.Valid(v) {
 				return ErrInvalid
 			}
-			hit.Fields[string(key)] = bytes.Clone(v)
+			if cols == nil {
+				p.Hits[i].Fields[string(key)] = bytes.Clone(v)
+				continue
+			}
+			last := seen[string(key)]
+			if last == nil {
+				last = new(uint32)
+				seen[string(key)] = last
+			}
+			if *last == i+1 {
+				return ErrInvalid
+			}
+			*last = i + 1
+			if column, ok := cols.Columns[string(key)]; ok {
+				value, err := scalar(v)
+				if err != nil {
+					return err
+				}
+				column[i] = value
+			}
 		}
-		if uint32(len(hit.Fields)) != count {
+		if cols == nil && uint32(len(p.Hits[i].Fields)) != count {
 			return ErrInvalid
 		}
 	}

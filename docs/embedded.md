@@ -992,3 +992,9 @@ flush. A valid replacement character remains a distinct, addressable key.
 Use SearchPartitionsWithAccess, SearchPlacedWithAccess or SearchRankedBatchWithAccess with a trusted KeyAccess built by the host. Supply the complete namespace and ID allow list on every request. An empty list denies every key. Native search applies permissions before selecting hits and computing aggregates. Changing the scope, revision or membership expires existing cursors. Keep cursors private. The older methods assume the entire snapshot is authorised.
 
 The allow list is copied and serialised on every call. Account for that memory separately from search workspace. Restricted requests require an updated native library and fail on older builds.
+
+### Ordered scalar columns
+
+After attaching a cover, call `page, err := reader.ReadCoverColumns(ctx, query, []string{"line"})`. Match `page.Columns["line"][i]` to `page.Keys[i]`. The page owns its memory. Each requested column allocates one cell per returned row, so select only the columns needed. MissingScalar and NullScalar are distinct. StringScalar contains decoded text. NumberScalar and BoolScalar preserve their JSON tokens in Text. Parse integer tokens with strconv.ParseInt to avoid floating point rounding.
+
+The reader still transfers the entire attached projection. Use a narrow cover to reduce transfer costs. Structured fields require ReadCover. Both methods share scope, cursor and generation checks.

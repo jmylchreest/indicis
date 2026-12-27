@@ -43,6 +43,9 @@ func BenchmarkOrderedProjection(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	if os.Getenv("INDICIS_NARROW") == "1" {
+		fields = []string{"line"}
+	}
 	spec := CoverFields{Label: "source", Number: "line", Select: fields}
 	digest, err := BuildCover(ctx, path, dst, gen, spec)
 	if err != nil {
@@ -69,10 +72,34 @@ func BenchmarkOrderedProjection(b *testing.B) {
 			return page, e
 		}
 	}
+	typed := os.Getenv("INDICIS_COLUMNS") == "1"
 	times := make([]time.Duration, b.N)
 	b.ResetTimer()
 	for j := range times {
 		start := time.Now()
+		if typed {
+			page, e := r.ReadCoverColumns(ctx, q, fields)
+			times[j] = time.Since(start)
+			b.StopTimer()
+			if e != nil || page.Count != rows || len(page.Keys) != rows {
+				b.Fatal(e, page.Count)
+			}
+			for n, key := range page.Keys {
+				if key.ID != reference.Hits[n].ID || page.Columns["line"][n].Text != key.ID {
+					b.Fatal(n, key)
+				}
+				if j == 0 || j == b.N-1 {
+					for _, field := range fields {
+						expected, e := scalar(reference.Hits[n].Fields[field])
+						if e != nil || page.Columns[field][n] != expected {
+							b.Fatal(field, n)
+						}
+					}
+				}
+			}
+			b.StartTimer()
+			continue
+		}
 		out, e := read(ctx, q)
 		times[j] = time.Since(start)
 		b.StopTimer()
@@ -120,12 +147,38 @@ func TestCoverFrames(t *testing.T) {
 	if e := p.decode(data, 1); e != nil {
 		t.Fatal(e)
 	}
+	columns := CoverColumns{Columns: map[string][]CoverScalar{"key": nil, "absent": nil}}
+	for i := range data {
+		if p.frames(data[:i], 1, &columns) == nil {
+			t.Fatal(i)
+		}
+	}
+	if err := p.frames(data, 1, &columns); err != nil {
+		t.Fatal(err)
+	}
 	clear(data)
+	if columns.Columns["key"][0] != (CoverScalar{StringScalar, "value"}) || columns.Columns["absent"][0].Kind != MissingScalar || columns.Keys[0].ID != "id" {
+		t.Fatal(columns)
+	}
 	if p.Count != 1 || string(p.Next) != "null" || string(p.Hits[0].Fields["key"]) != `"value"` {
 		t.Fatal(p)
 	}
 	var old CoverPage
 	if err := old.decode([]byte(`{"count":3,"hits":[],"next":null}`), 0); err != nil || old.Count != 3 {
 		t.Fatal(old, err)
+	}
+}
+
+func TestScalarValues(t *testing.T) {
+	for raw, want := range map[string]CoverScalar{
+		"null": {Kind: NullScalar}, "true": {BoolScalar, "true"}, "9007199254740993": {NumberScalar, "9007199254740993"},
+		`"雪\u263a"`: {StringScalar, "雪☺"}, `""`: {Kind: StringScalar},
+	} {
+		if v, e := scalar([]byte(raw)); e != nil || v != want {
+			t.Fatal(raw, v, e)
+		}
+	}
+	if _, e := scalar([]byte("[]")); e != ErrInvalid {
+		t.Fatal(e)
 	}
 }

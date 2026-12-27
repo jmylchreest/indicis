@@ -4,6 +4,8 @@
 
 ### Added
 
+- Go readers can [decode ordered scalar columns](docs/embedded.md#ordered-scalar-columns) without constructing a field map per hit.
+
 - Go partition, placed and ranked batch searches accept [per-key permissions](docs/embedded.md#per-key-permissions).
 
 - Rust and Go group writers report counts, cumulative times and the slowest individual file and directory syncs with their operation kinds.
