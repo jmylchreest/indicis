@@ -1325,3 +1325,61 @@ impl Matches<'_> {
         hits.into_iter().map(|h| h.ok_or(Error::Invalid)).collect()
     }
 }
+
+impl<S: Storage> PagedReader<S> {
+    pub(in crate::engine::durable) fn lookup_key(
+        &mut self,
+        key: &crate::Key,
+        q: &Request,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Option<Map<String, crate::Value>>, Error> {
+        use super::super::{directory, ranges};
+        let root = &self.db.head;
+        root.weights.check_query(q)?;
+        let store = &self.db.store;
+        let Some(dir) = ranges::locate_key(root, store, key, cancel)? else {
+            return Ok(None);
+        };
+        let mut stack = vec![dir];
+        let mut result = None;
+        let mut budget = 16 << 20;
+        while let Some(node) = stack.pop() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            if node.tree {
+                stack.extend(
+                    directory::read_node(store, &node)?
+                        .into_iter()
+                        .map(|child| child.entry),
+                );
+                continue;
+            }
+            for block in directory::read(store, &node)? {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                block.validate()?;
+                if !block.binary {
+                    return Err(Error::Invalid);
+                }
+                let bytes = self.pages.load(store, &block)?;
+                let page = Page::open(&bytes, block.count)?;
+                for (pos, row) in page.rows.iter().enumerate() {
+                    if (row.ns, row.id) == (key.namespace.as_str(), key.id.as_str()) {
+                        if result.is_some() {
+                            return Err(Error::Invalid);
+                        }
+                        let record = page
+                            .materialise_selected(&[pos])?
+                            .pop()
+                            .ok_or(Error::Invalid)?;
+                        root.weights.check_record(&record)?;
+                        result = Some(record.project(q, &mut budget)?);
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+}

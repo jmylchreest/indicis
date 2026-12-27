@@ -4,6 +4,7 @@
 
 ### Added
 
+- Lazy and budgeted readers can [project a record by key](docs/embedded.md#read-a-record-by-key) from a pinned v4 binary snapshot in Rust and Go.
 - [Stream imports](docs/stream-import.md#tune-initial-leaf-size) can create smaller initial leaves to reduce bytes rewritten by scattered edits. Rust, Go and the CLI keep the existing default.
 
 - [Static readers](docs/static.md#query-input-and-errors) enforce analysed query budgets across Rust, Go and the browser. Browser queries report excessive input and fuzzy expansion with `RangeError`.

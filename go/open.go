@@ -2,6 +2,7 @@ package indicis
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
@@ -171,10 +172,10 @@ func (c *CollectionReader) acquire(ctx context.Context) (*databaseState, error) 
 }
 
 func (c *CollectionReader) call(ctx context.Context, action string, trim bool, out any) error {
-	return c.callQuery(ctx, action, trim, nil, out)
+	return c.callQuery(ctx, action, trim, nil, nil, out)
 }
 
-func (c *CollectionReader) callQuery(ctx context.Context, action string, trim bool, q *Query, out any) error {
+func (c *CollectionReader) callQuery(ctx context.Context, action string, trim bool, q *Query, lookup *lookupRequest, out any) error {
 	s, err := c.acquire(ctx)
 	if err != nil {
 		return err
@@ -195,7 +196,8 @@ func (c *CollectionReader) callQuery(ctx context.Context, action string, trim bo
 		ID     native.DatabaseID `json:"id"`
 		Trim   bool              `json:"trim,omitempty"`
 		Query  *Query            `json:"query,omitempty"`
-	}{"database_v1", action, s.id, trim, q}
+		*lookupRequest
+	}{"database_v1", action, s.id, trim, q, lookup}
 	_, err = native.DatabaseCallUntil(check, req, out, nil)
 	if !trim {
 		if stopped := check(); stopped != nil {
@@ -291,8 +293,42 @@ func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (
 		Diagnostics SearchDiagnostics
 	}
 	q = q.wire()
-	if err := c.callQuery(ctx, "read_diagnostics", false, &q, &reply); err != nil {
+	if err := c.callQuery(ctx, "read_diagnostics", false, &q, nil, &reply); err != nil {
 		return Result{}, SearchDiagnostics{}, err
 	}
 	return reply.Result, reply.Diagnostics, nil
+}
+
+type lookupRequest struct {
+	Key    Key      `json:"key"`
+	Fields []string `json:"fields"`
+}
+
+// Lookup projects a key on this reader's pinned v4 binary generation.
+// Use lazy or budgeted residency on a pre-authorised collection.
+// A nil map with a nil error means absent. An empty selection tests
+// existence. The generation belongs to the same read as the values.
+func (c *CollectionReader) Lookup(ctx context.Context, key Key, fields []string) (map[string]json.RawMessage, uint64, error) {
+	if !utf8.ValidString(key.Namespace) || !utf8.ValidString(key.ID) {
+		return nil, 0, ErrInvalid
+	}
+	for _, field := range fields {
+		if !utf8.ValidString(field) {
+			return nil, 0, ErrInvalid
+		}
+	}
+	if fields == nil {
+		fields = []string{}
+	}
+	var out struct {
+		Generation uint64
+		Values     map[string]json.RawMessage
+	}
+	if err := c.callQuery(ctx, "lookup", false, nil, &lookupRequest{key, fields}, &out); err != nil {
+		return nil, 0, err
+	}
+	if out.Generation == 0 {
+		return nil, 0, ErrInvalid
+	}
+	return out.Values, out.Generation, nil
 }

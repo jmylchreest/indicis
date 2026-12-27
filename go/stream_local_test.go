@@ -106,6 +106,47 @@ func TestStreamTransferBoundary(t *testing.T) {
 	}
 }
 
+func TestLookupProjection(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	c := NativeClient{Weights: map[string]any{"policy": map[string]any{"text": map[string]any{"kind": "text", "project": true}}}}
+	key := Key{Namespace: "ns", ID: "a"}
+	sent := false
+	gen, err := c.ImportStream(ctx, dir, t.TempDir(), func() (Record, error) {
+		if sent {
+			return Record{}, io.EOF
+		}
+		sent = true
+		return Record{Namespace: key.Namespace, ID: key.ID, Text: "original"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(ctx, dir, OpenOptions{ReadOnly: true, Residency: ResidencyLazy, Workspace: 8 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err = CommitRanges(ctx, dir, gen, Changes{Delete: []Key{key}}); err != nil {
+		t.Fatal(err)
+	}
+	if v, n, e := r.Lookup(ctx, key, []string{"text"}); e != nil || n != gen || string(v["text"]) != `"original"` {
+		t.Fatal(v, n, e)
+	}
+	if v, _, e := r.Lookup(ctx, key, nil); e != nil || v == nil || len(v) != 0 {
+		t.Fatal(v, e)
+	}
+	if _, _, e := r.Lookup(ctx, key, []string{"private"}); e == nil {
+		t.Fatal("unexpected projection")
+	}
+	if _, err = r.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v, n, e := r.Lookup(ctx, key, nil); e != nil || n != gen+1 || v != nil {
+		t.Fatal(v, n, e)
+	}
+}
+
 func TestStreamLeafRows(t *testing.T) {
 	ctx := context.Background()
 	dir, scratch := t.TempDir(), t.TempDir()
