@@ -344,7 +344,14 @@ impl Storage for FileStore {
         if self.read_only {
             return Err(Error::Unavailable);
         }
-        fs::remove_file(self.path(name)?).map_err(io)?;
+        // Temporary journal names have a mixed-case random suffix. Keep
+        // ordinary object lookup restricted to canonical lower-case names.
+        let path = if super::ranges::journal_object(name) {
+            self.root.join(name)
+        } else {
+            self.path(name)?
+        };
+        fs::remove_file(path).map_err(io)?;
         self.sync()
     }
     fn leased_generations(&self) -> Result<Vec<u64>, Error> {

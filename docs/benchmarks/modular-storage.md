@@ -143,3 +143,35 @@ gzip -nc9 target/compact/libindicis_native.so | wc -c
 ### Failure boundaries
 
 The restart test exits a child process during prepared publication and checks recovery twice with both log formats. A separate Linux CLI check limited a child writer to one byte per output file using RLIMIT_FSIZE. A failed replacement left no successor commit. The previous generation verified, and retrying without the restriction published a verifiable successor. This simulates a file write error. Physical power loss, real filesystem exhaustion, cross-host partitions and persistent device faults still need dedicated qualification.
+
+### Persistence qualification
+
+On a shared Linux x86-64 host, 100 independent generation-1 packs held one million records each with disjoint decimal IDs. Each shard had a common text and one known rare match. Six workers initially produced 640,566,186 bytes on disk. After the external sort changes, four workers rebuilt all packs byte for byte. Separate processes verified the expected rare match and exact broad total in each pack. An exhaustive walk checked all 100 million IDs and payloads, rejecting any omission, duplicate or out-of-range key.
+
+| Four-worker phase | Wall time | Median per shard | p95 per shard |
+|---|---:|---:|---:|
+| Stream import and durable pack publication | 258.0 s | 8.668 s | 17.418 s |
+| Fresh open, selective and broad queries combined | 10.7 s | 401 ms | 587 ms |
+| Exhaustive audit | 22.6 s | 852 ms | 1,167 ms |
+
+These percentiles describe the population of shards, with one process per shard per phase. Filesystem caches remained populated. The build used a 5 GiB private tmpfs for staging and an encrypted Btrfs volume for the published packs. Staging fsync costs differ from durable directory imports. These numbers exclude network transfers, global merging and coordination. The high compression ratio reflects the repeated-text fixture.
+
+A separate single shard held 10 million distinct text values in 168,699,436 bytes. Publication took 115.1 s. The default exact broad query returned `Error::Limit` at 64 MiB workspace. Enabling frequency scratch on the same immutable file gave 10 million matches, 10 million unique texts and frequency one for every returned hit. The fresh open and selective query took 3.88 s, followed by 10.59 s for the broad query. After moving scratch-only text out of the ordinary winner structure to preserve a 2 KiB analytics budget, a second run under load took 4.79 s and 18.18 s respectively. Both runs used the original pack. A separate record audit took 22.14 s. The scratch directory for this query used a private 2 GiB tmpfs. The workspace setting alone is not an RSS ceiling.
+
+For a matched comparison of import cost, four alternating pairs of one-million-row repeated-text builds used the same staging filesystem and identical IDs. Median import time moved from 7.19 s to 4.84 s. Median child CPU time including packing moved from 7.00 s to 4.81 s. Host contention varied considerably. Every output had the same SHA-256. The sort now copies already encoded rows between intermediate runs and streams the final merge. It verifies the run length and record boundaries.
+
+Use a private `TMPDIR` on the staging volume and new directories on the destination volume. The driver retains the published packs.
+
+```sh
+cargo build --locked --release -p indicis --example pack_capacity
+python3 scripts/pack-capacity.py target/release/examples/pack_capacity "$OUTPUT/repeated" --workers 4
+python3 scripts/pack-capacity.py target/release/examples/pack_capacity "$OUTPUT/unique" --workers 1 --shards 1 --rows 10000000 --unique
+```
+
+### Failure qualification
+
+- `scripts/storage-pressure` mounts a 2 MiB tmpfs inside an isolated Linux user and mount namespace. After one acknowledged batch, the filesystem returned ENOSPC on a further write. Checkpointing also failed without publishing a new head. Freeing one page allowed a new segment but prevented its descriptor replacement. After releasing space, two recoveries returned the same generation and only the acknowledged update. Dry-run and applied collection identified and reclaimed the orphan.
+- `cargo test --locked -p indicis --test journal_kill --test journal_restart` terminates a writer between segment creation and descriptor replacement and separately exits during prepared publication. The former left an unused payload and temporary descriptor. Collection removed both after recovery. The retained generation stayed verifiable.
+- `cargo run --locked -p indicis --example replica_pressure` starts two independent same-host TCP servers. Truncation, payload corruption, restoration, preferred-server termination and loss of both replicas exercised retry behaviour against a pinned digest. Every successful result matched the original serialized response. Losing all verified sources returned an error.
+
+These tests do not establish survival of physical power loss, controller write reordering, a failed host, or a partition between physical machines. Repeat with real deployment storage and networking before making those claims.

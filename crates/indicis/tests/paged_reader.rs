@@ -1981,3 +1981,68 @@ fn compact_frequency_dictionary_preserves_exact_counts() -> Result<(), Error> {
     assert!(matches!(search(64 << 10), Err(Error::Limit)));
     Ok(())
 }
+
+#[test]
+fn exact_frequency_runs_preserve_page_and_scope() -> Result<(), Error> {
+    use indicis::{CollectionReader, OpenOptions};
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..8192).map(|n| {
+        let text = if n % 4 == 0 {
+            "item repeated".into()
+        } else {
+            format!("item {n}")
+        };
+        let mut row = Record::new("ns", n.to_string(), text);
+        row.time = n;
+        Ok(row)
+    });
+    indicis::import_stream(dir.path(), Weights::default(), rows, tmp.path(), || false)?;
+    let open = |workspace| {
+        CollectionReader::open(
+            FileStore::open_readonly(dir.path())?,
+            OpenOptions {
+                workspace,
+                ..OpenOptions::default()
+            },
+            |_, id| id != "8" && id != "7",
+        )
+    };
+    let mut small = open(65536)?;
+    let mut normal = open(4 << 20)?;
+    let mut q = Request::literal("item");
+    assert!(matches!(small.search(&q), Err(Error::Limit)));
+    small.set_frequency_scratch(Some(tmp.path()))?;
+    for (offset, limit) in [(0, 0), (1, 21), (99, 80)] {
+        q.limit = limit;
+        q.offset = offset;
+        q.order = indicis::Order::Recent;
+        let expected = normal.search(&q)?;
+        let got = small.search(&q)?;
+        assert_eq!((got.total, got.unique), (8190, 6144));
+        if limit != 0 {
+            assert!(got.hits.iter().any(|hit| hit.frequency == 2047));
+        }
+        assert_eq!(
+            serde_json::to_value(got).expect("spill"),
+            serde_json::to_value(expected).expect("memory")
+        );
+    }
+    let polls = std::cell::Cell::new(0);
+    small.search_until(&q, || {
+        polls.set(polls.get() + 1);
+        false
+    })?;
+    let budget = std::cell::Cell::new(polls.get() - 3);
+    assert!(matches!(
+        small.search_until(&q, || {
+            budget.set(budget.get() - 1);
+            budget.get() <= 0
+        }),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(tmp.path().read_dir().expect("scratch").count(), 0);
+    small.set_frequency_scratch(None)?;
+    assert!(matches!(small.search(&q), Err(Error::Limit)));
+    Ok(())
+}

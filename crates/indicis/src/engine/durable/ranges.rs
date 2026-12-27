@@ -38,8 +38,18 @@ enum Node {
     },
 }
 
+const LOG_STAGE: &str = "staged-edits-v1-";
+pub(super) fn journal_object(name: &str) -> bool {
+    content_name(name, "wal-")
+        || name
+            .strip_prefix(LOG_STAGE)
+            .is_some_and(|tail| tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 pub(super) fn valid(name: &str) -> bool {
-    name.strip_prefix("range-").is_some_and(|s| {
+    content_name(name, "range-")
+}
+fn content_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|s| {
         s.len() == 64
             && s.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -1040,7 +1050,11 @@ fn replace_log(store: &FileStore, bytes: &[u8], cancel: &dyn Fn() -> bool) -> Re
     // Keep the original acknowledgement recoverable until the complete
     // replacement has reached stable storage. Never truncate a live log.
     use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(&store.root).map_err(|_| Error::Unavailable)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(LOG_STAGE)
+        .rand_bytes(16)
+        .tempfile_in(&store.root)
+        .map_err(|_| Error::Unavailable)?;
     file.write_all(bytes)
         .and_then(|()| file.as_file().sync_all())
         .map_err(|_| Error::Unavailable)?;

@@ -5,6 +5,7 @@ package indicis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"testing"
 )
@@ -350,5 +351,42 @@ func TestCoverPages(t *testing.T) {
 	q.Scope = "changed"
 	if _, e = r.ReadCover(ctx, q); e == nil {
 		t.Fatal("stale cursor accepted")
+	}
+}
+
+func TestFrequencyScratch(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db, e := (NativeClient{}).CreateWriter(ctx, path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	db.Close()
+	var changes Changes
+	for n := 0; n < 2400; n++ {
+		key := fmt.Sprint(n)
+		changes.Records = append(changes.Records, Record{Namespace: "n", ID: key, Text: "sample " + key})
+	}
+	if _, e = CommitRanges(ctx, path, 1, changes); e != nil {
+		t.Fatal(e)
+	}
+	reader, e := OpenSnapshot(ctx, path, 2, OpenOptions{Residency: ResidencyLazy, Workspace: 65536})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer reader.Close()
+	q := Query{Text: "sample", Limit: 5}
+	if err := reader.SetFrequencyScratch(ctx, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	result, _, e := reader.Search(ctx, q)
+	if e != nil || result.Unique != 2400 || result.Total != 2400 {
+		t.Fatal(result, e)
+	}
+	if e = reader.SetFrequencyScratch(ctx, ""); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e = reader.Search(ctx, q); e == nil {
+		t.Fatal("expected workspace limit")
 	}
 }

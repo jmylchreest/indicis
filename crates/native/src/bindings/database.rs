@@ -74,6 +74,10 @@ pub(super) enum Action {
         destination: String,
         cover: indicis::CoverFields,
     },
+    FrequencyScratch {
+        id: u64,
+        path: Option<String>,
+    },
     AttachCover {
         id: u64,
         path: String,
@@ -1001,6 +1005,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         }
         Action::PageCache { id, .. }
         | Action::LimitPages { id, .. }
+        | Action::FrequencyScratch { id, .. }
         | Action::AttachCover { id, .. }
         | Action::CoverPage { id, .. }
         | Action::AttachShards { id, .. }
@@ -1185,6 +1190,11 @@ fn unified(
 
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
     match action {
+        Action::FrequencyScratch { path, .. } => {
+            reader.set_frequency_scratch(path.as_deref().map(std::path::Path::new))?;
+            drop(guard);
+            host.reply(&true)
+        }
         Action::AttachCover {
             path,
             cover,

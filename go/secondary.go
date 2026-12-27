@@ -162,3 +162,20 @@ func AppendRanges(ctx context.Context, path string, expected uint64, changes Cha
 	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "append_ranges", "path": path, "expected": expected, "changes": changes, "bytes": maxBytes, "batches": maxBatches}, &r)
 	return r, err
 }
+
+// SetFrequencyScratch uses external sorting for exact frequency counts on
+// non-distinct paged top hits. Use a private directory with sufficient
+// space for matching text and merge runs. An empty path restores memory mode.
+func (c *CollectionReader) SetFrequencyScratch(ctx context.Context, path string) error {
+	if !utf8.ValidString(path) {
+		return ErrInvalid
+	}
+	var ok bool
+	if err := c.callQuery(ctx, "frequency_scratch", false, nil, &lookupRequest{Path: path}, &ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalid
+	}
+	return nil
+}

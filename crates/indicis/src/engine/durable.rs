@@ -334,6 +334,31 @@ fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
     Index::new(m.weights.clone())?;
     Ok(m)
 }
+/// Verify and visit every primary record of a pinned plaintext generation,
+/// including immutable sources that cannot list objects.
+///
+/// Only use with a trusted snapshot and an unrestricted visitor. As with
+/// [`Database::walk_records`], directory metadata is hydrated and an error can
+/// follow earlier callbacks. Publish derived output only after success.
+///
+/// # Errors
+/// Rejects invalid data, cancellation and storage errors.
+pub fn walk_snapshot<S: Storage>(
+    store: S,
+    expected: u64,
+    cancel: impl Fn() -> bool,
+    visit: impl FnMut(&Record) -> Result<(), Error>,
+) -> Result<usize, Error> {
+    if expected == 0 {
+        return Err(Error::Invalid);
+    }
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let head = paged_root(&store, expected)?;
+    Database::from_manifest(store, head, Options::default()).walk_records(expected, cancel, visit)
+}
+
 fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     hydrate(store, manifest_root(store, n)?)
 }
@@ -1246,12 +1271,17 @@ impl<S: Storage> Database<S> {
             }
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));
         }
-        let unused: Vec<_> = self
-            .store
-            .list()?
+        let objects = self.store.list()?;
+        // A staged segment can outlive a failed descriptor publication. Never
+        // reclaim journal objects while either recovery fence is present.
+        let retired = !objects
+            .iter()
+            .any(|name| matches!(name.as_str(), ranges::LOG | ranges::PENDING));
+        let unused: Vec<_> = objects
             .into_iter()
             .filter(|name| {
-                (valid_block(name)
+                ((retired && ranges::journal_object(name))
+                    || valid_block(name)
                     || ranges::valid(name)
                     || directory::valid_dir(name)
                     || postings::valid_posting(name)

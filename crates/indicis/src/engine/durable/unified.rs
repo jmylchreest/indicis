@@ -182,6 +182,22 @@ impl<S: Storage> CollectionReader<S> {
         })
     }
 
+    /// Use bounded external sorting for exact frequencies of non-distinct
+    /// paged top hits. Pass None to return to in-memory counting. The private
+    /// scratch filesystem must have space for the matching texts and merges.
+    /// # Errors
+    /// Rejects resident readers or a missing scratch directory.
+    pub fn set_frequency_scratch(&mut self, dir: Option<&std::path::Path>) -> Result<(), Error> {
+        let Inner::Paged(reader) = &mut self.inner else {
+            return Err(Error::Unavailable);
+        };
+        if dir.is_some_and(|p| !p.is_dir()) {
+            return Err(Error::Invalid);
+        }
+        reader.frequency_scratch = dir.map(std::path::Path::to_path_buf);
+        Ok(())
+    }
+
     /// Effective residency strategy selected for this reader.
     #[must_use]
     pub const fn residency(&self) -> Residency {

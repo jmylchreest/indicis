@@ -516,7 +516,7 @@ For incremental field maintenance, call `build_shards` or `BuildShards` in a tru
 
 For one ordered producer, Rust `append_ranges` and Go `AppendRanges` sync each new batch and replace a small descriptor. Set cumulative byte and batch ceilings to bound replay. A receipt identifies the proposed successor. Checkpoint with `recover_ranges` or `RecoverRanges` before exceeding either ceiling. Replay holds the coalesced edits in memory, so allow for decoded expansion. After uncertain I/O inspect pending state and the published generation before retrying. Recovery is repeatable. Avoid mixing log modes or editing an overlay. Keep scratch and log files private.
 
-Normal readers see committed data. Rust `search_pending_ranges` holds the writer lease, constructs a provisional root and runs paged scoring and authorisation. It may write unreferenced immutable objects. Reserve it for occasional read-your-writes queries. Its provisional generation must never identify cached results. Orphan WAL segments from interrupted appends require offline reclamation with no pending edits or active writer.
+Normal readers see committed data. Rust `search_pending_ranges` holds the writer lease, constructs a provisional root and runs paged scoring and authorisation. It may write unreferenced immutable objects. Reserve it for occasional read-your-writes queries. Its provisional generation must never identify cached results. After recovery, ordinary generation collection reclaims orphan WAL segments from interrupted appends. Either pending marker protects all segments. Reserve `wal-` followed by 64 lowercase hex digits and `staged-edits-v1-` followed by 16 alphanumeric characters for the store. Collection also removes interrupted descriptor replacements matching that pattern.
 
 ## Host scheduling and admission
 
@@ -525,3 +525,29 @@ Normal readers see committed data. Rust `search_pending_ranges` holds the writer
 - `MemoryBudget::with_workspace_limit` optionally caps concurrent logical reservations for collection searches and key lookups, ordered pages and configured static queries. Keep the same pool across readers. Retention has a separate limit. The reservation is an admission estimate. It excludes result copies in the host, operating system caches and allocator overhead.
 - `snapshot_with_read_ahead` accepts a byte-range provider, a table allowance and a forward window of up to 16 MiB. Large reads bypass the window. Set it to zero for exact requests. A host can provide a stable immutable mapping through the same interface. No device-specific setting is required.
 - Use `INDICIS_PROFILE=compact scripts/build-purego` for a size-optimised native library. The default remains release. Rebuild the Go assets when using new operations and test latency on the target platform.
+
+## Immutable replica failover
+
+For plaintext v4 packs use the root digest from trusted generation metadata. Supply independent immutable stores to Rust `snapshot_replicas`. The host controls source selection, timeouts and generation retention. Use one snapshot pin throughout the query.
+
+```rust
+let sources = vec![
+    indicis::FileStore::open_snapshot_source(first)?,
+    indicis::FileStore::open_snapshot_source(second)?,
+];
+let pinned = indicis::snapshot_replicas(sources, generation, &root_digest)?;
+let mut reader = indicis::CollectionReader::open_snapshot(
+    pinned, generation, options, allow,
+)?;
+let results = reader.search(&request)?;
+```
+
+The wrapper checks the commit against the pin and each retrieved object's bytes against the digest in its name. It retries missing or corrupt data once per remaining source and prefers the last successful source. Cancellation and limit errors propagate immediately. If no verified copy is reachable, the read fails. Keep storage paths and digest selection outside client input. For remote providers use a common callback type with `snapshot_from_ranges_with_budget`, provide exact reads and enforce deadlines in the transport. Failover applies after source construction. A provider that fails before reading the pack footer must be handled by the host.
+
+Use `walk_snapshot` for an unrestricted primary-record audit or offline migration from a pack. It hydrates directory metadata and validates records before passing each to the visitor. Only publish the derived output after the entire walk succeeds. The audit does not perform end-user authorisation.
+
+## High-cardinality paged queries
+
+Exact unique totals and per-hit text frequencies normally need a dictionary of matching text. A broad query can exhaust its workspace even with a small result limit. For non-distinct paged top-hit searches on a collection reader, use Rust `reader.set_frequency_scratch(Some(dir))` or Go `reader.SetFrequencyScratch(ctx, dir)` to explicitly sort matching texts in a private scratch directory. Use `None` or the empty string to restore in-memory counting. Resident readers reject this setting. Distinct searches still use their normal grouping strategy. Queries already using global ranking runs retain that strategy.
+
+The external sort receives half the available query workspace up to 8 MiB per run. This is a logical allowance, excluding merge buffers, input pages, filesystem caches and host copies. The directory must be private because matching text is written in plaintext. Budget for the encoded text of every authorised match, including duplicates, plus overlapping merge runs. Use a filesystem quota if a hard disk ceiling is needed. This option does not charge the analytics offload pool. Insufficient space or an unreadable run fails the query. Repeated-text workloads generally benefit from leaving this option off.

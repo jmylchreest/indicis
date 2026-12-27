@@ -4,6 +4,10 @@
 
 ### Added
 
+- Rust and Go collection readers can [sort frequencies in private scratch](docs/embedded.md#high-cardinality-paged-queries) for broad non-distinct paged queries.
+- Rust readers can [retry verified immutable reads across replicas](docs/embedded.md#immutable-replica-failover) and audit pinned snapshots without listing storage objects.
+- [Qualification probes](docs/benchmarks/modular-storage.md#persistence-qualification) exercise disk exhaustion, server loss, large sharded imports and exhaustive record checks.
+
 - Rust and Go now support [configurable compressed blocks, key locators, sharded field files and ordered covering indexes](docs/embedded.md#physical-layout-and-ordered-reads) for v4 stores. Existing packing remains the default.
 - [Segmented range logs](docs/embedded.md#segmented-logs) support durable batches between checkpoints. Rust can search a private pending view.
 - Rust adds bounded root repacking, heat-driven maintenance, verified replica promotion, shared query admission and packed snapshot read-ahead. Local Go builds can select a compact native profile.
@@ -53,6 +57,8 @@
 
 ### Changed
 
+- External sorting reuses encoded records between runs and streams the final merge. Truncated runs fail verification.
+
 - Ranked imports [reuse common text prefixes](docs/benchmarks/skew.md#shared-prefix-optimisation) when indexing records with varying suffixes. Existing indexes and readers remain compatible.
 
 - Durable ranked generations can exceed four million rows. Upgrade all readers and maintenance tools before crossing that boundary. See [capacity and resource limits](docs/capacity.md).
@@ -62,6 +68,10 @@
 - Durable writes skip disjoint immutable blocks. Collection verifies retained generations one bucket at a time to reduce peak memory.
 - Paged searches skip record allocation when a required literal is absent from the decoded page.
 - Large weighted posting lists now use independently verified pages so selective queries can skip unrelated data. Upgrade readers before publishing IMFP v2.
+
+### Fixed
+
+- Generation collection now reclaims unreferenced segmented journal payloads and interrupted descriptor staging files after recovery.
 
 ## [0.2.0] - 2026-12-25
 

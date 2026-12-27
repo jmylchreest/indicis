@@ -424,3 +424,35 @@ fn segmented_checkpoint_and_private_ranked_view() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn collection_respects_wal_fences() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("db");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    indicis::import_stream(
+        path,
+        indicis::Weights::default(),
+        [Ok(indicis::Record::new("n", "a", "text"))],
+        tmp.path(),
+        || false,
+    )?;
+    let mut db =
+        indicis::Database::open(indicis::FileStore::open(path)?, indicis::Options::default())?;
+    let segment = path.join(format!("wal-{}", "a".repeat(64)));
+    let other = path.join("wal-notes");
+    std::fs::write(&segment, b"unused").expect("segment");
+    std::fs::write(&other, b"keep").expect("other");
+    for fence in ["pending-edits-v1", "pending-ranges-v1"] {
+        let marker = path.join(fence);
+        std::fs::write(&marker, b"unreadable").expect("marker");
+        assert_eq!(db.collect(1, 1, true)?, 0);
+        assert!(segment.exists());
+        std::fs::remove_file(marker).expect("clear");
+    }
+    assert_eq!(db.collect(1, 1, false)?, 1);
+    assert!(segment.exists());
+    assert_eq!(db.collect(1, 1, true)?, 1);
+    assert!(!segment.exists() && other.exists());
+    Ok(())
+}

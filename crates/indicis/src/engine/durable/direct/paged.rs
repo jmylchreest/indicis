@@ -304,6 +304,7 @@ pub struct PagedReader<S: Storage> {
     dirs: Map<String, (CachedDir, Option<Charge>)>,
     posting_cache: Map<String, RetainedPosting>,
     spill: Option<Arc<crate::OffloadPool>>,
+    pub(in crate::engine::durable) frequency_scratch: Option<std::path::PathBuf>,
     lease: Option<super::super::backend::ReaderLease>,
 }
 
@@ -339,6 +340,7 @@ impl<S: Storage> PagedReader<S> {
             dirs: Map::new(),
             posting_cache: Map::new(),
             spill: None,
+            frequency_scratch: None,
             lease: None,
         }
     }
@@ -552,6 +554,7 @@ impl<S: Storage> PagedReader<S> {
             d.secondary = selection.is_some();
         }
         let workspace = workspace - selection.as_ref().map_or(0, |s| s.bytes);
+        let frequency_dir = self.frequency_scratch.clone();
         let mut matches = Matches::new(q, workspace);
         if !is_direct && !self.general_supported(q) {
             matches.runs = Some(Ranking::new(
@@ -561,6 +564,14 @@ impl<S: Storage> PagedReader<S> {
                 w,
                 q.offset,
             ));
+        }
+        if let Some(dir) = frequency_dir.as_deref()
+            && matches.runs.is_none()
+            && !q.distinct
+        {
+            let bytes = (workspace / 2).clamp(1, 8 << 20);
+            matches.left = matches.left.checked_sub(bytes).ok_or(Error::Limit)?;
+            matches.frequencies = Some(crate::external::Sort::bounded(dir, bytes));
         }
         let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
         let use_postings = (is_direct
@@ -776,7 +787,7 @@ impl<S: Storage> PagedReader<S> {
             return runs.finish(q, w, self.db.generation(), q.offset, &plan, &cancel);
         }
         let total = matches.total;
-        let unique = matches.counts.len();
+        let unique = matches.complete_frequencies(&cancel)?;
         let hits = matches.finish(q, w, &plan, &mut self.pages, &self.db.store, &cancel)?;
         if cancel() {
             return Err(Error::Cancelled);
@@ -1209,6 +1220,8 @@ impl Eq for Winner {}
 
 struct Matches<'a> {
     runs: Option<Ranking<'a>>,
+    winner_texts: Vec<Zeroizing<String>>,
+    frequencies: Option<crate::external::Sort<'a, (String, Option<usize>)>>,
     total: usize,
     ids: Dictionary,
     counts: Vec<usize>,
@@ -1222,6 +1235,8 @@ impl Matches<'_> {
         Self {
             total: 0,
             runs: None,
+            winner_texts: Vec::new(),
+            frequencies: None,
             ids: Dictionary::default(),
             counts: Vec::new(),
             distinct: q.distinct.then(HashMap::new),
@@ -1246,11 +1261,20 @@ impl Matches<'_> {
     ) -> Result<(), Error> {
         self.total = self.total.checked_add(1).ok_or(Error::Limit)?;
         let row = item.row;
-        let group = self.ids.intern_charged(row.text, &mut self.left)? as usize;
-        if group == self.counts.len() {
-            self.counts.push(0);
-        }
-        self.counts[group] += 1;
+        let group = if let Some(sort) = &mut self.frequencies {
+            if row.text.len() > self.left {
+                return Err(Error::Limit);
+            }
+            sort.push((row.text.to_owned(), None), row.text.len())?;
+            0
+        } else {
+            let group = self.ids.intern_charged(row.text, &mut self.left)? as usize;
+            if group == self.counts.len() {
+                self.counts.push(0);
+            }
+            self.counts[group] += 1;
+            group
+        };
         if self.k == 0 {
             return Ok(());
         }
@@ -1267,6 +1291,26 @@ impl Matches<'_> {
             }
             self.left += previous.bytes();
         }
+        // Reuse the evicted winner's slot. Ordinary searches keep the
+        // original winner size and do not pay for scratch-only text.
+        let group = if self.frequencies.is_some() {
+            let slot = if let Some(previous) = old {
+                self.left += self.winner_texts[previous.group].len();
+                previous.group
+            } else {
+                self.left = self
+                    .left
+                    .checked_sub(size_of::<String>())
+                    .ok_or(Error::Limit)?;
+                self.winner_texts.push(Zeroizing::new(String::new()));
+                self.winner_texts.len() - 1
+            };
+            self.left = self.left.checked_sub(row.text.len()).ok_or(Error::Limit)?;
+            self.winner_texts[slot] = Zeroizing::new(row.text.to_owned());
+            slot
+        } else {
+            group
+        };
         self.left = self
             .left
             .checked_sub(size_of::<Winner>() + row.ns.len() + row.id.len())
@@ -1290,6 +1334,44 @@ impl Matches<'_> {
             super::retain(&mut self.top, winner, self.k);
         }
         Ok(())
+    }
+    // Data sorts before winner markers for equal text. Only winners need
+    // their individual frequencies retained after the final merge.
+    fn complete_frequencies(&mut self, cancel: &impl Fn() -> bool) -> Result<usize, Error> {
+        let Some(mut sort) = self.frequencies.take() else {
+            return Ok(self.counts.len());
+        };
+        self.counts.resize(self.winner_texts.len(), 0);
+        for (index, text) in std::mem::take(&mut self.winner_texts)
+            .into_iter()
+            .enumerate()
+        {
+            self.left += text.len() + size_of::<String>() - size_of::<usize>();
+            sort.push((text.to_string(), Some(index)), text.len())?;
+        }
+        let mut unique = 0;
+        let mut previous = None;
+        let mut count = 0;
+        for (i, item) in sort.ordered()?.enumerate() {
+            if i % 1024 == 0 && cancel() {
+                return Err(Error::Cancelled);
+            }
+            let (text, marker) = item?;
+            if previous.as_ref() != Some(&text) {
+                unique += 1;
+                previous = Some(text);
+                count = 0;
+            }
+            if let Some(index) = marker {
+                if count == 0 {
+                    return Err(Error::Invalid);
+                }
+                *self.counts.get_mut(index).ok_or(Error::Invalid)? = count;
+            } else {
+                count += 1;
+            }
+        }
+        Ok(unique)
     }
     fn finish(
         mut self,

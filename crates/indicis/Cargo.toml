@@ -230,3 +230,19 @@ required-features = ["durable"]
 [[example]]
 name = "routing_probe"
 required-features = ["durable"]
+
+[[example]]
+name = "pack_capacity"
+required-features = ["durable"]
+
+[[example]]
+name = "storage_pressure"
+required-features = ["durable"]
+
+[[example]]
+name = "replica_pressure"
+required-features = ["durable"]
+
+[[test]]
+name = "journal_kill"
+required-features = ["durable"]
