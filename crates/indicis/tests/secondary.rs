@@ -116,3 +116,114 @@ fn separate_residency_limits() {
         }
     }
 }
+
+fn make(id: i64, line: i64) -> Record {
+    let mut r = Record::new("n", id.to_string(), "symbol");
+    r.fields.insert("name".into(), format!("name{}", line % 3));
+    r.numbers.insert("line".into(), line);
+    r
+}
+
+#[test]
+fn coordinated_indexes_match_rebuild_and_preserve_old_head_on_failure() {
+    use indicis::{IndexOutput, Key, commit_indexed};
+    let root = tempfile::tempdir().expect("index fixture");
+    let tmp = tempfile::tempdir().expect("index fixture");
+    let path = root.path();
+    import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        (0..2048).map(|i| Ok(make(i, i))),
+        tmp.path(),
+        32,
+        || false,
+    )
+    .expect("index fixture");
+    let a = SecondaryFields {
+        keyword: "name".into(),
+        numeric: String::new(),
+    };
+    let b = SecondaryFields {
+        keyword: String::new(),
+        numeric: "line".into(),
+    };
+    let old = tmp.path().join("old");
+    let hash = build_secondary(path, &old, 1, &a, || false).expect("index fixture");
+    let out = tmp.path().join("name");
+    let num = tmp.path().join("line");
+    let changes = || Changes {
+        records: vec![make(17, -2), make(3000, 42)],
+        delete: vec![Key {
+            namespace: "n".into(),
+            id: "9".into(),
+        }],
+    };
+    let conflict = [IndexOutput {
+        destination: &old,
+        fields: &a,
+        previous: None,
+    }];
+    assert_eq!(
+        commit_indexed(path, 1, changes(), &conflict, || false),
+        Err(Error::AlreadyExists)
+    );
+    let outputs = [
+        IndexOutput {
+            destination: &out,
+            fields: &a,
+            previous: Some((&old, &hash)),
+        },
+        IndexOutput {
+            destination: &num,
+            fields: &b,
+            previous: None,
+        },
+    ];
+    let (n, digests) =
+        commit_indexed(path, 1, changes(), &outputs, || false).expect("index fixture");
+    assert_eq!(n, 2);
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(path).expect("index fixture"),
+        OpenOptions::default(),
+        |_, _| true,
+    )
+    .expect("index fixture");
+    let mut q = Request::literal("symbol");
+    q.filter = Filter::All(vec![
+        Filter::Eq("name".into(), "name0".into()),
+        Filter::Range("line".into(), 42, 42),
+    ]);
+    let expected = reader.search(&q).expect("index fixture");
+    assert_eq!(expected.total, 2);
+    for i in [1, 0] {
+        let rebuilt = tmp.path().join(format!("rebuilt{i}"));
+        assert_eq!(
+            build_secondary(path, &rebuilt, n, outputs[i].fields, || false).expect("index fixture"),
+            digests[i]
+        );
+        reader
+            .attach_secondary(
+                outputs[i].destination,
+                outputs[i].fields.clone(),
+                &digests[i],
+                || false,
+            )
+            .expect("index fixture");
+    }
+    let (got, diagnostics) = reader.search_with_diagnostics(&q).expect("index fixture");
+    assert_eq!(
+        serde_json::to_value(got).expect("index fixture"),
+        serde_json::to_value(expected).expect("index fixture")
+    );
+    assert!(diagnostics.paged.expect("index fixture").blocks_visited <= 2);
+    q.filter = Filter::Eq("name".into(), "absent".into());
+    assert!(
+        reader
+            .search_with_diagnostics(&q)
+            .expect("index fixture")
+            .1
+            .paged
+            .expect("index fixture")
+            .secondary
+    );
+}

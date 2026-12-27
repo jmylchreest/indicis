@@ -471,7 +471,42 @@ fn apply_ranges(
     if latest(&store, &cancel)? != expected {
         return Err(Error::Expired);
     }
-    apply_locked(store, expected, next, changes, journal, &cancel)
+    apply_locked(store, expected, next, changes, journal, &cancel, |_, _| {
+        Ok(())
+    })
+}
+/// Sync all requested immutable field files before making a new v4 head visible.
+///
+/// Returns digests in request order. Use fresh output paths for each attempt.
+/// Failed or uncertain publication may leave unreferenced files.
+/// # Errors
+/// Rejects stale heads, invalid prior indexes, conflicting destinations and I/O failures.
+pub fn commit_indexed(
+    path: &Path,
+    expected: u64,
+    changes: Changes,
+    outputs: &[super::IndexOutput<'_>],
+    cancel: impl Fn() -> bool,
+) -> Result<(u64, Vec<String>), Error> {
+    let store = FileStore::open(path)?;
+    if expected == 0 || latest(&store, &cancel)? != expected {
+        return Err(Error::Expired);
+    }
+    let next = expected.checked_add(1).ok_or(Error::Limit)?;
+    let mut digests = Vec::new();
+    apply_locked(
+        store,
+        expected,
+        next,
+        changes,
+        false,
+        &cancel,
+        |store, head| {
+            digests = super::secondary::stage(store, head, outputs, &cancel)?;
+            Ok(())
+        },
+    )?;
+    Ok((next, digests))
 }
 fn apply_locked(
     mut store: FileStore,
@@ -480,6 +515,7 @@ fn apply_locked(
     changes: Changes,
     journal: bool,
     cancel: &dyn Fn() -> bool,
+    stage: impl FnOnce(&FileStore, &Manifest) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let head = upgrade::read(&mut store, expected, cancel)?;
     let mut touched = Map::<u64, Edits>::new();
@@ -518,6 +554,8 @@ fn apply_locked(
     }
     writer.db.head.generation = next;
     writer.db.head.compression = Some(writer.db.compression());
+    writer.check()?;
+    stage(&writer.db.store, &writer.db.head)?;
     writer.check()?;
     if journal {
         // All referenced immutable objects have already been synced. Keeping
@@ -678,7 +716,15 @@ pub fn recover_ranges(path: impl AsRef<Path>, cancel: impl Fn() -> bool) -> Resu
             return Err(Error::Expired);
         }
         let next = current.checked_add(1).ok_or(Error::Limit)?;
-        apply_locked(store.share()?, current, next, changes, true, &cancel)?;
+        apply_locked(
+            store.share()?,
+            current,
+            next,
+            changes,
+            true,
+            &cancel,
+            |_, _| Ok(()),
+        )?;
     }
     if !store.contains(PENDING)? {
         return Ok(current);

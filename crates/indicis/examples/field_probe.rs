@@ -4,10 +4,8 @@ use indicis::{
     Weights, build_secondary, import_stream_with_leaf_rows,
 };
 use std::time::Instant;
-fn main() -> Result<(), indicis::Error> {
-    let dir = tempfile::tempdir().expect("store");
-    let tmp = tempfile::tempdir().expect("scratch");
-    let rows = (0..32768).map(|i| {
+fn data() -> impl Iterator<Item = Result<Record, indicis::Error>> {
+    (0..32768).map(|i| {
         let name = if i % 2048 == 0 {
             "needle".to_owned()
         } else {
@@ -17,11 +15,16 @@ fn main() -> Result<(), indicis::Error> {
         record.fields.insert("name".into(), name);
         record.numbers.insert("line".into(), i);
         Ok(record)
-    });
+    })
+}
+
+fn main() -> Result<(), indicis::Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
     import_stream_with_leaf_rows(
         dir.path(),
         Weights::default(),
-        rows,
+        data(),
         tmp.path(),
         512,
         || false,
@@ -77,5 +80,33 @@ fn main() -> Result<(), indicis::Error> {
             );
         }
     }
+    let dest = tmp.path().join("next");
+    let mut r = Record::new("symbols", "0", "changed");
+    r.fields.insert("name".into(), "replacement".into());
+    let t = Instant::now();
+    let (_, digests) = indicis::commit_indexed(
+        dir.path(),
+        1,
+        indicis::Changes {
+            records: vec![r],
+            delete: vec![],
+        },
+        &[indicis::IndexOutput {
+            destination: &dest,
+            fields: &fields,
+            previous: Some((&file, &digest)),
+        }],
+        || false,
+    )?;
+    let update = t.elapsed();
+    let t = Instant::now();
+    let full = build_secondary(dir.path(), &tmp.path().join("rebuilt"), 2, &fields, || {
+        false
+    })?;
+    assert_eq!(full, digests[0]);
+    println!(
+        "commit with reuse {update:?} full rebuild alone {:?}",
+        t.elapsed()
+    );
     Ok(())
 }

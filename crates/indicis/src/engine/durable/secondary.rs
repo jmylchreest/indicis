@@ -10,7 +10,7 @@ use std::{
 };
 
 /// An exact keyword, an inclusive numeric range, or their conjunction.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecondaryFields {
     /// Keyword field, or empty for a numeric index.
@@ -24,13 +24,13 @@ fn io<T>(_: T) -> Error {
 fn term(value: &str) -> u64 {
     routing::hash("", value)
 }
-fn binding(store: &impl Storage, n: u64, fields: &SecondaryFields) -> Result<Sha256, Error> {
+fn binding(root: &[u8], fields: &SecondaryFields) -> Result<Sha256, Error> {
     if fields.keyword.is_empty() && fields.numeric.is_empty() {
         return Err(Error::Invalid);
     }
     let mut h = Sha256::new();
     h.update(b"ISEC001");
-    h.update(Sha256::digest(store.get(&generation(n))?.as_slice()));
+    h.update(Sha256::digest(root));
     h.update(serde_json::to_vec(fields).map_err(io)?);
     Ok(h)
 }
@@ -52,8 +52,76 @@ pub fn build_secondary(
     if store.latest_generation()? != expected {
         return Err(Error::Expired);
     }
-    let mut hash = binding(&store, expected, fields)?;
     let head = super::paged_root(&store, expected)?;
+    build(
+        &store,
+        &head,
+        &store.get(&generation(expected))?,
+        destination,
+        fields,
+        None,
+        &cancel,
+    )
+}
+
+/// One immutable output for a coordinated commit. Supply a trusted prior file
+/// and digest to reuse postings under unchanged routing roots.
+pub struct IndexOutput<'a> {
+    /// Fresh destination, outside the data directory.
+    pub destination: &'a Path,
+    /// Fields to index.
+    pub fields: &'a SecondaryFields,
+    /// Optional file and trusted digest for the expected generation.
+    pub previous: Option<(&'a Path, &'a str)>,
+}
+
+pub(super) fn stage(
+    store: &FileStore,
+    head: &super::Manifest,
+    outputs: &[IndexOutput<'_>],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<String>, Error> {
+    let bytes = super::encode_root(head)?;
+    let old = super::paged_root(store, head.generation - 1)?;
+    outputs
+        .iter()
+        .map(|output| {
+            let previous = output
+                .previous
+                .map(|(path, digest)| {
+                    Secondary::open(
+                        store,
+                        old.generation,
+                        path,
+                        output.fields.clone(),
+                        digest,
+                        cancel,
+                    )
+                })
+                .transpose()?;
+            build(
+                store,
+                head,
+                &bytes,
+                output.destination,
+                output.fields,
+                previous.map(|index| (index, &old)),
+                cancel,
+            )
+        })
+        .collect()
+}
+
+fn build(
+    store: &FileStore,
+    head: &super::Manifest,
+    root: &[u8],
+    destination: &Path,
+    fields: &SecondaryFields,
+    previous: Option<(Secondary, &super::Manifest)>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<String, Error> {
+    let mut hash = binding(root, fields)?;
     if head.version != 4 {
         return Err(Error::Unavailable);
     }
@@ -65,10 +133,29 @@ pub fn build_secondary(
 
     // A posting ordinal is local to its authenticated leaf. Never expand
     // the complete routing tree just to recover physical row order.
-    for item in super::ranges::leaves_for(&head, &store, &cancel, None) {
+    let mut reused = Set::new();
+    if let Some((index, old)) = previous {
+        for (&id, name) in &head.ranges {
+            if old.ranges.get(&id) == Some(name) {
+                reused.insert(id);
+            }
+        }
+        index.visit(0, index.count, cancel, |row| {
+            if reused.contains(&(row.2 & 31)) {
+                sort.push(row, 0)?;
+            }
+            Ok(true)
+        })?;
+    }
+    for item in head
+        .ranges
+        .keys()
+        .filter(|id| !reused.contains(*id))
+        .flat_map(|id| super::ranges::leaves_for(head, store, cancel, Some(*id)))
+    {
         let leaf = item?;
         let mut doc = 0_u32;
-        for block in super::directory::read_all(&store, &leaf.directory)? {
+        for block in super::directory::read_all(store, &leaf.directory)? {
             if cancel() {
                 return Err(Error::Cancelled);
             }
@@ -76,7 +163,7 @@ pub fn build_secondary(
             if !block.binary {
                 return Err(Error::Unavailable);
             }
-            let data = super::read_block(&store, &block)?;
+            let data = super::read_block(store, &block)?;
             for r in super::decode(&data, &block)? {
                 head.weights.check_record(&r)?;
                 if !super::ranges::belongs(leaf.id, routing::hash(&r.namespace, &r.id)) {
@@ -131,7 +218,7 @@ pub fn build_secondary(
 
 pub(super) struct Secondary {
     file: File,
-    fields: SecondaryFields,
+    pub(super) fields: SecondaryFields,
     count: u64,
 }
 pub(super) struct Selection {
@@ -155,7 +242,7 @@ impl Secondary {
         digest: &str,
         cancel: impl Fn() -> bool,
     ) -> Result<Self, Error> {
-        let mut hash = binding(store, n, &fields)?;
+        let mut hash = binding(&store.get(&generation(n))?, &fields)?;
         let mut file = File::open(path).map_err(io)?;
         let meta = file.metadata().map_err(io)?;
         if !meta.is_file() {
@@ -188,6 +275,9 @@ impl Secondary {
     fn read(&self, pos: u64) -> Result<Entry, Error> {
         let mut b = [0; 28];
         pack::read(&self.file, pos * WIDTH, &mut b)?;
+        Self::decode(&b)
+    }
+    fn decode(b: &[u8]) -> Result<Entry, Error> {
         Ok((
             u64::from_le_bytes(b[..8].try_into().map_err(io)?),
             i64::from_le_bytes(b[8..16].try_into().map_err(io)?),
@@ -214,61 +304,103 @@ impl Secondary {
         };
         Some((key, a, b))
     }
-    pub(super) fn select(
+    fn visit(
         &self,
-        filter: &Filter,
-        budget: usize,
-        cancel: &impl Fn() -> bool,
-    ) -> Result<Option<Selection>, Error> {
-        let Some((key, lower, upper)) = self.bounds(filter) else {
-            return Ok(None);
-        };
+        mut start: u64,
+        end: u64,
+        cancel: &dyn Fn() -> bool,
+        mut f: impl FnMut(Entry) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let mut buf = [0; 28 * 256];
+        while start < end {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let n = (end - start).min(256);
+            let slice = &mut buf[..usize::try_from(n * WIDTH).map_err(io)?];
+            pack::read(&self.file, start * WIDTH, slice)?;
+            for chunk in slice.as_chunks::<28>().0 {
+                if !f(Self::decode(chunk)?)? {
+                    return Ok(());
+                }
+            }
+            start += n;
+        }
+        Ok(())
+    }
+    fn boundary(&self, key: u64, value: i64, inclusive: bool) -> Result<u64, Error> {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let (k, v, ..) = self.read(mid)?;
-            if (k, v) < (key, lower) {
+            if (k, v) < (key, value) || (inclusive && (k, v) == (key, value)) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        let mut out = Selection {
-            docs: Map::new(),
-            paths: Set::new(),
-            bytes: 0,
-        };
-        for i in lo..self.count {
-            if cancel() {
-                return Err(Error::Cancelled);
-            }
-            let (k, v, slot, id) = self.read(i)?;
-            if k != key || v > upper {
-                break;
-            }
-            if !out.docs.contains_key(&slot) {
-                out.bytes += 192;
-                let mut next = Some(slot);
-                while let Some(node) = next {
-                    if !out.paths.insert(node) {
-                        break;
-                    }
-                    out.bytes += 64;
-                    next = routing::parent(node);
-                }
-            }
-            out.bytes += 16;
-            if out.bytes > budget {
-                return Ok(None);
-            }
-            out.docs.entry(slot).or_default().push(id);
-        }
-        for ids in out.docs.values_mut() {
-            ids.sort_unstable();
-            ids.dedup();
-        }
-        Ok(Some(out))
+        Ok(lo)
     }
+}
+
+pub(super) fn select(
+    indexes: &[Secondary],
+    filter: &Filter,
+    budget: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<Selection>, Error> {
+    let mut best = None;
+    for index in indexes {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let Some((key, lower, upper)) = index.bounds(filter) else {
+            continue;
+        };
+        let lo = index.boundary(key, lower, false)?;
+        let count = index.boundary(key, upper, true)?.saturating_sub(lo);
+        if best.is_none_or(|(n, _, _)| count < n) {
+            best = Some((count, lo, index));
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    let Some((count, lo, index)) = best else {
+        return Ok(None);
+    };
+    let mut out = Selection {
+        docs: Map::new(),
+        paths: Set::new(),
+        bytes: 0,
+    };
+    index.visit(lo, lo + count, cancel, |(_, _, slot, id)| {
+        if !out.docs.contains_key(&slot) {
+            out.bytes += 192;
+            let mut next = Some(slot);
+            while let Some(node) = next {
+                if !out.paths.insert(node) {
+                    break;
+                }
+                out.bytes += 64;
+                next = routing::parent(node);
+            }
+        }
+        out.bytes += 16;
+        if out.bytes > budget {
+            return Ok(false);
+        }
+        out.docs.entry(slot).or_default().push(id);
+        Ok(true)
+    })?;
+    if out.bytes > budget {
+        return Ok(None);
+    }
+    for ids in out.docs.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    Ok(Some(out))
 }
 
 fn index_row(
