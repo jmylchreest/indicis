@@ -4,6 +4,7 @@ use indicis::{
     GroupWriter, Key, OpenOptions, Options, Record, Residency, Storage, Weights, compact_packs,
     import_stream_with_leaf_rows, verify_snapshot,
 };
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::{
     path::Path,
     thread,
@@ -18,7 +19,23 @@ struct Maintenance {
     collect: Duration,
     compact: Duration,
 }
-fn maintain(path: &Path, head: u64) -> Result<Maintenance, Error> {
+fn compact(path: &Path, mut names: &[String], busy: Option<Receiver<()>>) -> Result<u64, Error> {
+    let mut packs = 0;
+    if let Some(idle) = busy {
+        while !names.is_empty()
+            && idle.recv_timeout(Duration::from_millis(100)) == Err(RecvTimeoutError::Timeout)
+        {
+            let step =
+                indicis::compact_packs_step(path, &names[..names.len().min(256)], 1, || false)?;
+            assert!((1..=256).contains(&step.consumed) && step.report.packs <= 1);
+            packs += step.report.packs;
+            names = &names[step.consumed..];
+        }
+    }
+    Ok(packs + compact_packs(path, names, true, || false)?.packs)
+}
+
+fn maintain(path: &Path, head: u64, busy: Option<Receiver<()>>) -> Result<Maintenance, Error> {
     let start = Instant::now();
     let mut db = Database::open(FileStore::open(path)?, Options::default())?;
     let removed = db.collect(head, 1, true)?;
@@ -26,7 +43,7 @@ fn maintain(path: &Path, head: u64) -> Result<Maintenance, Error> {
     let collect = start.elapsed();
     let start = Instant::now();
     let names = FileStore::open_readonly(path)?.list()?;
-    let packs = compact_packs(path, &names, true, || false)?.packs;
+    let packs = compact(path, &names, busy)?;
     Ok(Maintenance {
         removed,
         packs,
@@ -109,7 +126,7 @@ fn seed(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn run() -> Result<(), Error> {
+pub fn run(paced: bool) -> Result<(), Error> {
     let dirs = [
         tempfile::tempdir().expect("first"),
         tempfile::tempdir().expect("second"),
@@ -148,9 +165,12 @@ pub fn run() -> Result<(), Error> {
         ];
         heads[w] = thread::scope(|scope| {
             let readers = [w, m].map(|i| scope.spawn(move || reads(paths[i], heads[i])));
-            let maintenance = scope.spawn(move || maintain(paths[m], heads[m]));
+            let (active, idle) = mpsc::channel::<()>();
+            let maintenance =
+                scope.spawn(move || maintain(paths[m], heads[m], paced.then_some(idle)));
             let group = writer(paths[w], heads[w])?;
             let (last, times, waits) = super::observe(&group, heads[w], &edits)?;
+            drop(active);
             let slowest = times.iter().max().expect("receipts").as_micros();
             admissions.extend(waits);
             receipts.extend(times);
@@ -183,7 +203,7 @@ pub fn run() -> Result<(), Error> {
     report("receipt", &mut receipts);
     report("lookup", &mut lookups);
     for (i, path) in paths.into_iter().enumerate() {
-        packs += maintain(path, heads[i])?.packs;
+        packs += maintain(path, heads[i], None)?.packs;
         verify_snapshot(path, heads[i], || false)?;
         let mut db = Database::open(FileStore::open(path)?, Options::default())?;
         assert_eq!(

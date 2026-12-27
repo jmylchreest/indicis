@@ -719,8 +719,28 @@ func TestCompactPacks(t *testing.T) {
 	if err != nil || plan.Packs == 0 || plan.BeforeBytes <= plan.AfterBytes {
 		t.Fatal(plan, err)
 	}
-	if applied, e := CompactPacks(ctx, dir, names, true); e != nil || applied != plan {
-		t.Fatal(applied, e)
+	if _, e := CompactPacksStep(ctx, dir, names, 0); !errors.Is(e, ErrInvalid) {
+		t.Fatal(e)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, e := CompactPacksStep(cancelled, dir, names, 1); !errors.Is(e, context.Canceled) {
+		t.Fatal(e)
+	}
+	var applied PackCompaction
+	for len(names) > 0 {
+		step, e := CompactPacksStep(ctx, dir, names, 1)
+		if e != nil || step.Consumed < 1 || step.Consumed > len(names) || step.Report.Packs > 1 {
+			t.Fatal(step, e)
+		}
+		applied.Packs += step.Report.Packs
+		applied.Members += step.Report.Members
+		applied.BeforeBytes += step.Report.BeforeBytes
+		applied.AfterBytes += step.Report.AfterBytes
+		names = names[step.Consumed:]
+	}
+	if applied != plan {
+		t.Fatal(applied, plan)
 	}
 	if after, e := VerifySnapshot(ctx, dir, 4); e != nil || before.RootDigest != after.RootDigest {
 		t.Fatal(after, e)

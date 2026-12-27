@@ -11,7 +11,8 @@ fn main() -> Result<(), indicis::Error> {
         return sustained(false, false);
     }
     match std::env::args().nth(1).as_deref() {
-        Some("mixed") => return mixed::run(),
+        Some("mixed") => return mixed::run(false),
+        Some("paced") => return mixed::run(true),
         Some("sustained-wait") => return sustained(true, false),
         Some(
             "construction" | "workers" | "packing" | "inline" | "inline-large" | "adaptive"

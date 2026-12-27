@@ -153,3 +153,37 @@ func CompactPacks(ctx context.Context, path string, names []string, apply bool) 
 	}, &report)
 	return report, err
 }
+
+// PackCompactionStep counts input names consumed, including skipped names,
+// and reports completed replacements.
+type PackCompactionStep struct {
+	Consumed int            `json:"consumed"`
+	Report   PackCompaction `json:"report"`
+}
+
+// CompactPacksStep applies at most maxPacks replacements and releases the
+// writer lease. Pass a bounded slice to limit scanning. On success resume at
+// names[step.Consumed:]. On error retry the same slice. Refresh the directory
+// listing after concurrent changes to include newly eligible packs.
+func CompactPacksStep(ctx context.Context, path string, names []string, maxPacks uint64) (PackCompactionStep, error) {
+	var step PackCompactionStep
+	if err := ctx.Err(); err != nil {
+		return step, err
+	}
+	if path == "" || !utf8.ValidString(path) || maxPacks == 0 {
+		return step, ErrInvalid
+	}
+	if len(names) == 0 {
+		return step, nil
+	}
+	_, err := native.DatabaseCall(ctx, map[string]any{
+		"op": "database_v1", "action": "compact_packs_step", "path": path, "names": names, "max_packs": maxPacks,
+	}, &step)
+	if err != nil {
+		return PackCompactionStep{}, err
+	}
+	if step.Consumed < 1 || step.Consumed > len(names) || step.Report.Packs > maxPacks {
+		return PackCompactionStep{}, ErrInvalid
+	}
+	return step, nil
+}

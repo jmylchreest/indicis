@@ -127,6 +127,11 @@ pub(super) enum Action {
         changes: Changes,
         rows: usize,
     },
+    CompactPacksStep {
+        path: String,
+        names: Vec<String>,
+        max_packs: u64,
+    },
     CompactPacks {
         path: String,
         names: Vec<String>,
@@ -877,6 +882,16 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
     match action {
+        Action::CompactPacksStep {
+            path,
+            names,
+            max_packs,
+        } => host.reply(&indicis::compact_packs_step(
+            path,
+            &names,
+            max_packs,
+            || cancelled(host),
+        )?),
         Action::CompactPacks { path, names, apply } => {
             host.reply(&indicis::compact_packs(path, &names, apply, || {
                 cancelled(host)
@@ -1054,6 +1069,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CommitRanges { .. }
         | Action::CommitIndexed { .. }
         | Action::CommitSplit { .. }
+        | Action::CompactPacksStep { .. }
         | Action::CompactPacks { .. }
         | Action::ConfigurePages { .. }
         | Action::ConfigureBlockRows { .. }

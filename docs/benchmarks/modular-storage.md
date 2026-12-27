@@ -792,3 +792,48 @@ on the other store and publisher handoff took 86 ms. These overlapping
 round totals cannot attribute a particular stall to a single syscall.
 Measure compaction pacing and file sync latency on the target device
 before setting a tail latency objective.
+
+## Pacing pack compaction
+
+The `paced` mode uses the same two-store mixed workload. Collection
+continues in parallel. Once the maintenance worker has listed the
+surviving names, it waits for foreground receipts. Every 100 ms that
+receipts remain outstanding it scans up to 256 candidates and rewrites
+at most one partial pack. It releases the writer lease before each
+wait. When all tickets have returned it drains the remaining names,
+which may overlap publication. Every round waits for maintenance and
+publication before rotating stores. Compaction time includes waiting.
+
+The example owns the pacing policy. Applications can choose a different
+signal, interval and budget using `compact_packs_step` or
+`CompactPacksStep`. A step cannot interrupt an in-flight sync.
+The normal compaction calls retain their existing behaviour.
+
+Build the example in release mode, then run the Linux comparison with
+the same competing sync loop for all four processes.
+
+```sh
+for mode in mixed paced paced mixed
+do
+    python3 scripts/checkpoint-capacity.py target/release/examples/update_probe "$mode" --load
+done
+```
+
+| Run | Elapsed s | Receipt p50 / p95 / p99 ms | Max receipt ms | Lookup p99 µs | Packs compacted |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed 1 | 34.1 | 14.6 / 206 / 716 | 2,170 | 203 | 1,379 |
+| Paced 1 | 15.9 | 4.7 / 22 / 154 | 4,933 | 190 | 1,378 |
+| Paced 2 | 9.1 | 5.2 / 26 / 51 | 81 | 200 | 1,370 |
+| Mixed 2 | 13.1 | 15.1 / 47 / 70 | 988 | 184 | 1,375 |
+
+All four runs completed maintenance and verified both snapshots and
+every final row. Adaptive checkpoints vary with admission timing,
+so the exact pack counts differ. Pacing reduced observed receipt p99
+by 78% and 26% in the two pairs. Host load varied considerably.
+Lookup p99 moved in opposite directions across the pairs.
+
+The slowest paced receipt took 4.93 s. In that round the writer
+recorded 4.85 s of directory sync time and 71 ms of publisher waits.
+These totals overlap other work. Pacing left a substantial outlier
+and remains an application policy. Preserve the existing durability
+barriers and qualify the schedule on the intended storage device.

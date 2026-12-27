@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 mod backend;
-pub use backend::{PackCompaction, compact_packs};
+pub use backend::{PackCompaction, PackCompactionStep, compact_packs, compact_packs_step};
 pub(super) mod binary;
 mod bulk;
 pub use bulk::*;

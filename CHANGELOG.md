@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go callers can [limit pack compaction](docs/embedded.md#compacting-checkpoint-packs) by replacement count and resume between foreground writes.
+
 - Rust and Go writer statistics report time waiting to hand asynchronous checkpoint journals to the publisher.
 
 - Rust and Go checkpoint writers can [select the journal format adaptively](docs/embedded.md#adaptive-checkpoint-journals) and report inline groups and promotions. Segmented journalling remains the default.

@@ -167,13 +167,54 @@ pub fn compact_packs(
     apply: bool,
     cancel: impl Fn() -> bool,
 ) -> Result<PackCompaction, Error> {
+    Ok(scan(path.as_ref(), names, apply, u64::MAX, &cancel)?.report)
+}
+
+/// Progress through the supplied slice, including skipped names.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PackCompactionStep {
+    /// Resume at this offset in the same slice after a successful call.
+    pub consumed: usize,
+    /// Replacements completed before releasing the writer lease.
+    pub report: PackCompaction,
+}
+
+/// Reclaim at most `max_packs` partial packs, releasing the lease on return.
+///
+/// Limit scan work separately by passing a bounded slice of candidate names.
+/// Each pack is installed in full before yielding. Refresh the listing after
+/// concurrent changes to discover newly eligible packs.
+/// # Errors
+/// Rejects a zero budget or any failure of [`compact_packs`]. Retry the
+/// same slice after interruption, including cancellation.
+pub fn compact_packs_step(
+    path: impl AsRef<Path>,
+    names: &[String],
+    max_packs: u64,
+    cancel: impl Fn() -> bool,
+) -> Result<PackCompactionStep, Error> {
+    if max_packs == 0 {
+        return Err(Error::Invalid);
+    }
+    scan(path.as_ref(), names, true, max_packs, &cancel)
+}
+
+fn scan(
+    path: &Path,
+    names: &[String],
+    apply: bool,
+    max_packs: u64,
+    cancel: &dyn Fn() -> bool,
+) -> Result<PackCompactionStep, Error> {
     let store = FileStore::open(path)?;
     if store.base.is_some() {
         return Err(Error::Unavailable);
     }
     let mut seen = Set::new();
     let mut stats = PackCompaction::default();
+    let mut consumed = 0;
     for name in names {
+        consumed += 1;
         if cancel() {
             return Err(Error::Cancelled);
         }
@@ -187,16 +228,22 @@ pub fn compact_packs(
         let size = 24 + rows.iter().map(|(_, data)| 80 + data.len()).sum::<usize>();
         if size < source.data.len() {
             if apply {
-                replace(&store, &rows, &cancel)?;
+                replace(&store, &rows, cancel)?;
             }
             stats.packs += 1;
             stats.members += rows.len() as u64;
             stats.before_bytes += source.data.len() as u64;
             stats.after_bytes += size as u64;
+            if stats.packs == max_packs {
+                break;
+            }
         }
         seen.extend(rows.into_iter().map(|(key, _)| key));
     }
-    Ok(stats)
+    Ok(PackCompactionStep {
+        consumed,
+        report: stats,
+    })
 }
 
 #[cfg(test)]
@@ -232,8 +279,39 @@ mod tests {
             Ok(())
         };
         check()?;
-        let report = compact_packs(path, &names, true, || false)?;
+        let report = compact_packs(path, &names, false, || false)?;
         assert_eq!((report.packs, report.members), (2, 2));
+        assert_eq!(
+            compact_packs_step(path, &names, 0, || false),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            compact_packs_step(path, &names, 1, || true),
+            Err(Error::Cancelled)
+        );
+        let candidates = [
+            names[2].clone(),
+            names[0].clone(),
+            names[0].clone(),
+            names[1].clone(),
+        ];
+        let first = compact_packs_step(path, &candidates, 1, || false)?;
+        assert_eq!((first.consumed, first.report.packs), (2, 1));
+        check()?;
+        let lease = FileStore::open(path)?;
+        assert_eq!(
+            compact_packs_step(path, &candidates, 1, || false),
+            Err(Error::Cancelled)
+        );
+        drop(lease);
+        let second = compact_packs_step(path, &candidates[first.consumed..], 1, || false)?;
+        assert_eq!((second.consumed, second.report.packs), (2, 1));
+        assert_eq!(
+            first.report.after_bytes + second.report.after_bytes,
+            report.after_bytes
+        );
+        let retry = compact_packs_step(path, &candidates, 1, || false)?;
+        assert_eq!((retry.consumed, retry.report.packs), (candidates.len(), 0));
         assert_eq!(compact_packs(path, &names, true, || false)?.packs, 0);
         check()?;
         fs::write(path.join(&names[1]), MAGIC).map_err(io)?;

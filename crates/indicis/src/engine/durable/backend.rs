@@ -7,7 +7,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod objects;
-pub use objects::{PackCompaction, compact_packs};
+pub use objects::{PackCompaction, PackCompactionStep, compact_packs, compact_packs_step};
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.

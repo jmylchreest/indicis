@@ -790,6 +790,22 @@ Each supplied name selects at most one pack of up to 32 members.
 Deduplication memory scales with the batch. A later directory sweep
 can pick up entries missed during concurrent directory changes.
 
+For foreground workloads use Rust `compact_packs_step(path, &names,
+max_packs, cancel)` or Go `CompactPacksStep(ctx, path, names, maxPacks)`.
+These calls apply changes. A positive budget limits how many partial
+packs can be rewritten. Bound the input slice separately to cap the
+number of candidate names scanned, including skips. Each replacement
+contains at most 256 KiB of payload plus framing. Sync latency varies,
+so neither limit guarantees a deadline.
+
+Advance the input slice by `step.consumed` (Go `step.Consumed`) on
+success, including when no replacements were necessary. The replacement
+counts and lengths are in `step.report` (Go `step.Report`). Retry the
+current slice on error and rescan after concurrent changes. Each call
+releases the writer lease before returning. Wait between calls when
+foreground writes need the device. The [mixed workload probe](benchmarks/modular-storage.md#pacing-pack-compaction)
+shows one scheduling policy for independent stores sharing a device.
+
 Use `apply=false` to preview. The report counts selected packs, surviving
 members and combined file lengths before and after rewriting. These are
 estimates of storage savings. Other links, including overlays, can keep
