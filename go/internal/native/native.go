@@ -209,6 +209,9 @@ var ErrUnavailable = errors.New("indicis: native operation unavailable")
 var ErrLimit = errors.New("indicis: native resource limit exceeded")
 var ErrStale = errors.New("indicis: stale segment generation")
 
+// ResponseDecoder consumes a borrowed native response before the exchange wipes it.
+type ResponseDecoder func([]byte) error
+
 func call(request any, host *host, out any) error {
 	abi, err := loadNative()
 	if err != nil {
@@ -256,7 +259,11 @@ func call(request any, host *host, out any) error {
 		if !start.IsZero() {
 			start = time.Now()
 		}
-		err = json.Unmarshal(x.Output, out)
+		if decode, ok := out.(ResponseDecoder); ok {
+			err = decode(x.Output)
+		} else {
+			err = json.Unmarshal(x.Output, out)
+		}
 		if !start.IsZero() {
 			host.timing.UnmarshalNS = time.Since(start).Nanoseconds()
 		}

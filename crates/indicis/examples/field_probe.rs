@@ -12,6 +12,11 @@ fn data() -> impl Iterator<Item = Result<Record, indicis::Error>> {
             format!("item{i}")
         };
         let mut record = Record::new("symbols", i.to_string(), format!("symbol {name}"));
+        if std::env::var_os("INDICIS_PAYLOAD").is_some() {
+            record
+                .fields
+                .insert("payload".into(), format!("{i:08}").repeat(128));
+        }
         record.fields.insert("name".into(), name);
         record.numbers.insert("line".into(), i);
         Ok(record)
@@ -21,6 +26,8 @@ fn data() -> impl Iterator<Item = Result<Record, indicis::Error>> {
 fn main() -> Result<(), indicis::Error> {
     let dir = tempfile::tempdir().expect("store");
     let tmp = tempfile::tempdir().expect("scratch");
+    configure(dir.path())?;
+    let start = Instant::now();
     import_stream_with_leaf_rows(
         dir.path(),
         Weights::default(),
@@ -29,6 +36,7 @@ fn main() -> Result<(), indicis::Error> {
         512,
         || false,
     )?;
+    println!("import {:?}", start.elapsed());
     let file = tmp.path().join("name");
     let fields = SecondaryFields {
         keyword: "name".into(),
@@ -61,6 +69,7 @@ fn main() -> Result<(), indicis::Error> {
             }
             let mut times = Vec::new();
             let mut blocks = 0;
+            let mut decoded = 0;
             for _ in 0..9 {
                 let t = Instant::now();
                 let (result, diag) = reader.search_with_diagnostics(&q)?;
@@ -68,6 +77,7 @@ fn main() -> Result<(), indicis::Error> {
                 let stats = diag.paged.expect("paged");
                 assert_eq!(stats.secondary, indexed);
                 blocks = stats.blocks_visited;
+                decoded = stats.decoded;
                 assert_eq!(
                     serde_json::to_value(&result).expect("actual"),
                     serde_json::to_value(&expected).expect("oracle")
@@ -75,7 +85,7 @@ fn main() -> Result<(), indicis::Error> {
             }
             times.sort_unstable();
             println!(
-                "{mode:?} indexed {indexed} median {:?} blocks {blocks}",
+                "{mode:?} indexed {indexed} median {:?} blocks {blocks} decoded {decoded}",
                 times[4]
             );
         }
@@ -108,5 +118,19 @@ fn main() -> Result<(), indicis::Error> {
         "commit with reuse {update:?} full rebuild alone {:?}",
         t.elapsed()
     );
+    Ok(())
+}
+
+fn configure(path: &std::path::Path) -> Result<(), indicis::Error> {
+    if let Ok(value) = std::env::var("INDICIS_PAGE_BYTES") {
+        indicis::configure_pages(
+            path,
+            &indicis::PageLayout {
+                bytes: value.parse().expect("page size"),
+                cluster: std::env::var("INDICIS_CLUSTER").unwrap_or_default(),
+                number: "line".into(),
+            },
+        )?;
+    }
     Ok(())
 }

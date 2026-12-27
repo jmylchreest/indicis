@@ -329,6 +329,63 @@ fn ordered_pages_and_locators() {
         serde_json::to_vec(&lookup(&mut reader)).expect("actual"),
         serde_json::to_vec(&oracle).expect("expected")
     );
+    let mut q = Request::literal("word");
+    q.filter = Filter::All(vec![
+        Filter::Eq("label".into(), "abc".into()),
+        Filter::Range("line".into(), -5, 0),
+    ]);
+    let expected = reader.search(&q).expect("oracle");
+    reader
+        .attach_cover(&file, &spec, &digest, || false)
+        .expect("attach cover");
+    let (actual, diag) = reader.search_with_diagnostics(&q).expect("cover join");
+    assert!(diag.paged.expect("paged").covering);
+    assert_eq!(
+        serde_json::to_vec(&expected).expect("expected"),
+        serde_json::to_vec(&actual).expect("actual")
+    );
+    assert_eq!(actual.total, 5);
+    q.filter = Filter::Eq("label".into(), "abc".into());
+    let (all, diag) = reader.search_with_diagnostics(&q).expect("no range");
+    assert!(!diag.paged.expect("paged").secondary);
+    assert_eq!(all.total, 299);
+    compare_cover_update(path, tmp.path(), &file, &digest, &spec);
+}
+fn compare_cover_update(
+    path: &std::path::Path,
+    tmp: &std::path::Path,
+    file: &std::path::Path,
+    digest: &str,
+    spec: &indicis::CoverFields,
+) {
+    use indicis::Key;
+    let previous = Some((1, file, digest));
+    commit_ranges(
+        path,
+        1,
+        Changes {
+            delete: vec![Key {
+                namespace: "n".into(),
+                id: "299".into(),
+            }],
+            ..Changes::default()
+        },
+        || false,
+    )
+    .expect("delete");
+    let next = tmp.join("updated");
+    let fresh = tmp.join("fresh");
+    assert!(indicis::update_cover(path, 2, &next, spec, Some((1, file, "bad")), || false).is_err());
+    assert!(!next.exists());
+    let hash = indicis::update_cover(path, 2, &next, spec, previous, || false).expect("reuse");
+    assert_eq!(
+        hash,
+        indicis::build_cover(path, 2, &fresh, spec, || false).expect("rebuild")
+    );
+    assert_eq!(
+        std::fs::read(next).expect("updated"),
+        std::fs::read(fresh).expect("fresh")
+    );
 }
 
 #[test]
@@ -554,10 +611,21 @@ fn projected_schema() -> Weights {
 fn scattered_ranked_projection_survives_replay() {
     let tmp = tempfile::tempdir().expect("scratch");
     let mut oracle = None;
-    for cap in [4096, 8] {
+    for cap in [4096, 8, 512] {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path();
         indicis::configure_block_rows(path, cap).expect("configure");
+        if cap == 512 {
+            indicis::configure_pages(
+                path,
+                &indicis::PageLayout {
+                    bytes: 512,
+                    cluster: "label".into(),
+                    number: "line".into(),
+                },
+            )
+            .expect("cluster");
+        }
         let make = |n: usize| {
             let mut row = labelled(n);
             row.time = i64::try_from(n % 7).expect("time");
@@ -631,4 +699,61 @@ fn scattered_ranked_projection_survives_replay() {
             oracle = Some(pair);
         }
     }
+}
+
+#[test]
+fn buffered_cover_crosses_windows_and_skips_unauthorised_rows() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..1100).map(|i| {
+        let text = if i == 511 {
+            "long".repeat(20000)
+        } else {
+            format!("field-{i}")
+        };
+        let mut r = Record::new("events", i.to_string(), text);
+        r.fields.insert("label".into(), "group".into());
+        r.numbers.insert("line".into(), i);
+        Ok(r)
+    });
+    indicis::import_stream(dir.path(), projected_schema(), rows, tmp.path(), || false)?;
+    let spec = indicis::CoverFields {
+        label: "label".into(),
+        number: "line".into(),
+        select: ["text".into()].into(),
+    };
+    let path = tmp.path().join("by-line");
+    let digest = indicis::build_cover(dir.path(), 1, &path, &spec, || false)?;
+    let store = FileStore::open_readonly(dir.path())?;
+    let view = indicis::CoverReader::open(&store, 1, &path, &spec, &digest, || false)?;
+    let query = indicis::CoverQuery {
+        label: "group",
+        prefix: false,
+        from: 0,
+        through: 1099,
+        scope: "private",
+    };
+    let allow = |_: &str, id: &str| id != "512";
+    let count = view.page(&query, None, 0, allow, || false)?;
+    assert_eq!(count.count, 1099);
+    assert!(count.hits.is_empty());
+    let first = view.page(&query, None, 513, allow, || false)?;
+    assert_eq!(first.hits[512].id, "513");
+    assert_eq!(
+        serde_json::to_value(&first.hits[511].fields["text"]).expect("text"),
+        "long".repeat(20000)
+    );
+    let next = view.page(&query, first.next.as_ref(), 1000, allow, || false)?;
+    assert_eq!(next.hits[0].id, "514");
+    assert_eq!(next.count + first.count, count.count);
+    assert!(next.next.is_none());
+    let calls = std::cell::Cell::new(0);
+    assert!(matches!(
+        view.page(&query, None, 1000, allow, || {
+            calls.set(calls.get() + 1);
+            calls.get() > 520
+        }),
+        Err(Error::Cancelled)
+    ));
+    Ok(())
 }

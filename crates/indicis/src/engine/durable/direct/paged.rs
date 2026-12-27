@@ -37,6 +37,8 @@ struct RetainedPosting {
 pub struct PagedDiagnostics {
     /// A generation-bound field index restricted this search.
     pub secondary: bool,
+    /// The selected candidate source joined an ordered cover with a primary locator.
+    pub covering: bool,
     /// Directory objects fetched during execution.
     pub directory_reads: u64,
     /// Reused directory nodes and leaves.
@@ -298,6 +300,7 @@ fn load_dir_node(
 /// Read-only, exclusive lease on a durable generation. Authorise each search.
 /// Global ranking plans may spill to anonymous temporary files.
 pub struct PagedReader<S: Storage> {
+    pub(in crate::engine::durable) cover: Option<Arc<super::super::CoverReader>>,
     secondary: Vec<super::super::secondary::Attached>,
     pub(in crate::engine::durable) db: Database<S>,
     pages: Pages,
@@ -324,6 +327,7 @@ impl<S: Storage> PagedReader<S> {
     pub(in crate::engine::durable) fn from_database(db: Database<S>, options: PageOptions) -> Self {
         Self {
             db,
+            cover: None,
             secondary: Vec::new(),
             pages: Pages {
                 options,
@@ -381,6 +385,7 @@ impl<S: Storage> PagedReader<S> {
         let Some(latest) = self.db.reload_root(self.lease.as_mut())? else {
             return Ok(self.db.generation());
         };
+        self.cover = None;
         // Never use a partial field index after publication.
         self.secondary
             .retain_mut(|old| old.refresh(&self.db.head).is_ok());
@@ -548,10 +553,16 @@ impl<S: Storage> PagedReader<S> {
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let scratch = std::env::temp_dir();
         let workspace = self.pages.options.workspace;
-        let selection =
-            super::super::secondary::select(&self.secondary, &q.filter, workspace / 4, &cancel)?;
+        let selection = super::super::secondary::select(
+            &self.secondary,
+            self.cover.as_deref(),
+            &q.filter,
+            workspace / 4,
+            &cancel,
+        )?;
         if let Some(d) = &mut diagnostics {
             d.secondary = selection.is_some();
+            d.covering = selection.as_ref().is_some_and(|s| s.covering);
         }
         let workspace = workspace - selection.as_ref().map_or(0, |s| s.bytes);
         let frequency_dir = self.frequency_scratch.clone();
@@ -966,7 +977,9 @@ fn visit_general_block(
     }
     let page = Page::open(&bytes, block.count)?;
     let positions = sparse_rows(candidates, block.count);
-    let records = if let Some(ids) = &positions {
+    let records = if matches.runs.is_none() {
+        page.candidates(q, positions.as_deref(), Some(w))?
+    } else if let Some(ids) = &positions {
         page.materialise_selected(ids)?
     } else {
         page.materialise()?
@@ -1074,13 +1087,13 @@ fn visit_block(
         && !matches!(q.filter, crate::Filter::AnyRecord)
     {
         pages.rows_examined = pages.rows_examined.saturating_add(ids.len() as u64);
-        for (record, i) in page.materialise_selected(&ids)?.iter().zip(ids) {
+        for (record, i) in page.candidates(q, Some(&ids), None)?.iter().zip(ids) {
             let row = page.rows[i];
             if cancel() {
                 return Err(Error::Cancelled);
             }
             if eligible(row)
-                && q.filter.accepts(record)
+                && q.filter.accepts_text(record, row.text)
                 && terms.iter().all(|term| row.text.contains(term))
             {
                 acc.add_charged(record, q, &mut matches.left)?;

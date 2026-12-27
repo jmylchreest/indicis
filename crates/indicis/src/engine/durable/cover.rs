@@ -55,6 +55,8 @@ pub struct CoverHit {
 }
 /// Host-owned immutable covering file. Reopen on generation or policy change.
 pub struct CoverReader {
+    label: String,
+    number: String,
     file: File,
     table: u64,
     count: u64,
@@ -96,6 +98,22 @@ pub fn build_cover(
     spec: &CoverFields,
     cancel: impl Fn() -> bool,
 ) -> Result<String, Error> {
+    update_cover(path, expected, destination, spec, None, cancel)
+}
+
+/// Reuse projections from unchanged v4 roots of a retained generation.
+/// The previous tuple is (generation, file, trusted digest). The output
+/// remains standalone and the old file is never modified.
+/// # Errors
+/// As for [`build_cover`]. Rejects stale, corrupt or mismatched prior files.
+pub fn update_cover(
+    path: &Path,
+    expected: u64,
+    destination: &Path,
+    spec: &CoverFields,
+    previous: Option<(u64, &Path, &str)>,
+    cancel: impl Fn() -> bool,
+) -> Result<String, Error> {
     let store = FileStore::open(path)?;
     if store.latest_generation()? != expected {
         return Err(Error::Expired);
@@ -113,7 +131,45 @@ pub fn build_cover(
         return Err(Error::Invalid);
     }
     let mut sort = Sort::new(dir);
-    for item in super::ranges::leaves_for(&head, &store, &cancel, None) {
+    let mut reused = Set::new();
+    if let Some((n, file, digest)) = previous {
+        if n >= expected {
+            return Err(Error::Expired);
+        }
+        let old = super::paged_root(&store, n)?;
+        let reader = CoverReader::open(&store, n, file, spec, digest, &cancel)?;
+        // Identical routing roots bind the entire subtree. A moved record
+        // invalidates the root containing its stable identity.
+        for (&id, name) in &head.ranges {
+            if old.ranges.get(&id) == Some(name) {
+                reused.insert(id);
+            }
+        }
+        let mut scan = Scan::new(512);
+        for i in 0..reader.count {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let (key, pos, len) = reader.scan_key(i, &mut scan)?;
+            if reused.contains(&(super::routing::hash(&key.2, &key.3) & 31)) {
+                let data = scan
+                    .data
+                    .read(&reader.file, pos, len, reader.table)?
+                    .to_vec();
+                let bytes = key.0.len() + key.2.len() + key.3.len() + len;
+                sort.push(
+                    (key, String::from_utf8(data).map_err(|_| Error::Invalid)?),
+                    bytes,
+                )?;
+            }
+        }
+    }
+    for item in head
+        .ranges
+        .keys()
+        .filter(|id| !reused.contains(*id))
+        .flat_map(|id| super::ranges::leaves_for(&head, &store, &cancel, Some(*id)))
+    {
         let leaf = item?;
         for block in super::directory::read_all(&store, &leaf.directory)? {
             block.validate()?;
@@ -144,7 +200,21 @@ pub fn build_cover(
             }
         }
     }
-    let mut digest = binding(&store, expected, spec)?;
+    write_cover(
+        sort,
+        dir,
+        destination,
+        binding(&store, expected, spec)?,
+        &cancel,
+    )
+}
+fn write_cover(
+    sort: Sort<'_, (Key, String)>,
+    dir: &Path,
+    destination: &Path,
+    mut digest: Sha256,
+    cancel: &dyn Fn() -> bool,
+) -> Result<String, Error> {
     let mut output = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
     let mut table = tempfile::tempfile_in(dir).map_err(io)?;
     let mut pos = 0u64;
@@ -195,6 +265,66 @@ pub fn build_cover(
     Ok(crate::digest_path("", &digest.finalize(), ""))
 }
 
+// Per-call windows avoid shared seek state. A zero read-ahead keeps binary
+// search and count-only queries from reading neighbouring projection bytes.
+#[derive(Default)]
+struct Window {
+    start: u64,
+    bytes: Zeroizing<Vec<u8>>,
+    ahead: usize,
+}
+impl Window {
+    fn read(&mut self, file: &File, pos: u64, len: usize, end: u64) -> Result<&[u8], Error> {
+        let remaining = end.checked_sub(pos).ok_or(Error::Invalid)?;
+        if len as u64 > remaining {
+            return Err(Error::Invalid);
+        }
+        let offset = pos
+            .checked_sub(self.start)
+            .and_then(|n| usize::try_from(n).ok());
+        let from = if let Some(offset) = offset
+            && offset
+                .checked_add(len)
+                .is_some_and(|n| n <= self.bytes.len())
+        {
+            offset
+        } else {
+            let size = len.max(
+                self.ahead
+                    .min(usize::try_from(remaining).unwrap_or(usize::MAX)),
+            );
+            self.start = pos;
+            if size > self.bytes.capacity() {
+                self.bytes = Zeroizing::new(vec![0; size]);
+            } else {
+                self.bytes.resize(size, 0);
+            }
+            pack::read(file, pos, &mut self.bytes)?;
+            0
+        };
+        Ok(&self.bytes[from..from + len])
+    }
+}
+#[derive(Default)]
+struct Scan {
+    offsets: Window,
+    data: Window,
+}
+impl Scan {
+    fn new(limit: usize) -> Self {
+        let mut scan = Self::default();
+        scan.offsets.ahead = if limit == 0 {
+            24 * 512
+        } else {
+            24 * limit.min(512)
+        };
+        if limit > 8 {
+            scan.data.ahead = limit.min(256) * 256;
+        }
+        scan
+    }
+}
+
 impl CoverReader {
     /// Verify the whole file once against a trusted digest and pinned generation.
     /// Keep the file immutable and the authorisation epoch current.
@@ -237,15 +367,62 @@ impl CoverReader {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            label: spec.label.clone(),
+            number: spec.number.clone(),
             file,
             table,
             count: (end - table) / 24,
             digest: digest.to_owned(),
         })
     }
+    // Missing sort keys are omitted at build time, so both predicates must be mandatory.
+    pub(super) fn span(&self, filter: &Filter) -> Result<Option<std::ops::Range<u64>>, Error> {
+        use super::secondary::required;
+        let Some(label) = required(filter, &|f| match f {
+            Filter::Eq(k, v) if k == &self.label => Some(v.clone()),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let Some((from, through)) = required(filter, &|f| match f {
+            Filter::Range(k, a, b) if k == &self.number => Some((*a, *b)),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let boundary = |n, inclusive| -> Result<u64, Error> {
+            let (mut lo, mut hi) = (0, self.count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let ((value, num, ..), ..) = self.key(mid)?;
+                let order = (value.as_str(), num).cmp(&(label.as_str(), n));
+                if order.is_lt() || (inclusive && order.is_eq()) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            Ok(lo)
+        };
+        Ok(Some(boundary(from, false)?..boundary(through, true)?))
+    }
+    pub(super) fn identity(&self, i: u64) -> Result<u64, Error> {
+        let ((_, _, ns, id), ..) = self.key(i)?;
+        Ok(super::routing::hash(&ns, &id))
+    }
     fn key(&self, index: u64) -> Result<(Key, u64, usize), Error> {
-        let mut entry = [0; 24];
-        pack::read(&self.file, self.table + index * 24, &mut entry)?;
+        self.scan_key(index, &mut Scan::default())
+    }
+    fn scan_key(&self, index: u64, scan: &mut Scan) -> Result<(Key, u64, usize), Error> {
+        if index >= self.count {
+            return Err(Error::Invalid);
+        }
+        let entry = scan.offsets.read(
+            &self.file,
+            self.table + index * 24,
+            24,
+            self.table + self.count * 24,
+        )?;
         let [start, mid, end] = entry
             .as_chunks::<8>()
             .0
@@ -255,10 +432,14 @@ impl CoverReader {
         if start > mid || mid > end || end > self.table || end - start > 64 << 20 {
             return Err(Error::Invalid);
         }
-        let mut bytes = Zeroizing::new(vec![0; usize::try_from(mid - start).map_err(io)?]);
-        pack::read(&self.file, start, &mut bytes)?;
+        let bytes = scan.data.read(
+            &self.file,
+            start,
+            usize::try_from(mid - start).map_err(io)?,
+            self.table,
+        )?;
         Ok((
-            serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?,
+            serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?,
             mid,
             usize::try_from(end - mid).map_err(io)?,
         ))
@@ -304,11 +485,12 @@ impl CoverReader {
             next: None,
         };
         let mut budget = 16usize << 20;
+        let mut scan = Scan::new(limit);
         for i in lo..self.count {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            let ((label, n, namespace, id), pos, len) = self.key(i)?;
+            let ((label, n, namespace, id), pos, len) = self.scan_key(i, &mut scan)?;
             if !(label == query.label || query.prefix && label.starts_with(query.label))
                 || (!query.prefix && n > query.through)
             {
@@ -328,9 +510,8 @@ impl CoverReader {
                 budget = budget
                     .checked_sub(len + namespace.len() + id.len() + 128)
                     .ok_or(Error::Limit)?;
-                let mut bytes = Zeroizing::new(vec![0; len]);
-                pack::read(&self.file, pos, &mut bytes)?;
-                let fields = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+                let bytes = scan.data.read(&self.file, pos, len, self.table)?;
+                let fields = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
                 page.hits.push(CoverHit {
                     namespace,
                     id,

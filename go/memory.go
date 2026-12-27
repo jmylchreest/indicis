@@ -21,6 +21,12 @@ type ResourceUsage = native.ResourceUsage
 // Inspect Usage for the breakdown. Used counts only retained data and builds.
 func NewResources(limits ResourceLimits) *MemoryBudget { return native.NewResources(limits) }
 
+// NewResourcesWithWorkspace caps concurrent collection queries and configured
+// static query reservations together. Retention is accounted separately.
+func NewResourcesWithWorkspace(limits ResourceLimits, bytes uint64) *MemoryBudget {
+	return native.NewResourcesWithWorkspace(limits, bytes)
+}
+
 // NewMemoryBudget creates a host-managed pool. Zero disables derived storage.
 func NewMemoryBudget(limit uint64) *MemoryBudget { return native.NewBudget(limit) }
 

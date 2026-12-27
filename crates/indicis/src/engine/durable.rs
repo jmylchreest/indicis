@@ -32,8 +32,8 @@ pub mod postings;
 mod ranges;
 mod resident;
 pub use ranges::{
-    HeatThresholds, RangeHeat, RepackBudget, RepackReport, configure_block_rows, import_stream,
-    import_stream_with_leaf_rows, repack_range,
+    HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
+    configure_pages, import_stream, import_stream_with_leaf_rows, repack_range,
 };
 pub use ranges::{
     PendingEdits, WalBudget, WalReceipt, append_ranges, commit_indexed, commit_ranges,

@@ -118,6 +118,26 @@ func commitOutputs(ctx context.Context, action, path string, expected uint64, ch
 	return reply.Generation, reply.Digests, nil
 }
 
+// PageLayout controls physical packing inside each v4 routing leaf.
+type PageLayout struct {
+	Bytes   int    `json:"bytes"`
+	Cluster string `json:"cluster"`
+	Number  string `json:"number"`
+}
+
+// ConfigurePages sets local hints for subsequent writes. A zero value restores ordinary packing.
+func ConfigurePages(ctx context.Context, path string, pages PageLayout) error {
+	if path == "" || !utf8.ValidString(path) || !utf8.ValidString(pages.Cluster) || !utf8.ValidString(pages.Number) || pages.Bytes < 0 || pages.Bytes > 1<<20 || len(pages.Cluster) > 256 || len(pages.Number) > 256 {
+		return ErrInvalid
+	}
+	var ok bool
+	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "configure_pages", "path": path, "pages": pages}, &ok)
+	if err == nil && !ok {
+		return ErrInvalid
+	}
+	return err
+}
+
 // ConfigureBlockRows sets the compressed block row cap for subsequent range writes.
 func ConfigureBlockRows(ctx context.Context, path string, rows int) error {
 	if path == "" || !utf8.ValidString(path) || rows < 1 || rows > 4096 {

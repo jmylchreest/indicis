@@ -79,7 +79,7 @@ pub struct CollectionReader<S: Storage> {
     residency: Residency,
     allow: Allow,
     immutable: bool,
-    cover: Option<(u64, super::CoverReader)>,
+    cover: Option<(u64, Arc<super::CoverReader>)>,
     shared: Option<Arc<MemoryBudget>>,
     workspace: usize,
 }
@@ -540,6 +540,10 @@ impl CollectionReader<super::FileStore> {
         };
         let n = self.generation();
         let cover = super::CoverReader::open(store, n, path, spec, digest, cancel)?;
+        let cover = Arc::new(cover);
+        if let Inner::Paged(reader) = &mut self.inner {
+            reader.cover = Some(cover.clone());
+        }
         self.cover = Some((n, cover));
         Ok(())
     }

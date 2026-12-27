@@ -175,3 +175,51 @@ python3 scripts/pack-capacity.py target/release/examples/pack_capacity "$OUTPUT/
 - `cargo run --locked -p indicis --example replica_pressure` starts two independent same-host TCP servers. Truncation, payload corruption, restoration, preferred-server termination and loss of both replicas exercised retry behaviour against a pinned digest. Every successful result matched the original serialized response. Losing all verified sources returned an error.
 
 These tests do not establish survival of physical power loss, controller write reordering, a failed host, or a partition between physical machines. Repeat with real deployment storage and networking before making those claims.
+
+## Byte sizing, clustering and mixed workloads
+
+On Linux x86-64 with disk-backed Btrfs scratch, run the release `field_probe` example with `INDICIS_PAYLOAD=1`. This adds a 1 KiB unweighted string to each of 32,768 records. Set `INDICIS_PAGE_BYTES` for an estimated byte target and numeric grouping by line, then add `INDICIS_CLUSTER=name` for string grouping first. These are probe controls. Applications use [the local write policy](../embedded.md#byte-targets-and-online-repacking).
+
+All layouts returned the same 15 authorised matches as their respective full scans. Each indexed search visited 15 blocks. The figures below use nine calls per case. Timings on the shared host varied substantially with concurrent IO and builds. Decoded bytes exclude filesystem read-ahead and measure work at the decoder, not physical disk traffic.
+
+| Layout | Lazy indexed median | Decoded bytes | Budgeted indexed median | Blocks in full scan |
+|---|---:|---:|---:|---:|
+| Ordinary | 7.58 ms | 6,047,544 | 1.124 ms | 99 |
+| 64 KiB by line | 1.37 ms | 926,440 | 0.351 ms | 639 |
+| 64 KiB by name and line | 0.80 ms | 509,399 | 0.209 ms | 639 |
+| 16 KiB by name and line | 0.97 ms | 80,589 | 0.583 ms | 2,571 |
+
+An earlier pass measured 4.84 ms and 0.87 ms for ordinary and clustered 64 KiB lazy reads respectively. The smallest pages reduced decoding most, but increased object count and took 43.87 s to import in the later run versus 21.29 s for ordinary packing. A single clustered 64 KiB commit with index reuse took 3.33 s under contention. Keep page sizing opt-in. Repeat under controlled storage load before selecting a deployment default.
+
+Run `cargo run --release -p indicis --example mixed_probe -- 1024` with private disk-backed scratch. One reader continuously searches generation one. Another refreshes after each alternating hot and scattered replacement and one root repack attempt. The initial 8,192 rows use ordinary packing, then migrate to 16 KiB groups by source. Both runs finished at generation 1,047, verified the first and last generations, wrote 244,143 bytes in repacks and retained 4,184,444 charged bytes within the shared 4 MiB cap. Workspace is separately limited to 16 MiB.
+
+| Operation | Concurrent builds p50 / p95 / p99, ms | Quieter repeat p50 / p95 / p99, ms |
+|---|---:|---:|
+| Pinned queries | 0.68 / 1.85 / 3.73 | 0.65 / 0.91 / 1.27 |
+| Commits | 16.56 / 153.92 / 711.67 | 9.13 / 78.17 / 351.37 |
+| Repack attempts | 2.86 / 14.47 / 116.42 | 2.06 / 4.46 / 20.85 |
+
+The runs completed 118,687 and 56,338 pinned queries respectively. Repacking includes roots already in the requested layout. Commit tail latency warrants further investigation. The probe retains every generation. Compare directory enumeration, sync latency and periodic collection independently before attributing the outliers to one cause.
+
+## Replica and platform checks
+
+The release `replica_pressure` example isolates each connection, disables both, restores service and checks exact response parity. It also tests a stalled TCP peer, truncation, corruption and process loss. The local exercise binds only loopback.
+
+For separate hosts, set `INDICIS_REPLICA_FIXTURE` to a new pack path when running the example once. Stage the same synthetic pack on each host. Unset the variable and start the same example with the pack path as its sole argument on each host. Forward the printed loopback addresses through private tunnels. Run the client without arguments with `INDICIS_REPLICA_TUNNELS` set to two comma-separated local socket addresses. Use the same build and codec settings. The client simulates isolation at the range provider. Real network partitions, independent devices and host failures need their own infrastructure tests. Both local server mode and forwarded-address mode were exercised on one Linux machine.
+
+The examples were checked with device hints enabled for Windows x64 and Linux ARM64. These are compilation checks. Run both probes on the target filesystem to measure native IO and durability behaviour.
+
+## Long ordered pages
+
+For #200, `BenchmarkOrderedProjection` imports 7,799 synthetic records, requests seven fields and times the complete native call with Go decoding. The benchmark checks identity, order, field count and line on every page outside timing and compares the first and last complete pages against the JSON transport. Run with the matching local library and `go test -tags indicis_local -run '^$' -bench '^BenchmarkOrderedProjection$' -benchtime=100x .` from the Go module. Set `INDICIS_BENCH_COVER_JSON=1` to exercise the original transport on the same reader.
+
+The original unbuffered path measured 35.32 ms p50 and 48.74 ms p95. Buffering alone measured 34.38 and 69.62 ms on a busy host. The final implementation buffers the offset and row streams independently, batches native cancellation polls and requests framed values. The first 100-call comparison with a complete JSON cross-check on every iteration passed. That validation produced substantial extra allocations and was moved to the first and last iterations for paired timings.
+
+| Same buffered reader, quieter run order | p50 ms | p95 ms |
+|---|---:|---:|
+| Framed | 18.91 | 20.75 |
+| JSON | 27.03 | 33.86 |
+| JSON | 24.58 | 30.88 |
+| Framed | 21.46 | 23.56 |
+
+Under concurrent load, framed p95 also reached 35.73 ms. This synthetic fixture does not qualify a production corpus or guarantee tail latency. Count-only requests read keys without fetching projection values. Regression coverage includes an 80,000-byte projection, offset window crossings, permission exclusions, cancellation, cursor continuation, incomplete frames and output ownership after the native response buffer is cleared.

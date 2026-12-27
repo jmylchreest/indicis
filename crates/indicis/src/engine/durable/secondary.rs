@@ -238,11 +238,12 @@ pub(super) struct Secondary {
     count: u64,
 }
 pub(super) struct Selection {
+    pub covering: bool,
     pub docs: Map<u64, Vec<u32>>,
     pub paths: Set<u64>,
     pub bytes: usize,
 }
-fn required<T>(filter: &Filter, test: &impl Fn(&Filter) -> Option<T>) -> Option<T> {
+pub(super) fn required<T>(filter: &Filter, test: &impl Fn(&Filter) -> Option<T>) -> Option<T> {
     if let Filter::All(parts) = filter {
         parts.iter().find_map(|p| required(p, test))
     } else {
@@ -453,6 +454,7 @@ impl Attached {
 }
 pub(super) fn select(
     indexes: &[Attached],
+    cover: Option<&super::CoverReader>,
     filter: &Filter,
     budget: usize,
     cancel: &dyn Fn() -> bool,
@@ -483,43 +485,95 @@ pub(super) fn select(
             break;
         }
     }
-    let Some((_, spans)) = best else {
-        return Ok(None);
-    };
     let mut out = Selection {
+        covering: false,
         docs: Map::new(),
         paths: Set::new(),
         bytes: 0,
     };
-    for (index, lo, hi) in spans {
-        index.visit(lo, hi, cancel, |(_, _, slot, id)| {
-            if !out.docs.contains_key(&slot) {
-                out.bytes += 192;
-                let mut next = Some(slot);
-                while let Some(node) = next {
-                    if !out.paths.insert(node) {
-                        break;
-                    }
-                    out.bytes += 64;
-                    next = routing::parent(node);
+    // Each cover hit requires a second binary search in the locator. Prefer
+    // sequential field postings for comparable spans, and scans for broad joins.
+    if let Some(cover) = cover
+        && let Some(locator) = indexes.iter().find(|idx| idx.fields.primary())
+        && let Some(span) = cover.span(filter)?
+    {
+        let count = span.end.saturating_sub(span.start);
+        let rows = locator.parts.values().map(|p| p.count).sum::<u64>();
+        let cost = count.saturating_mul(16);
+        if cost <= rows
+            && cost <= best.as_ref().map_or(u64::MAX, |(n, _)| *n)
+            && cost <= budget as u64
+        {
+            out.covering = true;
+            for i in span {
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                let hash = cover.identity(i)?;
+                let part = if locator.directory.is_some() {
+                    hash & 31
+                } else {
+                    0
+                };
+                let index = locator.parts.get(&part).ok_or(Error::Invalid)?;
+                let start = index.boundary(hash, 0, false)?;
+                let end = index.boundary(hash, 0, true)?;
+                if start == end {
+                    return Err(Error::Invalid);
+                }
+                index.visit(start, end, cancel, |(_, _, slot, id)| {
+                    Ok(out.add(slot, id, budget))
+                })?;
+                if out.bytes > budget {
+                    return Ok(None);
                 }
             }
-            out.bytes += 16;
-            if out.bytes > budget {
-                return Ok(false);
-            }
-            out.docs.entry(slot).or_default().push(id);
-            Ok(true)
+            return Ok(Some(out.sorted()));
+        }
+    }
+    let Some((total, spans)) = best else {
+        return Ok(None);
+    };
+    if total.saturating_mul(16) > budget as u64 {
+        return Ok(None);
+    }
+    for (index, lo, hi) in spans {
+        index.visit(lo, hi, cancel, |(_, _, slot, id)| {
+            Ok(out.add(slot, id, budget))
         })?;
         if out.bytes > budget {
             return Ok(None);
         }
     }
-    for ids in out.docs.values_mut() {
-        ids.sort_unstable();
-        ids.dedup();
+    Ok(Some(out.sorted()))
+}
+impl Selection {
+    fn add(&mut self, slot: u64, id: u32, budget: usize) -> bool {
+        if !self.docs.contains_key(&slot) {
+            self.bytes += 192;
+            let mut next = Some(slot);
+            while let Some(node) = next {
+                if !self.paths.insert(node) {
+                    break;
+                }
+                self.bytes += 64;
+                next = routing::parent(node);
+            }
+        }
+        self.bytes += 16;
+        if self.bytes > budget {
+            return false;
+        }
+        self.docs.entry(slot).or_default().push(id);
+        true
     }
-    Ok(Some(out))
+    fn sorted(mut self) -> Self {
+        for ids in self.docs.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        self
+    }
 }
 
 fn index_row(

@@ -70,6 +70,7 @@ pub(super) struct Pool {
     id: u64,
     limit: Option<usize>,
     limits: Option<indicis::ResourceLimits>,
+    admission: Option<(indicis::ResourceLimits, usize)>,
 }
 impl Pool {
     pub(super) fn resolve(self) -> Result<Arc<indicis::MemoryBudget>, Error> {
@@ -81,9 +82,12 @@ impl Pool {
         // in-progress requests own the allocation, never this lookup table.
         static POOLS: Mutex<BTreeMap<u64, Weak<indicis::MemoryBudget>>> =
             Mutex::new(BTreeMap::new());
-        let budget = match (self.limit, self.limits) {
-            (Some(limit), None) => indicis::MemoryBudget::new(limit),
-            (None, Some(limits)) => indicis::MemoryBudget::with_limits(limits),
+        let budget = match (self.limit, self.limits, self.admission) {
+            (Some(limit), None, None) => indicis::MemoryBudget::new(limit),
+            (None, Some(limits), None) => indicis::MemoryBudget::with_limits(limits),
+            (None, None, Some((limits, bytes))) => {
+                indicis::MemoryBudget::with_limits(limits).with_workspace_limit(bytes)
+            }
             _ => return Err(Error::Invalid),
         };
         let mut pools = POOLS.lock().map_err(|_| Error::Unavailable)?;

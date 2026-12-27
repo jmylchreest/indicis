@@ -96,3 +96,9 @@ newline-delimited JSON records after the buffer reaches 512 KiB or at
 end of input. Each record stays within one callback. Return nonzero to
 abort. Event 4 polls cancellation. A successful final response contains
 `generation` and `count`. A failure invalidates the entire stream.
+
+## Ordered cover responses
+
+The default `database_v1` action `cover_page` returns JSON. With `frames: true` a supporting library returns `ICPG1`, a little-endian u64 count, a u32 hit count, then a length-prefixed JSON continuation (including literal null). Each hit contains two length-prefixed UTF-8 strings for namespace and ID followed by a u32 field count. Each field contains a length-prefixed UTF-8 name and a length-prefixed JSON value. All lengths are little-endian u32 byte counts. Count-only responses have no hits. The Go client accepts the earlier JSON response and copies the result before the transport wipes its buffer.
+
+`configure_pages` sets the local v4 write hints. The new pool descriptor uses `admission` with a pair of resource limits and aggregate workspace bytes. It omits both legacy limit fields so unsupported libraries reject the descriptor. Use a matching native build for incremental covering updates. Older implementations of `build_cover` can ignore the optional previous file and rebuild from the primary data.

@@ -4,6 +4,10 @@
 
 ### Added
 
+- Rust and Go can [size and cluster v4 pages](docs/embedded.md#byte-targets-and-online-repacking), refresh ordered covers from unchanged roots and share a workspace limit across readers. Full readers accept an explicit decoded input limit.
+- Ordered covering reads buffer offsets and data. Go requests framed field values and accepts older JSON replies.
+- Paged ranking can use a selective ordered cover with a key locator. Candidate decoding skips unrelated scalar and vector allocations before projecting winners.
+
 - Rust and Go collection readers can [sort frequencies in private scratch](docs/embedded.md#high-cardinality-paged-queries) for broad non-distinct paged queries.
 - Rust readers can [retry verified immutable reads across replicas](docs/embedded.md#immutable-replica-failover) and audit pinned snapshots without listing storage objects.
 - [Qualification probes](docs/benchmarks/modular-storage.md#persistence-qualification) exercise disk exhaustion, server loss, large sharded imports and exhaustive record checks.

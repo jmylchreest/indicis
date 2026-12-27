@@ -5,7 +5,7 @@ use super::{
 };
 use std::io::Write;
 const POLICY: &str = "range-layout-v1";
-pub(super) fn target(store: &FileStore) -> Result<usize, Error> {
+pub(super) fn rows(store: &FileStore) -> Result<usize, Error> {
     if !store.contains(POLICY)? {
         return Ok(binary::ROWS);
     }
@@ -17,6 +17,96 @@ pub(super) fn target(store: &FileStore) -> Result<usize, Error> {
     Ok(n)
 }
 
+const PAGES: &str = "range-pages-v1";
+/// Local packing hints. Routing and record identities stay independent of clustering.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageLayout {
+    /// Estimated uncompressed bytes per independent block. Zero uses the existing limit.
+    pub bytes: usize,
+    /// Group scalar string values within a routing leaf. Empty disables grouping.
+    pub cluster: String,
+    /// Optional numeric secondary sort field.
+    pub number: String,
+}
+impl PageLayout {
+    const fn check(&self) -> Result<(), Error> {
+        if self.bytes > super::super::CHUNK || self.cluster.len() > 256 || self.number.len() > 256 {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+pub(super) struct Packing {
+    rows: usize,
+    pages: PageLayout,
+}
+pub(super) fn target(store: &FileStore) -> Result<Packing, Error> {
+    let pages: PageLayout = if store.contains(PAGES)? {
+        serde_json::from_slice(&store.get(PAGES)?).map_err(|_| Error::Invalid)?
+    } else {
+        PageLayout::default()
+    };
+    pages.check()?;
+    Ok(Packing {
+        rows: rows(store)?,
+        pages,
+    })
+}
+impl Packing {
+    pub(super) fn groups<'a>(&self, records: &mut [&'a super::Record]) -> bool {
+        let p = &self.pages;
+        if p.bytes == 0 && p.cluster.is_empty() && p.number.is_empty() && self.rows == binary::ROWS
+        {
+            return false;
+        }
+        if !p.cluster.is_empty() || !p.number.is_empty() {
+            let key = |r: &'a super::Record| {
+                let label = match p.cluster.as_str() {
+                    "" => None,
+                    "text" => Some(&r.text),
+                    _ => r.fields.get(&p.cluster),
+                };
+                (
+                    label,
+                    if p.number.is_empty() {
+                        None
+                    } else {
+                        r.number(&p.number)
+                    },
+                )
+            };
+            records.sort_by_key(|r| key(r));
+        }
+        true
+    }
+    pub(super) fn end(&self, rows: &[&super::Record]) -> usize {
+        let max = self.rows.min(rows.len());
+        if self.pages.bytes == 0 {
+            return max;
+        }
+        let mut n = 0usize;
+        for (i, r) in rows[..max].iter().enumerate() {
+            n = n.saturating_add(binary::estimated_size(r));
+            if n > self.pages.bytes {
+                return i.max(1);
+            }
+        }
+        max
+    }
+}
+/// Configure byte sizing and clustering for future imports, repacks and edits.
+/// # Errors
+/// Rejects unsupported sizes, busy stores and filesystem failures.
+pub fn configure_pages(path: impl AsRef<Path>, pages: &PageLayout) -> Result<(), Error> {
+    pages.check()?;
+    persist(
+        path.as_ref(),
+        PAGES,
+        &serde_json::to_vec(pages).map_err(|_| Error::Invalid)?,
+    )
+}
+
 /// Set the maximum independently compressed rows per block for future range
 /// writes and stream imports. Use 4096 to restore ordinary packing.
 /// # Errors
@@ -25,12 +115,19 @@ pub fn configure_block_rows(path: impl AsRef<Path>, rows: usize) -> Result<(), E
     if !(1..=binary::ROWS).contains(&rows) {
         return Err(Error::Invalid);
     }
+    persist(
+        path.as_ref(),
+        POLICY,
+        &u32::try_from(rows).map_err(|_| Error::Limit)?.to_le_bytes(),
+    )
+}
+fn persist(path: &Path, name: &str, data: &[u8]) -> Result<(), Error> {
     let store = FileStore::open(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(&store.root).map_err(|_| Error::Unavailable)?;
-    tmp.write_all(&u32::try_from(rows).map_err(|_| Error::Limit)?.to_le_bytes())
+    tmp.write_all(data)
         .and_then(|()| tmp.as_file().sync_all())
         .map_err(|_| Error::Unavailable)?;
-    tmp.persist(store.path(POLICY)?)
+    tmp.persist(store.path(name)?)
         .map_err(|_| Error::Unavailable)?;
     store.sync()
 }

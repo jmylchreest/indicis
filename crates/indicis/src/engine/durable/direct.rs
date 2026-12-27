@@ -378,7 +378,7 @@ fn attributes(page: &Page<'_>, q: &Request) -> Result<Option<Vec<super::Record>>
     if matches!(q.filter, Filter::AnyRecord) && q.facets.is_empty() && q.aggregate.is_none() {
         Ok(None)
     } else {
-        page.attributes(None).map(Some)
+        page.candidates(q, None, None).map(Some)
     }
 }
 #[allow(clippy::cast_precision_loss)] // Match the scan score. Ties use exact timestamps.

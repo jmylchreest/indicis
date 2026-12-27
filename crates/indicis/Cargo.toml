@@ -196,6 +196,10 @@ name = "storage_probe"
 required-features = ["durable"]
 
 [[example]]
+name = "mixed_probe"
+required-features = ["durable"]
+
+[[example]]
 name = "update_probe"
 required-features = ["durable"]
 

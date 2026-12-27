@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"testing"
 )
@@ -284,6 +285,9 @@ func TestBlockPolicyAndShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
+	if err = ConfigurePages(ctx, path, PageLayout{Bytes: 16384, Cluster: "text"}); err != nil {
+		t.Fatal(err)
+	}
 	if err = ConfigureBlockRows(ctx, path, 128); err != nil {
 		t.Fatal(err)
 	}
@@ -351,6 +355,49 @@ func TestCoverPages(t *testing.T) {
 	q.Scope = "changed"
 	if _, e = r.ReadCover(ctx, q); e == nil {
 		t.Fatal("stale cursor accepted")
+	}
+	if _, e = CommitRanges(ctx, path, 2, Changes{Delete: []Key{{Namespace: first.Hits[0].Namespace, ID: first.Hits[0].ID}}}); e != nil {
+		t.Fatal(e)
+	}
+	next, e := UpdateCover(ctx, path, dst+".next", 3, spec, 2, dst, digest)
+	if e != nil {
+		t.Fatal(e)
+	}
+	fresh, e := BuildCover(ctx, path, dst+".fresh", 3, spec)
+	if e != nil || next != fresh {
+		t.Fatal(e, next, fresh)
+	}
+}
+
+func TestCollectionAdmission(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	sent := false
+	_, err := (NativeClient{}).ImportStream(ctx, dir, t.TempDir(), func() (Record, error) {
+		if sent {
+			return Record{}, io.EOF
+		}
+		sent = true
+		return Record{Namespace: "n", ID: "1", Text: "word"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []uint64{1023, 1024} {
+		pool := NewResourcesWithWorkspace(ResourceLimits{}, limit)
+		reader, e := OpenSnapshot(ctx, dir, 1, OpenOptions{Residency: ResidencyLazy, Workspace: 1024, Shared: pool})
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, _, e = reader.Lookup(ctx, Key{Namespace: "n", ID: "missing"}, nil)
+		if limit < 1024 && !errors.Is(e, ErrLimit) || limit == 1024 && e != nil {
+			t.Fatal(limit, e)
+		}
+		usage, e := pool.Usage()
+		if e != nil || usage.Collections != 0 {
+			t.Fatal(usage, e)
+		}
+		reader.Close()
 	}
 }
 

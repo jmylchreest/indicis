@@ -245,7 +245,7 @@ fn divide(id: u64, edits: Edits) -> [Edits; 2] {
 }
 
 struct Writer<'a> {
-    block_rows: usize,
+    block_rows: layout::Packing,
     leaf_rows: usize,
     db: Database<FileStore>,
     cancel: &'a dyn Fn() -> bool,
@@ -273,15 +273,17 @@ impl Writer<'_> {
             Node::Branch([self.build(a, left)?, self.build(b, right)?])
         } else {
             let mut blocks = Vec::new();
-            let records: Vec<_> = rows.values().flatten().map(AsRef::as_ref).collect();
-            if self.block_rows == binary::ROWS {
-                self.db.pack_rows(&mut blocks, records, true)?;
-            } else {
-                // Keep key neighbours together and retain ordinary independently
-                // verified block framing. Every reader already understands IDIR.
-                for part in records.chunks(self.block_rows) {
+            let mut records: Vec<_> = rows.values().flatten().map(AsRef::as_ref).collect();
+            if self.block_rows.groups(&mut records) {
+                let mut rest = records.as_slice();
+                while !rest.is_empty() {
+                    self.check()?;
+                    let (part, next) = rest.split_at(self.block_rows.end(rest));
                     self.db.pack_rows(&mut blocks, part.to_vec(), false)?;
+                    rest = next;
                 }
+            } else {
+                self.db.pack_rows(&mut blocks, records, true)?;
             }
             self.db.write_keys = WriteKeys::default();
             let compression = self.db.compression();

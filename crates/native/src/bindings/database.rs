@@ -64,11 +64,16 @@ pub(super) enum Action {
         changes: Changes,
         rows: usize,
     },
+    ConfigurePages {
+        path: String,
+        pages: indicis::PageLayout,
+    },
     ConfigureBlockRows {
         path: String,
         rows: usize,
     },
     BuildCover {
+        previous: Option<(u64, String, String)>,
         path: String,
         expected: u64,
         destination: String,
@@ -85,6 +90,8 @@ pub(super) enum Action {
         digest: String,
     },
     CoverPage {
+        #[serde(default)]
+        frames: bool,
         id: u64,
         label: String,
         prefix: bool,
@@ -802,6 +809,10 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
     match action {
+        Action::ConfigurePages { path, pages } => {
+            indicis::configure_pages(path, &pages)?;
+            host.reply(&true)
+        }
         Action::ConfigureBlockRows { path, rows } => {
             indicis::configure_block_rows(path, rows)?;
             host.reply(&true)
@@ -824,11 +835,15 @@ fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
             expected,
             destination,
             cover,
-        } => host.reply(&indicis::build_cover(
+            previous,
+        } => host.reply(&indicis::update_cover(
             path.as_ref(),
             expected,
             destination.as_ref(),
             &cover,
+            previous
+                .as_ref()
+                .map(|(n, file, digest)| (*n, file.as_ref(), digest.as_str())),
             || cancelled(host),
         )?),
         Action::BuildShards {
@@ -966,6 +981,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CommitRanges { .. }
         | Action::CommitIndexed { .. }
         | Action::CommitSplit { .. }
+        | Action::ConfigurePages { .. }
         | Action::ConfigureBlockRows { .. }
         | Action::BuildCover { .. }
         | Action::BuildShards { .. }
@@ -1128,6 +1144,49 @@ fn reply(host: &Host, result: indicis::Results, snapshot: Stats) -> Result<(), E
     )
 }
 
+// Go already exposes each field as raw JSON. Framing preserves that value
+// without parsing an enclosing object for every hit on the receiving side.
+fn send_cover(host: &Host, page: &indicis::CoverPage) -> Result<(), Error> {
+    fn length(bytes: &mut Vec<u8>, size: usize) -> Result<(), Error> {
+        bytes.extend_from_slice(&u32::try_from(size).map_err(|_| Error::Limit)?.to_le_bytes());
+        Ok(())
+    }
+    fn string(bytes: &mut Vec<u8>, s: &str) -> Result<(), Error> {
+        length(bytes, s.len())?;
+        bytes.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+    let mut bytes = Zeroizing::new(b"ICPG1".to_vec());
+    bytes.extend_from_slice(&(page.count as u64).to_le_bytes());
+    length(&mut bytes, page.hits.len())?;
+    string(
+        &mut bytes,
+        &serde_json::to_string(&page.next).map_err(|_| Error::Invalid)?,
+    )?;
+    for (i, row) in page.hits.iter().enumerate() {
+        if i.is_multiple_of(128) && cancelled(host) {
+            return Err(Error::Cancelled);
+        }
+        string(&mut bytes, &row.namespace)?;
+        string(&mut bytes, &row.id)?;
+        length(&mut bytes, row.fields.len())?;
+        for (k, v) in &row.fields {
+            string(&mut bytes, k)?;
+            let start = bytes.len();
+            bytes.extend_from_slice(&[0; 4]);
+            serde_json::to_writer(&mut *bytes, v).map_err(|_| Error::Invalid)?;
+            let len = u32::try_from(bytes.len() - start - 4).map_err(|_| Error::Limit)?;
+            bytes[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        }
+        if bytes.len() > 64 << 20 {
+            return Err(Error::Limit);
+        }
+    }
+    if host.send(0, "", &bytes) != 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
 fn send_search(host: &Host, report: &impl Serialize) -> Result<(), Error> {
     let bytes = Zeroizing::new(serde_json::to_vec(report).map_err(|_| Error::Invalid)?);
     if bytes.len() > 64 << 20 {
@@ -1215,6 +1274,7 @@ fn unified(
             host.reply(&n)
         }
         Action::CoverPage {
+            frames,
             label,
             prefix,
             from,
@@ -1231,9 +1291,21 @@ fn unified(
                 through,
                 scope: &scope,
             };
-            let out = reader.cover_page(&query, cursor.as_ref(), limit, || cancelled(host))?;
+            let polls = std::cell::Cell::new(0usize);
+            let out = reader.cover_page(&query, cursor.as_ref(), limit, || {
+                let n = polls.get();
+                polls.set(n.wrapping_add(1));
+                n.is_multiple_of(32) && cancelled(host)
+            })?;
             drop(guard);
-            send_search(host, &out)
+            if cancelled(host) {
+                return Err(Error::Cancelled);
+            }
+            if frames {
+                send_cover(host, &out)
+            } else {
+                send_search(host, &out)
+            }
         }
         other => unified_action(host, guard, other),
     }

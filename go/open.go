@@ -270,7 +270,7 @@ type PagedDiagnostics struct {
 	DirectoryReads                                      uint64 `json:"directory_reads"`
 	DirectoryHits                                       uint64 `json:"directory_hits"`
 	RowsExamined                                        uint64 `json:"rows_examined"`
-	Secondary                                           bool
+	Secondary, Covering                                 bool
 	BlocksSkipped                                       uint64 `json:"blocks_skipped"`
 	PostingHits                                         uint64 `json:"posting_hits"`
 	PostingReads                                        uint64 `json:"posting_reads"`
@@ -304,7 +304,8 @@ func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (
 }
 
 type lookupRequest struct {
-	Cover *CoverFields `json:"cover,omitempty"`
+	Frames bool         `json:"frames,omitempty"`
+	Cover  *CoverFields `json:"cover,omitempty"`
 	*CoverQuery
 	Primary   uint64           `json:"primary"`
 	Auxiliary uint64           `json:"auxiliary"`
