@@ -5,5 +5,10 @@ fn main() -> Result<(), indicis::Error> {
     let found = index.search(&indicis::Request::literal("small"), |_, _| true)?;
     assert_eq!(found.hits.len(), 1);
     println!("{:?}", indicis::build_capabilities());
+    #[cfg(feature = "durable")]
+    assert_eq!(
+        indicis::capabilities().len(),
+        1 + indicis::ResidentOptions::all(1024).engines.len()
+    );
     Ok(())
 }

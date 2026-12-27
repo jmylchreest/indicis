@@ -308,7 +308,7 @@ jobs:
           persist-credentials: false
       - shell: bash
         run: |
-          for modules in "" static segments durable standard; do
+          for modules in "" static segments durable trigram equality terms standard; do
             cargo run --locked --release -p indicis --no-default-features --features "$modules" --example core_search
             exe=target/release/examples/core_search
             if test -f "$exe.exe"; then exe="$exe.exe"; fi

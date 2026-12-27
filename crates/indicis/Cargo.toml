@@ -19,8 +19,12 @@ workspace = true
 
 [features]
 default = ["standard", "lz4", "gzip"]
-standard = ["durable", "static", "segments"]
-durable = ["segments", "dep:flate2"]
+standard = ["durable", "static", "segments", "engines"]
+engines = ["trigram", "equality", "terms"]
+trigram = ["durable"]
+equality = ["durable"]
+terms = ["durable"]
+durable = ["dep:flate2"]
 device-hints = ["durable", "dep:libc"]
 static = ["dep:flate2", "dep:crc32fast"]
 segments = ["dep:crc32fast", "dep:flate2"]
@@ -54,6 +58,7 @@ name = "provider_probe"
 required-features = ["providers"]
 
 [dev-dependencies]
+crc32fast.workspace = true
 divan = "=0.1.21"
 
 [[bench]]

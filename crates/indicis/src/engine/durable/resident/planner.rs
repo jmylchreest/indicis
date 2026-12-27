@@ -39,21 +39,39 @@ pub struct Capability {
     /// In-memory schema revision. No on-disk migration required.
     pub version: u8,
 }
+impl Engine {
+    const fn compiled(self) -> bool {
+        match self {
+            Self::Scan => true,
+            Self::Trigram => cfg!(feature = "trigram"),
+            Self::Equality => cfg!(feature = "equality"),
+            Self::Terms => cfg!(feature = "terms"),
+        }
+    }
+}
+const ENGINE_COUNT: usize = 1
+    + cfg!(feature = "trigram") as usize
+    + cfg!(feature = "equality") as usize
+    + cfg!(feature = "terms") as usize;
+
 /// Discover engines independently of an individual collection.
 #[must_use]
-pub fn capabilities() -> [Capability; 4] {
+pub fn capabilities() -> [Capability; ENGINE_COUNT] {
     [
         (Engine::Scan, "all", "all"),
+        #[cfg(feature = "trigram")]
         (
             Engine::Trigram,
             "weighted text",
             "substring, token prefix, long fuzzy prefix",
         ),
+        #[cfg(feature = "equality")]
         (
             Engine::Equality,
             "labels, integers, attributes",
             "eq, prefix, contains, exists, missing, null, range, all, any, not",
         ),
+        #[cfg(feature = "terms")]
         (Engine::Terms, "analysed text", "token prefix"),
     ]
     .map(|(engine, fields, operators)| Capability {
@@ -85,7 +103,11 @@ impl ResidentOptions {
     #[must_use]
     pub fn all(budget: usize) -> Self {
         Self {
-            engines: vec![Engine::Trigram, Engine::Equality, Engine::Terms],
+            engines: capabilities()
+                .into_iter()
+                .skip(1)
+                .map(|cap| cap.engine)
+                .collect(),
             trigram_fields: Vec::new(),
             prepare: true,
             budget,
@@ -246,15 +268,15 @@ impl Derived {
             ..Self::default()
         };
         derived.charge(size_of::<Self>(), left)?;
-        let terms = options.engines.contains(&Engine::Terms);
-        let grams = options.engines.contains(&Engine::Trigram);
+        let terms = Engine::Terms.compiled() && options.engines.contains(&Engine::Terms);
+        let grams = Engine::Trigram.compiled() && options.engines.contains(&Engine::Trigram);
         for i in 0..c.rows.len() {
             if i % 64 == 0 && cancel() {
                 return None;
             }
             let row = c.row(i);
             let pos = u16::try_from(i).ok()?;
-            if options.engines.contains(&Engine::Equality) {
+            if Engine::Equality.compiled() && options.engines.contains(&Engine::Equality) {
                 derived.index_fields(row, w, pos, c.rows.len(), left)?;
             }
             let mut fields = Vec::new();
@@ -544,6 +566,9 @@ impl<'a> ChunkPlan<'a> {
         let mut predicate = None;
         if let Some(d) = data {
             for engine in engines {
+                if !engine.compiled() {
+                    continue;
+                }
                 match engine {
                     Engine::Trigram => restrictions.push(d.lexical(groups)),
                     Engine::Terms => restrictions.extend(d.dictionary.candidates(groups)),
@@ -607,6 +632,9 @@ impl<'a> ChunkPlan<'a> {
     }
 }
 fn validate(engines: &[Engine]) -> Result<(), Error> {
+    if engines.iter().any(|e| !e.compiled()) {
+        return Err(Error::Unavailable);
+    }
     if engines.len() > 3
         || engines
             .iter()

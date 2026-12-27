@@ -75,6 +75,7 @@ Upgrade every reader and maintenance tool before publishing compressed
 objects. Stage new data separately. Retain the prior store and compatible
 binary together for rollback. A minimal reader cannot decode LZ4 or gzip.
 The flag does not change published Go modules or enable encryption.
+
 ## Administrative record walk
 
 The `database_v1` action `walk_records` takes a file path and expected
