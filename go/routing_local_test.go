@@ -200,6 +200,10 @@ func TestLogRanges(t *testing.T) {
 	if n, e := LogRanges(ctx, path, 2, changes); n != 3 || e != nil {
 		t.Fatal(n, e)
 	}
+	changes.Records[0].Text = "newer"
+	if n, e := ExtendRanges(ctx, path, 2, changes); n != 3 || e != nil {
+		t.Fatal(n, e)
+	}
 	if n, e := RecoverRanges(ctx, path); n != 3 || e != nil {
 		t.Fatal(n, e)
 	}

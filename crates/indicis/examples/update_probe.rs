@@ -5,7 +5,7 @@ use indicis::{
 };
 use std::time::Instant;
 fn main() -> Result<(), indicis::Error> {
-    for staged in ["sync", "prepared", "log"] {
+    for staged in ["sync", "prepared", "log", "group", "group_changed"] {
         for hot in [false, true] {
             let dir = tempfile::tempdir().expect("store");
             let tmp = tempfile::tempdir().expect("scratch");
@@ -19,6 +19,7 @@ fn main() -> Result<(), indicis::Error> {
             )?;
             let mut times = Vec::new();
             let mut ack = Vec::new();
+            let group_start = Instant::now();
             for n in 1..=12 {
                 let changes = Changes {
                     records: (0..8)
@@ -33,7 +34,24 @@ fn main() -> Result<(), indicis::Error> {
                     delete: vec![],
                 };
                 let t = Instant::now();
-                if staged == "log" {
+                if staged.starts_with("group") {
+                    assert_eq!(indicis::extend_ranges(path, 1, &changes, || false)?, 2);
+                    ack.push(t.elapsed());
+                    if n == 12 {
+                        let replay = Instant::now();
+                        let generation = if staged == "group" {
+                            recover_ranges(path, || false)?
+                        } else {
+                            indicis::recover_changed_ranges(path, || false)?
+                        };
+                        assert_eq!(generation, 2);
+                        println!(
+                            "{staged} hot {hot} twelve batches {:?} replay {:?}",
+                            group_start.elapsed(),
+                            replay.elapsed()
+                        );
+                    }
+                } else if staged == "log" {
                     indicis::log_ranges(path, n, &changes, || false)?;
                     ack.push(t.elapsed());
                     assert_eq!(recover_ranges(path, || false)?, n + 1);
@@ -50,7 +68,11 @@ fn main() -> Result<(), indicis::Error> {
                 ack.sort_unstable();
                 println!("log acknowledgement {:?}", (ack[5] + ack[6]) / 2);
             }
-            let report = verify_snapshot(path, 13, || false)?;
+            let report = verify_snapshot(
+                path,
+                if staged.starts_with("group") { 2 } else { 13 },
+                || false,
+            )?;
             println!(
                 "staged {staged} hot {hot} median {:?} max {:?} bytes {}",
                 (times[5] + times[6]) / 2,

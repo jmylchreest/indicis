@@ -698,23 +698,31 @@ pub(super) fn locate_many(
 /// # Errors
 /// Rejects damaged objects, conflicting successors, cancellation or uncertain I/O.
 pub fn recover_ranges(path: impl AsRef<Path>, cancel: impl Fn() -> bool) -> Result<u64, Error> {
-    let mut store = FileStore::lock_for_recovery(path.as_ref())?;
+    recover(path.as_ref(), false, &cancel)
+}
+
+/// Recover while trusting all content-addressed trees of the last verified head.
+///
+/// Only use with a protected immutable base. Unchanged roots are skipped on
+/// first publication. After uncertain publication full verification is required.
+/// # Errors
+/// Returns the same failures as [`recover_ranges`] for the objects visited.
+pub fn recover_changed_ranges(
+    path: impl AsRef<Path>,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
+    recover(path.as_ref(), true, &cancel)
+}
+
+fn recover(path: &Path, trusted: bool, cancel: &dyn Fn() -> bool) -> Result<u64, Error> {
+    let mut store = FileStore::lock_for_recovery(path)?;
     let current = latest(&store, &cancel)?;
     if current == 0 {
         return Err(Error::Unavailable);
     }
     let logged = store.contains(LOG)?;
     if logged && !store.contains(PENDING)? {
-        let bytes = store.get(LOG)?;
-        let (digest, payload) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
-        if Sha256::digest(payload)[..] != *digest {
-            return Err(Error::Invalid);
-        }
-        let (base, changes): ([u8; 32], Changes) =
-            serde_json::from_slice(payload).map_err(|_| Error::Invalid)?;
-        if Sha256::digest(store.get(&generation(current))?.as_slice())[..] != base {
-            return Err(Error::Expired);
-        }
+        let changes = read_log(&store, &store.get(&generation(current))?)?;
         let next = current.checked_add(1).ok_or(Error::Limit)?;
         apply_locked(
             store.share()?,
@@ -730,7 +738,7 @@ pub fn recover_ranges(path: impl AsRef<Path>, cancel: impl Fn() -> bool) -> Resu
         return Ok(current);
     }
     let bytes = store.get(PENDING)?;
-    let root = super::parse_root(&bytes)?;
+    let mut root = super::parse_root(&bytes)?;
     let next = root.generation;
     if root.version != 4 || !(current == next || current.checked_add(1) == Some(next)) {
         return Err(Error::Expired);
@@ -739,7 +747,14 @@ pub fn recover_ranges(path: impl AsRef<Path>, cancel: impl Fn() -> bool) -> Resu
     if current == next && store.get(&name)? != bytes {
         return Err(Error::Expired);
     }
-    super::snapshot::verify_pending(store.share()?, root, &cancel)?;
+    if trusted && current != next {
+        let prior = super::paged_root(&store, current)?;
+        if prior.version == 4 {
+            root.ranges
+                .retain(|id, name| prior.ranges.get(id) != Some(name));
+        }
+    }
+    super::snapshot::verify_pending(store.share()?, root, cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
@@ -769,6 +784,110 @@ pub fn log_ranges(
     changes: &Changes,
     cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
+    log(path.as_ref(), expected, changes, false, &cancel)
+}
+
+/// Coalesce a batch into a bounded plaintext v4 log under the writer lease.
+///
+/// Later batches supersede earlier edits. Within a batch deletions win.
+/// All batches share one successor and a 64 MiB encoded limit. Flush with
+/// [`recover_ranges`] before retrying a batch that exceeds remaining capacity.
+/// # Errors
+/// Refuses staged successors, stale bases, damaged logs and invalid edits.
+pub fn extend_ranges(
+    path: impl AsRef<Path>,
+    expected: u64,
+    changes: &Changes,
+    cancel: impl Fn() -> bool,
+) -> Result<u64, Error> {
+    log(path.as_ref(), expected, changes, true, &cancel)
+}
+
+fn read_log(store: &FileStore, root: &[u8]) -> Result<Changes, Error> {
+    let bytes = store.get(LOG)?;
+    let (digest, payload) = bytes.split_at_checked(32).ok_or(Error::Invalid)?;
+    if Sha256::digest(payload)[..] != *digest {
+        return Err(Error::Invalid);
+    }
+    let (base, changes): ([u8; 32], Changes) =
+        serde_json::from_slice(payload).map_err(|_| Error::Invalid)?;
+    if Sha256::digest(root)[..] != base {
+        return Err(Error::Expired);
+    }
+    Ok(changes)
+}
+
+/// Point-in-time writer view. Contains unrestricted plaintext edits.
+pub struct PendingEdits(Map<(String, String), Option<Record>>);
+
+impl PendingEdits {
+    /// Resolve against a pinned reader at the expected generation. An outer
+    /// None requires base lookup. An inner None denotes a tombstone.
+    #[must_use]
+    pub fn lookup(&self, namespace: &str, id: &str) -> Option<Option<&Record>> {
+        self.0
+            .get(&(namespace.to_owned(), id.to_owned()))
+            .map(Option::as_ref)
+    }
+}
+
+/// Read the current edit log under the exclusive writer fence.
+///
+/// Only expose this API to a trusted writer. Authorise before returning any
+/// data to a user. Normal searches remain on the committed generation.
+/// # Errors
+/// Rejects missing logs, stale bases, damaged data and unavailable leases.
+pub fn pending_edits(path: impl AsRef<Path>, expected: u64) -> Result<PendingEdits, Error> {
+    let store = FileStore::lock_for_recovery(path.as_ref())?;
+    if latest(&store, &|| false)? != expected {
+        return Err(Error::Expired);
+    }
+    if !store.contains(LOG)? {
+        return Err(Error::Unavailable);
+    }
+    let old = read_log(&store, &store.get(&generation(expected))?)?;
+    Ok(overlay(old, &Changes::default()))
+}
+
+fn overlay(old: Changes, new: &Changes) -> PendingEdits {
+    let mut edits = Map::new();
+    let mut apply = |record: Record| {
+        edits.insert((record.namespace.clone(), record.id.clone()), Some(record));
+    };
+    for row in old.records {
+        apply(row);
+    }
+    for key in old.delete {
+        edits.insert((key.namespace, key.id), None);
+    }
+    for row in &new.records {
+        edits.insert((row.namespace.clone(), row.id.clone()), Some(row.clone()));
+    }
+    for key in &new.delete {
+        edits.insert((key.namespace.clone(), key.id.clone()), None);
+    }
+    PendingEdits(edits)
+}
+fn coalesce(old: Changes, new: &Changes) -> Changes {
+    let PendingEdits(edits) = overlay(old, new);
+    let mut merged = Changes::default();
+    for ((namespace, id), row) in edits {
+        if let Some(r) = row {
+            merged.records.push(r);
+        } else {
+            merged.delete.push(crate::Key { namespace, id });
+        }
+    }
+    merged
+}
+
+fn log(
+    path: &Path,
+    expected: u64,
+    changes: &Changes,
+    extend: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<u64, Error> {
     if expected == 0 {
         return Err(Error::Invalid);
     }
@@ -776,7 +895,14 @@ pub fn log_ranges(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let mut store = FileStore::open(path)?;
+    let mut store = if extend {
+        FileStore::lock_for_recovery(path)?
+    } else {
+        FileStore::open(path)?
+    };
+    if store.contains(PENDING)? {
+        return Err(Error::Cancelled);
+    }
     if latest(&store, &cancel)? != expected {
         return Err(Error::Expired);
     }
@@ -803,6 +929,12 @@ pub fn log_ranges(
             return Err(Error::Invalid);
         }
     }
+    let previous = if extend && store.contains(LOG)? {
+        Some(coalesce(read_log(&store, &root)?, changes))
+    } else {
+        None
+    };
+    let changes = previous.as_ref().unwrap_or(changes);
     let base: [u8; 32] = Sha256::digest(root.as_slice()).into();
     let mut bytes = Zeroizing::new(vec![0; 32]);
     serde_json::to_writer(LogBuffer(&mut bytes), &(base, changes)).map_err(|e| {
@@ -817,7 +949,24 @@ pub fn log_ranges(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    store.create(LOG, &bytes)?;
+    if previous.is_some() {
+        // Keep the original acknowledgement recoverable until the complete
+        // replacement has reached stable storage. Never truncate a live log.
+        use std::io::Write;
+        let mut file =
+            tempfile::NamedTempFile::new_in(&store.root).map_err(|_| Error::Unavailable)?;
+        file.write_all(&bytes)
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| Error::Unavailable)?;
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        file.persist(store.path(LOG)?)
+            .map_err(|_| Error::Unavailable)?;
+        store.sync()?;
+    } else {
+        store.create(LOG, &bytes)?;
+    }
     Ok(next)
 }
 

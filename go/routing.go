@@ -113,6 +113,12 @@ func runRanges(ctx context.Context, action, path string, expected uint64, change
 	return 0, ErrInvalid
 }
 
+// ExtendRanges coalesces replacements and deletions into a shared 64 MiB
+// pending log. RecoverRanges publishes all batches as one successor.
+func ExtendRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {
+	return runRanges(ctx, "extend_ranges", path, expected, changes)
+}
+
 // LogRanges syncs one pending v4 batch before merging. Call RecoverRanges
 // to publish it. Readers see the prior committed state until publication.
 func LogRanges(ctx context.Context, path string, expected uint64, changes Changes) (uint64, error) {

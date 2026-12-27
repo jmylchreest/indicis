@@ -157,3 +157,79 @@ fn restart_during_log_replay() {
         Ok(1)
     );
 }
+
+#[test]
+fn coalesced_log_preserves_last_edits() -> Result<(), Error> {
+    use indicis::{Key, extend_ranges, recover_changed_ranges};
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    let tmp = tempfile::tempdir().expect("scratch");
+    import_stream(
+        path,
+        Weights::default(),
+        (0..256).map(|id| Ok(Record::new("n", id.to_string(), "base"))),
+        tmp.path(),
+        || false,
+    )?;
+    let key = |id: &str| Key {
+        namespace: "n".into(),
+        id: id.into(),
+    };
+    let changes = Changes {
+        records: vec![Record::new("n", "1", "changed")],
+        delete: vec![key("1"), key("2")],
+    };
+    assert_eq!(extend_ranges(path, 1, &changes, || false)?, 2);
+    let file = path.join("pending-edits-v1");
+    let prior = std::fs::read(&file).expect("log");
+    assert_eq!(
+        extend_ranges(path, 2, &changes, || false),
+        Err(Error::Expired)
+    );
+    std::fs::write(&file, &prior[..39]).expect("tear");
+    assert_eq!(
+        extend_ranges(path, 1, &changes, || false),
+        Err(Error::Invalid)
+    );
+    std::fs::write(&file, &prior).expect("restore");
+    let later = Changes {
+        records: vec![
+            Record::new("n", "1", "restored"),
+            Record::new("n", "3", "deleted"),
+        ],
+        delete: vec![key("3")],
+    };
+    assert_eq!(
+        extend_ranges(path, 1, &later, || true),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(std::fs::read(&file).expect("log"), prior);
+    assert_eq!(extend_ranges(path, 1, &later, || false)?, 2);
+    assert_eq!(FileStore::open_readonly(path)?.latest_generation()?, 1);
+    let view = indicis::pending_edits(path, 1)?;
+    assert_eq!(
+        view.lookup("n", "1").flatten().map(|r| r.text.as_str()),
+        Some("restored")
+    );
+    assert!(matches!(view.lookup("n", "2"), Some(None)));
+    assert!(matches!(view.lookup("n", "3"), Some(None)));
+    assert!(view.lookup("n", "0").is_none());
+    assert_eq!(recover_changed_ranges(path, || false)?, 2);
+    assert_eq!(recover_ranges(path, || false)?, 2);
+    let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
+    assert_eq!(
+        db.walk_records(
+            2,
+            || false,
+            |r| {
+                assert!(r.id != "2" && r.id != "3");
+                if r.id == "1" {
+                    assert_eq!(r.text, "restored");
+                }
+                Ok(())
+            }
+        )?,
+        254
+    );
+    Ok(())
+}

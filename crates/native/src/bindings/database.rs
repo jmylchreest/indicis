@@ -20,6 +20,11 @@ pub(super) enum Action {
         query: Box<Request>,
         workspace: usize,
     },
+    ExtendRanges {
+        path: String,
+        expected: u64,
+        changes: Changes,
+    },
     LogRanges {
         path: String,
         expected: u64,
@@ -640,6 +645,14 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             query,
             workspace,
         } => search_packed(host, size, generation, &query, workspace),
+        Action::ExtendRanges {
+            path,
+            expected,
+            changes,
+        } => reply_ranges(
+            host,
+            indicis::extend_ranges(path, expected, &changes, || cancelled(host)),
+        ),
         Action::LogRanges {
             path,
             expected,
@@ -805,6 +818,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     let id = match action {
         Action::WalkRecords { .. }
         | Action::SearchPacked { .. }
+        | Action::ExtendRanges { .. }
         | Action::LogRanges { .. }
         | Action::JournalRanges { .. }
         | Action::RecoverRanges { .. }
