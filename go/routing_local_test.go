@@ -635,6 +635,12 @@ func TestCheckpointGroups(t *testing.T) {
 	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.JournalFiles != 2 || stats.JournalBytes == 0 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.ObjectFiles == 0 || stats.ObjectFiles >= stats.Objects || stats.ObjectBytes == 0 || stats.ObjectNS < stats.ObjectSyncNS || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 || stats.PublisherWaitNS == 0 {
 		t.Fatal(stats, e)
 	}
+	if stats.FileSyncs < stats.ObjectFiles+stats.JournalFiles || stats.MaxFileSyncKind == "" || stats.MaxFileSyncNS > stats.FileSyncNS || stats.FileSyncNS < stats.ObjectSyncNS {
+		t.Fatal(stats)
+	}
+	if stats.DirectorySyncs > 0 && (stats.MaxDirectorySyncKind == "" || stats.MaxDirectorySyncNS > stats.DirectorySyncNS) {
+		t.Fatal(stats)
+	}
 	for _, ticket := range []*GroupTicket{a, b} {
 		if _, e = ticket.Wait(); e != nil {
 			t.Fatal(e)

@@ -254,21 +254,22 @@ pub(super) fn replay_from(
     Ok(out)
 }
 
-// Removal may be interrupted after publication. The pending root remains a
-// fence until every referenced segment and then the descriptor are retired.
-pub(super) fn retire(store: &FileStore) -> Result<(), Error> {
-    retire_from(store, LOG)
+// Only after durable publication. The staged root stays in place until
+// remove syncs the descriptor and segment unlinks together. After a crash
+// any surviving descriptor can be retired without reading its payloads.
+// Unreferenced segments are safe for generation collection.
+pub(super) fn retire(store: &mut FileStore, log: &str, data: &[u8]) -> Result<(), Error> {
+    unlink_segments(store, log, data)?;
+    store.remove(log)
 }
-pub(super) fn retire_from(store: &FileStore, log: &str) -> Result<(), Error> {
-    let data = store.get(log)?;
+pub(super) fn unlink_segments(store: &FileStore, log: &str, data: &[u8]) -> Result<(), Error> {
     if data.starts_with(MAGIC) {
-        for id in descriptor(&data)?.2.as_chunks::<32>().0 {
+        for id in descriptor(data)?.2.as_chunks::<32>().0 {
             let key = name(log, id);
             if store.contains(&key)? {
                 std::fs::remove_file(store.path(&key)?).map_err(|_| Error::Unavailable)?;
             }
         }
-        store.sync()?;
     }
     Ok(())
 }

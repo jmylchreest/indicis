@@ -989,9 +989,11 @@ fn recover_one(
     // marker blocks ordinary writers if recovery stops between removals.
     if logged {
         if log == LOG {
-            wal::retire(&store)?;
+            let data = store.get(log)?;
+            wal::retire(&mut store, log, &data)?;
+        } else {
+            store.remove(log)?;
         }
-        store.remove(log)?;
     }
     store.remove(marker)?;
     Ok(next)
@@ -1297,16 +1299,14 @@ fn replace_log(
         .rand_bytes(16)
         .tempfile_in(&store.root)
         .map_err(|_| Error::Unavailable)?;
-    file.write_all(bytes)
-        .and_then(|()| file.as_file().sync_all())
-        .map_err(|_| Error::Unavailable)?;
+    file.write_all(bytes).map_err(|_| Error::Unavailable)?;
+    store.sync_file(file.as_file(), "replace_log")?;
     if cancel() {
         return Err(Error::Cancelled);
     }
     file.persist(store.path(name)?)
         .map_err(|_| Error::Unavailable)?;
-    store.sync()?;
-    Ok(())
+    store.sync_directory("replace_log")
 }
 struct LogBuffer<'a>(&'a mut Vec<u8>);
 impl std::io::Write for LogBuffer<'_> {

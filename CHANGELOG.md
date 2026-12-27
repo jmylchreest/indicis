@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go group writers report counts, cumulative times and the slowest individual file and directory syncs with their operation kinds.
+
 - Rust and Go callers can [limit pack compaction](docs/embedded.md#compacting-checkpoint-packs) by replacement count and resume between foreground writes.
 
 - Rust and Go writer statistics report time waiting to hand asynchronous checkpoint journals to the publisher.
@@ -77,6 +79,8 @@
 - Go bulk writers can overlap one commit with the next batch. Rust and Go writers can publish missing posting buckets incrementally.
 
 ### Changed
+
+- Segmented checkpoints [share a directory sync](docs/benchmarks/modular-storage.md#individual-sync-latency) when retiring journal segments and their descriptor after publication.
 
 - File collection [batches directory syncs](docs/embedded.md#collecting-retired-files) for unreachable objects after retiring manifests.
 

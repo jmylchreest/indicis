@@ -303,7 +303,7 @@ impl FileStore {
         // A retry may reuse every object left by an interrupted writer.
         // Compare roots, not the number of newly created files.
         if changed {
-            self.sync()?;
+            self.sync_directory("objects")?;
         }
         self.staging_objects = false;
         Ok(())
@@ -344,17 +344,35 @@ impl FileStore {
         };
         fs::remove_file(path).map_err(io)
     }
-    pub(super) fn sync(&self) -> Result<(), Error> {
-        #[cfg(unix)]
-        let at = self.clock();
-        #[cfg(unix)]
-        File::open(&self.root)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io)?;
-        #[cfg(unix)]
-        if let Some((m, start)) = at {
-            m.add(start, |s| &mut s.directory_sync_ns);
+    pub(super) fn sync_file(
+        &self,
+        file: &File,
+        kind: &'static str,
+    ) -> Result<std::time::Duration, Error> {
+        let start = self.monitor.as_ref().map(|_| std::time::Instant::now());
+        file.sync_all().map_err(io)?;
+        if let (Some(m), Some(at)) = (&self.monitor, start) {
+            let elapsed = at.elapsed();
+            m.synced(elapsed, kind, false);
+            return Ok(elapsed);
         }
+        Ok(std::time::Duration::ZERO)
+    }
+    pub(super) fn sync(&self) -> Result<(), Error> {
+        self.sync_directory("other")
+    }
+    pub(super) fn sync_directory(&self, kind: &'static str) -> Result<(), Error> {
+        #[cfg(unix)]
+        {
+            let dir = File::open(&self.root).map_err(io)?;
+            let start = self.monitor.as_ref().map(|_| std::time::Instant::now());
+            dir.sync_all().map_err(io)?;
+            if let (Some(m), Some(at)) = (&self.monitor, start) {
+                m.synced(at.elapsed(), kind, true);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = kind;
         Ok(())
     }
 }
@@ -447,9 +465,16 @@ impl Storage for FileStore {
         let installing = self.staging_objects.then(|| self.clock()).flatten();
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;
-        let sync = installing.as_ref().map(|_| std::time::Instant::now());
-        file.as_file().sync_all().map_err(io)?;
-        let duration = sync.map(|at| at.elapsed());
+        let kind = if self.staging_objects {
+            "objects"
+        } else if name.starts_with("commit-") {
+            "publish"
+        } else if name.starts_with("wal-") {
+            "segment"
+        } else {
+            "create"
+        };
+        let duration = self.sync_file(file.as_file(), kind)?;
         file.persist_noclobber(path).map_err(|e| {
             if e.error.kind() == std::io::ErrorKind::AlreadyExists {
                 Error::AlreadyExists
@@ -457,18 +482,18 @@ impl Storage for FileStore {
                 io(e)
             }
         })?;
-        if let (Some((m, start)), Some(sync)) = (installing, duration) {
-            m.installed(start, sync, bytes.len(), 1);
+        if let Some((m, start)) = installing {
+            m.installed(start, duration, bytes.len(), 1);
         }
         if self.staging_objects {
             Ok(())
         } else {
-            self.sync()
+            self.sync_directory(kind)
         }
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
         self.unlink(name)?;
-        self.sync()
+        self.sync_directory("remove")
     }
     fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
         self.retire_with(generations, objects, || self.sync())

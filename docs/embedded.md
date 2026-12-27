@@ -624,6 +624,22 @@ sync time overlaps these phases. Backlog counts accepted submissions
 through completion of publication and cleanup. Queue bytes measure
 encoded admission cost. These counters exclude caller-side retries.
 
+Writer statistics include successful `sync_all` calls on files and
+directories. For files use `file_syncs`, `file_sync_ns`, `max_file_sync_ns`
+and `max_file_sync_kind` (Go `FileSyncs`, `FileSyncNS`, `MaxFileSyncNS`
+and `MaxFileSyncKind`). Replace `file` with `directory` for directory
+statistics. Directory measurements exclude opening the directory and
+remain zero on platforms without directory syncing. A kind is empty
+until the first successful sync. Kinds identify object construction
+(`objects`), immutable journal segments (`segment`), generation publication
+(`publish`), journal or anchor replacement (`replace_log`), other file
+creation (`create`), cleanup (`remove`) or other barriers (`other`).
+
+Maxima cover individual calls across the worker threads of this writer.
+The two maxima may be from different checkpoints. Totals overlap journal,
+object and publication times. Other stores and external maintenance
+workers have their own I/O and are outside these counters.
+
 For asynchronous checkpoints, `publisher_wait_ns` (Go `PublisherWaitNS`)
 sums time spent handing sealed journals to the publisher. This includes
 waiting for the previous slot to retire. During this wait the worker
@@ -637,6 +653,13 @@ binary encoding, codec work, record block installation and fingerprints.
 Object counts and bytes cover newly installed immutable files, excluding
 journals and publication markers. Object time includes file sync. These
 measurements overlap and can exceed elapsed stage time.
+
+After publishing a segmented checkpoint, the writer removes its segments
+and descriptor under one directory sync. The staged root remains a
+recovery marker until that sync succeeds. Recovery can finish cleanup
+from the published root even when only a subset of deletions persisted.
+Generation collection reclaims leftover unreferenced segments once the
+recovery markers are gone. See the [sync measurements](benchmarks/modular-storage.md#individual-sync-latency).
 
 #### Inline checkpoint journals
 

@@ -58,11 +58,11 @@ impl Anchor {
     fn retire(&self, store: &mut FileStore) -> Result<(), Error> {
         let log = slot(self.head);
         if store.contains(log)? {
-            if log_base(&store.get(log)?) != self.binding {
+            let data = store.get(log)?;
+            if log_base(&data) != self.binding {
                 return Err(Error::Invalid);
             }
-            wal::retire_from(store, log)?;
-            store.remove(log)?;
+            wal::retire(store, log, &data)?;
         }
         store.remove(STAGED)
     }
@@ -344,7 +344,8 @@ mod tests {
             replace_log(store, LOG, &anchor.encode(&store.get(STAGED)?), &|| false)?;
         }
         if step >= 4 {
-            wal::retire_from(store, wal::A)?;
+            wal::unlink_segments(store, wal::A, &first)?;
+            store.sync()?;
         }
         if step >= 5 {
             store.remove(wal::A)?;
@@ -389,6 +390,33 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn lost_descriptor_unlink_order_preserves_next_slot() -> Result<(), Error> {
+        let dir = interrupted(Journal::Segmented)?;
+        let path = dir.path();
+        let mut store = FileStore::lock_for_recovery(path)?;
+        interrupt_after(&mut store, 3)?;
+        // Model a crash before the shared barrier. Only the descriptor
+        // deletion reached disk. Its staged root still fences the store.
+        store.remove(wal::A)?;
+        let orphans: Vec<_> = store
+            .list()?
+            .into_iter()
+            .filter(|n| n.starts_with("wal-a-"))
+            .collect();
+        assert_eq!(orphans.len(), 2);
+        drop(store);
+        assert!(matches!(FileStore::open(path), Err(Error::Cancelled)));
+        assert_eq!(recover_ranges(path, || false)?, 3);
+        assert_eq!(recover_ranges(path, || false)?, 3);
+        let mut db = Database::open(FileStore::open(path)?, Options::default())?;
+        db.collect(3, 1, true)?;
+        assert!(orphans.iter().all(|name| !path.join(name).exists()));
+        drop(db);
+        crate::verify_snapshot(path, 3, || false)?;
+        Ok(())
+    }
+
     #[test]
     fn corrupt_tail_stays_fenced() -> Result<(), Error> {
         let d = interrupted(Journal::Segmented)?;

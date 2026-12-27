@@ -53,6 +53,20 @@ pub struct GroupStats {
     pub object_bytes: u64,
     /// Verifying successors, excluding initial verification at open.
     pub verify_ns: u64,
+    /// Successful file syncs across writer threads.
+    pub file_syncs: u64,
+    /// File sync time, including object and journal syncs.
+    pub file_sync_ns: u64,
+    /// Longest individual file sync.
+    pub max_file_sync_ns: u64,
+    /// Operation responsible for the longest file sync.
+    pub max_file_sync_kind: &'static str,
+    /// Successful directory syncs on platforms supporting them.
+    pub directory_syncs: u64,
+    /// Longest individual directory sync.
+    pub max_directory_sync_ns: u64,
+    /// Operation responsible for the longest directory sync.
+    pub max_directory_sync_kind: &'static str,
     /// Directory sync time, also included in enclosing operations.
     pub directory_sync_ns: u64,
     /// Installation and sync of visible generation files.
@@ -85,6 +99,41 @@ impl Monitor {
     }
     pub(in super::super::super) const fn packed(&self) -> bool {
         self.1.packed
+    }
+    pub(in super::super::super) fn synced(
+        &self,
+        duration: std::time::Duration,
+        kind: &'static str,
+        directory: bool,
+    ) {
+        let ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = &mut state.stats;
+        let (count, total, peak, operation) = if directory {
+            (
+                &mut s.directory_syncs,
+                &mut s.directory_sync_ns,
+                &mut s.max_directory_sync_ns,
+                &mut s.max_directory_sync_kind,
+            )
+        } else {
+            (
+                &mut s.file_syncs,
+                &mut s.file_sync_ns,
+                &mut s.max_file_sync_ns,
+                &mut s.max_file_sync_kind,
+            )
+        };
+        if *count == 0 || ns > *peak {
+            *peak = ns;
+            *operation = kind;
+        }
+        *count = count.saturating_add(1);
+        *total = total.saturating_add(ns);
+        drop(state);
     }
     pub(in super::super::super) fn installed(
         &self,

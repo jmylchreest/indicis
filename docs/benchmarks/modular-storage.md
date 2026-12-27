@@ -837,3 +837,38 @@ recorded 4.85 s of directory sync time and 71 ms of publisher waits.
 These totals overlap other work. Pacing left a substantial outlier
 and remains an application policy. Preserve the existing durability
 barriers and qualify the schedule on the intended storage device.
+
+## Individual sync latency
+
+Two Linux release builds ran the paced comparison with competing syncs
+in opposite orders. Both recorded individual successful file and directory
+`sync_all` calls across the journal and publication threads. The baseline
+used separate directory barriers for retiring the segments and descriptor.
+The combined build shared that barrier after durable publication. Both
+kept the staged root until the cleanup barrier completed.
+
+Run `python3 scripts/checkpoint-capacity.py target/release/examples/update_probe paced --load`.
+Sum `file_syncs` and `directory_syncs` across the 32 round reports.
+Take the largest `max_file_sync_ns` and `max_directory_sync_ns` across
+those reports. Sampling follows flush and precedes writer close.
+These counters exclude the other store's maintenance work.
+
+| Run | File syncs | Directory syncs | Slowest file / directory sync ms | Receipt p95 / p99 ms | Max receipt ms | Elapsed s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Separate 1 | 2,207 | 2,210 | 599 / 598 | 61 / 284 | 1,697 | 22.7 |
+| Combined 1 | 2,206 | 2,080 | 213 / 214 | 61 / 107 | 295 | 19.1 |
+| Combined 2 | 2,206 | 2,080 | 206 / 58 | 59 / 157 | 424 | 16.0 |
+| Separate 2 | 2,208 | 2,211 | 4,215 / 263 | 81 / 168 | 4,299 | 28.6 |
+
+Each run issued 4,096 writes in 1,024 journal groups and checked both
+final snapshots and all records. Sharing the barrier saves one directory
+sync per segmented checkpoint. Adaptive checkpoint boundaries varied
+slightly, with 129 published generations in each baseline and 128 in
+each combined run. The number of directory syncs fell by about 6%.
+
+The worst baseline receipt occurred in a round with a 4,215 ms file
+sync during journal or anchor replacement. The longest directory sync
+in that same round took 28 ms. The combined runs also saw stalls during
+segment installation and log replacement. These are separate operations
+from retirement. The measured p99 gains varied widely and cannot be
+attributed solely to the reduced barrier count.

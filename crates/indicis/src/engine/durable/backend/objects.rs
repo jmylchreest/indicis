@@ -83,9 +83,7 @@ impl FileStore {
             }
         }
         let file = writer.finish(&|| false)?;
-        let sync = Instant::now();
-        file.as_file().sync_all().map_err(io)?;
-        let elapsed = sync.elapsed();
+        let elapsed = self.sync_file(file.as_file(), "objects")?;
         // An interruption can leave a subset of the links. Each member is
         // already durable and independently verified on retry.
         let path = self.path(first)?;

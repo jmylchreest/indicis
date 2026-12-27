@@ -770,3 +770,80 @@ fn promotion_keeps_original_byte_charges() -> Result<(), Error> {
     assert_eq!((stats.journal_promotions, stats.inline_groups), (1, 2));
     Ok(())
 }
+
+#[test]
+fn segmented_cleanup_shares_one_directory_barrier() -> Result<(), Error> {
+    let dir = group_fixture()?;
+    let options = checkpoint_options(2, 65536, std::time::Duration::from_secs(60));
+    let writer = indicis::GroupWriter::open(dir.path(), 1, options)?;
+    for text in ["one", "two"] {
+        assert_eq!(writer.commit(group_edit(text))?, 2);
+    }
+    assert_eq!(writer.flush()?, 2);
+    let s = writer.stats();
+    assert_eq!(s.journal_files, 4);
+    // Each journal file, immutable object, staged root and published root.
+    assert_eq!(s.file_syncs, s.journal_files + s.object_files + 2);
+    assert_ne!(s.max_file_sync_kind, "");
+    assert!(s.file_sync_ns >= s.max_file_sync_ns && s.file_sync_ns >= s.object_sync_ns);
+    #[cfg(unix)]
+    {
+        // Four journal installs, one object batch, two roots, combined
+        // segment/descriptor cleanup, then the separate staged root removal.
+        assert_eq!(s.directory_syncs, 9);
+        assert_ne!(s.max_directory_sync_kind, "");
+        assert!(s.directory_sync_ns >= s.max_directory_sync_ns);
+    }
+    #[cfg(not(unix))]
+    assert_eq!((s.directory_syncs, s.max_directory_sync_kind), (0, ""));
+    Ok(())
+}
+
+#[test]
+fn staged_root_survives_every_subset_of_journal_deletions() -> Result<(), Error> {
+    let dir = group_fixture()?;
+    let path = dir.path();
+    for text in ["one", "two"] {
+        indicis::append_ranges(
+            path,
+            1,
+            &group_edit(text),
+            indicis::WalBudget {
+                batches: 2,
+                bytes: 65536,
+            },
+            || false,
+        )?;
+    }
+    let reader = FileStore::open_readonly(path)?;
+    let mut journal = Vec::new();
+    for name in reader.list()? {
+        if name == "pending-edits-v1" || name.starts_with("wal-") {
+            journal.push((name.clone(), reader.get(&name)?));
+        }
+    }
+    assert_eq!(journal.len(), 3);
+    assert_eq!(recover_ranges(path, || false)?, 2);
+    let published = reader.get("commit-2")?;
+    for mask in 0..8 {
+        // Model every durable subset of the descriptor and two payloads
+        // while the independently synced publication marker remains.
+        let mut store = FileStore::open(path)?;
+        store.create("pending-ranges-v1", &published)?;
+        for (i, (name, data)) in journal.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                store.create(name, data)?;
+            }
+        }
+        drop(store);
+        assert!(matches!(FileStore::open(path), Err(Error::Cancelled)));
+        assert_eq!(recover_ranges(path, || false)?, 2);
+        assert_eq!(recover_ranges(path, || false)?, 2);
+        assert_eq!(reader.get("commit-2")?, published);
+        let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
+        db.collect(2, 2, true)?;
+        assert!(journal.iter().all(|(name, _)| !path.join(name).exists()));
+    }
+    indicis::verify_snapshot(path, 2, || false)?;
+    Ok(())
+}
