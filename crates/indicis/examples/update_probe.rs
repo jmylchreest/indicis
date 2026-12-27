@@ -10,7 +10,8 @@ fn main() -> Result<(), indicis::Error> {
     }
     match std::env::args().nth(1).as_deref() {
         Some("sustained-wait") => return sustained(true, false),
-        Some("construction" | "workers") => return sustained(true, true),
+        Some("construction" | "workers" | "packing") => return sustained(true, true),
+        Some("packing-reads") => return packing_reads(),
         Some("pairs") => return pairs(None, 4096),
         Some("verify") => return pairs(Some(indicis::GroupPolicy::Journalled), 4096),
         Some("verify-pipeline") => return pairs(Some(indicis::GroupPolicy::Pipelined), 4096),
@@ -419,7 +420,8 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
     let mut head = 1;
     let mut expected = std::collections::BTreeMap::new();
     let mut revision = 0;
-    let workers = std::env::args().nth(1).as_deref() == Some("workers");
+    let packing = std::env::args().nth(1).as_deref() == Some("packing");
+    let workers = packing || std::env::args().nth(1).as_deref() == Some("workers");
     for hot in [false, true] {
         let modes = if construction {
             [
@@ -440,7 +442,11 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
             if workers && index >= 8 {
                 break;
             }
-            let parallel = workers && matches!(index, 1 | 2 | 4 | 7);
+            let alternate = workers && matches!(index, 1 | 2 | 4 | 7);
+            let layout = indicis::CheckpointLayout {
+                parallel: alternate && !packing,
+                packed: alternate && packing,
+            };
             let policy = if workers { batched(4) } else { policy };
             let mut edits = Vec::new();
             for i in 0..128 {
@@ -450,7 +456,7 @@ fn sustained(wait: bool, construction: bool) -> Result<(), indicis::Error> {
                 expected.insert(id.clone(), text.clone());
                 edits.push(Record::new("n", id, text));
             }
-            head = stream_writes(path, head, policy, hot, &edits, wait, parallel)?;
+            head = stream_writes(path, head, policy, hot, &edits, wait, layout)?;
             verify_snapshot(path, head, || false)?;
             let mut db = indicis::Database::open(
                 indicis::FileStore::open(path)?,
@@ -484,7 +490,7 @@ fn stream_writes(
     hot: bool,
     edits: &[Record],
     wait: bool,
-    parallel: bool,
+    layout: indicis::CheckpointLayout,
 ) -> Result<u64, indicis::Error> {
     use indicis::{Error, GroupOptions, GroupTicket, GroupWriter};
     let options = GroupOptions {
@@ -493,9 +499,16 @@ fn stream_writes(
         delay: std::time::Duration::from_millis(1),
         policy,
     };
-    let writer = if parallel {
-        print!("parallel ");
-        GroupWriter::open_parallel(path, head, options, false)?
+    let writer = if layout.parallel || layout.packed {
+        print!(
+            "{} ",
+            if layout.parallel {
+                "parallel"
+            } else {
+                "packed"
+            }
+        );
+        GroupWriter::open_with_layout(path, head, options, false, layout)?
     } else {
         GroupWriter::open(path, head, options)?
     };
@@ -600,4 +613,109 @@ fn waiting_writes(
         times[127]
     );
     Ok(last)
+}
+
+#[cfg(unix)]
+fn footprint(path: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let mut inodes = std::collections::BTreeSet::new();
+    let mut bytes = 0;
+    let mut allocated = 0;
+    for item in std::fs::read_dir(path).expect("store") {
+        let m = item.expect("entry").metadata().expect("metadata");
+        if m.is_file() && inodes.insert((m.dev(), m.ino())) {
+            bytes += m.len();
+            allocated += m.blocks() * 512;
+        }
+    }
+    println!("files {} bytes {bytes} allocated {allocated}", inodes.len());
+}
+
+fn packing_reads() -> Result<(), indicis::Error> {
+    use indicis::{
+        CheckpointLayout, CollectionReader, FileStore, GroupPolicy, Key, OpenOptions, Residency,
+    };
+    let dir = tempfile::tempdir().expect("store");
+    let loose = tempfile::tempdir().expect("export");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    indicis::import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        (0..32768).map(|i| Ok(Record::new("n", i.to_string(), "original"))),
+        scratch.path(),
+        256,
+        || false,
+    )?;
+    let edits: Vec<_> = (0..128)
+        .map(|i| Record::new("n", (i * 797 % 32768).to_string(), "new"))
+        .collect();
+    let head = stream_writes(
+        path,
+        1,
+        GroupPolicy::Checkpointed {
+            batches: 4,
+            bytes: 8 << 20,
+            interval: std::time::Duration::from_secs(1),
+        },
+        false,
+        &edits,
+        true,
+        CheckpointLayout {
+            packed: true,
+            parallel: false,
+        },
+    )?;
+    let mut db = indicis::Database::open(FileStore::open(path)?, indicis::Options::default())?;
+    db.collect(head, 1, true)?;
+    drop(db);
+    let digest = indicis::export_snapshot(path, loose.path(), head, || false)?.root_digest;
+    let keys: Vec<_> = edits
+        .into_iter()
+        .map(|row| Key {
+            namespace: row.namespace.clone(),
+            id: row.id.clone(),
+        })
+        .collect();
+    for source in [path, loose.path()] {
+        assert_eq!(verify_snapshot(source, head, || false)?.root_digest, digest);
+        println!("packed {}", source == path);
+        #[cfg(unix)]
+        footprint(source);
+    }
+    for residency in [Residency::Lazy, Residency::Budgeted] {
+        for source in [path, loose.path(), loose.path(), path] {
+            let mut reader = CollectionReader::open_snapshot(
+                FileStore::open_readonly(source)?,
+                head,
+                OpenOptions {
+                    residency,
+                    budget: 8 << 20,
+                    ..OpenOptions::default()
+                },
+                |_, _| true,
+            )?;
+            for _ in 0..5 {
+                let start = Instant::now();
+                for key in &keys {
+                    assert!(reader.lookup_until(key, &[], || false)?.is_some());
+                }
+                let single = start.elapsed();
+                let start = Instant::now();
+                assert!(
+                    reader
+                        .lookup_many_until(&keys, &[], || false)?
+                        .iter()
+                        .all(Option::is_some)
+                );
+                println!(
+                    "{residency:?} {} {} {}",
+                    source == path,
+                    single.as_micros(),
+                    start.elapsed().as_micros()
+                );
+            }
+        }
+    }
+    Ok(())
 }

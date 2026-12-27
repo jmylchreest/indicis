@@ -533,3 +533,87 @@ from the timing table. The old cumulative child measurement followed
 the build when run order reversed. A control wrapper started with
 58,320 KiB already recorded after a preceding allocation, while wait4
 reported only 9,636 KiB for its child. Use the PID-specific value.
+
+## Checkpoint packing
+
+Use the [checkpoint workers](#checkpoint-workers) fixture with
+`python3 scripts/checkpoint-capacity.py target/release/examples/update_probe packing`.
+Add `--load` for the competing writer. One construction worker alternates
+between loose and packed output in the same order as the worker comparison.
+All modes use full verification. Each pass checks the complete record set
+against the expected state. The four runs used idle, load, load and idle order
+on a shared Linux host. Peak RSS across whole runs was 18,476–19,688 KiB.
+
+Each row covers eight 128-edit passes. Throughput includes flush. Receipt
+is the mean of per-pass p95s from submission through durable acknowledgement.
+Objects counts logical names and Files counts new physical immutable files.
+KiB is encoded member payload, excluding pack tables. All phase times are
+mean ms per pass. Sync is part of Stage. One loaded scattered loose pass
+published nine generations. The other passes each published eight.
+
+| Run | Keys | Layout | Edits/s | Receipt ms | Objects | Files | KiB | Stage | Sync | Verify | Journal |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle | scattered | loose | 54 | 337 | 776 | 776 | 442 | 1887.1 | 1631.8 | 118.8 | 282.4 |
+| idle | scattered | packed | 190 | 81 | 776 | 29 | 443 | 226.5 | 54.1 | 109.7 | 262.6 |
+| idle | hot | loose | 135 | 115 | 384 | 384 | 244 | 596.0 | 475.4 | 72.3 | 191.7 |
+| idle | hot | packed | 355 | 44 | 384 | 16 | 244 | 90.6 | 17.1 | 72.5 | 152.1 |
+| load | scattered | loose | 43 | 447 | 777 | 777 | 443 | 2309.5 | 2067.7 | 111.3 | 403.3 |
+| load | scattered | packed | 307 | 52 | 776 | 29 | 443 | 156.2 | 36.9 | 91.6 | 124.9 |
+| load | hot | loose | 90 | 197 | 384 | 384 | 244 | 976.8 | 838.5 | 91.3 | 276.8 |
+| load | hot | packed | 320 | 48 | 384 | 16 | 244 | 104.6 | 21.4 | 85.8 | 150.1 |
+
+Packing reduced file sync time for every distribution. The largest
+throughput difference also coincided with lower journal time. Shared
+storage varied considerably between passes. Treat the ratios as
+workload measurements. The four runs preceded the final hard-link
+preflight and stricter member checks.
+
+### Final packing comparison
+
+The final build repeated the loaded and idle runs with four passes
+per row, including the stricter validation. Peak RSS was 20,524 KiB
+and 20,060 KiB respectively. The same units and definitions apply.
+
+| Run | Keys | Layout | Edits/s | Receipt ms | Objects | Files | KiB | Stage | Sync | Verify | Journal |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle | scattered | loose | 75 | 248 | 776 | 776 | 442 | 1313.9 | 1099.9 | 99.1 | 211.8 |
+| idle | scattered | packed | 264 | 64 | 776 | 29 | 443 | 166.2 | 40.1 | 80.8 | 174.7 |
+| idle | hot | loose | 116 | 114 | 384 | 384 | 244 | 758.6 | 631.1 | 89.0 | 198.3 |
+| idle | hot | packed | 317 | 46 | 384 | 16 | 244 | 93.5 | 18.3 | 68.5 | 177.7 |
+| load | scattered | loose | 41 | 498 | 776 | 776 | 442 | 2481.6 | 2177.7 | 130.2 | 338.3 |
+| load | scattered | packed | 179 | 93 | 776 | 29 | 443 | 233.6 | 49.1 | 110.3 | 297.9 |
+| load | hot | loose | 139 | 184 | 384 | 384 | 244 | 574.2 | 450.0 | 72.4 | 224.6 |
+| load | hot | packed | 178 | 262 | 384 | 16 | 244 | 121.6 | 28.6 | 81.3 | 435.2 |
+
+Throughput improved across all four comparisons. Loaded hot-key
+receipt latency regressed. One packed pass had a receipt p95 of
+865 ms, with 1,139 ms in journal installation and 147 ms in
+construction across that pass. The other three packed p95s were
+45–75 ms. Packing accelerates construction but gives no bound on
+journal sync latency. Keep it opt-in.
+
+### Packed reads and retained space
+
+Run `target/release/examples/update_probe packing-reads`. Import 32,768
+rows with a 256-row leaf target, update 128 scattered keys in packed
+checkpoints, collect all but the head and export that generation to
+an empty directory. Check both root digests and look up all edited keys
+individually and as a batch. Measurements exclude open and use the OS
+page cache. Each layout has two reader opens with five sweeps each.
+The budgeted reader uses 8 MiB. Unix file counts and lengths count
+each inode once. Allocated bytes use the filesystem's reported block
+counts and exclude directory overhead.
+
+| Layout | Files | File lengths (bytes) | Allocated bytes | Lazy single / batch (ms) | Budgeted single / batch (ms) |
+|---|---:|---:|---:|---:|---:|
+| Loose export | 710 | 338,926 | 2,904,064 | 3.95 / 2.73 | 1.97 / 1.26 |
+| Mixed store after collection | 299 | 469,222 | 1,499,136 | 3.89 / 2.73 | 2.11 / 1.34 |
+
+Times are medians for 128 lookups on the final build. This small
+comparison includes warm caches and concurrent test activity. It
+does not establish cold-read parity. Packed file lengths include the
+member tables and obsolete members alongside live ones. The mixed
+store retained 38% more bytes by length while occupying 48% fewer
+allocated file blocks on this volume. A copied snapshot drops retired
+members. Measure both figures over longer update and retention cycles
+before enabling packing for space-sensitive workloads.

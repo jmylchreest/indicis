@@ -35,7 +35,9 @@ pub struct GroupStats {
     pub object_ns: u64,
     /// File sync within immutable object installation.
     pub object_sync_ns: u64,
-    /// Newly installed immutable files.
+    /// Newly installed physical immutable files, including bundles.
+    pub object_files: u64,
+    /// Newly installed logical immutable objects.
     pub objects: u64,
     /// Bytes in newly installed immutable files.
     pub object_bytes: u64,
@@ -54,7 +56,7 @@ pub struct GroupStats {
 }
 
 #[derive(Default)]
-pub(in super::super::super) struct Monitor(Mutex<State>, bool);
+pub(in super::super::super) struct Monitor(Mutex<State>, super::CheckpointLayout);
 #[derive(Default)]
 struct State {
     stats: GroupStats,
@@ -65,17 +67,21 @@ fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 impl Monitor {
-    pub(super) fn new(parallel: bool) -> Self {
-        Self(Mutex::default(), parallel)
+    pub(super) fn new(layout: super::CheckpointLayout) -> Self {
+        Self(Mutex::default(), layout)
     }
     pub(in super::super) const fn parallel(&self) -> bool {
-        self.1
+        self.1.parallel
+    }
+    pub(in super::super::super) const fn packed(&self) -> bool {
+        self.1.packed
     }
     pub(in super::super::super) fn installed(
         &self,
         start: Instant,
         sync: std::time::Duration,
         bytes: usize,
+        objects: u64,
     ) {
         let mut state = self
             .0
@@ -86,7 +92,8 @@ impl Monitor {
         s.object_sync_ns = s
             .object_sync_ns
             .saturating_add(u64::try_from(sync.as_nanos()).unwrap_or(u64::MAX));
-        s.objects = s.objects.saturating_add(1);
+        s.objects = s.objects.saturating_add(objects);
+        s.object_files = s.object_files.saturating_add(1);
         s.object_bytes = s.object_bytes.saturating_add(bytes as u64);
         drop(state);
     }

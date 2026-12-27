@@ -108,6 +108,14 @@ pub struct GroupWriter {
     weights: crate::Weights,
     options: GroupOptions,
 }
+/// Physical construction options for bounded checkpoint policies.
+#[derive(Clone, Copy, Default)]
+pub struct CheckpointLayout {
+    /// Split independent top-level ranges between two workers.
+    pub parallel: bool,
+    /// Bundle small immutable objects using hard links on a private volume.
+    pub packed: bool,
+}
 impl GroupWriter {
     /// Acquire the exclusive file writer lease at an existing generation.
     /// # Errors
@@ -117,7 +125,13 @@ impl GroupWriter {
         expected: u64,
         options: GroupOptions,
     ) -> Result<Self, Error> {
-        Self::start(path.as_ref(), expected, options, Verification::Full, false)
+        Self::start(
+            path.as_ref(),
+            expected,
+            options,
+            Verification::Full,
+            CheckpointLayout::default(),
+        )
     }
 
     /// Verify the entire base under the lease, then verify changed paths and
@@ -139,7 +153,7 @@ impl GroupWriter {
             expected,
             options,
             Verification::Incremental,
-            false,
+            CheckpointLayout::default(),
         )
     }
 
@@ -153,6 +167,30 @@ impl GroupWriter {
         options: GroupOptions,
         incremental: bool,
     ) -> Result<Self, Error> {
+        Self::open_with_layout(
+            path,
+            expected,
+            options,
+            incremental,
+            CheckpointLayout {
+                parallel: true,
+                packed: false,
+            },
+        )
+    }
+
+    /// Configure checkpoint construction. Packed stores require compatible
+    /// readers and a filesystem supporting hard links. The incremental option
+    /// has the same contract as [`Self::open_incremental`].
+    /// # Errors
+    /// Rejects non-checkpoint policies and all errors of [`Self::open`].
+    pub fn open_with_layout(
+        path: impl AsRef<Path>,
+        expected: u64,
+        options: GroupOptions,
+        incremental: bool,
+        layout: CheckpointLayout,
+    ) -> Result<Self, Error> {
         if !matches!(
             options.policy,
             GroupPolicy::Checkpointed { .. } | GroupPolicy::AsyncCheckpointed { .. }
@@ -164,7 +202,7 @@ impl GroupWriter {
         } else {
             Verification::Full
         };
-        Self::start(path.as_ref(), expected, options, verification, true)
+        Self::start(path.as_ref(), expected, options, verification, layout)
     }
 
     fn start(
@@ -172,7 +210,7 @@ impl GroupWriter {
         expected: u64,
         options: GroupOptions,
         verification: Verification,
-        parallel: bool,
+        layout: CheckpointLayout,
     ) -> Result<Self, Error> {
         if expected == 0
             || !(1..=65536).contains(&options.requests)
@@ -206,11 +244,14 @@ impl GroupWriter {
         if head.version != 4 || store.base.is_some() {
             return Err(Error::Unavailable);
         }
+        if layout.packed {
+            store.check_object_links()?;
+        }
         if verification == Verification::Incremental {
             super::super::snapshot::verify_pending(store.share()?, head.clone(), None, &|| false)?;
         }
         let shared = Arc::new(Shared {
-            monitor: Arc::new(Monitor::new(parallel)),
+            monitor: Arc::new(Monitor::new(layout)),
             verification,
             queue: Mutex::new(Queue {
                 generation: expected,

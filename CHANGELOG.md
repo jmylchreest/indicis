@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go checkpoint writers can [pack small immutable objects](docs/embedded.md#packed-checkpoint-objects) into shared files to reduce file syncs. This opt-in layout requires hard links and updated readers. Writer statistics distinguish physical files from logical objects.
+
 - Rust and Go [checkpoint writers](docs/embedded.md#checkpoint-limits) can build two independent ranges concurrently. Writer statistics now report routing, leaf reads, encoding, compression and immutable file sync costs.
 
 - Rust and Go group writers can [journal the next checkpoint during construction](docs/embedded.md#checkpoint-limits), distinguish queue pressure from oversized requests and report write timings and backlog.

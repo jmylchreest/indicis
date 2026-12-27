@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+mod objects;
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
@@ -111,6 +112,7 @@ pub struct FileStore {
     pub(super) remaining: Option<u64>,
     read_only: bool,
     staging_objects: bool,
+    pending: Option<Box<objects::Batch>>,
 }
 
 fn io<T>(_: T) -> Error {
@@ -136,6 +138,7 @@ impl FileStore {
             remaining: None,
             monitor: self.monitor.clone(),
             staging_objects: false,
+            pending: None,
             read_only: self.read_only,
         })
     }
@@ -152,6 +155,12 @@ impl FileStore {
         let m = fs::symlink_metadata(self.read_path(name)?).map_err(io)?;
         if !m.is_file() {
             return Err(Error::Invalid);
+        }
+        if objects::eligible(name) && m.len() >= 8 {
+            let mut file = File::open(self.read_path(name)?).map_err(io)?;
+            if objects::packed(&mut file)? {
+                return Ok(objects::member(file, m.len(), name)?.len() as u64);
+            }
         }
         Ok(m.len())
     }
@@ -183,6 +192,7 @@ impl FileStore {
             remaining: None,
             monitor: None,
             staging_objects: false,
+            pending: None,
             read_only: false,
         })
     }
@@ -213,6 +223,7 @@ impl FileStore {
             remaining: None,
             monitor: None,
             staging_objects: false,
+            pending: None,
             read_only: true,
         }
     }
@@ -266,10 +277,14 @@ impl FileStore {
     // Only the private range writer can enter this state. Each file is
     // synced before installation. Group the names under one directory
     // barrier before a root or recovery descriptor can reference them.
-    pub(super) const fn begin_objects(&mut self) {
+    pub(super) fn begin_objects(&mut self) {
+        if self.monitor.as_ref().is_some_and(|m| m.packed()) {
+            self.pending = Some(Box::default());
+        }
         self.staging_objects = true;
     }
     pub(super) fn finish_objects(&mut self, changed: bool) -> Result<(), Error> {
+        self.flush_objects()?;
         // A retry may reuse every object left by an interrupted writer.
         // Compare roots, not the number of newly created files.
         if changed {
@@ -309,14 +324,24 @@ impl Storage for FileStore {
         if let Some(pack) = &self.pack {
             return pack.get(name);
         }
+        if let Some(data) = self.pending.as_ref().and_then(|b| b.get(name)) {
+            return Ok(data.clone());
+        }
         let path = self.read_path(name)?;
-        if !fs::symlink_metadata(&path).map_err(io)?.is_file() {
+        let meta = fs::symlink_metadata(&path).map_err(io)?;
+        if !meta.is_file() {
             return Err(Error::Invalid);
         }
         let mut data = Zeroizing::new(Vec::new());
-        File::open(path)
-            .map_err(io)?
-            .take(LIMIT + 1)
+        let mut file = File::open(path).map_err(io)?;
+        if objects::eligible(name) && meta.len() >= 8 {
+            data.resize(8, 0);
+            file.read_exact(&mut data).map_err(io)?;
+            if data.as_slice() == objects::MAGIC {
+                return objects::member(file, meta.len(), name);
+            }
+        }
+        file.take(LIMIT + 1 - data.len() as u64)
             .read_to_end(&mut data)
             .map_err(io)?;
         if data.len() as u64 > LIMIT {
@@ -365,6 +390,9 @@ impl Storage for FileStore {
                 .checked_sub(bytes.len() as u64)
                 .ok_or(Error::Limit)?;
         }
+        if self.pending.is_some() && objects::eligible(name) && bytes.len() <= objects::MAX_BYTES {
+            return self.buffer_object(name, bytes);
+        }
         let installing = self.staging_objects.then(|| self.clock()).flatten();
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;
@@ -379,7 +407,7 @@ impl Storage for FileStore {
             }
         })?;
         if let (Some((m, start)), Some(sync)) = (installing, duration) {
-            m.installed(start, sync, bytes.len());
+            m.installed(start, sync, bytes.len(), 1);
         }
         if self.staging_objects {
             Ok(())

@@ -31,6 +31,8 @@ pub(super) struct GroupConfig {
 struct CheckpointConfig {
     #[serde(default)]
     parallel: bool,
+    #[serde(default)]
+    packed: bool,
     batches: usize,
     bytes: usize,
     interval_ns: u64,
@@ -1668,6 +1670,22 @@ impl CheckpointConfig {
     }
 }
 
+fn open_group(
+    path: String,
+    expected: u64,
+    options: indicis::GroupOptions,
+    incremental: bool,
+    layout: Option<indicis::CheckpointLayout>,
+) -> Result<indicis::GroupWriter, Error> {
+    if let Some(layout) = layout {
+        indicis::GroupWriter::open_with_layout(path, expected, options, incremental, layout)
+    } else if incremental {
+        indicis::GroupWriter::open_incremental(path, expected, options)
+    } else {
+        indicis::GroupWriter::open(path, expected, options)
+    }
+}
+
 fn run_group(host: &Host, action: Action) -> Result<(), Error> {
     let background = matches!(action, Action::GroupBackground(_));
     let checkpointed = background || matches!(action, Action::GroupCheckpoint(_));
@@ -1698,7 +1716,10 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
             if checkpointed != checkpoint.is_some() || (checkpointed && !journalled) {
                 return Err(Error::Invalid);
             }
-            let parallel = checkpoint.as_ref().is_some_and(|c| c.parallel);
+            let layout = checkpoint.as_ref().map(|c| indicis::CheckpointLayout {
+                parallel: c.parallel,
+                packed: c.packed,
+            });
             let incremental = incremental || checkpoint.as_ref().is_some_and(|c| c.incremental);
             if (pipeline || incremental) && !journalled {
                 return Err(Error::Invalid);
@@ -1714,13 +1735,7 @@ fn run_group(host: &Host, action: Action) -> Result<(), Error> {
                     None => indicis::GroupPolicy::Published,
                 },
             };
-            let writer = if parallel {
-                indicis::GroupWriter::open_parallel(path, expected, options, incremental)?
-            } else if incremental {
-                indicis::GroupWriter::open_incremental(path, expected, options)?
-            } else {
-                indicis::GroupWriter::open(path, expected, options)?
-            };
+            let writer = open_group(path, expected, options, incremental, layout)?;
             store(host, Object::Group(Box::new(writer)))
         }
         Action::GroupTrySubmit {

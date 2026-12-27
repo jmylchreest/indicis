@@ -631,6 +631,73 @@ Object counts and bytes cover newly installed immutable files, excluding
 journals and publication markers. Object time includes file sync. These
 measurements overlap and can exceed elapsed stage time.
 
+#### Packed checkpoint objects
+
+Enable packing per writer with Go `CheckpointOptions.Packed` or Rust
+`GroupWriter::open_with_layout`. For example, with an existing store and
+checkpoint options in Rust, use full verification and one worker.
+
+```rust
+let layout = indicis::CheckpointLayout { packed: true, parallel: false };
+let writer = indicis::GroupWriter::open_with_layout(path, generation, options, false, layout)?;
+```
+
+Packing works with both checkpoint policies and with parallel construction.
+The writer probes hard links on the destination volume before accepting
+edits. Use ordinary files on volumes without hard links. Packing requires
+positioned reads on Unix or Windows. The default remains separate files.
+
+Each construction worker buffers at most 32 small immutable objects or
+256 KiB of encoded payload per pack, plus names, offsets and temporary
+I/O buffers. Larger objects stay separate. A worker syncs the complete
+pack once, installs its first name without replacement and hard-links
+the remaining names. Both workers finish before the directory sync.
+The journal, staged root and visible commit remain separate files.
+After an interruption, run normal range recovery. Replay can verify
+installed members and recreate missing ones as ordinary files.
+
+Upgrade every reader and recovery tool before enabling this layout.
+The v4 root and logical object names are unchanged. Older directory
+readers cannot decode packed members. Switching the option off only
+affects new writes. Export a snapshot into an **empty** directory for
+ordinary files, or use `pack_snapshot` for a portable snapshot. Both
+copy only reachable logical objects. Hard-linked overlays share whole
+files and must stay in the same trust domain. Never distribute raw
+directory entries as individual objects. They can contain other records
+and data from retired generations.
+
+Collection removes unreferenced names. One live link can retain the
+whole file. Compare allocated blocks and logical bytes separately.
+Writer statistics count logical objects and payload bytes in `objects`
+and `object_bytes`. The `object_files` counter counts physical files
+installed, including one per pack. See [checkpoint packing measurements](benchmarks/modular-storage.md#checkpoint-packing).
+
+##### IOBJ0001 directory format
+
+Only canonical `block-`, `dir-` and `range-` content names can use this
+envelope. Each member's filename still ends with the lowercase SHA-256
+of its exact stored payload, including any compression. The payload
+retains its existing format. An ordinary object has no envelope.
+
+1. Write the eight ASCII bytes `IOBJ0001`, then concatenate the payloads
+   in insertion order. The combined payload limit is 262,144 bytes.
+2. Append 1–32 entries sorted by the unsigned bytes of SHA-256 of the
+   complete ASCII filename. Each 80-byte entry holds that 32-byte hash,
+   the absolute payload offset and byte length as little-endian unsigned
+   64-bit integers, then the 32-byte SHA-256 of the payload.
+3. Append the absolute table offset as a little-endian unsigned 64-bit
+   integer and the eight ASCII bytes `IPACK001`. The table ends exactly
+   16 bytes before EOF. All links expose the same bytes.
+4. Validate the table extent and entry count before looking up the
+   requested name. Require its interval to lie entirely between byte 8
+   and the table. Check the payload against both digests before decoding.
+   Unrelated members need no payload read. A full snapshot verification
+   checks every reachable member.
+
+The executable vector in `backend/objects.rs` constructs the expected
+bytes independently for payloads `abc` and `defg` at offsets 8 and 11
+with the table at 15. Run `cargo test -p indicis --lib framing_and_independent_members`.
+
 #### Incremental checkpoint verification
 
 For a long-lived journalled writer on protected immutable storage, use

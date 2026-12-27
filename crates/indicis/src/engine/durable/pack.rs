@@ -18,6 +18,35 @@ pub(super) struct Writer {
     offset: u64,
 }
 impl Writer {
+    pub(super) fn new(parent: &Path, magic: &[u8]) -> Result<Self, Error> {
+        let mut file = NamedTempFile::new_in(parent).map_err(io)?;
+        file.write_all(magic).map_err(io)?;
+        Ok(Self {
+            file,
+            offsets: Map::new(),
+            offset: magic.len() as u64,
+        })
+    }
+    pub(super) fn finish(mut self, cancel: &dyn Fn() -> bool) -> Result<NamedTempFile, Error> {
+        let mut out = std::io::BufWriter::new(&mut self.file);
+        for (key, (start, len, hash)) in self.offsets {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            out.write_all(&key)
+                .and_then(|()| out.write_all(&start.to_le_bytes()))
+                .and_then(|()| out.write_all(&len.to_le_bytes()))
+                .and_then(|()| out.write_all(&hash))
+                .map_err(io)?;
+        }
+        out.write_all(&self.offset.to_le_bytes())
+            .and_then(|()| out.write_all(MAGIC))
+            .and_then(|()| out.flush())
+            .map_err(io)?;
+        drop(out);
+        Ok(self.file)
+    }
+
     pub(super) fn append(&mut self, name: &str, data: &[u8]) -> Result<bool, Error> {
         let key = digest(name.as_bytes());
         if self.offsets.contains_key(&key) {
@@ -52,34 +81,15 @@ pub fn pack_snapshot(
         .unwrap_or_else(|| Path::new("."));
     let store = FileStore::open_readonly(source)?;
     let _lease = store.acquire_lease(number)?;
-    let mut writer = Writer {
-        file: NamedTempFile::new_in(parent).map_err(io)?,
-        offsets: Map::new(),
-        offset: 0,
-    };
+    let mut writer = Writer::new(parent, &[])?;
     let report =
         super::snapshot::Transfer::run(store, None, number, None, Some(&mut writer), &cancel)?;
-    let mut out = std::io::BufWriter::new(&mut writer.file);
-    for (key, (start, len, hash)) in writer.offsets {
-        if cancel() {
-            return Err(Error::Cancelled);
-        }
-        out.write_all(&key)
-            .and_then(|()| out.write_all(&start.to_le_bytes()))
-            .and_then(|()| out.write_all(&len.to_le_bytes()))
-            .and_then(|()| out.write_all(&hash))
-            .map_err(io)?;
-    }
-    out.write_all(&writer.offset.to_le_bytes())
-        .and_then(|()| out.write_all(MAGIC))
-        .and_then(|()| out.flush())
-        .map_err(io)?;
-    drop(out);
-    writer.file.as_file().sync_all().map_err(io)?;
+    let file = writer.finish(&cancel)?;
+    file.as_file().sync_all().map_err(io)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
-    writer.file.persist_noclobber(path).map_err(|e| {
+    file.persist_noclobber(path).map_err(|e| {
         if e.error.kind() == std::io::ErrorKind::AlreadyExists {
             Error::AlreadyExists
         } else {
@@ -121,6 +131,19 @@ fn number(bytes: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(bytes.try_into().map_err(io)?))
 }
 impl Pack {
+    pub(super) fn member(
+        file: File,
+        size: u64,
+        max_entries: u64,
+        max_payload: u64,
+        name: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let pack = Self::from_source(file, size, read)?;
+        if pack.count > max_entries || !(8..=8 + max_payload).contains(&pack.start) {
+            return Err(Error::Invalid);
+        }
+        pack.lookup(name, 8)
+    }
     fn open(path: &Path) -> Result<Self, Error> {
         if !path.symlink_metadata().map_err(io)?.is_file() {
             return Err(Error::Invalid);
@@ -164,6 +187,9 @@ impl<F> Pack<F> {
         Ok(self)
     }
     pub(super) fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        self.lookup(name, 0)
+    }
+    fn lookup(&self, name: &str, floor: u64) -> Result<Zeroizing<Vec<u8>>, Error> {
         let key = digest(name.as_bytes());
         let (mut lo, mut hi) = (0, self.count);
         // Once the remaining table fits in one window, finish in memory.
@@ -192,12 +218,18 @@ impl<F> Pack<F> {
                 std::cmp::Ordering::Equal => {
                     let start = number(&e[32..40])?;
                     let len = number(&e[40..48])?;
-                    if len > LIMIT || start > self.start || len > self.start - start {
+                    if start < floor
+                        || len > LIMIT
+                        || start > self.start
+                        || len > self.start - start
+                    {
                         return Err(Error::Invalid);
                     }
                     let mut buf = Zeroizing::new(vec![0; usize::try_from(len).map_err(io)?]);
                     (self.fetch)(&self.file, start, &mut buf)?;
-                    if digest(&buf) != e[48..] {
+                    if digest(&buf) != e[48..]
+                        || (floor != 0 && !name.ends_with(&crate::digest_path("", &e[48..], "")))
+                    {
                         return Err(Error::Invalid);
                     }
                     return Ok(buf);

@@ -11,6 +11,7 @@ import (
 
 // CheckpointOptions groups separately synced batches into one visible generation.
 type CheckpointOptions struct {
+	Packed   bool          // store small objects in shared files, requires hard links and compatible readers
 	Parallel bool          // allow two independent ranges to be constructed concurrently
 	Batches  int           // 1..65536 durable groups
 	Bytes    int           // at least GroupOptions.Bytes and at most 63 MiB
@@ -78,7 +79,7 @@ func (NativeClient) OpenGroupWriter(ctx context.Context, path string, expected u
 		"journalled": o.Journalled,
 	}
 	if c := o.Checkpoint; c != nil {
-		req["checkpoint"] = map[string]any{"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval, "incremental": o.Incremental, "parallel": c.Parallel}
+		req["checkpoint"] = map[string]any{"batches": c.Batches, "bytes": c.Bytes, "interval_ns": c.Interval, "incremental": o.Incremental, "parallel": c.Parallel, "packed": c.Packed}
 	}
 	_, err := native.DatabaseCall(context.Background(), req, &w.id)
 	if err != nil {
@@ -236,6 +237,7 @@ type GroupStats struct {
 	CodecNS         uint64 `json:"codec_ns"`
 	ObjectNS        uint64 `json:"object_ns"`
 	ObjectSyncNS    uint64 `json:"object_sync_ns"`
+	ObjectFiles     uint64 `json:"object_files"`
 	Objects         uint64 `json:"objects"`
 	ObjectBytes     uint64 `json:"object_bytes"`
 	VerifyNS        uint64 `json:"verify_ns"`

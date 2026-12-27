@@ -336,6 +336,7 @@ impl Writer<'_> {
                         cancel: &|| false,
                     };
                     let changed = writer.roots(other)?;
+                    writer.db.store.flush_objects()?;
                     Ok::<_, Error>((changed, writer.db.head.ranges))
                 })
                 .map_err(|_| Error::Unavailable)?;
