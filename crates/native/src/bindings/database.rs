@@ -109,6 +109,11 @@ pub(super) enum Action {
         #[serde(default)]
         records: Vec<Record>,
     },
+    LookupMany {
+        id: u64,
+        keys: Vec<indicis::Key>,
+        fields: Vec<String>,
+    },
     Lookup {
         id: u64,
         key: indicis::Key,
@@ -765,6 +770,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
             return register(host, None, Some(view), 1, revision);
         }
         Action::PageCache { id, .. }
+        | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
         | Action::ReadDiagnostics { id, .. }
         | Action::Read { id, .. }
@@ -973,6 +979,17 @@ fn unified(
             let stats = reader.page_stats().unwrap_or_default();
             drop(guard);
             host.reply(&stats)
+        }
+        Action::LookupMany { keys, fields, .. } => {
+            #[derive(Serialize)]
+            struct BatchReply {
+                generation: u64,
+                values: Vec<Option<indicis::Projection>>,
+            }
+            let values = reader.lookup_many_until(&keys, &fields, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            send_search(host, &BatchReply { generation, values })
         }
         Action::Lookup { key, fields, .. } => {
             let values = reader.lookup_until(&key, &fields, || cancelled(host))?;

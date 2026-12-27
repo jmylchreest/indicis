@@ -1327,59 +1327,61 @@ impl Matches<'_> {
 }
 
 impl<S: Storage> PagedReader<S> {
-    pub(in crate::engine::durable) fn lookup_key(
+    pub(in crate::engine::durable) fn lookup_batch(
         &mut self,
-        key: &crate::Key,
-        q: &Request,
+        batch: &mut super::super::unified::Lookup<'_>,
+        positions: Vec<usize>,
         cancel: &impl Fn() -> bool,
-    ) -> Result<Option<Map<String, crate::Value>>, Error> {
-        use super::super::{directory, ranges};
+    ) -> Result<(), Error> {
+        use super::super::{ranges, unified::wanted};
         let root = &self.db.head;
-        root.weights.check_query(q)?;
+        root.weights.check_query(batch.q)?;
         let store = &self.db.store;
-        let Some(dir) = ranges::locate_key(root, store, key, cancel)? else {
-            return Ok(None);
-        };
-        let mut stack = vec![dir];
-        let mut result = None;
-        let mut budget = 16 << 20;
-        while let Some(node) = stack.pop() {
-            if cancel() {
-                return Err(Error::Cancelled);
-            }
-            if node.tree {
-                stack.extend(
-                    directory::read_node(store, &node)?
-                        .into_iter()
-                        .map(|child| child.entry),
-                );
-                continue;
-            }
-            for block in directory::read(store, &node)? {
+        let keys = batch.keys;
+        ranges::locate_many(root, store, keys, positions, cancel, |dir, group| {
+            let targets = wanted(keys, group);
+            let mut stack = vec![dir];
+            while let Some(node) = stack.pop() {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                block.validate()?;
-                if !block.binary {
-                    return Err(Error::Invalid);
+                if node.tree {
+                    stack.extend(
+                        load_dir_node(store, &mut self.pages, &mut self.dirs, &node)?
+                            .into_iter()
+                            .map(|c| c.entry),
+                    );
+                    continue;
                 }
-                let bytes = self.pages.load(store, &block)?;
-                let page = Page::open(&bytes, block.count)?;
-                for (pos, row) in page.rows.iter().enumerate() {
-                    if (row.ns, row.id) == (key.namespace.as_str(), key.id.as_str()) {
-                        if result.is_some() {
-                            return Err(Error::Invalid);
-                        }
-                        let record = page
-                            .materialise_selected(&[pos])?
-                            .pop()
-                            .ok_or(Error::Invalid)?;
+                for block in load_dir(store, &mut self.pages, &mut self.dirs, &node)? {
+                    if cancel() {
+                        return Err(Error::Cancelled);
+                    }
+                    block.validate()?;
+                    if !block.binary {
+                        return Err(Error::Invalid);
+                    }
+                    let bytes = self.pages.load(store, &block)?;
+                    let page = Page::open(&bytes, block.count)?;
+                    let selected: Vec<_> = page
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, row)| targets.contains_key(&(row.ns, row.id)).then_some(i))
+                        .collect();
+                    if selected.is_empty() {
+                        continue;
+                    }
+                    for record in page.materialise_selected(&selected)? {
                         root.weights.check_record(&record)?;
-                        result = Some(record.project(q, &mut budget)?);
+                        let indices = targets
+                            .get(&(record.namespace.as_str(), record.id.as_str()))
+                            .ok_or(Error::Invalid)?;
+                        batch.project(&record, indices)?;
                     }
                 }
             }
-        }
-        Ok(result)
+            Ok(())
+        })
     }
 }

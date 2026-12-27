@@ -144,6 +144,9 @@ func TestStreamLeafRows(t *testing.T) {
 	}
 	if count != 200 {
 		t.Fatal(count)
+	}
+}
+
 func TestLookupProjection(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -167,6 +170,9 @@ func TestLookupProjection(t *testing.T) {
 	defer r.Close()
 	if _, err = CommitRanges(ctx, dir, gen, Changes{Delete: []Key{key}}); err != nil {
 		t.Fatal(err)
+	}
+	if v, n, e := r.LookupMany(ctx, []Key{key, {Namespace: "ns", ID: "missing"}, key}, []string{"text"}); e != nil || n != gen || len(v) != 3 || v[1] != nil || string(v[0]["text"]) != `"original"` || string(v[2]["text"]) != `"original"` {
+		t.Fatal(v, n, e)
 	}
 	if v, n, e := r.Lookup(ctx, key, []string{"text"}); e != nil || n != gen || string(v["text"]) != `"original"` {
 		t.Fatal(v, n, e)

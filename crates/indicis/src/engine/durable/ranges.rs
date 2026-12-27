@@ -560,37 +560,49 @@ pub(super) fn leaves_for<'a>(
     }))
 }
 
-// Walk just the authenticated path for a point read. A missing child is
-// absence. A missing object referenced by the path is a storage error.
-pub(super) fn locate_key(
+// Partition the request at each authenticated fork. A shared path is read once.
+pub(super) fn locate_many(
     root: &Manifest,
     store: &impl Storage,
-    key: &crate::Key,
+    keys: &[crate::Key],
+    positions: Vec<usize>,
     cancel: &impl Fn() -> bool,
-) -> Result<Option<directory::DirEntry>, Error> {
-    if root.version != 4
-        || key.namespace.is_empty()
-        || key.namespace.len() > 256
-        || key.id.is_empty()
-        || key.id.len() > 1024
-    {
+    mut visit: impl FnMut(directory::DirEntry, Vec<usize>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if root.version != 4 {
         return Err(Error::Invalid);
     }
-    let bits = hash(&key.namespace, &key.id);
-    let mut id = bits & (BASE - 1);
-    let mut next = root.ranges.get(&id).cloned();
-    while let Some(name) = next {
+    let bits = |i: usize| hash(&keys[i].namespace, &keys[i].id);
+    let mut groups = Map::<u64, Vec<usize>>::new();
+    for i in positions {
+        groups.entry(bits(i) & (BASE - 1)).or_default().push(i);
+    }
+    let mut stack: Vec<_> = groups
+        .into_iter()
+        .filter_map(|(id, v)| root.ranges.get(&id).map(|name| (id, name.clone(), v)))
+        .collect();
+    while let Some((id, name, v)) = stack.pop() {
         if cancel() {
             return Err(Error::Cancelled);
         }
         match parse(id, &name, &store.get(&name)?, root.summaries.is_some())? {
-            Node::Leaf { directory, .. } => return Ok(Some(directory)),
-            Node::Branch(mut pair) => {
-                let side = usize::from(bits & marker(id) != 0);
-                id = children(id)[side];
-                next = pair[side].take();
+            Node::Leaf { directory, .. } => visit(directory, v)?,
+            Node::Branch(pair) => {
+                let sides: (Vec<_>, Vec<_>) =
+                    v.into_iter().partition(|&i| bits(i) & marker(id) == 0);
+                for ((child, name), positions) in children(id)
+                    .into_iter()
+                    .zip(pair)
+                    .zip(<[_; 2]>::from(sides))
+                {
+                    if let Some(name) = name
+                        && !positions.is_empty()
+                    {
+                        stack.push((child, name, positions));
+                    }
+                }
             }
         }
     }
-    Ok(None)
+    Ok(())
 }

@@ -79,6 +79,7 @@ pub struct CollectionReader<S: Storage> {
     residency: Residency,
     allow: Allow,
     immutable: bool,
+    workspace: usize,
 }
 
 impl<S: Storage> CollectionReader<S> {
@@ -169,6 +170,7 @@ impl<S: Storage> CollectionReader<S> {
         };
         Ok(Self {
             inner,
+            workspace: options.workspace,
             residency: effective,
             immutable,
             allow,
@@ -319,7 +321,7 @@ impl<S: Storage> CollectionReader<S> {
 }
 
 impl<S: Storage> CollectionReader<S> {
-    /// Project a key directly from a paged v4 binary snapshot.
+    /// Project a key directly from a resident or paged v4 binary snapshot.
     ///
     /// Missing and unauthorised keys both return None. The projection uses
     /// the same field permissions as search. An empty projection tests existence.
@@ -333,21 +335,90 @@ impl<S: Storage> CollectionReader<S> {
         fields: &[String],
         cancel: impl Fn() -> bool,
     ) -> Result<Option<super::Map<String, crate::Value>>, Error> {
-        let Inner::Paged(reader) = &mut self.inner else {
-            return Err(Error::Invalid);
-        };
+        Ok(self
+            .lookup_many_until(std::slice::from_ref(key), fields, cancel)?
+            .pop()
+            .flatten())
+    }
+    /// Read in input order, including duplicates. Missing and denied rows return None.
+    /// # Errors
+    /// Rejects invalid keys, unavailable projections, cancellation, corruption or budget exhaustion.
+    pub fn lookup_many_until(
+        &mut self,
+        keys: &[crate::Key],
+        fields: &[String],
+        cancel: impl Fn() -> bool,
+    ) -> Result<Vec<Option<Projection>>, Error> {
         if cancel() {
             return Err(Error::Cancelled);
         }
-        if !(self.allow)(&key.namespace, &key.id) {
-            return Ok(None);
+        let mut budget = self
+            .workspace
+            .min(16 << 20)
+            .checked_sub(keys.len().saturating_mul(192))
+            .ok_or(Error::Limit)?;
+        let mut positions = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            if k.namespace.is_empty()
+                || k.namespace.len() > 256
+                || k.id.is_empty()
+                || k.id.len() > 1024
+            {
+                return Err(Error::Invalid);
+            }
+            if (self.allow)(&k.namespace, &k.id) {
+                positions.push(i);
+            }
         }
         let mut q = Request::literal("");
         q.select = fields.iter().cloned().collect();
-        let out = reader.lookup_key(key, &q, &cancel)?;
+        let mut output: Vec<_> = (0..keys.len()).map(|_| None).collect();
+        let mut batch = Lookup {
+            keys,
+            q: &q,
+            output: &mut output,
+            budget: &mut budget,
+        };
+        match &mut self.inner {
+            Inner::Paged(reader) => reader.lookup_batch(&mut batch, positions, &cancel)?,
+            Inner::Full { view, db } => {
+                view.lookup_batch(&db.head, &mut batch, positions, &cancel)?;
+            }
+        }
         if cancel() {
             return Err(Error::Cancelled);
         }
-        Ok(out)
+        Ok(output)
+    }
+}
+/// Authorised fields of a matched record.
+pub type Projection = super::Map<String, crate::Value>;
+pub(super) struct Lookup<'a> {
+    pub keys: &'a [crate::Key],
+    pub q: &'a Request,
+    pub output: &'a mut [Option<Projection>],
+    pub budget: &'a mut usize,
+}
+pub(super) fn wanted(
+    keys: &[crate::Key],
+    positions: Vec<usize>,
+) -> super::Map<(&str, &str), Vec<usize>> {
+    let mut map = super::Map::<_, Vec<_>>::new();
+    for i in positions {
+        map.entry((keys[i].namespace.as_str(), keys[i].id.as_str()))
+            .or_default()
+            .push(i);
+    }
+    map
+}
+impl Lookup<'_> {
+    pub fn project(&mut self, record: &crate::Record, indices: &[usize]) -> Result<(), Error> {
+        for &i in indices {
+            if self.output[i].is_some() {
+                return Err(Error::Invalid);
+            }
+            self.output[i] = Some(record.project(self.q, self.budget)?);
+        }
+        Ok(())
     }
 }

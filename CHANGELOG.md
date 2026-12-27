@@ -5,7 +5,7 @@
 ### Added
 
 - [Stream imports](docs/stream-import.md#tune-initial-leaf-size) can create smaller initial leaves to reduce bytes rewritten by scattered edits. Rust, Go and the CLI keep the existing default.
-- Lazy and budgeted readers can [project a record by key](docs/embedded.md#read-a-record-by-key) from a pinned v4 binary snapshot in Rust and Go.
+- Lazy, budgeted and full readers can [project records by key in batches](docs/embedded.md#read-a-record-by-key) from a pinned v4 binary snapshot in Rust and Go.
 - [Native builds](crates/native/README.md#ranked-storage-codecs) can opt into LZ4 and gzip with the `ranked-codecs` feature. Standalone builds keep their current default.
 
 - [Static readers](docs/static.md#query-input-and-errors) enforce analysed query budgets across Rust, Go and the browser. Browser queries report excessive input and fuzzy expansion with `RangeError`.

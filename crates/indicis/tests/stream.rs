@@ -211,3 +211,60 @@ fn lookup_checks_scope_and_selected_path() {
         Err(Error::Invalid)
     ));
 }
+
+#[test]
+fn grouped_lookup_parity() {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..200).map(|i| Ok(Record::new("n", i.to_string(), "demo")));
+    indicis::import_stream_with_leaf_rows(
+        dir.path(),
+        Weights::default(),
+        rows,
+        tmp.path(),
+        3,
+        || false,
+    )
+    .expect("import");
+    let keys = ["1", "2", "1", "missing", "17"].map(|id| Key {
+        namespace: "n".into(),
+        id: id.into(),
+    });
+    for residency in [
+        Residency::Lazy,
+        Residency::Budgeted,
+        Residency::Full,
+        Residency::Automatic,
+    ] {
+        let open = |workspace| {
+            CollectionReader::open(
+                FileStore::open_readonly(dir.path()).expect("store"),
+                OpenOptions {
+                    residency,
+                    budget: 1 << 20,
+                    workspace,
+                    ..OpenOptions::default()
+                },
+                |_, id| id != "2",
+            )
+            .expect("reader")
+        };
+        let mut reader = open(1 << 20);
+        let result = reader
+            .lookup_many_until(&keys, &[], || false)
+            .expect("batch");
+        assert_eq!(
+            result.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false, true, false, true]
+        );
+        assert!(matches!(
+            reader.lookup_many_until(&keys, &[], || true),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            open(32).lookup_many_until(&keys, &[], || false),
+            Err(Error::Limit)
+        ));
+    }
+}

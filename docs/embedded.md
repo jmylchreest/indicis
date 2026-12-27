@@ -412,7 +412,10 @@ Run `python3 benches/ranked.py --rows 100000 --runs 5` after the release build. 
 
 ## Read a record by key
 
-For binary v4 stores, use a lazy or budgeted collection reader.
+Use a lazy or budgeted reader for binary v4 stores, or a full reader.
+Use `lookup_many_until` in Rust or `LookupMany` in Go for a batch. Results
+retain input order and duplicates. The workspace covers the batch and all
+projected values together, with an upper limit of 16 MiB.
 Call `reader.lookup_until(&key, &fields, cancel)` in Rust or
 `values, generation, err := reader.Lookup(ctx, key, fields)` in Go.
 Go needs a native library with the `lookup` action and a

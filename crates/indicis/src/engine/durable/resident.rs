@@ -853,3 +853,45 @@ impl Database<super::FileStore> {
         })
     }
 }
+
+impl Resident {
+    pub(super) fn lookup_batch(
+        &self,
+        head: &super::Manifest,
+        batch: &mut super::unified::Lookup<'_>,
+        positions: Vec<usize>,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        self.weights.check_query(batch.q)?;
+        if self.lease.as_ref().is_some_and(|w| w.strong_count() == 0) {
+            return Err(Error::Expired);
+        }
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let slots: HashSet<_> = positions
+            .iter()
+            .map(|&i| head.route(&batch.keys[i].namespace, &batch.keys[i].id))
+            .collect();
+        let targets = super::unified::wanted(batch.keys, positions);
+        for part in self.parts.iter() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let chunk = &part.chunk;
+            // Database loading validates every record in a chunk against one route.
+            let first = chunk.row(0);
+            if !slots.contains(&head.route(first.namespace, first.id)) {
+                continue;
+            }
+            for (i, row) in chunk.rows.iter().enumerate() {
+                if let Some(indices) =
+                    targets.get(&(row.ns.get(&chunk.pool), row.id.get(&chunk.pool)))
+                {
+                    batch.project(&chunk.record(i), indices)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
