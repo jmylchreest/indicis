@@ -53,7 +53,7 @@ type CoverPage struct {
 
 // BuildCover writes a new immutable ordered index outside the store.
 func BuildCover(ctx context.Context, path, destination string, expected uint64, spec CoverFields) (string, error) {
-	return buildCover(ctx, path, destination, expected, spec, nil)
+	return buildCover(ctx, "build_cover", path, destination, expected, spec, nil)
 }
 
 // UpdateCover reuses unchanged roots from a retained generation and trusted cover.
@@ -61,14 +61,27 @@ func UpdateCover(ctx context.Context, path, destination string, expected uint64,
 	if generation == 0 || generation >= expected || previous == "" || !utf8.ValidString(previous) || len(digest) != 64 {
 		return "", ErrInvalid
 	}
-	return buildCover(ctx, path, destination, expected, spec, []any{generation, previous, digest})
+	return buildCover(ctx, "build_cover", path, destination, expected, spec, []any{generation, previous, digest})
 }
-func buildCover(ctx context.Context, path, destination string, expected uint64, spec CoverFields, previous []any) (string, error) {
+
+// BuildCompactCover writes a compact immutable ordered index outside the store.
+func BuildCompactCover(ctx context.Context, path, destination string, expected uint64, spec CoverFields) (string, error) {
+	return buildCover(ctx, "build_compact_cover", path, destination, expected, spec, nil)
+}
+
+// UpdateCompactCover reuses unchanged roots from a retained generation and trusted cover.
+func UpdateCompactCover(ctx context.Context, path, destination string, expected uint64, spec CoverFields, generation uint64, previous, digest string) (string, error) {
+	if generation == 0 || generation >= expected || previous == "" || !utf8.ValidString(previous) || len(digest) != 64 {
+		return "", ErrInvalid
+	}
+	return buildCover(ctx, "build_compact_cover", path, destination, expected, spec, []any{generation, previous, digest})
+}
+func buildCover(ctx context.Context, action string, path, destination string, expected uint64, spec CoverFields, previous []any) (string, error) {
 	if path == "" || destination == "" || !utf8.ValidString(path) || !utf8.ValidString(destination) || expected == 0 || !spec.valid() {
 		return "", ErrInvalid
 	}
 	var digest string
-	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "build_cover", "path": path, "expected": expected, "destination": destination, "cover": spec, "previous": previous}, &digest)
+	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": action, "path": path, "expected": expected, "destination": destination, "cover": spec, "previous": previous}, &digest)
 	return digest, err
 }
 

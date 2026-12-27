@@ -47,7 +47,17 @@ func BenchmarkOrderedProjection(b *testing.B) {
 		fields = []string{"line"}
 	}
 	spec := CoverFields{Label: "source", Number: "line", Select: fields}
-	digest, err := BuildCover(ctx, path, dst, gen, spec)
+	build := BuildCover
+	if os.Getenv("INDICIS_COMPACT") == "1" {
+		build = BuildCompactCover
+	}
+	started := time.Now()
+	digest, err := build(ctx, path, dst, gen, spec)
+	elapsed := time.Since(started)
+	if err != nil {
+		b.Fatal(err)
+	}
+	info, err := os.Stat(dst)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -117,6 +127,8 @@ func BenchmarkOrderedProjection(b *testing.B) {
 		b.StartTimer()
 	}
 	b.StopTimer()
+	b.ReportMetric(float64(info.Size()), "file-bytes")
+	b.ReportMetric(float64(elapsed.Microseconds())/1000, "ms/build")
 	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
 	b.ReportMetric(float64(times[b.N/2].Microseconds())/1000, "ms/p50")
 	b.ReportMetric(float64(times[(95*b.N-1)/100].Microseconds())/1000, "ms/p95")

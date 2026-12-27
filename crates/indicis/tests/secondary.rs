@@ -757,3 +757,82 @@ fn buffered_cover_crosses_windows_and_skips_unauthorised_rows() -> Result<(), Er
     ));
     Ok(())
 }
+
+#[test]
+fn compact_cover_matches_legacy_across_ties_and_label_runs() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..1100).map(|i| {
+        let mut r = Record::new("Ω", format!("{i:05}"), format!("雪 {i}"));
+        r.fields.insert(
+            "label".into(),
+            format!("library/very-long-path-{}", i / 550),
+        );
+        r.numbers.insert("line".into(), i / 7 - 20);
+        Ok(r)
+    });
+    indicis::import_stream(dir.path(), projected_schema(), rows, tmp.path(), || false)?;
+    let spec = indicis::CoverFields {
+        label: "label".into(),
+        number: "line".into(),
+        select: ["text".into(), "label".into(), "line".into()].into(),
+    };
+    let legacy_file = tmp.path().join("legacy");
+    let compact_file = tmp.path().join("compact");
+    let legacy_digest = indicis::build_cover(dir.path(), 1, &legacy_file, &spec, || false)?;
+    let compact_digest =
+        indicis::update_compact_cover(dir.path(), 1, &compact_file, &spec, None, || false)?;
+    assert!(
+        compact_file.metadata().expect("compact").len()
+            < legacy_file.metadata().expect("legacy").len()
+    );
+    let store = FileStore::open_readonly(dir.path())?;
+    let open = |path: &std::path::Path, digest: &str| {
+        indicis::CoverReader::open(&store, 1, path, &spec, digest, || false)
+    };
+    let old = open(&legacy_file, &legacy_digest)?;
+    let new = open(&compact_file, &compact_digest)?;
+    let query = indicis::CoverQuery {
+        label: "library/",
+        prefix: true,
+        from: -20,
+        through: 200,
+        scope: "v1",
+    };
+    let allow = |_: &str, id: &str| id != "00512";
+    assert_eq!(new.page(&query, None, 0, allow, || false)?.count, 1099);
+    let (mut left, mut right) = (None, None);
+    let mut total = 0;
+    loop {
+        let legacy_page = old.page(&query, left.as_ref(), 31, allow, || false)?;
+        let compact_page = new.page(&query, right.as_ref(), 31, allow, || false)?;
+        assert_eq!(
+            serde_json::to_value(legacy_page.hits).expect("legacy"),
+            serde_json::to_value(compact_page.hits).expect("compact")
+        );
+        total += compact_page.count;
+        assert_eq!(legacy_page.next.is_some(), compact_page.next.is_some());
+        if legacy_page.next.is_none() {
+            break;
+        }
+        assert!(matches!(
+            new.page(&query, legacy_page.next.as_ref(), 31, allow, || false),
+            Err(Error::Expired)
+        ));
+        left = legacy_page.next;
+        right = compact_page.next;
+    }
+    assert_eq!(total, 1099);
+    drop(new);
+    let mut bytes = std::fs::read(&compact_file).expect("read");
+    for i in [0, bytes.len() / 2, bytes.len() - 1] {
+        bytes[i] ^= 1;
+        std::fs::write(&compact_file, &bytes).expect("mutate");
+        assert!(matches!(
+            open(&compact_file, &compact_digest),
+            Err(Error::Invalid)
+        ));
+        bytes[i] ^= 1;
+    }
+    Ok(())
+}

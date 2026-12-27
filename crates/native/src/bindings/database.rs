@@ -145,6 +145,13 @@ pub(super) enum Action {
         path: String,
         rows: usize,
     },
+    BuildCompactCover {
+        previous: Option<(u64, String, String)>,
+        path: String,
+        expected: u64,
+        destination: String,
+        cover: indicis::CoverFields,
+    },
     BuildCover {
         previous: Option<(u64, String, String)>,
         path: String,
@@ -929,6 +936,22 @@ fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
             indicis::WalBudget { bytes, batches },
             || cancelled(host),
         )?),
+        Action::BuildCompactCover {
+            path,
+            expected,
+            destination,
+            cover,
+            previous,
+        } => host.reply(&indicis::update_compact_cover(
+            path.as_ref(),
+            expected,
+            destination.as_ref(),
+            &cover,
+            previous
+                .as_ref()
+                .map(|(n, file, digest)| (*n, file.as_ref(), digest.as_str())),
+            || cancelled(host),
+        )?),
         Action::BuildCover {
             path,
             expected,
@@ -1118,6 +1141,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CompactPacks { .. }
         | Action::ConfigurePages { .. }
         | Action::ConfigureBlockRows { .. }
+        | Action::BuildCompactCover { .. }
         | Action::BuildCover { .. }
         | Action::BuildShards { .. }
         | Action::AppendRanges { .. }
@@ -1138,9 +1162,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::VerifySnapshot { .. }
         | Action::OpenUnified(_)
         | Action::OpenSnapshot { .. }
-        | Action::OpenPaged { .. } => {
-            return Err(Error::Invalid);
-        }
+        | Action::OpenPaged { .. } => return Err(Error::Invalid),
         Action::GroupOpen(_)
         | Action::GroupCheckpoint(_)
         | Action::GroupBackground(_)

@@ -347,6 +347,10 @@ func TestCoverPages(t *testing.T) {
 		t.Fatal(e)
 	}
 	q := CoverQuery{Label: "dir/", Prefix: true, Through: 5, Limit: 2, Scope: "v1"}
+	compact, e := BuildCompactCover(ctx, path, dst+".compact", 2, spec)
+	if e != nil {
+		t.Fatal(e)
+	}
 	first, e := r.ReadCover(ctx, q)
 	if e != nil || len(first.Hits) != 2 || first.Hits[0].ID != "z" {
 		t.Fatal(first, e)
@@ -370,12 +374,24 @@ func TestCoverPages(t *testing.T) {
 	if _, e = CommitRanges(ctx, path, 2, Changes{Delete: []Key{{Namespace: first.Hits[0].Namespace, ID: first.Hits[0].ID}}}); e != nil {
 		t.Fatal(e)
 	}
+	updated, err := UpdateCompactCover(ctx, path, dst+".updated", 3, spec, 2, dst, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := BuildCompactCover(ctx, path, dst+".rebuilt", 3, spec)
+	if err != nil || updated != rebuilt {
+		t.Fatal(err, updated, rebuilt)
+	}
+	converted, err := UpdateCover(ctx, path, dst+".converted", 3, spec, 2, dst+".compact", compact)
+	if err != nil {
+		t.Fatal(err)
+	}
 	next, e := UpdateCover(ctx, path, dst+".next", 3, spec, 2, dst, digest)
 	if e != nil {
 		t.Fatal(e)
 	}
 	fresh, e := BuildCover(ctx, path, dst+".fresh", 3, spec)
-	if e != nil || next != fresh {
+	if e != nil || next != fresh || next != converted {
 		t.Fatal(e, next, fresh)
 	}
 	current, err := OpenSnapshot(ctx, path, 3, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20})

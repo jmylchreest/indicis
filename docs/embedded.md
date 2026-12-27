@@ -1004,3 +1004,28 @@ The reader still transfers the entire attached projection. Use a narrow cover to
 Replay the same queries and edits against copies of the same generation with different block row limits and page settings. Check result parity before passing the totals to Go's RecommendLayout. Use the number of qualifying candidates and the number of rows examined across the entire replay, counting repeated visits. Record decoder bytes, locator reads in bytes, rewritten bytes and measured peak memory in the same units. A sample with no locator has zero locator bytes.
 
 The calculation gives a byte of rewriting the same weight as a byte of reading or decoding. Replay operations in representative proportions. The result reports candidates per examined row and favours fewer examined rows when byte costs tie. It cannot predict sync delays, caching or tail latency. Check those separately before applying ConfigureBlockRows and ConfigurePages. Existing layouts and explicit overrides stay unchanged.
+
+### Compact ordered covers
+
+Use `indicis::update_compact_cover(path, generation, destination, &spec, None, cancel)`
+in Rust or `BuildCompactCover(ctx, path, destination, generation, spec)` in Go.
+A compact view is a standalone immutable file. Keep the returned digest with
+the matching generation and specification. Authenticate that metadata before
+opening the view. Attach it using the same API as an ordinary cover.
+
+ICOV0002 keeps a fixed offset entry per row. It stores the ordering number
+as a signed little-endian integer. Repeated labels point directly to the
+first label of their sorted run. The reader caches the current label during
+a scan. Keys remain independently addressable, so a count can skip every
+projection. A cold lookup may need extra reads for the shared label.
+
+Projected cells follow the sorted set of selected field names. Missing
+fields, repeated labels and inline strings have separate tags. Other
+values retain their JSON representation. Page budgets use the original
+JSON length so the smaller file cannot admit a larger logical response.
+
+Upgrade all readers before distributing ICOV0002. Existing BuildCover and
+update_cover calls continue to write ICOV0001. Both update paths can reuse
+either prior format. In Go use UpdateCompactCover to keep compact output.
+To migrate back, rebuild with the original writer. Reattach with the new
+digest and restart pagination. Keep earlier files until readers release them.

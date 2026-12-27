@@ -9,6 +9,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod compact;
 const MAGIC: &[u8] = b"ICOV0001";
 
 /// A scalar label followed by a signed scalar sort key and namespace/ID.
@@ -55,6 +56,7 @@ pub struct CoverHit {
 }
 /// Host-owned immutable covering file. Reopen on generation or policy change.
 pub struct CoverReader {
+    names: Option<Vec<String>>,
     label: String,
     number: String,
     file: File,
@@ -114,6 +116,32 @@ pub fn update_cover(
     previous: Option<(u64, &Path, &str)>,
     cancel: impl Fn() -> bool,
 ) -> Result<String, Error> {
+    update_cover_format(path, expected, destination, spec, previous, false, cancel)
+}
+
+/// Build a compact ordered view. Older readers reject this format.
+/// The optional prior view can use either encoding.
+/// # Errors
+/// As for [`update_cover`].
+pub fn update_compact_cover(
+    path: &Path,
+    expected: u64,
+    destination: &Path,
+    spec: &CoverFields,
+    previous: Option<(u64, &Path, &str)>,
+    cancel: impl Fn() -> bool,
+) -> Result<String, Error> {
+    update_cover_format(path, expected, destination, spec, previous, true, cancel)
+}
+fn update_cover_format(
+    path: &Path,
+    expected: u64,
+    destination: &Path,
+    spec: &CoverFields,
+    previous: Option<(u64, &Path, &str)>,
+    compact: bool,
+    cancel: impl Fn() -> bool,
+) -> Result<String, Error> {
     let store = FileStore::open(path)?;
     if store.latest_generation()? != expected {
         return Err(Error::Expired);
@@ -152,11 +180,14 @@ pub fn update_cover(
             }
             let (key, pos, len) = reader.scan_key(i, &mut scan)?;
             if reused.contains(&(super::routing::hash(&key.2, &key.3) & 31)) {
-                let data = scan
-                    .data
-                    .read(&reader.file, pos, len, reader.table)?
-                    .to_vec();
-                let bytes = key.0.len() + key.2.len() + key.3.len() + len;
+                let raw = scan.data.read(&reader.file, pos, len, reader.table)?;
+                let data = if let Some(names) = &reader.names {
+                    serde_json::to_vec(&compact::decode(raw, names, &key.0, &mut (64 << 20))?)
+                        .map_err(io)?
+                } else {
+                    raw.to_vec()
+                };
+                let bytes = key.0.len() + key.2.len() + key.3.len() + data.len();
                 sort.push(
                     (key, String::from_utf8(data).map_err(|_| Error::Invalid)?),
                     bytes,
@@ -205,6 +236,9 @@ pub fn update_cover(
         dir,
         destination,
         binding(&store, expected, spec)?,
+        compact
+            .then(|| spec.select.iter().cloned().collect::<Vec<_>>())
+            .as_deref(),
         &cancel,
     )
 }
@@ -213,11 +247,13 @@ fn write_cover(
     dir: &Path,
     destination: &Path,
     mut digest: Sha256,
+    names: Option<&[String]>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<String, Error> {
     let mut output = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
     let mut table = tempfile::tempfile_in(dir).map_err(io)?;
     let mut pos = 0u64;
+    let mut labels = compact::Labels::default();
     {
         let mut data = std::io::BufWriter::new(&mut output);
         let mut offsets = std::io::BufWriter::new(&mut table);
@@ -226,12 +262,19 @@ fn write_cover(
                 return Err(Error::Cancelled);
             }
             let (key, value) = item?;
-            let key = serde_json::to_vec(&key).map_err(io)?;
+            let (key, value) = if let Some(names) = names {
+                (
+                    labels.encode(pos, &key)?,
+                    compact::encode(&value, names, &key.0)?,
+                )
+            } else {
+                (serde_json::to_vec(&key).map_err(io)?, value.into_bytes())
+            };
             if key.len() + value.len() > 64 << 20 {
                 return Err(Error::Limit);
             }
             offsets.write_all(&pos.to_le_bytes()).map_err(io)?;
-            for bytes in [&key[..], value.as_bytes()] {
+            for bytes in [&key[..], &value[..]] {
                 data.write_all(bytes).map_err(io)?;
                 digest.update(bytes);
                 pos = pos.checked_add(bytes.len() as u64).ok_or(Error::Limit)?;
@@ -254,7 +297,12 @@ fn write_cover(
         output.write_all(&buffer[..n]).map_err(io)?;
         digest.update(&buffer[..n]);
     }
-    for bytes in [&pos.to_le_bytes()[..], MAGIC] {
+    let magic = if names.is_some() {
+        compact::MAGIC
+    } else {
+        MAGIC
+    };
+    for bytes in [&pos.to_le_bytes()[..], magic] {
         output.write_all(bytes).map_err(io)?;
         digest.update(bytes);
     }
@@ -307,6 +355,7 @@ impl Window {
 }
 #[derive(Default)]
 struct Scan {
+    labels: compact::Labels,
     offsets: Window,
     data: Window,
 }
@@ -363,10 +412,16 @@ impl CoverReader {
         let mut footer = [0; 16];
         pack::read(&file, end, &mut footer)?;
         let table = u64::from_le_bytes(footer[..8].try_into().map_err(io)?);
-        if &footer[8..] != MAGIC || table > end || !(end - table).is_multiple_of(24) {
+        let names = match &footer[8..] {
+            compact::MAGIC => Some(spec.select.iter().cloned().collect()),
+            MAGIC => None,
+            _ => return Err(Error::Invalid),
+        };
+        if table > end || !(end - table).is_multiple_of(24) {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            names,
             label: spec.label.clone(),
             number: spec.number.clone(),
             file,
@@ -439,7 +494,11 @@ impl CoverReader {
             self.table,
         )?;
         Ok((
-            serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?,
+            if self.names.is_some() {
+                scan.labels.decode(start, bytes, &self.file)?
+            } else {
+                serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?
+            },
             mid,
             usize::try_from(end - mid).map_err(io)?,
         ))
@@ -508,10 +567,17 @@ impl CoverReader {
                     break;
                 }
                 budget = budget
-                    .checked_sub(len + namespace.len() + id.len() + 128)
+                    .checked_sub(namespace.len() + id.len() + 128)
                     .ok_or(Error::Limit)?;
+                if self.names.is_none() {
+                    budget = budget.checked_sub(len).ok_or(Error::Limit)?;
+                }
                 let bytes = scan.data.read(&self.file, pos, len, self.table)?;
-                let fields = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+                let fields = if let Some(names) = &self.names {
+                    compact::decode(bytes, names, &label, &mut budget)?
+                } else {
+                    serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?
+                };
                 page.hits.push(CoverHit {
                     namespace,
                     id,

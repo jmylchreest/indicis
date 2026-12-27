@@ -4,6 +4,8 @@
 
 ### Added
 
+- Rust and Go can build [compact ordered covers](docs/embedded.md#compact-ordered-covers) with direct key access and shared labels. Existing writers keep their original format.
+
 - Go callers can [compare measured block and page layouts](docs/embedded.md#comparing-layouts) under a memory budget.
 
 - Go readers can [decode ordered scalar columns](docs/embedded.md#ordered-scalar-columns) without constructing a field map per hit.
