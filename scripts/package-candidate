@@ -23,6 +23,22 @@ cp "target/package/$name.crate" "$dest/"
 git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md docs/embedded.md | tar -x -C "$dest"
 cp docs/candidate.md "$dest/README.md"
 printf '%s\n' "$revision" >"$dest/REVISION"
+# Keep links to shipped files offline. Pin other references to the source tree.
+python3 - "$dest" "$revision" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+root = Path(sys.argv[1])
+for doc in root.rglob("*.md"):
+    def link(match):
+        path, fragment = match.groups()
+        target = (doc.parent / path).resolve()
+        if target.exists() and target.is_relative_to(root):
+            return match[0]
+        relative = target.relative_to(root)
+        return f"](https://github.com/jmylchreest/indicis/blob/{sys.argv[2]}/{relative}{fragment or ''})"
+    doc.write_text(re.sub(r"\]\(([^)# :]+)(#[^)]*)?\)", link, doc.read_text()))
+PYTHON
 cd "$dest"
 printf 'go 1.22\n\nuse ./go\nuse ./embed/go\n' >go.work
 for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do

@@ -10,6 +10,15 @@ verify = runpy.run_path("scripts/verify-native.py")["verify"]
 
 
 class ReleaseChecks(unittest.TestCase):
+    def test_release_version(self):
+        import textwrap
+        workflow = Path(".github/workflows/publish-native-libs.yml").read_text()
+        guard = textwrap.dedent(workflow.split("run: |\n", 1)[1].split("\n      - ", 1)[0])
+        for version in ["v0.3.0", "v0.3.0-rc.2", "v12.15.20-rc.12", "v0.3.0-rc.0", "v01.2.3",
+                        "v0.3.0-rc.01", "v0.3.0-rc", "v0.3.0\nother", "v0.3.0+build"]:
+            result = subprocess.run(["bash", "-c", guard], env={"VERSION": version}, capture_output=True)
+            self.assertEqual(result.returncode == 0, version in {"v0.3.0", "v0.3.0-rc.2", "v12.15.20-rc.12"}, version)
+
     def test_archive_mismatch(self):
         import hashlib
         import json
