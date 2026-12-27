@@ -123,8 +123,27 @@ struct Block {
 fn gram(w: &[u8]) -> usize {
     w.iter().fold(0usize, |h, &b| h * 257 + usize::from(b)) % 16384
 }
+// Compare whole chunks so unrelated texts need just one comparison.
+// A partial final chunk is cheap enough to rescan.
+fn shared_bytes(left: &[u8], right: &[u8]) -> usize {
+    left.as_chunks::<8>()
+        .0
+        .iter()
+        .zip(right.as_chunks::<8>().0)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * 8
+}
+
+// The first two bytes before a change can start a new trigram. Skip
+// only windows wholly contained in the previously indexed prefix.
+fn new_trigrams<'a>(previous: &[u8], next: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let skip = shared_bytes(previous, next).saturating_sub(2);
+    next[skip..].windows(3)
+}
 fn fingerprint<'a>(rows: impl Iterator<Item = &'a Record>, weights: &Weights) -> Vec<u64> {
     let mut bits = vec![0; 256];
+    let mut previous: &[u8] = &[];
     for row in rows {
         for key in weights.fields.keys() {
             if let Some(value) = if key == "text" {
@@ -132,10 +151,11 @@ fn fingerprint<'a>(rows: impl Iterator<Item = &'a Record>, weights: &Weights) ->
             } else {
                 row.fields.get(key)
             } {
-                for w in value.as_bytes().windows(3) {
+                for w in new_trigrams(previous, value.as_bytes()) {
                     let bit = gram(w);
                     bits[bit / 64] |= 1 << (bit % 64);
                 }
+                previous = value.as_bytes();
             }
         }
     }
@@ -1424,6 +1444,24 @@ impl Cache {
 #[cfg(test)]
 mod legacy {
     use super::*;
+    #[test]
+    fn trigram_union_includes_every_boundary_window() {
+        let a = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        for n in 0..=a.len() {
+            for end in [b"".as_slice(), b"Z", b"XYZ"] {
+                let b = [&a[..n], end].concat();
+                let got = a
+                    .windows(3)
+                    .chain(new_trigrams(a, &b))
+                    .collect::<std::collections::BTreeSet<_>>();
+                let want = a
+                    .windows(3)
+                    .chain(b.windows(3))
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(got, want);
+            }
+        }
+    }
     #[test]
     fn split_chunk_at_row_boundary() {
         let dir = tempfile::tempdir().expect("directory");
