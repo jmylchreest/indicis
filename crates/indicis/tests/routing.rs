@@ -748,3 +748,67 @@ fn selective_routing_reuses_only_verified_paths_within_auxiliary_limits() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn point_and_batch_lookups_share_budgeted_routes() -> Result<(), Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::import_stream_with_leaf_rows(
+        dir.path(),
+        Weights::default(),
+        records().into_iter().map(Ok),
+        tmp.path(),
+        16,
+        || false,
+    )?;
+    let reads = Arc::new(AtomicUsize::default());
+    let mut reader = CollectionReader::open(
+        RouteCounter(FileStore::open_readonly(dir.path())?, reads.clone()),
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 4 << 20,
+            ..OpenOptions::default()
+        },
+        |_, id| id != "0007",
+    )?;
+    let key = |id: &str| Key {
+        namespace: "ns".into(),
+        id: id.into(),
+    };
+    let keys = [
+        key("0001"),
+        key("0007"),
+        key("missing"),
+        key("0001"),
+        key("1123"),
+    ];
+    let fields = [];
+    reads.store(0, Ordering::Relaxed);
+    let expected = serde_json::json!([{}, null, null, {}, {}]);
+    let batch = |reader: &mut CollectionReader<RouteCounter>| -> Result<_, Error> {
+        Ok(serde_json::json!(reader.lookup_many_until(
+            &keys,
+            &fields,
+            || false
+        )?))
+    };
+    assert_eq!(batch(&mut reader)?, expected);
+    let cold = reads.swap(0, Ordering::Relaxed);
+    assert!(cold > 0);
+    assert_eq!(
+        serde_json::json!(reader.lookup_until(&keys[0], &fields, || false)?),
+        expected[0]
+    );
+    assert_eq!(batch(&mut reader)?, expected);
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 0, "cold reads {cold}");
+    reader.limit_pages(4 << 20, 0)?;
+    for _ in 0..2 {
+        assert_eq!(batch(&mut reader)?, expected);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), cold);
+    }
+    Ok(())
+}

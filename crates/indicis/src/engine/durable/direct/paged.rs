@@ -1861,7 +1861,10 @@ impl<S: Storage> PagedReader<S> {
         root.weights.check_query(batch.q)?;
         let store = &self.db.store;
         let keys = batch.keys;
-        ranges::locate_many(root, store, keys, positions, cancel, |dir, group| {
+        let mut walk = ranges::LookupWalk::new(root, keys, positions)?;
+        while let Some((dir, group)) = walk.next(cancel, |id, name| {
+            load_route(&self.db, &mut self.pages, id, name, true)
+        })? {
             let targets = wanted(keys, group);
             let tag = if targets.len() == 1 {
                 targets.keys().next().map(|&(ns, id)| key_tag(ns, id))
@@ -1931,8 +1934,8 @@ impl<S: Storage> PagedReader<S> {
                     }
                 }
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 
