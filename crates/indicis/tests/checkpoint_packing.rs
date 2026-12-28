@@ -178,7 +178,7 @@ fn corrupt_staged_pack_blocks_recovery_until_repaired() -> Result<(), Error> {
         .list()?
         .into_iter()
         .find(|n| {
-            n.starts_with("block-")
+            n.starts_with("bundle-")
                 && fs::read(path.join(n))
                     .expect("read")
                     .starts_with(b"IOBJ0001")

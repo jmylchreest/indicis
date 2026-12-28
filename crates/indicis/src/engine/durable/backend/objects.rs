@@ -1,5 +1,7 @@
-//! Each logical name links to one bounded, synced pack. Existing reachability
-//! and reader leases protect its inode through the final surviving name.
+//! Immutable checkpoint packs and the portable object directory.
+pub(super) mod catalog;
+use crate::engine::durable::{Digest, Sha256};
+use catalog::{Changes, Extent};
 mod compact;
 use super::{Error, File, FileStore, Read, Zeroizing, fs, io};
 use crate::engine::durable::{directory, pack, ranges, valid_block};
@@ -28,6 +30,7 @@ pub(super) fn member(file: File, name: &str) -> Result<Zeroizing<Vec<u8>>, Error
 
 #[derive(Default)]
 pub(super) struct Batch {
+    changes: Changes,
     entries: Vec<(String, Zeroizing<Vec<u8>>)>,
     bytes: usize,
 }
@@ -38,27 +41,13 @@ impl Batch {
 }
 
 impl FileStore {
-    // Probe the actual volume before admitting edits. Network and removable
-    // volumes can differ from the platform's usual hard-link support.
-    pub(in crate::engine::durable) fn check_object_links(&self) -> Result<(), Error> {
-        if !cfg!(any(unix, windows)) {
-            return Err(Error::Unavailable);
-        }
-        let probe = tempfile::tempdir_in(&self.root).map_err(io)?;
-        let original = probe.path().join("a");
-        File::create(&original).map_err(io)?;
-        fs::hard_link(original, probe.path().join("b")).map_err(io)?;
-        probe.close().map_err(io)
-    }
-
     pub(super) fn buffer_object(&mut self, name: &str, data: &[u8]) -> Result<(), Error> {
         let batch = self.pending.as_ref().ok_or(Error::Invalid)?;
         if batch.get(name).is_some() {
             return Err(Error::AlreadyExists);
         }
         if batch.entries.len() == COUNT || batch.bytes + data.len() > MAX_BYTES {
-            self.flush_objects()?;
-            self.pending = Some(Box::default());
+            self.seal()?;
         }
         let batch = self.pending.as_mut().ok_or(Error::Invalid)?;
         batch
@@ -69,35 +58,114 @@ impl FileStore {
     }
 
     pub(in crate::engine::durable) fn flush_objects(&mut self) -> Result<(), Error> {
-        let Some(batch) = self.pending.take() else {
+        self.seal()?;
+        if let Some(batch) = self.pending.take() {
+            catalog::apply(self, batch.changes)?;
+        }
+        Ok(())
+    }
+    fn seal(&mut self) -> Result<(), Error> {
+        let Some(mut batch) = self.pending.take() else {
             return Ok(());
         };
-        let Some((first, _)) = batch.entries.first() else {
-            return Ok(());
-        };
+        if !batch.entries.is_empty() {
+            let rows: Vec<_> = batch
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_slice()))
+                .collect();
+            self.install_pack(&rows, &mut batch.changes, &|| false)?;
+            batch.entries.clear();
+            batch.bytes = 0;
+        }
+        if batch.changes.len() >= 2048 {
+            catalog::apply(self, std::mem::take(&mut batch.changes))?;
+        }
+        self.pending = Some(batch);
+        Ok(())
+    }
+    fn install_pack(
+        &self,
+        rows: &[(String, &[u8])],
+        changes: &mut Changes,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), Error> {
         let start = Instant::now();
         let mut writer = pack::Writer::new(&self.root, MAGIC)?;
-        for (name, data) in &batch.entries {
+        for (name, data) in rows {
             if !writer.append(name, data)? {
                 return Err(Error::Invalid);
             }
         }
-        let file = writer.finish(&|| false)?;
+        let file = writer.finish(cancel)?;
+        let mut hash = Sha256::new();
+        let mut data = Zeroizing::new(vec![
+            0;
+            usize::try_from(
+                file.as_file().metadata().map_err(io)?.len()
+            )
+            .map_err(io)?
+        ]);
+        pack::read(file.as_file(), 0, &mut data)?;
+        hash.update(&data);
+        let id = hash.finalize().into();
+        let mut offset = 8;
+        for (name, bytes) in rows {
+            let len = u32::try_from(bytes.len()).map_err(io)?;
+            changes.insert(
+                catalog::key(name)?,
+                Some(Extent {
+                    id,
+                    start: offset,
+                    len,
+                }),
+            );
+            offset += len;
+        }
         let elapsed = self.sync_file(file.as_file(), "objects")?;
-        // An interruption can leave a subset of the links. Each member is
-        // already durable and independently verified on retry.
-        let path = self.path(first)?;
-        crate::install::new_file(file, &path).map_err(io)?;
-        for (name, _) in &batch.entries[1..] {
-            fs::hard_link(&path, self.path(name)?).map_err(io)?;
+        let path = self.root.join(crate::digest_path("bundle-", &id, ""));
+        if let Err(e) = crate::install::new_file(file, &path) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(io(e));
+            }
+            let mut existing = Zeroizing::new(Vec::new());
+            File::open(path)
+                .map_err(io)?
+                .take(data.len() as u64 + 1)
+                .read_to_end(&mut existing)
+                .map_err(io)?;
+            if data != existing {
+                return Err(Error::Invalid);
+            }
         }
         if let Some(m) = &self.monitor {
-            m.installed(start, elapsed, batch.bytes, batch.entries.len() as u64);
+            m.installed(start, elapsed, offset as usize - 8, rows.len() as u64);
         }
         Ok(())
     }
+    pub(super) fn extent(&self, name: &str) -> Result<Option<Extent>, Error> {
+        if !eligible(name) {
+            return Ok(None);
+        }
+        if let Some(batch) = &self.pending
+            && let Some(e) = batch.changes.get(&catalog::key(name)?)
+        {
+            return Ok(*e);
+        }
+        catalog::lookup(self, name)
+    }
+    pub(super) fn read_member(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        for _ in 0..3 {
+            let e = self.extent(name)?.ok_or(Error::Unavailable)?;
+            match File::open(self.root.join(e.file())) {
+                Ok(f) => return e.read(&f, name),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(io(err)),
+            }
+        }
+        Err(Error::Unavailable)
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,49 +206,44 @@ mod tests {
         }
         vector.extend(15u64.to_le_bytes());
         vector.extend(b"IPACK001");
-        assert_eq!(fs::read(store.path(&a)?).expect("pack"), vector);
+        let path = store.root.join(store.extent(&a)?.expect("extent").file());
+        assert_eq!(fs::read(&path).expect("pack"), vector);
         assert_eq!(store.size(&b)?, 4);
+        assert!(!store.path(&a)?.exists() && !store.path(&b)?.exists());
         let mut forged = vector.clone();
         forged[8] ^= 1;
-        let forged_digest = Sha256::digest(&forged[8..11]);
-        let entry = forged[15..175]
-            .as_chunks_mut::<80>()
-            .0
-            .iter_mut()
-            .find(|row| row[32] == 8)
-            .expect("entry");
-        entry[48..].copy_from_slice(&forged_digest);
-        fs::write(store.path(&a)?, forged).expect("replace digest");
-        assert!(store.get(&a).is_err());
-        vector[8] ^= 1;
-        fs::write(store.path(&b)?, &vector).expect("damage");
+        fs::write(&path, forged).expect("damage");
         assert!(store.get(&a).is_err());
         assert_eq!(store.get(&b)?.as_slice(), b"defg");
         store.remove(&a)?;
+        assert!(store.get(&a).is_err());
         assert_eq!(store.get(&b)?.as_slice(), b"defg");
-        fs::write(store.path(&b)?, &vector[..30]).expect("truncate");
+        fs::write(path, &vector[..9]).expect("truncate");
         assert!(store.get(&b).is_err());
         Ok(())
     }
 
     #[test]
-    fn incomplete_links_reuse_only_installed_members() -> Result<(), Error> {
-        let dir = tempfile::tempdir().expect("store");
+    fn interrupted_directory_publication_reuses_durable_pack() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("temp");
         let mut store = staging(dir.path())?;
         let a = object(b"first");
-        let b = object(b"last");
         store.create(&a, b"first")?;
-        store.create(&b, b"last")?;
-        fs::create_dir(store.path(&b)?).expect("block second link");
-        assert!(store.finish_objects(true).is_err());
-        fs::remove_dir(store.path(&b)?).expect("unblock");
+        store.seal()?;
         drop(store);
         let mut retry = staging(dir.path())?;
-        assert_eq!(retry.create(&a, b"first"), Err(Error::AlreadyExists));
-        assert_eq!(retry.get(&a)?.as_slice(), b"first");
-        retry.create(&b, b"last")?;
+        assert!(!retry.contains(&a)?);
+        retry.create(&a, b"first")?;
         retry.finish_objects(true)?;
-        assert_eq!(retry.get(&b)?.as_slice(), b"last");
+        assert_eq!(retry.get(&a)?.as_slice(), b"first");
+        assert_eq!(
+            retry
+                .list()?
+                .iter()
+                .filter(|n| n.starts_with("bundle-"))
+                .count(),
+            1
+        );
         Ok(())
     }
 
@@ -198,11 +261,52 @@ mod tests {
             let name = object(&data);
             assert_eq!(*store.get(&name)?, data);
             assert_eq!(store.size(&name)?, len as u64);
-            assert_eq!(
-                packed(&mut File::open(store.path(&name)?).expect("object"))?,
-                len <= MAX_BYTES
-            );
+            assert_eq!(store.extent(&name)?.is_some(), len <= MAX_BYTES);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn split_reopen_and_collect_without_link_identity() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut store = staging(dir.path())?;
+        for n in 0..2100u32 {
+            let bytes = n.to_le_bytes();
+            store.create(&object(&bytes), &bytes)?;
+        }
+        store.finish_objects(true)?;
+        drop(store);
+        let mut store = FileStore::open(dir.path())?;
+        assert_eq!(
+            fs::read(dir.path().join("locator-")).map_err(io)?,
+            b"IFAN0001"
+        );
+        let mut retired = Vec::new();
+        for n in 0..2100u32 {
+            let bytes = n.to_le_bytes();
+            let name = object(&bytes);
+            assert_eq!(store.get(&name)?.as_slice(), bytes);
+            if n < 2048 {
+                retired.push(name);
+            }
+        }
+        store.retire(&[], &retired)?;
+        assert_eq!(
+            store
+                .list()?
+                .iter()
+                .filter(|n| n.starts_with("bundle-"))
+                .count(),
+            2
+        );
+        assert!(store.get(&retired[0]).is_err());
+        assert_eq!(
+            store.get(&object(&2099u32.to_le_bytes()))?.as_slice(),
+            2099u32.to_le_bytes()
+        );
+        fs::write(dir.path().join("locator-0"), b"truncated").map_err(io)?;
+        assert!(store.list().is_err());
+        assert!(catalog::sweep(&store).is_err());
         Ok(())
     }
 }

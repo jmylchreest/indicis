@@ -122,7 +122,7 @@ pub struct GroupWriter {
 pub struct CheckpointLayout {
     /// Split independent top-level ranges between two workers.
     pub parallel: bool,
-    /// Bundle small immutable objects using hard links on a private volume.
+    /// Bundle small immutable objects in portable, indexed files.
     pub packed: bool,
 }
 impl GroupWriter {
@@ -191,7 +191,7 @@ impl GroupWriter {
     }
 
     /// Configure checkpoint construction. Packed stores require compatible
-    /// readers and a filesystem supporting hard links. The incremental option
+    /// readers. The incremental option
     /// has the same contract as [`Self::open_incremental`].
     /// # Errors
     /// Rejects non-checkpoint policies and all errors of [`Self::open`].
@@ -317,9 +317,6 @@ impl GroupWriter {
         let head = super::super::decode_root(&store.get(&generation(expected))?, expected)?;
         if head.version != 4 || store.base.is_some() {
             return Err(Error::Unavailable);
-        }
-        if layout.packed {
-            store.check_object_links()?;
         }
         if verification == Verification::Incremental {
             super::super::snapshot::verify_pending(store.share()?, head.clone(), None, &|| false)?;

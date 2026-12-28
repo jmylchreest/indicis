@@ -130,6 +130,10 @@ pub(super) fn valid_dir(name: &str) -> bool {
 
 fn parse_digest(name: &str) -> Result<[u8; 32], Error> {
     let hex = name.strip_prefix("block-").ok_or(Error::Invalid)?;
+    parse_hex(hex)
+}
+
+pub(super) fn parse_hex(hex: &str) -> Result<[u8; 32], Error> {
     if hex.len() != 64 {
         return Err(Error::Invalid);
     }
@@ -234,17 +238,7 @@ pub(super) fn encode(
 
 fn parse_dir_digest(name: &str) -> Result<[u8; 32], Error> {
     let hex = name.strip_prefix("dir-").ok_or(Error::Invalid)?;
-    if hex.len() != 64 {
-        return Err(Error::Invalid);
-    }
-    let mut out = [0u8; 32];
-    let bytes = hex.as_bytes();
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
+    parse_hex(hex)
 }
 
 /// Encode a non-empty list of child directory nodes into an `IDRN` v1 internal node.

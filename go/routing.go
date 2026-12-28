@@ -128,7 +128,7 @@ func LogRanges(ctx context.Context, path string, expected uint64, changes Change
 }
 
 // PackCompaction reports file lengths for the selected packs. External
-// hard links or open readers can keep the original files allocated.
+// copies and open readers can keep the original files allocated.
 type PackCompaction struct {
 	Packs       uint64 `json:"packs"`
 	Members     uint64 `json:"members"`

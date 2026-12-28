@@ -7,6 +7,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod objects;
+use objects::catalog;
 pub use objects::{PackCompaction, PackCompactionStep, compact_packs, compact_packs_step};
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
@@ -122,6 +123,7 @@ impl Drop for ReaderLease {
 
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
+    catalog: Arc<std::sync::Mutex<()>>,
     pub(super) monitor: Option<Arc<super::ranges::Monitor>>,
     pub(super) pack: Option<Arc<super::pack::Pack>>,
     pub(super) root: PathBuf,
@@ -149,6 +151,7 @@ impl FileStore {
             None => None,
         };
         Ok(Self {
+            catalog: self.catalog.clone(),
             root: self.root.clone(),
             pack: self.pack.clone(),
             base: self.base.clone(),
@@ -170,7 +173,13 @@ impl FileStore {
         self.path(name)
     }
     pub(super) fn size(&self, name: &str) -> Result<u64, Error> {
-        let m = fs::symlink_metadata(self.read_path(name)?).map_err(io)?;
+        let m = match fs::symlink_metadata(self.read_path(name)?) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(u64::from(self.extent(name)?.ok_or(Error::Unavailable)?.len));
+            }
+            Err(e) => return Err(io(e)),
+        };
         if !m.is_file() {
             return Err(Error::Invalid);
         }
@@ -204,6 +213,7 @@ impl FileStore {
         lease.try_lock().map_err(|_| Error::Cancelled)?;
         Ok(Self {
             base: Base::load(&root)?,
+            catalog: Arc::default(),
             pack: None,
             root,
             lease: Some(lease),
@@ -232,9 +242,10 @@ impl FileStore {
             ..Self::plain(root)
         })
     }
-    pub(super) const fn plain(root: PathBuf) -> Self {
+    pub(super) fn plain(root: PathBuf) -> Self {
         Self {
             base: None,
+            catalog: Arc::default(),
             pack: None,
             root,
             lease: None,
@@ -279,7 +290,7 @@ impl FileStore {
         match fs::symlink_metadata(self.path(name)?) {
             Ok(m) if m.is_file() => Ok(true),
             Ok(_) => Err(Error::Invalid),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(self.extent(name)?.is_some()),
             Err(e) => Err(io(e)),
         }
     }
@@ -332,12 +343,27 @@ impl FileStore {
         #[cfg(test)]
         tests::interrupt("retire");
         for batch in objects.chunks(256) {
-            for name in batch {
-                self.unlink(name)?;
-            }
+            self.unlink_batch(batch)?;
             barrier()?;
         }
         Ok(())
+    }
+    fn unlink_batch(&self, names: &[String]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
+        let mut changes = catalog::Changes::new();
+        for name in names {
+            if objects::eligible(name) && !self.path(name)?.try_exists().map_err(io)? {
+                if self.extent(name)?.is_none() {
+                    return Err(Error::Unavailable);
+                }
+                changes.insert(catalog::key(name)?, None);
+            } else {
+                self.unlink(name)?;
+            }
+        }
+        catalog::apply(self, changes)
     }
     fn unlink(&self, name: &str) -> Result<(), Error> {
         if self.read_only {
@@ -392,10 +418,12 @@ impl Storage for FileStore {
         }
     }
     fn list(&self) -> Result<Vec<String>, Error> {
-        fs::read_dir(&self.root)
+        let mut out: Vec<String> = fs::read_dir(&self.root)
             .map_err(io)?
             .map(|entry| entry.map_err(io)?.file_name().into_string().map_err(io))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        catalog::list(self, &mut out)?;
+        Ok(out)
     }
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
         if let Some(pack) = &self.pack {
@@ -405,7 +433,13 @@ impl Storage for FileStore {
             return Ok(data.clone());
         }
         let path = self.read_path(name)?;
-        let meta = fs::symlink_metadata(&path).map_err(io)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && objects::eligible(name) => {
+                return self.read_member(name);
+            }
+            Err(e) => return Err(io(e)),
+        };
         if !meta.is_file() {
             return Err(Error::Invalid);
         }
@@ -459,7 +493,7 @@ impl Storage for FileStore {
         let path = self.path(name)?;
         // Immutable objects often survive a sparse rewrite. The caller verifies
         // existing content. Keep no-replace publication for races after this check.
-        if path.try_exists().map_err(io)? {
+        if self.contains(name)? {
             return Err(Error::AlreadyExists);
         }
         if let Some(remaining) = &mut self.remaining {
@@ -502,11 +536,15 @@ impl Storage for FileStore {
         }
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
-        self.unlink(name)?;
+        self.unlink_batch(&[name.to_owned()])?;
         self.sync_directory("remove")
     }
     fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
-        self.retire_with(generations, objects, || self.sync())
+        self.retire_with(generations, objects, || self.sync())?;
+        if self.root.join("locator-").try_exists().map_err(io)? {
+            catalog::sweep(self)?;
+        }
+        Ok(())
     }
     fn leased_generations(&self) -> Result<Vec<u64>, Error> {
         let dir = self.root.join("leases");
