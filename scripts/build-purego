@@ -19,7 +19,11 @@ fi
 # Keep local source paths and the builder's dylib location out of distributed assets.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/indicis --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 case "$platform" in
-  darwin_*) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-install_name,@rpath/libindicis_native.dylib" ;;
+  darwin_*)
+    RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-install_name,@rpath/libindicis_native.dylib"
+    # Zig hashes debug records containing build paths into the Mach-O UUID
+    # before Rust strips them. Omit those records at link time.
+    if [ "${INDICIS_ZIG:-0}" = 1 ]; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-s"; fi ;;
   windows_*) export SOURCE_DATE_EPOCH=0 ;;
 esac
 profile=${INDICIS_PROFILE:-release}

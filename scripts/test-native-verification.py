@@ -20,6 +20,22 @@ class ReleaseChecks(unittest.TestCase):
             result = subprocess.run(["bash", "-c", guard], env={"VERSION": version}, capture_output=True)
             self.assertEqual(result.returncode == 0, version in {"v0.3.0", "v0.3.0-rc.2", "v12.15.20-rc.12"}, version)
 
+    def test_dry_run_manifest(self):
+        import hashlib
+        import textwrap
+        workflow = Path(".github/workflows/publish-native-libs.yml").read_text()
+        check = workflow.split("name: Require the dry run manifest", 1)[1].split("run: |", 1)[1]
+        guard = textwrap.dedent(check.split("\n      - ", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory, "out/native-release.json")
+            manifest.parent.mkdir()
+            manifest.write_bytes(b"candidate")
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            for expected in [digest, "", "*", "f" * 64]:
+                result = subprocess.run(["bash", "-c", guard], capture_output=True,
+                                        env={"EXPECTED": expected, "RUNNER_TEMP": directory})
+                self.assertEqual(result.returncode == 0, expected == digest)
+
     def test_archive_mismatch(self):
         import json
         version = "v0.3.0-rc.3"

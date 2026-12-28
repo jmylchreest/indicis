@@ -10,7 +10,11 @@
 
 - Version four checkpoints can reuse verified, unchanged record blocks during leaf rewrites. Rust and Go expose [routing hints and checkpoint counters](docs/embedded.md#grouping-independent-writes) for tuning mixed updates.
 
-- Native library publication now checks the staged Go modules on Linux and Windows before publishing all five platform tags atomically.
+- Native library publication now checks the staged Go modules on Linux and Windows and requires a matching dry run manifest before publishing all five platform tags atomically.
+
+### Fixed
+
+- Cross-compiled Darwin libraries omit machine-specific debug paths before the linker computes the build UUID.
 
 ## 0.3.0-rc.2
 

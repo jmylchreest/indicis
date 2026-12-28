@@ -12,6 +12,10 @@ on:
         required: false
         default: true
         type: boolean
+      manifest_sha256:
+        description: "SHA-256 of the successful dry run's native-release.json (required for publication)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -61,6 +65,7 @@ jobs:
         run: |
           python3 scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" --prepare
           cat "$RUNNER_TEMP/out/native-release.json"
+          sha256sum "$RUNNER_TEMP/out/native-release.json"
       - name: Upload built native libraries and manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -110,6 +115,12 @@ jobs:
         with:
           name: published-native-libs-${{ inputs.version }}
           path: ${{ runner.temp }}/out
+      - name: Require the dry run manifest
+        env:
+          EXPECTED: ${{ inputs.manifest_sha256 }}
+        run: |
+          actual=$(sha256sum "$RUNNER_TEMP/out/native-release.json")
+          test "${actual%% *}" = "$EXPECTED" || { echo "Dry run manifest mismatch" >&2; exit 1; }
       - name: Publish modules to indicis-go
         env:
           INDICIS_GO_DEPLOY_KEY: ${{ secrets.INDICIS_GO_DEPLOY_KEY }}

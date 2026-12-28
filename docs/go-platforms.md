@@ -86,7 +86,11 @@ Linux arm64 and Windows amd64. It checks the embedded platform manifests
 and archive hashes. The publish job requires all three runtime jobs and
 pushes the native branch and five tags atomically.
 
-After a successful dry run, publish from the same revision. Use the
+After a successful dry run, publish from the same revision. Set
+`manifest_sha256` to the SHA-256 of the dry run's native-release.json
+printed by the build job. An absent or different digest stops the job
+before it can use the deploy key. This checks the version, engine
+revision, toolchain and all five archive hashes together. Use the
 published run's native-release.json and the matching public module versions
 to update the SDK. Run the verification workflow on that new commit.
 Keep the module source revision in the manifest. A later commit that pins
