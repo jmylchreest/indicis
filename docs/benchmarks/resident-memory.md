@@ -18,6 +18,29 @@ Linux amd64, Ryzen AI 5 340, Go 1.27.5, CGO disabled. Each process loaded 256 sy
 
 Run `TestBudget` in the Go module and select each subtest in a separate process to measure RSS. The Rust `resident_memory` integration test pins a reader while another collection requests the same allowance. Reclamation and re-enabling occur only after release. This measures synthetic snapshots. Validate checkout switching separately in the host application.
 
+## Paged search rotation
+
+For a committed weighted index, run the Go probe from the `go` directory
+with a matching native library. Use a trusted, pre-authorised fixture.
+Query diagnostics include counts before authorisation. Each invocation
+opens one pinned read-only reader with a shared retention budget. Round
+zero includes first-use costs on that reader. OS cache state is independent.
+
+```sh
+go run ./bench/paged -dir "$INDEX" -budget 33554432 -rounds 5 narrow
+go run ./bench/paged -dir "$INDEX" -budget 33554432 -rounds 5 narrow broad
+go run ./bench/paged -dir "$INDEX" -budget 33554432 -rounds 5 narrow broad "two words" rare
+```
+
+Use terms present in the fixture and include a broad posting list between
+selective queries. Each JSON line records the generation, zero-based round
+and query position, elapsed nanoseconds, ordered response digest and page
+counters. The probe checks repeatability and the shared byte limit. Compare
+digests across builds on the same generation. Sum `Decoded` over a complete
+warm round to distinguish cache churn from host scheduling or disk delays.
+Measure process CPU and high-water RSS separately from the retained byte
+charges. Use a fresh process for each budget.
+
 ## Mutable host views
 
 Keep the source revision and records in your store. For example, copy Bolt

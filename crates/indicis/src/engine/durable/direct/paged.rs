@@ -177,6 +177,7 @@ struct Cached {
     hints: Option<Box<KeyHints>>,
     _charge: Option<Charge>,
     stamp: u64,
+    promote: bool,
 }
 
 impl Cached {
@@ -353,6 +354,7 @@ impl Pages {
             self.stats.hits += 1;
             self.order.remove(&page.stamp);
             page.stamp = stamp;
+            page.promote = false;
             self.order.insert(stamp, block.name.clone());
             return Ok(page.data.clone());
         }
@@ -371,9 +373,9 @@ impl Pages {
         };
         // A loop over widely scattered matches can evict its own working set.
         // Keep complete records independent of query, projection and permissions.
-        // A handful of selected rows can exceed one sixteenth of a small
+        // A handful of selected rows can exceed one eighth of a small
         // subpage. Still require a measured twofold byte saving below.
-        let sparse_limit = block.count / if bytes.len() < 64 << 10 { 4 } else { 16 };
+        let sparse_limit = block.count / if bytes.len() < 64 << 10 { 4 } else { 8 };
         if self.options.cache != 0
             && self.primary_limit != 0
             && let Some(ids) = rows
@@ -393,7 +395,11 @@ impl Pages {
                 combined.sort_unstable();
                 combined.dedup();
             }
-            let ids = if combined.is_empty() || combined.len() > sparse_limit {
+            // Allow two individually sparse selections to straddle the
+            // original cutoff without repeatedly discarding each other.
+            let ids = if combined.is_empty()
+                || combined.len() > (2 * sparse_limit).min(block.count / 4)
+            {
                 ids
             } else {
                 &combined
@@ -440,6 +446,17 @@ impl Pages {
             self.stats.bypasses += 1;
             return Ok(data);
         }
+        // Give a compact selection one chance to survive a broad scan.
+        // Two full-page demands without a subset hit promote it normally.
+        if data.positions.is_none()
+            && let Some(old) = self.blocks.get_mut(&block.name)
+            && old.data.positions.is_some()
+            && !old.promote
+        {
+            old.promote = true;
+            self.stats.bypasses += 1;
+            return Ok(data);
+        }
         if let Some(old) = self.blocks.remove(&block.name) {
             self.order.remove(&old.stamp);
             self.stats.used -= old.size();
@@ -481,6 +498,7 @@ impl Pages {
                 hints: None,
                 _charge: charge,
                 stamp,
+                promote: false,
             },
         );
         Ok(data)
