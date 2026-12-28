@@ -132,16 +132,11 @@ struct Loaded {
     source_count: usize,
     bytes: Bytes,
     positions: Option<Arc<[usize]>>,
-    tags: Option<Arc<Zeroizing<Vec<u16>>>>,
 }
 
 impl Loaded {
     fn size(&self) -> usize {
-        self.bytes.len()
-            + self.tags.as_ref().map_or(0, |tags| {
-                tags.capacity() * size_of::<u16>() + size_of::<Vec<u16>>() + 2 * size_of::<usize>()
-            })
-            + self.positions.as_deref().map_or(0, std::mem::size_of_val)
+        self.bytes.len() + self.positions.as_deref().map_or(0, std::mem::size_of_val)
     }
     fn covers(&self, requested: Option<&[usize]>) -> bool {
         self.positions.as_ref().is_none_or(|ids| {
@@ -161,10 +156,32 @@ impl Loaded {
     }
 }
 
+struct KeyHints {
+    tags: Zeroizing<Box<[u16]>>,
+    _charge: Option<Charge>,
+}
+
+impl KeyHints {
+    const fn size_for(rows: usize) -> usize {
+        size_of::<Self>() + rows * size_of::<u16>()
+    }
+}
+
 struct Cached {
     data: Loaded,
+    hints: Option<Box<KeyHints>>,
     _charge: Option<Charge>,
     stamp: u64,
+}
+
+impl Cached {
+    fn size(&self) -> usize {
+        self.data.size()
+            + self
+                .hints
+                .as_ref()
+                .map_or(0, |h| KeyHints::size_for(h.tags.len()))
+    }
 }
 
 struct Pages {
@@ -185,27 +202,66 @@ impl Pages {
     fn evict(&mut self) -> Result<(), Error> {
         let (_, key) = self.order.pop_first().ok_or(Error::Invalid)?;
         let page = self.blocks.remove(&key).ok_or(Error::Invalid)?;
-        self.stats.used -= page.data.size();
+        self.stats.used -= page.size();
         self.stats.evictions += 1;
         Ok(())
     }
     fn load(&mut self, store: &impl Storage, block: &Block) -> Result<Bytes, Error> {
         Ok(self.load_rows(store, block, None)?.bytes)
     }
+    // Build hints while opening a point candidate, even when a batch or
+    // search warmed the page first. Never evict a record to make them fit.
+    fn point_page<'a>(
+        &mut self,
+        block: &Block,
+        bytes: &'a Bytes,
+        tag: Option<u16>,
+    ) -> Result<Option<Page<'a>>, Error> {
+        let open = || Page::open(bytes, block.count);
+        let Some(key) = tag else {
+            return open().map(Some);
+        };
+        let Some(cached) = self
+            .blocks
+            .get_mut(&block.name)
+            .filter(|p| p.data.positions.is_none() && Arc::ptr_eq(&p.data.bytes, bytes))
+        else {
+            return open().map(Some);
+        };
+        if let Some(hints) = &cached.hints {
+            return hints.tags.contains(&key).then(open).transpose();
+        }
+        let page = open()?;
+        let size = KeyHints::size_for(page.rows.len());
+        let budget = self
+            .primary_limit
+            .min(self.options.cache.saturating_sub(self.dir_bytes));
+        if size <= budget.saturating_sub(self.stats.used) {
+            let charge = self
+                .options
+                .shared
+                .as_ref()
+                .and_then(|pool| pool.claim_primary(size));
+            if self.options.shared.is_none() || charge.is_some() {
+                let tags = page
+                    .rows
+                    .iter()
+                    .map(|row| key_tag(row.ns, row.id))
+                    .collect();
+                cached.hints = Some(Box::new(KeyHints {
+                    tags: Zeroizing::new(tags),
+                    _charge: charge,
+                }));
+                self.stats.used += size;
+            }
+        }
+        Ok(Some(page))
+    }
     fn load_rows(
         &mut self,
         store: &impl Storage,
         block: &Block,
         rows: Option<&[usize]>,
-    ) -> Result<Loaded, Error> {
-        self.load_for(store, block, rows, false)
-    }
-    fn load_for(
-        &mut self,
-        store: &impl Storage,
-        block: &Block,
-        rows: Option<&[usize]>,
-        point: bool,
     ) -> Result<Loaded, Error> {
         let stamp = self.stats.hits + self.stats.misses;
         if let Some(page) = self.blocks.get_mut(&block.name)
@@ -228,7 +284,6 @@ impl Pages {
             source_count: block.count,
             bytes: bytes.clone(),
             positions: None,
-            tags: None,
         };
         // A loop over widely scattered matches can evict its own working set.
         // Keep complete records independent of query, projection and permissions.
@@ -269,28 +324,7 @@ impl Pages {
                     source_count: block.count,
                     bytes: Arc::new(small),
                     positions: Some(ids.into()),
-                    tags: None,
                 };
-            }
-        }
-        // Only complete pages can rule out a key. Keep the hint under the
-        // same primary charge and eviction lifetime as its verified bytes.
-        if point
-            && data.positions.is_none()
-            && bytes.len() < self.primary_limit.min(self.options.cache)
-        {
-            let tags: Vec<_> = page
-                .rows
-                .iter()
-                .map(|row| key_tag(row.ns, row.id))
-                .collect();
-            data.tags = Some(Arc::new(Zeroizing::new(tags)));
-            if data.size()
-                > self
-                    .primary_limit
-                    .min(self.options.cache.saturating_sub(self.dir_bytes))
-            {
-                data.tags = None;
             }
         }
         self.retain(block, data, stamp)
@@ -301,7 +335,7 @@ impl Pages {
         // Reclaim only what the new selection needs, keeping at least half
         // the reader budget available to metadata under contention.
         if data.positions.is_some() && size <= self.primary_limit {
-            let old = self.blocks.get(&block.name).map_or(0, |v| v.data.size());
+            let old = self.blocks.get(&block.name).map_or(0, Cached::size);
             let demand = (self.stats.used - old)
                 .saturating_add(size)
                 .min(self.primary_limit)
@@ -324,7 +358,7 @@ impl Pages {
         }
         if let Some(old) = self.blocks.remove(&block.name) {
             self.order.remove(&old.stamp);
-            self.stats.used -= old.data.size();
+            self.stats.used -= old.size();
             self.stats.evictions += 1;
         }
         let charge = if let Some(pool) = self.options.shared.clone() {
@@ -360,6 +394,7 @@ impl Pages {
             block.name.clone(),
             Cached {
                 data: data.clone(),
+                hints: None,
                 _charge: charge,
                 stamp,
             },
@@ -750,7 +785,7 @@ impl<S: Storage> PagedReader<S> {
             for key in stale {
                 if let Some(page) = self.pages.blocks.remove(&key) {
                     self.pages.order.remove(&page.stamp);
-                    self.pages.stats.used -= page.data.size();
+                    self.pages.stats.used -= page.size();
                     self.pages.stats.evictions += 1;
                 }
             }
@@ -1866,6 +1901,7 @@ impl<S: Storage> PagedReader<S> {
             load_route(&self.db, &mut self.pages, id, name, true)
         })? {
             let targets = wanted(keys, group);
+            let leaf_rows = dir.rows;
             let tag = if targets.len() == 1 {
                 targets.keys().next().map(|&(ns, id)| key_tag(ns, id))
             } else {
@@ -1909,13 +1945,16 @@ impl<S: Storage> PagedReader<S> {
                     if !block.binary {
                         return Err(Error::Invalid);
                     }
-                    let data = self.pages.load_for(store, &block, None, tag.is_some())?;
-                    if let (Some(key), Some(tags)) = (tag, &data.tags)
-                        && !tags.contains(&key)
-                    {
+                    let bytes = self.pages.load(store, &block)?;
+                    // A successful lookup cannot skip the only block in its leaf.
+                    let Some(page) = self.pages.point_page(
+                        &block,
+                        &bytes,
+                        tag.filter(|_| block.count < leaf_rows),
+                    )?
+                    else {
                         continue;
-                    }
-                    let page = Page::open(&data.bytes, block.count)?;
+                    };
                     let selected: Vec<_> = page
                         .rows
                         .iter()

@@ -5,7 +5,7 @@
 ### Changed
 
 - Budgeted v4 point and batch reads reuse verified routing pages within the existing auxiliary cache limit (#220).
-- Warm v4 point projections can skip unrelated cached binary pages using budgeted key hints. Positive candidates still require an exact match (#222).
+- Warm v4 point projections can skip unrelated cached binary pages using budgeted key hints. Pages warmed by batches can gain hints on the first point read if space remains. Positive candidates still require an exact match (#222).
 
 ## 0.3.0-rc.3
 

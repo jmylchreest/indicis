@@ -36,25 +36,41 @@ func BenchmarkWarmPoint(b *testing.B) {
 	}
 	defer r.Close()
 	fields := []string{"value"}
-	for _, n := range []int{1, 512} {
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			set := make([]Key, n)
-			for j := range set {
-				set[j] = keys[j*73]
+	set := make([]Key, 512)
+	for j := range set {
+		set[j] = keys[j*73]
+	}
+	points := func(b *testing.B, j int) {
+		v, g, err := r.Lookup(ctx, keys[(j*73)%len(keys)], fields)
+		if err != nil || g != gen || len(v["value"]) != 220 {
+			b.Fatal(g, err)
+		}
+	}
+	batch := func(b *testing.B) {
+		v, g, err := r.LookupMany(ctx, set, fields)
+		if err != nil || g != gen || len(v) != len(set) {
+			b.Fatal(g, err)
+		}
+	}
+	for _, mode := range []string{"point", "point-after-batch", "batch"} {
+		b.Run(mode, func(b *testing.B) {
+			if err := r.Trim(ctx); err != nil {
+				b.Fatal(err)
 			}
+			if mode == "point" {
+				for j := range set {
+					points(b, j)
+				}
+			} else {
+				batch(b)
+			}
+			b.ReportAllocs()
 			b.ResetTimer()
-			for iter := 0; iter < b.N; iter++ {
-				if n == 1 {
-					v, g, e := r.Lookup(ctx, keys[(i*73)%len(keys)], fields)
-					i++
-					if e != nil || g != gen || len(v["value"]) != 220 {
-						b.Fatal(g, e)
-					}
+			for j := 0; j < b.N; j++ {
+				if mode == "batch" {
+					batch(b)
 				} else {
-					v, g, e := r.LookupMany(ctx, set, fields)
-					if e != nil || g != gen || len(v) != n {
-						b.Fatal(g, e)
-					}
+					points(b, j)
 				}
 			}
 		})
