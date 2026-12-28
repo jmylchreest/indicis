@@ -329,7 +329,7 @@ fn walk(
         destination: None,
         report: SnapshotReport::default(),
         budget: 0,
-        link: false,
+        overlay: false,
         cancel,
         inventory: Some(&mut inv),
     };
@@ -368,8 +368,8 @@ fn temporary(path: &Path) -> Result<NamedTempFile, Error> {
 }
 fn publish(file: NamedTempFile, path: &Path) -> Result<(), Error> {
     file.as_file().sync_all().map_err(|_| Error::Unavailable)?;
-    file.persist_noclobber(path).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+    crate::install::new_file(file, path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
             Error::AlreadyExists
         } else {
             Error::Unavailable

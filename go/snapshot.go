@@ -36,7 +36,7 @@ func VerifySnapshot(ctx context.Context, source string, generation uint64) (Snap
 
 // CreateOverlay forks one trusted plaintext snapshot into an empty private directory.
 // Supply its authenticated root digest and keep the source stable during creation.
-// Both directories must be trusted and on one filesystem with hard link support.
+// The destination retains its own verified copy of the trusted base.
 // The report describes the source. Open the new overlay at generation one.
 func CreateOverlay(ctx context.Context, source, destination string, generation uint64, digest string) (SnapshotReport, error) {
 	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 || len(digest) != 64 {

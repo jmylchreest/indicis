@@ -292,8 +292,7 @@ pub fn publish(
         }
         let mut file = tempfile::NamedTempFile::new_in(path).map_err(|_| Error::Unavailable)?;
         file.write_all(data).map_err(|_| Error::Unavailable)?;
-        file.persist_noclobber(target)
-            .map_err(|_| Error::Unavailable)?;
+        indicis::install::new_file(file, target).map_err(|_| Error::Unavailable)?;
         Ok(())
     };
     if paged {

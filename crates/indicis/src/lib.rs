@@ -26,6 +26,9 @@ mod analysis;
 pub mod composition;
 mod engine;
 mod external;
+#[cfg(feature = "durable")]
+#[doc(hidden)]
+pub mod install;
 mod memory;
 #[cfg(feature = "static")]
 mod reader;

@@ -78,9 +78,7 @@ fn build(path: &Path, batch: &Batch) -> Result<(), Error> {
     {
         return Err(Error::Limit);
     }
-    staging
-        .persist_noclobber(path)
-        .map_err(|_| Error::Unavailable)?;
+    indicis::install::new_file(staging, path).map_err(|_| Error::Unavailable)?;
     Ok(())
 }
 fn index(batch: Batch) -> Result<Index, Error> {

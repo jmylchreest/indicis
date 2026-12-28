@@ -87,7 +87,7 @@ impl FileStore {
         // An interruption can leave a subset of the links. Each member is
         // already durable and independently verified on retry.
         let path = self.path(first)?;
-        file.persist_noclobber(&path).map_err(io)?;
+        crate::install::new_file(file, &path).map_err(io)?;
         for (name, _) in &batch.entries[1..] {
             fs::hard_link(&path, self.path(name)?).map_err(io)?;
         }

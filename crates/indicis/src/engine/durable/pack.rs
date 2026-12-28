@@ -98,8 +98,8 @@ pub fn pack_snapshot(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    file.persist_noclobber(path).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+    crate::install::new_file(file, path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
             Error::AlreadyExists
         } else {
             Error::Unavailable

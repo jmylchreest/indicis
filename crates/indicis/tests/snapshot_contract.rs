@@ -152,7 +152,7 @@ fn retained_contract_survives_collection_and_export() {
     let path = copy.path().join(value["name"].as_str().expect("name"));
     fs::remove_file(path).expect("missing object");
     assert!(verify_contract(copy.path(), &contract, || false).is_err());
-    verify_contract(private.path(), &fork, || false).expect("hard link");
+    verify_contract(private.path(), &fork, || false).expect("independent base");
 }
 
 #[test]

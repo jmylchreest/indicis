@@ -92,17 +92,16 @@ pub fn verify_snapshot(
     )
 }
 
-/// Fork a trusted plaintext snapshot into an empty private directory on the
-/// same filesystem.
+/// Fork a trusted plaintext snapshot into an empty private directory.
 ///
-/// Immutable dependencies are hard-linked under a private
+/// Immutable dependencies are copied under a private
 /// retention directory. Open the result normally at generation one.
 ///
 /// Supply the source commit digest through a trusted channel. Keep the source
 /// stable through creation. Both directories must be in one trust domain.
 ///
 /// # Errors
-/// Rejects an unexpected identity, non-empty destination, unsupported links,
+/// Rejects an unexpected identity, non-empty destination,
 /// cancellation or I/O failure. After uncertain I/O check for generation one.
 pub fn create_overlay(
     source: impl AsRef<Path>,
@@ -149,7 +148,7 @@ pub(super) struct Transfer<'a> {
     destination: Option<FileStore>,
     report: SnapshotReport,
     budget: u64,
-    link: bool,
+    overlay: bool,
     cancel: &'a dyn Fn() -> bool,
 }
 
@@ -190,7 +189,7 @@ impl<'a> Transfer<'a> {
             pack,
             inventory: None,
             budget: u64::MAX,
-            link: expected.is_some(),
+            overlay: expected.is_some(),
             source,
             destination,
             report,
@@ -200,7 +199,11 @@ impl<'a> Transfer<'a> {
         if cancel() {
             return Err(Error::Cancelled);
         }
-        transfer.record(if transfer.link { "root" } else { &name }, &bytes, existing)?;
+        transfer.record(
+            if transfer.overlay { "root" } else { &name },
+            &bytes,
+            existing,
+        )?;
         Ok(transfer.report)
     }
 
@@ -245,13 +248,6 @@ impl<'a> Transfer<'a> {
         let (data, existing) = if let Some(dst) = &self.destination
             && dst.contains(name)?
         {
-            (dst.get(name)?, true)
-        } else if self.link {
-            // Verify the pinned inode itself. A concurrent unlink before the
-            // link succeeds can only abort the unpublished transfer.
-            let dst = self.destination.as_ref().ok_or(Error::Invalid)?;
-            std::fs::hard_link(self.source.read_path(name)?, dst.path(name)?)
-                .map_err(|_| Error::Unavailable)?;
             (dst.get(name)?, true)
         } else {
             (self.source.get(name)?, false)
@@ -449,7 +445,7 @@ pub fn stage_replica(
         inventory: None,
         source,
         destination: Some(dst),
-        link: false,
+        overlay: false,
         cancel: &cancel,
         budget: plan.budget,
         report: SnapshotReport {
@@ -490,7 +486,7 @@ pub(super) fn verify_pending(
         destination: None,
         report: SnapshotReport::default(),
         budget: u64::MAX,
-        link: false,
+        overlay: false,
         cancel,
     }
     .visit_since(root, prior)

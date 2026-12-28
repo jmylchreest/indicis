@@ -376,6 +376,7 @@ dependencies = [
  "libc",
  "lz4_flex",
  "memchr",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

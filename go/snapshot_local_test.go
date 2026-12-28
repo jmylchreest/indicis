@@ -166,7 +166,7 @@ func TestPrivateOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := CreateOverlay(ctx, src, dst, 2, verified.RootDigest)
-	if err != nil || report.RootDigest != verified.RootDigest || report.CopiedObjects != 1 {
+	if err != nil || report.RootDigest != verified.RootDigest || report.CopiedObjects <= 1 {
 		t.Fatal(report, err)
 	}
 	if _, err = CreateOverlay(ctx, src, dst, 2, verified.RootDigest); !errors.Is(err, ErrSnapshotConflict) {

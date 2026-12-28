@@ -266,7 +266,7 @@ impl FileStore {
             .ok_or(Error::Invalid)?;
         let lock_path = dir.join(format!("lease-{id}.lock"));
         let gen_path = dir.join(format!("lease-{id}.gen"));
-        let lock = file.persist_noclobber(&lock_path).map_err(io)?;
+        let lock = crate::install::new_file(file, &lock_path).map_err(io)?;
         let lease = ReaderLease {
             _lock: lock,
             lock_path,
@@ -458,7 +458,7 @@ impl Storage for FileStore {
         };
         let path = self.path(name)?;
         // Immutable objects often survive a sparse rewrite. The caller verifies
-        // existing content. Keep persist_noclobber for races after this check.
+        // existing content. Keep no-replace publication for races after this check.
         if path.try_exists().map_err(io)? {
             return Err(Error::AlreadyExists);
         }
@@ -483,8 +483,8 @@ impl Storage for FileStore {
             "create"
         };
         let duration = self.sync_file(file.as_file(), kind)?;
-        file.persist_noclobber(path).map_err(|e| {
-            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+        crate::install::new_file(file, path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
                 Error::AlreadyExists
             } else {
                 io(e)

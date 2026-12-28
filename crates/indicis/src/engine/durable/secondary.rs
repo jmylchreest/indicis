@@ -220,8 +220,8 @@ fn build(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    file.persist_noclobber(destination).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+    crate::install::new_file(file, destination).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
             Error::AlreadyExists
         } else {
             Error::Unavailable
@@ -703,7 +703,7 @@ fn populate(
             None,
             cancel,
         )?;
-        match std::fs::hard_link(&staging, &path) {
+        match crate::install::move_new(&staging, &path) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 Secondary::verified(name.as_bytes(), &path, fields.clone(), &digest, cancel)?;
@@ -713,7 +713,7 @@ fn populate(
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
         file.write_all(digest.as_bytes()).map_err(io)?;
         file.as_file().sync_all().map_err(io)?;
-        file.persist_noclobber(meta).map_err(io)?;
+        crate::install::new_file(file, meta).map_err(io)?;
         created += 1;
     }
     #[cfg(unix)]

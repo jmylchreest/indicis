@@ -308,7 +308,7 @@ fn write_cover(
         digest.update(bytes);
     }
     output.as_file().sync_all().map_err(io)?;
-    output.persist_noclobber(destination).map_err(io)?;
+    crate::install::new_file(output, destination).map_err(io)?;
     #[cfg(unix)]
     File::open(dir).and_then(|f| f.sync_all()).map_err(io)?;
     Ok(crate::digest_path("", &digest.finalize(), ""))

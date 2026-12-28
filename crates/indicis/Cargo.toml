@@ -24,7 +24,7 @@ engines = ["trigram", "equality", "terms"]
 trigram = ["durable"]
 equality = ["durable"]
 terms = ["durable"]
-durable = ["dep:sha2", "dep:hashbrown"]
+durable = ["dep:sha2", "dep:hashbrown", "dep:rustix"]
 device-hints = ["durable", "dep:libc"]
 static = ["dep:sha2","dep:flate2", "dep:crc32fast"]
 segments = ["dep:hashbrown","dep:crc32fast", "dep:flate2"]
@@ -56,6 +56,9 @@ zeroize.workspace = true
 [[example]]
 name = "provider_probe"
 required-features = ["providers"]
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"], optional = true }
 
 [dev-dependencies]
 crc32fast.workspace = true
