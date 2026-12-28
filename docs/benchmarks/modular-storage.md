@@ -536,6 +536,9 @@ reported only 9,636 KiB for its child. Use the PID-specific value.
 
 ## Checkpoint packing
 
+These historical measurements used the earlier alias layout. See
+[portable packs](#portable-packs) for measurements of the replacement.
+
 Use the [checkpoint workers](#checkpoint-workers) fixture with
 `python3 scripts/checkpoint-capacity.py target/release/examples/update_probe packing`.
 Add `--load` for the competing writer. One construction worker alternates
@@ -683,7 +686,7 @@ fell from 284,630 to 189,710 bytes. Across the store, lengths fell from
 469,222 to 374,302 bytes and allocated blocks from 1,499,136 to 1,404,928
 bytes. The equivalent loose export used 338,926 bytes by length and
 2,904,064 bytes by allocation. These measurements exclude directory
-metadata. Hard-linked overlays can retain the old files separately.
+metadata. Legacy overlays can retain the old files separately.
 
 ## Adaptive checkpoint journals
 
@@ -1238,3 +1241,71 @@ grouped sample took longer despite writing fewer bytes. Sync latency
 varied across runs. A competing-build delete sample took 57.23 s
 including 24.88 s of file sync, compared with 12.38 s on replay.
 Use repeat runs on the intended storage before changing defaults.
+
+## Portable packs
+
+Linux amd64 qualification on a Ryzen AI 5 340, compared with the RC4
+branch at `0393818`. Run release binaries with the same feature set and
+CPU affinity in baseline, candidate, candidate, baseline order.
+
+```sh
+cargo build --locked --release -p indicis --all-features --example update_probe
+taskset -c 2,3 target/release/examples/update_probe packing-reads
+taskset -c 2,3 target/release/examples/update_probe packing
+```
+
+The write probe alternates packed and loose checkpoints over 131,072
+rows. Each pass submits 128 edits across eight generations, verifies
+the head and checks records. The hot case edits eight keys repeatedly.
+Times below are medians of eight passes per configuration. Receipt p95
+is the median of the individual pass percentiles. Shared device load
+varied considerably, including between runs of the loose control.
+
+| Edits and layout | Publication ms | Receipt p95 ms | File syncs | Directory syncs |
+| --- | ---: | ---: | ---: | ---: |
+| Scattered, RC4 packed | 430.3 | 54.1 | 109 | 104 |
+| Scattered, portable | 425.6 | 54.2 | 117–133 | 112–113 |
+| Scattered, loose on candidate | 1,515.6 | 202.0 | 856 | 104 |
+| Hot, RC4 packed | 843.7 | 127.0 | 96 | 104 |
+| Hot, portable | 573.4 | 68.9 | 104–106 | 112–114 |
+| Hot, loose on candidate | 1,624.0 | 259.8 | 464 | 104 |
+
+Updating every touched locator leaf directly took 216–220 file syncs on
+the hot workload. Buffering fresh mappings in bounded branch pages more
+than halved that count. A split still adds work. The portable layout
+retained the publication advantage over loose files in both workloads.
+The timings alone cannot establish a speedup over RC4 across devices.
+
+The read probe looks up 128 edited keys in 32,768 rows after collection.
+Each cell is a median elapsed time in microseconds for all 128 keys,
+over 20 samples including reader warmup. Budgeted readers use 8 MiB.
+
+| Layout | Lazy single reads | Lazy batch | Budgeted single reads | Budgeted batch |
+| --- | ---: | ---: | ---: | ---: |
+| RC4 packed | 4,165 | 2,920 | 856 | 637 |
+| Portable | 4,494 | 2,977 | 953 | 672 |
+| Loose on candidate | 3,925 | 2,639 | 945 | 678 |
+
+Portable reads were 2–11% slower than the old packed layout in this
+sample. Budgeted times tracked the candidate loose control closely.
+Portable storage occupied 1,531,904 allocated bytes across 300 files,
+compared with 1,499,136 for the older packed layout and 2,904,064 for
+710 loose files. Directory metadata is excluded.
+
+For transfer, placement and verified retries run
+`cargo test --release -p indicis --test checkpoint_packing -- --nocapture`.
+The 2,048-row fixture copied 97 objects initially and four after a single
+edit. Repeating an unchanged sync copied zero bytes and still verified
+the destination. A separate test verifies a leased reader across hot
+block relocation and compaction.
+
+For the SDK comparison use matching native libraries and a local Go module
+override as in CI. `BenchmarkWarmPoint` reads a 40,000-row collection.
+`BenchmarkProjectionTransport` checks all 198 escaped strings in every
+iteration. Only the candidate supports the binary response.
+
+```sh
+cd go
+CGO_ENABLED=0 GOMAXPROCS=2 go test -tags indicis_local -run '^$' \
+  -bench 'BenchmarkWarmPoint|BenchmarkProjectionTransport' -benchmem -benchtime=350ms -count=3 .
+```

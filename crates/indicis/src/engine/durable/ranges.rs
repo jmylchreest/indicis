@@ -43,7 +43,15 @@ pub(super) enum Node {
     },
 }
 
-pub(super) const LOG_STAGE: &str = "staged-edits-v1-";
+const LOG_STAGE: &str = "staged-edits-v1-";
+/// Caller holds the writer lease. Collection can reclaim interrupted installs.
+pub(super) fn staged_file(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(LOG_STAGE)
+        .rand_bytes(16)
+        .tempfile_in(parent)
+}
+
 pub(super) fn journal_object(name: &str) -> bool {
     content_name(name, "wal-")
         || content_name(name, "wal-a-")
@@ -1357,11 +1365,7 @@ fn replace_log(
     // Keep the original acknowledgement recoverable until the complete
     // replacement has reached stable storage. Never truncate a live log.
     use std::io::Write;
-    let mut file = tempfile::Builder::new()
-        .prefix(LOG_STAGE)
-        .rand_bytes(16)
-        .tempfile_in(&store.root)
-        .map_err(|_| Error::Unavailable)?;
+    let mut file = staged_file(&store.root).map_err(|_| Error::Unavailable)?;
     file.write_all(bytes).map_err(|_| Error::Unavailable)?;
     store.sync_file(file.as_file(), "replace_log")?;
     if cancel() {

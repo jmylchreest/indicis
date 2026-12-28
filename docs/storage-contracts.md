@@ -81,8 +81,8 @@ reference has expired from its own local listing.
 
 ## Local private roots
 
-[File overlays](embedded.md#private-overlays) pin a plaintext base through
-hard links. Creation walks only the selected root. The private writer
+[File overlays](embedded.md#private-overlays) copy a plaintext base into a
+private directory. Creation walks only the selected root. The private writer
 publishes an immutable `commit-N` after installing the retained objects.
 An `IOV1` commit contains four magic bytes, a 32-byte SHA-256 checksum of
 the following JSON and the JSON body. The body binds the exact base

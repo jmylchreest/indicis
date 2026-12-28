@@ -158,6 +158,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
           cargo test --locked --workspace --no-default-features
+          cargo test --locked -p indicis --no-default-features --features durable --lib --test checkpoint_packing
           for codec in lz4 gzip zstd; do
             cargo test --locked -p indicis --no-default-features --features "standard,$codec" --test durable index_codec_tracks_successful_generations
           done

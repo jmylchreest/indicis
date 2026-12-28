@@ -3,8 +3,9 @@ package indicis
 import (
 	"context"
 	"encoding/binary"
-	"github.com/jmylchreest/indicis/go/internal/native"
 	"unicode/utf8"
+
+	"github.com/jmylchreest/indicis/go/internal/native"
 )
 
 type wireFrame []byte
@@ -17,6 +18,7 @@ func (f *wireFrame) size() (uint32, bool) {
 	*f = (*f)[4:]
 	return n, true
 }
+
 func (f *wireFrame) part() []byte {
 	n, ok := f.size()
 	if !ok || uint64(n) > uint64(len(*f)) {
@@ -53,6 +55,7 @@ func (c *CollectionReader) LookupStrings(ctx context.Context, keys []Key, field 
 	}
 	return values, gen, nil
 }
+
 func decodeStrings(data []byte, n int) ([]StringProjection, uint64, error) {
 	if len(data) < 17 || string(data[:5]) != "ISTR1" {
 		return nil, 0, ErrInvalid

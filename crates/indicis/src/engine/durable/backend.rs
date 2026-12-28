@@ -617,10 +617,8 @@ impl Storage for FileStore {
             return Err(Error::Unavailable);
         }
         self.retire_with(generations, objects, || self.sync())?;
-        if self.root.join("locator-").try_exists().map_err(io)? {
-            catalog::sweep(self)?;
-        }
-        Ok(())
+        // An interrupted first checkpoint may leave a pack before any locator exists.
+        catalog::sweep(self)
     }
     fn leased_generations(&self) -> Result<Vec<u64>, Error> {
         let dir = self.root.join("leases");
@@ -687,6 +685,32 @@ mod tests {
         }
     }
 
+    fn checkpoint_for_interrupt(path: &Path, change: crate::Changes) -> Result<(), Error> {
+        use crate::{CheckpointLayout, GroupOptions, GroupPolicy, GroupWriter};
+        let writer = GroupWriter::open_with_layout(
+            path,
+            1,
+            GroupOptions {
+                requests: 1,
+                bytes: 8192,
+                delay: std::time::Duration::ZERO,
+                policy: GroupPolicy::Checkpointed {
+                    batches: 4,
+                    bytes: 8192,
+                    interval: std::time::Duration::from_secs(60),
+                },
+            },
+            false,
+            CheckpointLayout {
+                parallel: false,
+                packed: true,
+            },
+        )?;
+        writer.commit(change)?;
+        writer.flush()?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "run in isolation because fork can temporarily inherit unrelated writer leases"]
     fn interrupted_checkpoint_and_collection() -> Result<(), Error> {
@@ -694,7 +718,16 @@ mod tests {
             Changes, Database, Options, Record, WalBudget, Weights, append_ranges, import_stream,
             recover_ranges,
         };
+        let change = || Changes {
+            records: vec![Record::new("n", "1", "new")],
+            delete: vec![],
+        };
+        let packed = |point: &str| matches!(point, "bundle" | "locator");
         if let Some(path) = std::env::var_os(ROOT) {
+            if packed(&std::env::var(POINT).expect("point")) {
+                checkpoint_for_interrupt(Path::new(&path), change())?;
+                panic!("missed packed interruption");
+            }
             recover_ranges(&path, || false)?;
             let mut db = Database::open(FileStore::open(path)?, Options::default())?;
             db.collect(2, 1, true)?;
@@ -702,6 +735,8 @@ mod tests {
         }
         for point in [
             "object",
+            "bundle",
+            "locator",
             super::super::ranges::PENDING,
             "commit-2",
             "retire",
@@ -716,19 +751,18 @@ mod tests {
                 tmp.path(),
                 || false,
             )?;
-            append_ranges(
-                path,
-                1,
-                &Changes {
-                    records: vec![Record::new("n", "1", "new")],
-                    delete: vec![],
-                },
-                WalBudget {
-                    bytes: 8192,
-                    batches: 2,
-                },
-                || false,
-            )?;
+            if !packed(point) {
+                append_ranges(
+                    path,
+                    1,
+                    &change(),
+                    WalBudget {
+                        bytes: 8192,
+                        batches: 2,
+                    },
+                    || false,
+                )?;
+            }
             let status = std::process::Command::new(std::env::current_exe().expect("test"))
                 .args([
                     "--ignored",
@@ -748,6 +782,9 @@ mod tests {
             let mut db = Database::open(FileStore::open(path)?, Options::default())?;
             db.collect(2, 1, true)?;
             assert_eq!(db.collect(2, 1, false)?, 0);
+            if point == "bundle" {
+                assert!(!db.store.list()?.iter().any(|n| n.starts_with("bundle-")));
+            }
             assert_eq!(
                 db.walk_records(
                     2,

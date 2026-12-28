@@ -1202,5 +1202,5 @@ impl Resident {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "trigram"))]
 mod cold_start;

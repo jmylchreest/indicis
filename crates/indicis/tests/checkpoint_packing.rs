@@ -416,6 +416,7 @@ fn regroup_and_replicate_selected_keys() -> Result<(), Error> {
         );
     }
     println!("cluster={elapsed:?} replicas={:?}", start.elapsed());
+    replicate_pack(path, a.path(), &name, || false)?;
     let replica = FileStore::open_readonly(a.path())?;
     let members = replica.list()?;
     let names: Vec<_> = members.iter().filter(|n| n.starts_with("block-")).collect();

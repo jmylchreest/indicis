@@ -1,6 +1,5 @@
 //! Recover space after collection without changing a generation or its logical names.
 use super::catalog;
-#[cfg(test)]
 use super::pack;
 use super::{
     COUNT, Error, File, FileStore, MAGIC, MAX_BYTES, Read, Zeroizing, eligible, fs, io, packed,
@@ -23,7 +22,7 @@ pub struct PackCompaction {
 }
 
 fn number(data: &[u8]) -> Result<usize, Error> {
-    usize::try_from(u64::from_le_bytes(data.try_into().map_err(io)?)).map_err(io)
+    usize::try_from(pack::number(data)?).map_err(io)
 }
 
 fn member_name(entry: &[u8]) -> Result<String, Error> {
@@ -44,8 +43,7 @@ impl Source {
     fn open(store: &FileStore, name: &str) -> Result<Option<Self>, Error> {
         let physical = name
             .strip_prefix("bundle-")
-            .map(super::directory::parse_hex)
-            .transpose()?;
+            .and_then(|id| super::directory::parse_hex(id).ok());
         if physical.is_none() && !eligible(name) {
             return Ok(None);
         }
@@ -276,7 +274,7 @@ pub fn replicate_pack(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    if !name.starts_with("bundle-") {
+    if !crate::engine::durable::content_name(name, "bundle-") {
         return Err(Error::Invalid);
     }
     let from = FileStore::open_readonly(source)?;
@@ -291,18 +289,27 @@ pub fn replicate_pack(
     {
         return Err(Error::Expired);
     }
-    let mut changes = catalog::Changes::new();
-    let installed = to.install_pack(&rows, &mut changes, &cancel)?;
-    if installed != name {
-        return Err(Error::Invalid);
-    }
-    for (n, bytes) in rows {
-        if to.contains(&n)? {
-            if to.get(&n)?.as_slice() != bytes {
+    let mut existing = Vec::new();
+    for (n, bytes) in &rows {
+        if to.contains(n)? {
+            if to.get(n)?.as_slice() != *bytes {
                 return Err(Error::Invalid);
             }
-            changes.remove(&catalog::key(&n)?);
+            existing.push(catalog::key(n)?);
         }
+    }
+    if existing.len() == rows.len()
+        && let Some(other) = Source::open(&to, name)?
+        && other.data == pack.data
+    {
+        return to.sync();
+    }
+    let mut changes = catalog::Changes::new();
+    if to.install_pack(&rows, &mut changes, &cancel)? != name {
+        return Err(Error::Invalid);
+    }
+    for key in existing {
+        changes.remove(&key);
     }
     if cancel() {
         return Err(Error::Cancelled);

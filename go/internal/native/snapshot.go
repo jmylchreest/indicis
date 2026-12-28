@@ -18,7 +18,16 @@ type SnapshotReport struct {
 	CopiedBytes     uint64 `json:"copied_bytes"`
 }
 
-func Snapshot(ctx context.Context, path, destination string, generation uint64, digest string, action string) (SnapshotReport, error) {
+func Snapshot(ctx context.Context, path, destination string, generation uint64, digest, action string) (SnapshotReport, error) {
+	if path == "" || !utf8.ValidString(path) || generation == 0 {
+		return SnapshotReport{}, ErrInvalid
+	}
+	if action != "verify_snapshot" && (destination == "" || !utf8.ValidString(destination)) {
+		return SnapshotReport{}, ErrInvalid
+	}
+	if (action == "sync_snapshot" || action == "create_overlay") && len(digest) != 64 {
+		return SnapshotReport{}, ErrInvalid
+	}
 	req := struct {
 		Op          string `json:"op"`
 		Action      string `json:"action"`
@@ -37,7 +46,7 @@ func Snapshot(ctx context.Context, path, destination string, generation uint64, 
 	if err := databaseStatus(ctx, out.Failure); err != nil {
 		return SnapshotReport{}, err
 	}
-	if out.Generation != generation || len(out.RootDigest) != 64 {
+	if out.Generation != generation || len(out.RootDigest) != 64 || (digest != "" && out.RootDigest != digest) {
 		return SnapshotReport{}, ErrInvalid
 	}
 	return out.SnapshotReport, nil

@@ -1,4 +1,4 @@
-//! Small copy-on-write radix leaves map logical digests to immutable pack extents.
+//! Bounded copy-on-write radix pages map logical digests to immutable pack extents.
 //! A reader can race a split or relocation. Publish children before replacing
 //! the parent and retry the mapping when an old file has already been retired.
 use super::{Error, File, FileStore, MAX_BYTES, Zeroizing, directory, fs, io, pack};
@@ -10,7 +10,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"ILOC0001";
-const BRANCH: &[u8; 8] = b"IFAN0001";
+const BRANCH: &[u8; 8] = b"IFAN0002";
 const MAX: usize = 2048;
 const HEADER: usize = 8 + 257 * 2;
 const WIDTH: usize = 73;
@@ -74,16 +74,19 @@ fn path(store: &FileStore, prefix: &str) -> PathBuf {
     store.root.join(format!("locator-{prefix}"))
 }
 
-enum Page {
-    Branch,
-    Leaf(Vec<u8>),
+struct Page {
+    branch: bool,
+    data: Vec<u8>,
 }
 impl Page {
     fn load(store: &FileStore, prefix: &str) -> Result<Self, Error> {
         let file = match File::open(path(store, prefix)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && prefix.is_empty() => {
-                return Ok(Self::Leaf(Vec::new()));
+                return Ok(Self {
+                    branch: false,
+                    data: Vec::new(),
+                });
             }
             Err(e) => return Err(io(e)),
         };
@@ -95,13 +98,11 @@ impl Page {
         file.take((MAX * WIDTH + HEADER + 33) as u64)
             .read_to_end(&mut buf)
             .map_err(io)?;
-        if buf == BRANCH && prefix.len() < 64 {
-            return Ok(Self::Branch);
-        }
+        let branch = buf.starts_with(BRANCH) && prefix.len() < 64;
         if buf.len() < HEADER + 32
             || buf.len() > MAX * WIDTH + HEADER + 32
             || !(buf.len() - HEADER - 32).is_multiple_of(WIDTH)
-            || !buf.starts_with(MAGIC)
+            || (!branch && !buf.starts_with(MAGIC))
         {
             return Err(Error::Invalid);
         }
@@ -110,7 +111,7 @@ impl Page {
             return Err(Error::Invalid);
         }
         buf.truncate(end);
-        Ok(Self::Leaf(buf))
+        Ok(Self { branch, data: buf })
     }
 }
 fn rows(buf: &[u8]) -> &[Row] {
@@ -134,46 +135,44 @@ pub(in crate::engine::durable::backend) fn lookup(
             Err(e) => return Err(io(e)),
         };
         let mut header = [0; HEADER];
-        let mut view = &f;
-        let n = view.read(&mut header).map_err(io)?;
-        if n < 8 {
-            view.read_exact(&mut header[n..8]).map_err(io)?;
-        }
-        if &header[..8] == BRANCH && prefix.len() < 64 {
-            prefix = child(&prefix, digit(k, prefix.len()));
-            continue;
-        }
-        if &header[..8] != MAGIC {
+        (&f).read_exact(&mut header).map_err(io)?;
+        let branch = &header[..8] == BRANCH && prefix.len() < 64;
+        if !branch && &header[..8] != MAGIC {
             return Err(Error::Invalid);
         }
-        view.read_exact(&mut header[n.max(8)..]).map_err(io)?;
         let pos = 8 + 2 * usize::from(k[prefix.len() / 2]);
         let word = |i: usize| usize::from(u16::from_le_bytes([header[i], header[i + 1]]));
         let (lo, hi) = (word(pos), word(pos + 2));
         if hi < lo || hi > MAX {
             return Err(Error::Invalid);
         }
-        if hi == lo {
+        if hi > lo {
+            let mut buf = vec![0; (hi - lo) * WIDTH];
+            pack::read(&f, (HEADER + lo * WIDTH) as u64, &mut buf)?;
+            let table = buf.as_chunks::<WIDTH>().0;
+            if let Ok(i) = table.binary_search_by(|r| r[..33].cmp(k)) {
+                return Extent::parse(&table[i]).map(Some);
+            }
+        }
+        if !branch {
             return Ok(None);
         }
-        let mut buf = vec![0; (hi - lo) * WIDTH];
-        pack::read(&f, (HEADER + lo * WIDTH) as u64, &mut buf)?;
-        let table = buf.as_chunks::<WIDTH>().0;
-        return table
-            .binary_search_by(|r| r[..33].cmp(k))
-            .ok()
-            .map(|i| Extent::parse(&table[i]))
-            .transpose();
+        prefix = child(&prefix, digit(k, prefix.len()));
     }
 }
 fn write(store: &FileStore, prefix: &str, data: &[u8]) -> Result<(), Error> {
-    let mut temp = tempfile::NamedTempFile::new_in(&store.root).map_err(io)?;
+    let mut temp = super::ranges::staged_file(&store.root).map_err(io)?;
     temp.write_all(data).map_err(io)?;
     store.sync_file(temp.as_file(), "objects")?;
     temp.persist(path(store, prefix)).map_err(io)?;
     Ok(())
 }
-fn save(store: &FileStore, prefix: &str, items: &[(Key, Extent)]) -> Result<(), Error> {
+fn save(
+    store: &FileStore,
+    prefix: &str,
+    items: &[(Key, Extent)],
+    branch: bool,
+) -> Result<(), Error> {
     if items.len() > MAX {
         if prefix.len() >= 64 {
             return Err(Error::Invalid);
@@ -181,13 +180,13 @@ fn save(store: &FileStore, prefix: &str, items: &[(Key, Extent)]) -> Result<(), 
         for d in 0..16 {
             let start = items.partition_point(|(k, _)| digit(k, prefix.len()) < d);
             let end = items.partition_point(|(k, _)| digit(k, prefix.len()) <= d);
-            save(store, &child(prefix, d), &items[start..end])?;
+            save(store, &child(prefix, d), &items[start..end], false)?;
         }
         store.sync()?;
-        return write(store, prefix, BRANCH);
+        return save(store, prefix, &[], true);
     }
     let mut data = Vec::with_capacity(HEADER + 32 + WIDTH * items.len());
-    data.extend(MAGIC);
+    data.extend(if branch { BRANCH } else { MAGIC });
     let mut n = 0usize;
     for d in 0..=256 {
         while n < items.len() && usize::from(items[n].0[prefix.len() / 2]) < d {
@@ -204,36 +203,72 @@ fn save(store: &FileStore, prefix: &str, items: &[(Key, Extent)]) -> Result<(), 
     data.extend(Sha256::digest(&data));
     write(store, prefix, &data)
 }
-fn edit(store: &FileStore, prefix: &str, changes: Changes) -> Result<(), Error> {
-    match Page::load(store, prefix)? {
-        Page::Branch => {
-            let mut parts = BTreeMap::<u8, Changes>::new();
-            for (k, e) in changes {
-                parts
-                    .entry(digit(&k, prefix.len()))
-                    .or_default()
-                    .insert(k, e);
-            }
-            for (d, part) in parts {
-                edit(store, &child(prefix, d), part)?;
-            }
-            Ok(())
-        }
-        Page::Leaf(buf) => {
-            let mut all = BTreeMap::<Key, Extent>::new();
-            for row in rows(&buf) {
-                all.insert(row[..33].try_into().map_err(io)?, Extent::parse(row)?);
-            }
-            for (k, v) in changes {
-                if let Some(e) = v {
-                    all.insert(k, e);
-                } else {
-                    all.remove(&k);
-                }
-            }
-            save(store, prefix, &all.into_iter().collect::<Vec<_>>())
+// A small checkpoint usually touches every child. Keep fresh names together
+// at the parent and spill the busiest prefixes only when the page fills.
+// Deletion and relocation must also reach children, since an interrupted
+// spill can leave the same logical name at two levels.
+fn edit(store: &FileStore, prefix: &str, changes: Changes, fresh: bool) -> Result<(), Error> {
+    let page = Page::load(store, prefix)?;
+    let mut all = BTreeMap::<Key, Extent>::new();
+    for row in rows(&page.data) {
+        all.insert(row[..33].try_into().map_err(io)?, Extent::parse(row)?);
+    }
+    let mut parts = BTreeMap::<u8, Changes>::new();
+    let mut dirty = false;
+    for (k, v) in changes {
+        if page.branch && !fresh {
+            dirty |= all.remove(&k).is_some();
+            parts
+                .entry(digit(&k, prefix.len()))
+                .or_default()
+                .insert(k, v);
+        } else if let Some(e) = v {
+            dirty |= all.insert(k, e) != Some(e);
+        } else {
+            dirty |= all.remove(&k).is_some();
         }
     }
+    if page.branch && all.len() > MAX {
+        let mut counts = [0usize; 16];
+        for k in all.keys() {
+            counts[usize::from(digit(k, prefix.len()))] += 1;
+        }
+        let mut order = std::array::from_fn::<_, 16, _>(|i| i);
+        order.sort_unstable_by_key(|&d| std::cmp::Reverse(counts[d]));
+        let mut retained = all.len();
+        for d in order {
+            if retained <= MAX {
+                break;
+            }
+            parts.entry(u8::try_from(d).map_err(io)?).or_default();
+            retained -= counts[d];
+        }
+        all.retain(|k, &mut e| {
+            let Some(batch) = parts.get_mut(&digit(k, prefix.len())) else {
+                return true;
+            };
+            batch.insert(*k, Some(e));
+            false
+        });
+    }
+    if !parts.is_empty() {
+        for (d, part) in parts {
+            edit(store, &child(prefix, d), part, fresh)?;
+        }
+        if dirty {
+            // Children must survive a crash before their parent drops any entry.
+            store.sync()?;
+        }
+    }
+    if dirty {
+        save(
+            store,
+            prefix,
+            &all.into_iter().collect::<Vec<_>>(),
+            page.branch,
+        )?;
+    }
+    Ok(())
 }
 pub(in crate::engine::durable::backend) fn apply(
     store: &FileStore,
@@ -244,7 +279,9 @@ pub(in crate::engine::durable::backend) fn apply(
     }
     let _guard = store.catalog.lock().map_err(io)?;
     store.sync_directory("objects")?;
-    edit(store, "", changes)?;
+    edit(store, "", changes, store.staging_objects)?;
+    #[cfg(test)]
+    super::super::tests::interrupt("locator");
     store.sync_directory("objects")
 }
 fn visit(
@@ -252,16 +289,13 @@ fn visit(
     prefix: &str,
     f: &mut impl FnMut(&Row) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    match Page::load(store, prefix)? {
-        Page::Branch => {
-            for d in 0..16 {
-                visit(store, &child(prefix, d), f)?;
-            }
-        }
-        Page::Leaf(data) => {
-            for row in rows(&data) {
-                f(row)?;
-            }
+    let page = Page::load(store, prefix)?;
+    for row in rows(&page.data) {
+        f(row)?;
+    }
+    if page.branch {
+        for d in 0..16 {
+            visit(store, &child(prefix, d), f)?;
         }
     }
     Ok(())
@@ -281,8 +315,7 @@ pub(in crate::engine::durable::backend) fn sweep(store: &FileStore) -> Result<()
         live.insert(Extent::parse(row)?.file());
         Ok(())
     })?;
-    // Fence all prior mapping changes even after a failed directory sync.
-    store.sync()?;
+    let mut removing = false;
     for item in fs::read_dir(&store.root).map_err(io)? {
         let item = item.map_err(io)?;
         let name = item.file_name();
@@ -291,8 +324,16 @@ pub(in crate::engine::durable::backend) fn sweep(store: &FileStore) -> Result<()
                 .is_some_and(|id| directory::parse_hex(id).is_ok())
             && !live.contains(s)
         {
+            if !removing {
+                // Fence all prior mapping changes even after a failed directory sync.
+                store.sync()?;
+                removing = true;
+            }
             fs::remove_file(item.path()).map_err(io)?;
         }
     }
-    store.sync()
+    if removing {
+        store.sync()?;
+    }
+    Ok(())
 }

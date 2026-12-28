@@ -2,7 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- [Portable generation sync and hot block placement](docs/embedded.md#moving-a-committed-generation) verify reachable objects and support staging complete packs on multiple hosts.
+- Go `LookupStrings` returns a single projected text field in key order with a binary response. New Go operations require a matching native build.
+
 ### Changed
+
+- Local publication, checkpoint packing, overlays and secondary shard installation no longer require hard links. New overlays copy their reachable base. Upgrade readers before enabling the portable layout. Existing stores remain readable.
+- Paged primary reads can group adjacent blocks and cache exact row offsets within the reader budget.
 
 - Budgeted v4 point and batch reads reuse verified routing pages within the existing auxiliary cache limit (#220).
 - Warm v4 point projections can skip unrelated cached binary pages using budgeted key hints. Pages warmed by batches can gain hints on the first point read if space remains. Positive candidates still require an exact match (#222).

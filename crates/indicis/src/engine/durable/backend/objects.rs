@@ -104,7 +104,6 @@ impl FileStore {
             }
         }
         let file = writer.finish(cancel)?;
-        let mut hash = Sha256::new();
         let mut data = Zeroizing::new(vec![
             0;
             usize::try_from(
@@ -113,8 +112,7 @@ impl FileStore {
             .map_err(io)?
         ]);
         pack::read(file.as_file(), 0, &mut data)?;
-        hash.update(&data);
-        let id = hash.finalize().into();
+        let id = Sha256::digest(&data).into();
         let mut offset = 8;
         for (name, bytes) in rows {
             let len = u32::try_from(bytes.len()).map_err(io)?;
@@ -129,7 +127,8 @@ impl FileStore {
             offset += len;
         }
         let elapsed = self.sync_file(file.as_file(), "objects")?;
-        let path = self.root.join(crate::digest_path("bundle-", &id, ""));
+        let name = crate::digest_path("bundle-", &id, "");
+        let path = self.root.join(&name);
         if let Err(e) = crate::install::new_file(file, &path) {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(io(e));
@@ -147,7 +146,9 @@ impl FileStore {
         if let Some(m) = &self.monitor {
             m.installed(start, elapsed, offset as usize - 8, rows.len() as u64);
         }
-        Ok(crate::digest_path("bundle-", &id, ""))
+        #[cfg(test)]
+        super::tests::interrupt("bundle");
+        Ok(name)
     }
     pub(super) fn extent(&self, name: &str) -> Result<Option<Extent>, Error> {
         let Ok(key) = catalog::key(name) else {
@@ -185,8 +186,7 @@ mod tests {
 
     fn staging(path: &std::path::Path) -> Result<FileStore, Error> {
         let mut store = FileStore::open(path)?;
-        store.begin_objects();
-        store.pending = Some(Box::default());
+        store.begin_packed();
         Ok(store)
     }
 
@@ -299,6 +299,55 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_spill_preserves_parent_and_removes_duplicate_mappings() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut store = FileStore::open(dir.path())?;
+        let root = dir.path().join("locator-");
+        let append = |store: &mut FileStore, range: std::ops::Range<u32>| -> Result<(), Error> {
+            store.begin_packed();
+            for n in range {
+                let bytes = n.to_le_bytes();
+                let name = object(&bytes);
+                if !store.contains(&name)? {
+                    store.create(&name, &bytes)?;
+                }
+            }
+            store.finish_objects(true)
+        };
+        append(&mut store, 0..2100)?;
+        append(&mut store, 2100..4100)?;
+        let parent = fs::read(&root).map_err(io)?;
+        append(&mut store, 4100..4300)?;
+        // Recreate a crash after child publication but before parent replacement.
+        fs::write(root, parent).map_err(io)?;
+        drop(store);
+        let mut store = FileStore::open(dir.path())?;
+        append(&mut store, 4100..4300)?;
+        let mut retired = Vec::new();
+        for n in 0..4300u32 {
+            let bytes = n.to_le_bytes();
+            let name = object(&bytes);
+            assert_eq!(store.get(&name)?.as_slice(), bytes);
+            if (2100..4100).contains(&n) {
+                retired.push(name);
+            }
+        }
+        store.retire(&[], &retired)?;
+        for name in retired {
+            assert!(!store.contains(&name)?);
+        }
+        assert_eq!(
+            store
+                .list()?
+                .iter()
+                .filter(|n| n.starts_with("block-"))
+                .count(),
+            2300
+        );
+        Ok(())
+    }
+
+    #[test]
     fn split_reopen_and_collect_without_link_identity() -> Result<(), Error> {
         let dir = tempfile::tempdir().expect("store");
         let mut store = staging(dir.path())?;
@@ -309,9 +358,10 @@ mod tests {
         store.finish_objects(true)?;
         drop(store);
         let mut store = FileStore::open(dir.path())?;
-        assert_eq!(
-            fs::read(dir.path().join("locator-")).map_err(io)?,
-            b"IFAN0001"
+        assert!(
+            fs::read(dir.path().join("locator-"))
+                .map_err(io)?
+                .starts_with(b"IFAN0002")
         );
         let mut retired = Vec::new();
         for n in 0..2100u32 {
