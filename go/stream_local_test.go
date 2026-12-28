@@ -193,3 +193,40 @@ func TestLookupProjection(t *testing.T) {
 		t.Fatal(v, n, e)
 	}
 }
+
+func TestPackedSyncAndPlacement(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	i := 0
+	gen, err := (NativeClient{}).ImportStream(ctx, dir, t.TempDir(), func() (Record, error) {
+		i++
+		if i == 2 {
+			return Record{}, io.EOF
+		}
+		return Record{Namespace: "n", ID: "hot", Text: "retained"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := VerifySnapshot(ctx, dir, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	report, err := SyncSnapshot(ctx, dir, dst, gen, root.RootDigest)
+	if err != nil || report.CopiedObjects == 0 || report.RootDigest != root.RootDigest {
+		t.Fatal(report, err)
+	}
+	name, err := ClusterKeys(ctx, dst, gen, []Key{{Namespace: "n", ID: "hot"}}, 1<<20)
+	if err != nil || !strings.HasPrefix(name, "bundle-") {
+		t.Fatal(name, err)
+	}
+	replica := t.TempDir()
+	if err = ReplicatePack(ctx, dst, replica, name); err != nil {
+		t.Fatal(err)
+	}
+	again, err := SyncSnapshot(ctx, dir, dst, gen, root.RootDigest)
+	if err != nil || again.CopiedObjects != 0 {
+		t.Fatal(again, err)
+	}
+}

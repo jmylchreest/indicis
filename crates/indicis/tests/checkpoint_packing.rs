@@ -368,3 +368,85 @@ fn portable_transfer_and_replica_failover() -> Result<(), Error> {
     assert_eq!(reader.search(&Request::literal("needle"))?.total, count);
     Ok(())
 }
+
+#[test]
+fn regroup_and_replicate_selected_keys() -> Result<(), Error> {
+    use indicis::{Key, cluster_keys, replicate_pack};
+    let src = tempfile::tempdir().expect("src");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = src.path();
+    indicis::configure_block_rows(path, 4)?;
+    import_stream(
+        path,
+        Weights::default(),
+        [Ok(Record::new("n", "0", "old"))],
+        scratch.path(),
+        || false,
+    )?;
+    checkpoint(path, false)?;
+    let digest = verify_snapshot(path, 2, || false)?.root_digest;
+    let keys: Vec<_> = (0..12)
+        .map(|i| Key {
+            namespace: "n".into(),
+            id: i.to_string(),
+        })
+        .collect();
+    let mut reader = CollectionReader::open_snapshot(
+        FileStore::open_readonly(path)?,
+        2,
+        OpenOptions::default(),
+        |_, _| true,
+    )?;
+    assert!(matches!(
+        cluster_keys(path, 1, &keys, 65536, || false),
+        Err(Error::Expired)
+    ));
+    assert!(matches!(
+        cluster_keys(path, 2, &keys, 1, || false),
+        Err(Error::Limit)
+    ));
+    assert!(matches!(
+        cluster_keys(path, 2, &keys, 65536, || true),
+        Err(Error::Cancelled)
+    ));
+    let start = std::time::Instant::now();
+    let name = cluster_keys(path, 2, &keys, 65536, || false)?;
+    let elapsed = start.elapsed();
+    assert_eq!(cluster_keys(path, 2, &keys, 65536, || false)?, name);
+    assert_eq!(verify_snapshot(path, 2, || false)?.root_digest, digest);
+    let a = tempfile::tempdir().expect("replica");
+    let b = tempfile::tempdir().expect("replica");
+    let start = std::time::Instant::now();
+    for dir in [a.path(), b.path()] {
+        replicate_pack(path, dir, &name, || false)?;
+        assert_eq!(
+            fs::read(dir.join(&name)).expect("copy"),
+            fs::read(path.join(&name)).expect("source")
+        );
+    }
+    println!("cluster={elapsed:?} replicas={:?}", start.elapsed());
+    let replica = FileStore::open_readonly(a.path())?;
+    let members = replica.list()?;
+    let names: Vec<_> = members.iter().filter(|n| n.starts_with("block-")).collect();
+    assert!(names.len() > 1);
+    let original = FileStore::open_readonly(path)?;
+    for n in names {
+        assert_eq!(original.get(n)?, replica.get(n)?);
+    }
+    assert!(!a.path().join("commit-2").exists());
+    let mut db = Database::open(FileStore::open(path)?, Options::default())?;
+    db.collect(2, 1, true)?;
+    drop(db);
+    let names = original.list()?;
+    indicis::compact_packs(path, &names, true, || false)?;
+    assert!(
+        reader
+            .lookup_many_until(&keys, &[], || false)?
+            .iter()
+            .all(Option::is_some)
+    );
+    assert_eq!(verify_snapshot(path, 2, || false)?.root_digest, digest);
+    fs::write(path.join(&name), b"corrupt").expect("corrupt");
+    assert!(replicate_pack(path, a.path(), &name, || false).is_err());
+    Ok(())
+}

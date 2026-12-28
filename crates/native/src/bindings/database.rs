@@ -127,6 +127,17 @@ pub(super) enum Action {
         changes: Changes,
         rows: usize,
     },
+    ClusterKeys {
+        path: String,
+        expected: u64,
+        keys: Vec<indicis::Key>,
+        scan_bytes: u64,
+    },
+    ReplicatePack {
+        path: String,
+        destination: String,
+        name: String,
+    },
     CompactPacksStep {
         path: String,
         names: Vec<String>,
@@ -905,12 +916,32 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             indicis::verify_contract(path, &contract, || cancelled(host))?;
             host.reply(&contract)
         }
-        other => run_indexes(host, other),
+        other => run_packs(host, other),
     }
 }
 
-fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
+fn run_packs(host: &Host, action: Action) -> Result<(), Error> {
     match action {
+        Action::ClusterKeys {
+            path,
+            expected,
+            keys,
+            scan_bytes,
+        } => host.reply(&indicis::cluster_keys(
+            path,
+            expected,
+            &keys,
+            scan_bytes,
+            || cancelled(host),
+        )?),
+        Action::ReplicatePack {
+            path,
+            destination,
+            name,
+        } => {
+            indicis::replicate_pack(path, destination, &name, || cancelled(host))?;
+            host.reply(&true)
+        }
         Action::CompactPacksStep {
             path,
             names,
@@ -926,6 +957,12 @@ fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
                 cancelled(host)
             })?)
         }
+        other => run_indexes(host, other),
+    }
+}
+
+fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
         Action::ConfigurePages { path, pages } => {
             indicis::configure_pages(path, &pages)?;
             host.reply(&true)
@@ -1162,6 +1199,8 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CommitRanges { .. }
         | Action::CommitIndexed { .. }
         | Action::CommitSplit { .. }
+        | Action::ClusterKeys { .. }
+        | Action::ReplicatePack { .. }
         | Action::CompactPacksStep { .. }
         | Action::CompactPacks { .. }
         | Action::ConfigurePages { .. }

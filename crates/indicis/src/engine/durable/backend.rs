@@ -8,7 +8,10 @@ use std::{
 use zeroize::Zeroizing;
 mod objects;
 use objects::catalog;
-pub use objects::{PackCompaction, PackCompactionStep, compact_packs, compact_packs_step};
+pub use objects::{
+    PackCompaction, PackCompactionStep, cluster_keys, compact_packs, compact_packs_step,
+    replicate_pack,
+};
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
@@ -498,7 +501,13 @@ impl Storage for FileStore {
             return Err(Error::Invalid);
         }
         let mut data = Zeroizing::new(Vec::new());
-        let mut file = File::open(path).map_err(io)?;
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && objects::eligible(name) => {
+                return self.read_member(name);
+            }
+            Err(e) => return Err(io(e)),
+        };
         if objects::eligible(name) && meta.len() >= 8 {
             data.resize(8, 0);
             file.read_exact(&mut data).map_err(io)?;

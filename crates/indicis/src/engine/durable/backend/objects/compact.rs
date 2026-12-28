@@ -5,7 +5,7 @@ use super::pack;
 use super::{
     COUNT, Error, File, FileStore, MAGIC, MAX_BYTES, Read, Zeroizing, eligible, fs, io, packed,
 };
-use crate::engine::durable::{Digest, Set, Sha256};
+use crate::engine::durable::{Digest, Set, Sha256, Storage};
 use std::path::Path;
 const MAX_FILE: usize = MAX_BYTES + COUNT * 80 + 24;
 
@@ -42,6 +42,13 @@ struct Source {
 }
 impl Source {
     fn open(store: &FileStore, name: &str) -> Result<Option<Self>, Error> {
+        let physical = name
+            .strip_prefix("bundle-")
+            .map(super::directory::parse_hex)
+            .transpose()?;
+        if physical.is_none() && !eligible(name) {
+            return Ok(None);
+        }
         if !store.contains(name)? {
             return Ok(None);
         }
@@ -51,11 +58,16 @@ impl Source {
         } else {
             store.extent(name)?
         };
+        let id = physical.or_else(|| extent.map(|e| e.id));
         let mut file =
             File::open(extent.map_or(path, |e| store.root.join(e.file()))).map_err(io)?;
         let meta = file.metadata().map_err(io)?;
         if meta.len() < 8 || !packed(&mut file)? {
-            return Ok(None);
+            return if id.is_some() {
+                Err(Error::Invalid)
+            } else {
+                Ok(None)
+            };
         }
         let mut data = Zeroizing::new(MAGIC.to_vec());
         file.take((MAX_FILE - 7) as u64)
@@ -64,10 +76,10 @@ impl Source {
         if data.len() > MAX_FILE || data.len() < 104 || !data.ends_with(b"IPACK001") {
             return Err(Error::Invalid);
         }
-        Ok(Some(Self {
-            data,
-            id: extent.map(|e| e.id),
-        }))
+        if id.is_some_and(|digest| Sha256::digest(&data)[..] != digest) {
+            return Err(Error::Invalid);
+        }
+        Ok(Some(Self { data, id }))
     }
 
     fn owns(&self, store: &FileStore, name: &str) -> Result<bool, Error> {
@@ -110,22 +122,23 @@ impl Source {
                 rows.push((name, bytes));
             }
         }
-        if !rows.iter().any(|(name, _)| name == seed)
+        if (eligible(seed) && !rows.iter().any(|(name, _)| name == seed))
             || rows.iter().map(|(_, b)| b.len()).sum::<usize>() > MAX_BYTES
         {
             return Err(Error::Invalid);
         }
+        rows.sort_by_key(|(_, data)| data.as_ptr());
         Ok(rows)
     }
 }
 
-fn replace(
+pub(super) fn replace(
     store: &FileStore,
     rows: &[(String, &[u8])],
     cancel: &dyn Fn() -> bool,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     let mut changes = catalog::Changes::new();
-    store.install_pack(rows, &mut changes, cancel)?;
+    let name = store.install_pack(rows, &mut changes, cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
@@ -138,7 +151,8 @@ fn replace(
             fs::remove_file(path).map_err(io)?;
         }
     }
-    store.sync()
+    store.sync()?;
+    Ok(name)
 }
 
 /// Reclaim retired members of packs identified by a bounded batch of directory
@@ -202,51 +216,24 @@ fn scan(
     let mut seen = Set::new();
     let mut stats = PackCompaction::default();
     let mut consumed = 0;
-    for input in names {
+    for name in names {
         consumed += 1;
-        let physical;
-        let name = if let Some(hex) = input.strip_prefix("bundle-") {
-            let id = super::directory::parse_hex(hex)?;
-            let path = store.root.join(input);
-            if !path.try_exists().map_err(io)? {
-                continue;
-            }
-            let mut data = Zeroizing::new(Vec::new());
-            File::open(path)
-                .map_err(io)?
-                .take(MAX_FILE as u64 + 1)
-                .read_to_end(&mut data)
-                .map_err(io)?;
-            if data.len() > MAX_FILE || data.len() < 104 || Sha256::digest(&data)[..] != id {
-                return Err(Error::Invalid);
-            }
-            let start = number(&data[data.len() - 16..data.len() - 8])?;
-            let table = data.get(start..data.len() - 16).ok_or(Error::Invalid)?;
-            let mut found = None;
-            for entry in table.as_chunks::<80>().0 {
-                let n = member_name(entry)?;
-                if store.extent(&n)?.is_some_and(|e| e.id == id) {
-                    found = Some(n);
-                    break;
-                }
-            }
-            let Some(n) = found else { continue };
-            physical = n;
-            &physical
-        } else {
-            input
-        };
-
         if cancel() {
             return Err(Error::Cancelled);
         }
-        if !eligible(name) || seen.contains(name) {
+        if seen.contains(name) {
             continue;
         }
         let Some(source) = Source::open(&store, name)? else {
             continue;
         };
         let rows = source.live(&store, name)?;
+        if rows.is_empty() {
+            continue;
+        }
+        if let Some(id) = source.id {
+            seen.insert(crate::digest_path("bundle-", &id, ""));
+        }
         let size = 24 + rows.iter().map(|(_, data)| 80 + data.len()).sum::<usize>();
         if size < source.data.len() {
             if apply {
@@ -273,6 +260,55 @@ fn scan(
     })
 }
 
+/// Replicate an intact, fully live pack into a dedicated trusted replica.
+///
+/// Only the object data is installed. The host publishes routing separately.
+/// Every record in the selected blocks must be authorised for the destination.
+///
+/// # Errors
+/// Rejects partial packs, invalid identities, damaged data and conflicting files.
+pub fn replicate_pack(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    name: &str,
+    cancel: impl Fn() -> bool,
+) -> Result<(), Error> {
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    if !name.starts_with("bundle-") {
+        return Err(Error::Invalid);
+    }
+    let from = FileStore::open_readonly(source)?;
+    let to = FileStore::open(destination)?;
+    if from.root == to.root || from.base.is_some() || to.base.is_some() {
+        return Err(Error::Invalid);
+    }
+    let pack = Source::open(&from, name)?.ok_or(Error::Unavailable)?;
+    let rows = pack.live(&from, name)?;
+    if rows.is_empty()
+        || 24 + rows.iter().map(|(_, b)| 80 + b.len()).sum::<usize>() != pack.data.len()
+    {
+        return Err(Error::Expired);
+    }
+    let mut changes = catalog::Changes::new();
+    let installed = to.install_pack(&rows, &mut changes, &cancel)?;
+    if installed != name {
+        return Err(Error::Invalid);
+    }
+    for (n, bytes) in rows {
+        if to.contains(&n)? {
+            if to.get(&n)?.as_slice() != bytes {
+                return Err(Error::Invalid);
+            }
+            changes.remove(&catalog::key(&n)?);
+        }
+    }
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    catalog::apply(&to, changes)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

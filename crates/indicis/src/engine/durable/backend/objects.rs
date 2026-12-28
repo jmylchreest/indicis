@@ -2,9 +2,11 @@
 pub(super) mod catalog;
 use crate::engine::durable::{Digest, Sha256};
 use catalog::{Changes, Extent};
+mod cluster;
 mod compact;
 use super::{Error, File, FileStore, Read, Zeroizing, fs, io};
 use crate::engine::durable::{directory, pack, ranges, valid_block};
+pub use cluster::cluster_keys;
 pub use compact::*;
 use std::time::Instant;
 
@@ -89,7 +91,7 @@ impl FileStore {
         rows: &[(String, &[u8])],
         changes: &mut Changes,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<(), Error> {
+    ) -> Result<String, Error> {
         let start = Instant::now();
         let mut writer = pack::Writer::new(&self.root, MAGIC)?;
         for (name, data) in rows {
@@ -141,7 +143,7 @@ impl FileStore {
         if let Some(m) = &self.monitor {
             m.installed(start, elapsed, offset as usize - 8, rows.len() as u64);
         }
-        Ok(())
+        Ok(crate::digest_path("bundle-", &id, ""))
     }
     pub(super) fn extent(&self, name: &str) -> Result<Option<Extent>, Error> {
         if !eligible(name) {
