@@ -59,12 +59,16 @@ impl FileStore {
         Ok(())
     }
 
-    pub(in crate::engine::durable) fn flush_objects(&mut self) -> Result<(), Error> {
+    pub(in crate::engine::durable) fn flush_objects(&mut self) -> Result<bool, Error> {
         self.seal()?;
-        if let Some(batch) = self.pending.take() {
+        if let Some(batch) = self.pending.take()
+            && !batch.changes.is_empty()
+        {
             catalog::apply(self, batch.changes)?;
+            // The final catalog barrier also covers loose files and parallel workers.
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
     fn seal(&mut self) -> Result<(), Error> {
         let Some(mut batch) = self.pending.take() else {
@@ -146,21 +150,25 @@ impl FileStore {
         Ok(crate::digest_path("bundle-", &id, ""))
     }
     pub(super) fn extent(&self, name: &str) -> Result<Option<Extent>, Error> {
-        if !eligible(name) {
+        let Ok(key) = catalog::key(name) else {
             return Ok(None);
-        }
+        };
+        self.lookup_extent(&key)
+    }
+    fn lookup_extent(&self, key: &catalog::Key) -> Result<Option<Extent>, Error> {
         if let Some(batch) = &self.pending
-            && let Some(e) = batch.changes.get(&catalog::key(name)?)
+            && let Some(e) = batch.changes.get(key)
         {
             return Ok(*e);
         }
-        catalog::lookup(self, name)
+        catalog::lookup(self, key)
     }
     pub(super) fn read_member(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let key = catalog::key(name)?;
         for _ in 0..3 {
-            let e = self.extent(name)?.ok_or(Error::Unavailable)?;
+            let e = self.lookup_extent(&key)?.ok_or(Error::Unavailable)?;
             match File::open(self.root.join(e.file())) {
-                Ok(f) => return e.read(&f, name),
+                Ok(f) => return e.read(&f, &key),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
                 Err(err) => return Err(io(err)),
             }
@@ -222,6 +230,28 @@ mod tests {
         assert_eq!(store.get(&b)?.as_slice(), b"defg");
         fs::write(path, &vector[..9]).expect("truncate");
         assert!(store.get(&b).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_after_interrupted_migration() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut store = staging(dir.path())?;
+        let name = object(b"first");
+        store.create(&name, b"first")?;
+        store.finish_objects(true)?;
+        let bundle = dir
+            .path()
+            .join(store.extent(&name)?.expect("mapped").file());
+        fs::write(store.path(&name)?, b"first").map_err(io)?;
+        assert_eq!(store.list()?.iter().filter(|n| **n == name).count(), 1);
+        store.remove(&name)?;
+        assert!(!store.contains(&name)?);
+        let mut reader = FileStore::open_readonly(dir.path())?;
+        assert_eq!(reader.retire(&[], &[]), Err(Error::Unavailable));
+        assert!(bundle.exists());
+        store.retire(&[], &[])?;
+        assert!(!bundle.exists());
         Ok(())
     }
 

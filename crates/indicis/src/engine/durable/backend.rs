@@ -183,18 +183,22 @@ impl FileStore {
         self.path(name)
     }
     pub(super) fn size(&self, name: &str) -> Result<u64, Error> {
-        let m = match fs::symlink_metadata(self.read_path(name)?) {
+        let path = self.read_path(name)?;
+        let packed_size = || Ok(u64::from(self.extent(name)?.ok_or(Error::Unavailable)?.len));
+        let m = match fs::symlink_metadata(&path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(u64::from(self.extent(name)?.ok_or(Error::Unavailable)?.len));
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return packed_size(),
             Err(e) => return Err(io(e)),
         };
         if !m.is_file() {
             return Err(Error::Invalid);
         }
         if objects::eligible(name) && m.len() >= 8 {
-            let mut file = File::open(self.read_path(name)?).map_err(io)?;
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return packed_size(),
+                Err(e) => return Err(io(e)),
+            };
             if objects::packed(&mut file)? {
                 return Ok(objects::member(file, name)?.len() as u64);
             }
@@ -333,10 +337,10 @@ impl FileStore {
         self.staging_objects = true;
     }
     pub(super) fn finish_objects(&mut self, changed: bool) -> Result<(), Error> {
-        self.flush_objects()?;
+        let synced = self.flush_objects()?;
         // A retry may reuse every object left by an interrupted writer.
         // Compare roots, not the number of newly created files.
-        if changed {
+        if changed && !synced {
             self.sync_directory("objects")?;
         }
         self.staging_objects = false;
@@ -370,15 +374,16 @@ impl FileStore {
             return Err(Error::Unavailable);
         }
         let mut changes = catalog::Changes::new();
+        let packed = self.root.join("locator-").try_exists().map_err(io)?;
         for name in names {
-            if objects::eligible(name) && !self.path(name)?.try_exists().map_err(io)? {
-                if self.extent(name)?.is_none() {
-                    return Err(Error::Unavailable);
-                }
+            // Interrupted migration can leave both representations in place.
+            if packed && self.extent(name)?.is_some() {
                 changes.insert(catalog::key(name)?, None);
-            } else {
-                self.unlink(name)?;
+                if !self.path(name)?.try_exists().map_err(io)? {
+                    continue;
+                }
             }
+            self.unlink(name)?;
         }
         catalog::apply(self, changes)
     }
@@ -479,7 +484,12 @@ impl Storage for FileStore {
             .map_err(io)?
             .map(|entry| entry.map_err(io)?.file_name().into_string().map_err(io))
             .collect::<Result<_, _>>()?;
+        let physical = out.len();
         catalog::list(self, &mut out)?;
+        if physical != out.len() {
+            out.sort_unstable();
+            out.dedup();
+        }
         Ok(out)
     }
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
@@ -603,6 +613,9 @@ impl Storage for FileStore {
         self.sync_directory("remove")
     }
     fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
         self.retire_with(generations, objects, || self.sync())?;
         if self.root.join("locator-").try_exists().map_err(io)? {
             catalog::sweep(self)?;

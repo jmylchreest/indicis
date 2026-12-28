@@ -1,7 +1,7 @@
 //! Small copy-on-write radix leaves map logical digests to immutable pack extents.
 //! A reader can race a split or relocation. Publish children before replacing
 //! the parent and retry the mapping when an old file has already been retired.
-use super::{Error, File, FileStore, MAX_BYTES, Zeroizing, directory, eligible, fs, io, pack};
+use super::{Error, File, FileStore, MAX_BYTES, Zeroizing, directory, fs, io, pack};
 use crate::engine::durable::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +15,7 @@ const MAX: usize = 2048;
 const HEADER: usize = 8 + 257 * 2;
 const WIDTH: usize = 73;
 const PREFIX: [&str; 3] = ["block-", "dir-", "range-"];
-type Key = [u8; 33];
+pub(super) type Key = [u8; 33];
 type Row = [u8; WIDTH];
 pub(in crate::engine::durable::backend) type Changes = BTreeMap<Key, Option<Extent>>;
 
@@ -38,10 +38,10 @@ impl Extent {
     pub fn file(self) -> String {
         crate::digest_path("bundle-", &self.id, "")
     }
-    pub fn read(self, file: &File, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    pub fn read(self, file: &File, key: &Key) -> Result<Zeroizing<Vec<u8>>, Error> {
         let mut out = Zeroizing::new(vec![0; self.len as usize]);
         pack::read(file, u64::from(self.start), &mut out)?;
-        if Sha256::digest(&out)[..] != key(name)?[..32] {
+        if Sha256::digest(&out)[..] != key[..32] {
             return Err(Error::Invalid);
         }
         Ok(out)
@@ -119,12 +119,8 @@ fn rows(buf: &[u8]) -> &[Row] {
 
 pub(in crate::engine::durable::backend) fn lookup(
     store: &FileStore,
-    name: &str,
+    k: &Key,
 ) -> Result<Option<Extent>, Error> {
-    if !eligible(name) {
-        return Ok(None);
-    }
-    let k = key(name)?;
     let mut prefix = String::new();
     // Lookup reads one fence table and only the selected run. A positive
     // result is always verified against the logical object digest. Editors
@@ -144,7 +140,7 @@ pub(in crate::engine::durable::backend) fn lookup(
             view.read_exact(&mut header[n..8]).map_err(io)?;
         }
         if &header[..8] == BRANCH && prefix.len() < 64 {
-            prefix = child(&prefix, digit(&k, prefix.len()));
+            prefix = child(&prefix, digit(k, prefix.len()));
             continue;
         }
         if &header[..8] != MAGIC {
@@ -164,7 +160,7 @@ pub(in crate::engine::durable::backend) fn lookup(
         pack::read(&f, (HEADER + lo * WIDTH) as u64, &mut buf)?;
         let table = buf.as_chunks::<WIDTH>().0;
         return table
-            .binary_search_by(|r| r[..33].cmp(&k))
+            .binary_search_by(|r| r[..33].cmp(k))
             .ok()
             .map(|i| Extent::parse(&table[i]))
             .transpose();

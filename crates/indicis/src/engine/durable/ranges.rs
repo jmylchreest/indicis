@@ -13,8 +13,8 @@ pub use wal::*;
 mod upgrade;
 use super::{
     Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
-    Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, decode, directory, generation,
-    partition, postings, publish, read_block,
+    Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, content_name, decode, directory,
+    generation, partition, postings, publish, read_block,
     routing::{MAX_DEPTH, children, hash, marker},
 };
 use std::path::Path;
@@ -54,13 +54,6 @@ pub(super) fn journal_object(name: &str) -> bool {
 }
 pub(super) fn valid(name: &str) -> bool {
     content_name(name, "range-")
-}
-fn content_name(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix).is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    })
 }
 
 pub(super) fn validate(root: &Manifest) -> Result<(), Error> {

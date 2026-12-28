@@ -235,6 +235,10 @@ name = "storage_vectors"
 required-features = ["durable"]
 
 [[test]]
+name = "checkpoint_packing"
+required-features = ["durable"]
+
+[[test]]
 name = "journal_restart"
 required-features = ["durable"]
 

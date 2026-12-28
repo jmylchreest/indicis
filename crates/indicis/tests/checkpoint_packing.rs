@@ -373,17 +373,8 @@ fn portable_transfer_and_replica_failover() -> Result<(), Error> {
 fn regroup_and_replicate_selected_keys() -> Result<(), Error> {
     use indicis::{Key, cluster_keys, replicate_pack};
     let src = tempfile::tempdir().expect("src");
-    let scratch = tempfile::tempdir().expect("scratch");
     let path = src.path();
-    indicis::configure_block_rows(path, 4)?;
-    import_stream(
-        path,
-        Weights::default(),
-        [Ok(Record::new("n", "0", "old"))],
-        scratch.path(),
-        || false,
-    )?;
-    checkpoint(path, false)?;
+    packed_fixture(path)?;
     let digest = verify_snapshot(path, 2, || false)?.root_digest;
     let keys: Vec<_> = (0..12)
         .map(|i| Key {
@@ -449,4 +440,78 @@ fn regroup_and_replicate_selected_keys() -> Result<(), Error> {
     fs::write(path.join(&name), b"corrupt").expect("corrupt");
     assert!(replicate_pack(path, a.path(), &name, || false).is_err());
     Ok(())
+}
+
+fn packed_fixture(path: &Path) -> Result<(), Error> {
+    let scratch = tempfile::tempdir().expect("scratch");
+    indicis::configure_block_rows(path, 4)?;
+    import_stream(
+        path,
+        Weights::default(),
+        [Ok(Record::new("n", "0", "old"))],
+        scratch.path(),
+        || false,
+    )?;
+    checkpoint(path, false)
+}
+
+fn fixture_root() -> std::path::PathBuf {
+    std::env::var_os("INDICIS_PORTABLE_FIXTURE")
+        .expect("fixture directory")
+        .into()
+}
+
+#[test]
+#[ignore = "produces the Linux fixture for the Windows job"]
+fn portable_publish() -> Result<(), Error> {
+    let src = tempfile::tempdir().expect("source");
+    packed_fixture(src.path())?;
+    let root = fixture_root();
+    let dst = root.join("store");
+    fs::create_dir_all(&dst).expect("destination");
+    let digest = verify_snapshot(src.path(), 2, || false)?.root_digest;
+    indicis::sync_snapshot(src.path(), &dst, 2, &digest, || false)?;
+    assert!(dst.join("locator-").is_file());
+    assert!(
+        FileStore::open_readonly(&dst)?
+            .list()?
+            .iter()
+            .any(|name| name.starts_with("bundle-"))
+    );
+    fs::write(root.join("digest"), digest).expect("digest");
+    Ok(())
+}
+
+#[test]
+#[ignore = "consumes the published Linux fixture"]
+fn portable_resume() -> Result<(), Error> {
+    let root = fixture_root();
+    let path = root.join("store");
+    let digest = fs::read_to_string(root.join("digest")).expect("digest");
+    assert_eq!(verify_snapshot(&path, 2, || false)?.root_digest, digest);
+    search(&path, 2, 128)?;
+    let store = FileStore::open_readonly(&path)?;
+    let lease = store.acquire_lease(2)?;
+    assert_eq!(
+        commit_ranges(
+            &path,
+            2,
+            Changes {
+                records: vec![Record::new("n", "0", "changed")],
+                delete: vec![],
+            },
+            || false
+        )?,
+        3
+    );
+    let mut db = Database::open(FileStore::open(&path)?, Options::default())?;
+    db.collect(3, 1, true)?;
+    search(&path, 2, 128)?;
+    drop(lease);
+    db.collect(3, 1, true)?;
+    drop(db);
+    assert!(!path.join("commit-2").exists());
+    indicis::compact_packs(&path, &store.list()?, true, || false)?;
+    verify_snapshot(&path, 3, || false)?;
+    search(&path, 3, 127)
 }
