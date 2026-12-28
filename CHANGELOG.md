@@ -10,6 +10,8 @@
 
 - Version four checkpoints can reuse verified, unchanged record blocks during leaf rewrites. Rust and Go expose [routing hints and checkpoint counters](docs/embedded.md#grouping-independent-writes) for tuning mixed updates.
 
+- The Go SDK pins the five `v0.3.0-rc.3` native modules so applications can use the new storage features without a workspace override.
+
 - Native library publication now checks the staged Go modules on Linux and Windows and requires a matching dry run manifest before publishing all five platform tags atomically.
 
 ### Fixed

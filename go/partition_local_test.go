@@ -272,7 +272,7 @@ func TestKeyAccessPages(t *testing.T) {
 	}
 }
 
-// Run with GOWORK=off against the pinned v0.2.0 libraries during qualification.
+// scripts/test-candidate-upgrade selects the v0.2.0 libraries with -modfile.
 func TestLegacyRestrictedSearch(t *testing.T) {
 	if os.Getenv("INDICIS_TEST_LEGACY") != "1" {
 		t.Skip("requires legacy native module")

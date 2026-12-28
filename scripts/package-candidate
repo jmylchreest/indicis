@@ -22,8 +22,23 @@ cargo package --locked -p indicis --target-dir target
 cp "target/package/$name.crate" "$dest/"
 git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md docs/embedded.md | tar -x -C "$dest"
 cp docs/candidate.md "$dest/README.md"
-python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --prepare
-python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --install "$dest"
+# Pinning the modules is a separate commit from building their libraries.
+engine=$(python3 - "v$version" <<'PYTHON'
+import json, sys
+from pathlib import Path
+manifest = json.loads(Path("native-release.json").read_bytes())
+if manifest["version"] == sys.argv[1]:
+    print(manifest["engineRevision"])
+PYTHON
+)
+if [[ -n "$engine" ]]; then
+    python3 scripts/verify-native.py "$INDICIS_LIB_DIR"
+    cp native-release.json "$INDICIS_LIB_DIR/"
+else
+    engine=$revision
+    python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --prepare
+fi
+python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$engine" --install "$dest"
 cp "$INDICIS_LIB_DIR/native-release.json" "$dest/"
 printf '%s\n' "$revision" >"$dest/REVISION"
 # Keep links to shipped files offline. Pin other references to the source tree.

@@ -10,5 +10,8 @@ mkdir "$work/store"
 git archive v0.2.0 go | tar -x -C "$work"
 cp scripts/qualification/upgrade.go "$work/"
 export CGO_ENABLED=0
+# Keep the new SDK but select the old native libraries for the access check.
+(cd "$candidate/go" && GOWORK=off INDICIS_TEST_LEGACY=1 go test -modfile="$work/go/go.mod" \
+    -mod=readonly -tags indicis_local -count=1 -run '^TestLegacyRestrictedSearch$' .)
 (cd "$work/go" && GOWORK=off go run "$work/upgrade.go" "$work/store" seed)
 (cd "$candidate/go" && GOWORK="$candidate/go.work" go run "$work/upgrade.go" "$work/store" upgrade)

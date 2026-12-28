@@ -17,10 +17,15 @@ CGO_ENABLED=0 go test -tags indicis_local -run '^$' -bench '^BenchmarkRankedLoca
 ```
 
 GOWORK should resolve to the extracted go.work. It selects the bundled
-native modules. With GOWORK=off the SDK resolves older published
-libraries that lack these features. To test an application, make a
-temporary copy of the SDK workspace file beside it in the extracted
-directory, set GOWORK to the absolute path of that copy, then run
+native modules. With `GOWORK=off` the SDK resolves the published modules
+pinned in go.mod. RC3 pins all five `v0.3.0-rc.3` modules. For other
+candidates, check that the pinned version matches `native-release.json`
+before disabling the workspace. The manifest identifies the native build
+commit. REVISION identifies the SDK and can include a later pin update.
+
+To test an application, copy the SDK workspace file to a temporary
+workspace file in the extracted directory. Set GOWORK to the absolute
+path of that copy, then run
 `go work use /absolute/path/to/application`. This keeps the application's
 own workspace unchanged. Remove the GOWORK override when finished.
 
