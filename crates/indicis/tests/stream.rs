@@ -268,3 +268,64 @@ fn grouped_lookup_parity() {
         ));
     }
 }
+
+#[test]
+fn warm_point_pages_preserve_exact_keys_and_release_their_charge() -> Result<(), Error> {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::configure_block_rows(dir.path(), 8)?;
+    let rows = (0..1024).map(|i| {
+        Ok(Record::new(
+            if i % 2 == 0 { "a" } else { "b" },
+            i.to_string(),
+            "demo",
+        ))
+    });
+    indicis::import_stream_with_leaf_rows(
+        dir.path(),
+        Weights::default(),
+        rows,
+        tmp.path(),
+        4096,
+        || false,
+    )?;
+    let mut r = CollectionReader::open(
+        FileStore::open_readonly(dir.path())?,
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 4 << 20,
+            ..OpenOptions::default()
+        },
+        |_, id| id != "13",
+    )?;
+    let key = |namespace: &str, i: usize| Key {
+        namespace: namespace.into(),
+        id: i.to_string(),
+    };
+    for i in 0..1024 {
+        let k = key(if i % 2 == 0 { "a" } else { "b" }, i);
+        assert_eq!(r.lookup_until(&k, &[], || false)?.is_some(), i != 13);
+    }
+    let cold = r.page_stats().expect("paged");
+    assert!(cold.used as u64 > cold.decoded);
+    for i in 0..1024 {
+        let a = key("a", i);
+        let b = key("b", i);
+        assert_eq!(r.lookup_until(&a, &[], || false)?.is_some(), i % 2 == 0);
+        assert_eq!(
+            r.lookup_until(&b, &[], || false)?.is_some(),
+            i % 2 == 1 && i != 13
+        );
+    }
+    let warm = r.page_stats().expect("paged");
+    assert_eq!(cold.misses, warm.misses);
+    assert_eq!(cold.used, warm.used);
+    assert!(warm.hits > cold.hits);
+    r.trim();
+    assert_eq!(r.page_stats().expect("paged").used, 0);
+    r.limit_pages(0, 0)?;
+    assert!(r.lookup_until(&key("a", 2), &[], || false)?.is_some());
+    assert_eq!(r.page_stats().expect("paged").used, 0);
+    Ok(())
+}

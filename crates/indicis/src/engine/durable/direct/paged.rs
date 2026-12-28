@@ -116,6 +116,15 @@ pub struct PageStats {
     pub bypasses: u64,
 }
 
+// A negative hint only. Collisions still take the exact matching path.
+fn key_tag(ns: &str, id: &str) -> u16 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut state = DefaultHasher::new();
+    (ns, id).hash(&mut state);
+    let [a, b, ..] = state.finish().to_le_bytes();
+    u16::from_le_bytes([a, b])
+}
+
 // Keep source ordinals for ranking, late projection and cache compatibility.
 // A subset is never a valid answer to a full-page request.
 #[derive(Clone)]
@@ -123,11 +132,16 @@ struct Loaded {
     source_count: usize,
     bytes: Bytes,
     positions: Option<Arc<[usize]>>,
+    tags: Option<Arc<Zeroizing<Vec<u16>>>>,
 }
 
 impl Loaded {
     fn size(&self) -> usize {
-        self.bytes.len() + self.positions.as_deref().map_or(0, std::mem::size_of_val)
+        self.bytes.len()
+            + self.tags.as_ref().map_or(0, |tags| {
+                tags.capacity() * size_of::<u16>() + size_of::<Vec<u16>>() + 2 * size_of::<usize>()
+            })
+            + self.positions.as_deref().map_or(0, std::mem::size_of_val)
     }
     fn covers(&self, requested: Option<&[usize]>) -> bool {
         self.positions.as_ref().is_none_or(|ids| {
@@ -184,6 +198,15 @@ impl Pages {
         block: &Block,
         rows: Option<&[usize]>,
     ) -> Result<Loaded, Error> {
+        self.load_for(store, block, rows, false)
+    }
+    fn load_for(
+        &mut self,
+        store: &impl Storage,
+        block: &Block,
+        rows: Option<&[usize]>,
+        point: bool,
+    ) -> Result<Loaded, Error> {
         let stamp = self.stats.hits + self.stats.misses;
         if let Some(page) = self.blocks.get_mut(&block.name)
             && page.data.covers(rows)
@@ -205,6 +228,7 @@ impl Pages {
             source_count: block.count,
             bytes: bytes.clone(),
             positions: None,
+            tags: None,
         };
         // A loop over widely scattered matches can evict its own working set.
         // Keep complete records independent of query, projection and permissions.
@@ -245,7 +269,28 @@ impl Pages {
                     source_count: block.count,
                     bytes: Arc::new(small),
                     positions: Some(ids.into()),
+                    tags: None,
                 };
+            }
+        }
+        // Only complete pages can rule out a key. Keep the hint under the
+        // same primary charge and eviction lifetime as its verified bytes.
+        if point
+            && data.positions.is_none()
+            && bytes.len() < self.primary_limit.min(self.options.cache)
+        {
+            let tags: Vec<_> = page
+                .rows
+                .iter()
+                .map(|row| key_tag(row.ns, row.id))
+                .collect();
+            data.tags = Some(Arc::new(Zeroizing::new(tags)));
+            if data.size()
+                > self
+                    .primary_limit
+                    .min(self.options.cache.saturating_sub(self.dir_bytes))
+            {
+                data.tags = None;
             }
         }
         self.retain(block, data, stamp)
@@ -1818,6 +1863,11 @@ impl<S: Storage> PagedReader<S> {
         let keys = batch.keys;
         ranges::locate_many(root, store, keys, positions, cancel, |dir, group| {
             let targets = wanted(keys, group);
+            let tag = if targets.len() == 1 {
+                targets.keys().next().map(|&(ns, id)| key_tag(ns, id))
+            } else {
+                None
+            };
             let candidates = self
                 .secondary
                 .iter()
@@ -1856,8 +1906,13 @@ impl<S: Storage> PagedReader<S> {
                     if !block.binary {
                         return Err(Error::Invalid);
                     }
-                    let bytes = self.pages.load(store, &block)?;
-                    let page = Page::open(&bytes, block.count)?;
+                    let data = self.pages.load_for(store, &block, None, tag.is_some())?;
+                    if let (Some(key), Some(tags)) = (tag, &data.tags)
+                        && !tags.contains(&key)
+                    {
+                        continue;
+                    }
+                    let page = Page::open(&data.bytes, block.count)?;
                     let selected: Vec<_> = page
                         .rows
                         .iter()

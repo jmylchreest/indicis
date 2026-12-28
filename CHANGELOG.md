@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Warm v4 point projections can skip unrelated cached binary pages using budgeted key hints. Positive candidates still require an exact match (#222).
+
 ## 0.3.0-rc.3
 
 ### Changed
