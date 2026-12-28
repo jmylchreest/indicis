@@ -265,3 +265,106 @@ fn reuse_requires_identical_rows_and_boundaries() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn portable_transfer_and_replica_failover() -> Result<(), Error> {
+    use indicis::{snapshot_replicas, sync_snapshot};
+    use std::{cell::Cell, time::Instant};
+    let tmp = tempfile::tempdir().expect("workspace");
+    let root = tmp.path();
+    for n in ["src", "scratch", "first", "second", "copy", "loose"] {
+        fs::create_dir(root.join(n)).expect("dir");
+    }
+    let src = root.join("src");
+    let a = root.join("first");
+    let b = root.join("second");
+    let standalone = root.join("single");
+    let count = 2048;
+    indicis::import_stream_with_leaf_rows(
+        &src,
+        Weights::default(),
+        (0..count).map(|i| Ok(Record::new("n", i.to_string(), "needle"))),
+        &root.join("scratch"),
+        256,
+        || false,
+    )?;
+    let digest = pack_snapshot(&src, &standalone, 1, || false)?.root_digest;
+    assert!(sync_snapshot(&src, &a, 1, &"0".repeat(64), || false).is_err());
+    let calls = Cell::new(0);
+    let stop = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 70
+    };
+    assert!(matches!(
+        sync_snapshot(&src, &a, 1, &digest, stop),
+        Err(Error::Cancelled)
+    ));
+    assert!(!a.join("commit-1").exists());
+    let start = Instant::now();
+    let full = sync_snapshot(&standalone, &b, 1, &digest, || false)?;
+    let cold = start.elapsed();
+    let start = Instant::now();
+    let loose = export_snapshot(&src, root.join("loose"), 1, || false)?;
+    let separate = start.elapsed();
+    assert_eq!(loose.root_digest, digest);
+    sync_snapshot(&src, &a, 1, &digest, || false)?;
+    let start = Instant::now();
+    assert_eq!(
+        sync_snapshot(&src, &a, 1, &digest, || false)?.copied_bytes,
+        0
+    );
+    let reuse = start.elapsed();
+    for entry in fs::read_dir(&a).expect("portable") {
+        let e = entry.expect("file");
+        if e.file_type().expect("type").is_file() && e.file_name() != ".indicis-lock" {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(e.metadata().expect("metadata").nlink(), 1);
+            }
+            fs::copy(e.path(), root.join("copy").join(e.file_name())).expect("byte copy");
+        }
+    }
+    search(&root.join("copy"), 1, count)?;
+    let next = commit_ranges(
+        &src,
+        1,
+        Changes {
+            records: vec![Record::new("n", "2", "updated")],
+            delete: vec![],
+        },
+        || false,
+    )?;
+    let after = verify_snapshot(&src, next, || false)?.root_digest;
+    let start = Instant::now();
+    let delta = sync_snapshot(&src, &a, next, &after, || false)?;
+    println!(
+        "packed={cold:?} loose={separate:?} retry={reuse:?} delta={:?} objects={}/{}",
+        start.elapsed(),
+        delta.copied_objects,
+        full.copied_objects
+    );
+    assert!(delta.copied_objects > 0 && delta.copied_objects < full.copied_objects);
+    assert!(matches!(
+        sync_snapshot(&src, &a, 1, &digest, || false),
+        Err(Error::AlreadyExists)
+    ));
+    search(&a, 1, count)?;
+    search(&a, next, count - 1)?;
+    let pack = fs::read_dir(&b)
+        .expect("packs")
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("bundle-"))
+        .expect("pack");
+    fs::write(pack.path(), b"broken").expect("damage");
+    assert!(verify_snapshot(&b, 1, || false).is_err());
+    let replicas = snapshot_replicas(
+        vec![FileStore::open_readonly(&b)?, FileStore::open_readonly(&a)?],
+        1,
+        &digest,
+    )?;
+    let mut reader =
+        CollectionReader::open_snapshot(replicas, 1, OpenOptions::default(), |_, _| true)?;
+    assert_eq!(reader.search(&Request::literal("needle"))?.total, count);
+    Ok(())
+}

@@ -329,7 +329,6 @@ fn walk(
         destination: None,
         report: SnapshotReport::default(),
         budget: 0,
-        overlay: false,
         cancel,
         inventory: Some(&mut inv),
     };

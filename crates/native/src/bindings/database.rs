@@ -275,6 +275,12 @@ pub(super) enum Action {
         destination: String,
         generation: u64,
     },
+    SyncSnapshot {
+        path: String,
+        destination: String,
+        generation: u64,
+        digest: String,
+    },
     ExportSnapshot {
         path: String,
         destination: String,
@@ -1095,6 +1101,20 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
             Err(Error::AlreadyExists) => failure(host, "conflict"),
             Err(err) => Err(err),
         },
+        Action::SyncSnapshot {
+            path,
+            destination,
+            generation,
+            digest,
+        } => {
+            match indicis::sync_snapshot(path, destination, generation, &digest, || cancelled(host))
+            {
+                Ok(report) => host.reply(&report),
+                Err(Error::AlreadyExists) => failure(host, "conflict"),
+                Err(Error::Cancelled) => failure(host, "busy"),
+                Err(err) => Err(err),
+            }
+        }
         Action::ExportSnapshot {
             path,
             destination,
@@ -1158,6 +1178,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::SearchPartitions { .. }
         | Action::CreateOverlay { .. }
         | Action::PackSnapshot { .. }
+        | Action::SyncSnapshot { .. }
         | Action::ExportSnapshot { .. }
         | Action::VerifySnapshot { .. }
         | Action::OpenUnified(_)

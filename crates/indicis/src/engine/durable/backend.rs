@@ -287,6 +287,9 @@ impl FileStore {
         Ok(lease)
     }
     pub(super) fn contains(&self, name: &str) -> Result<bool, Error> {
+        if self.pending.as_ref().is_some_and(|b| b.get(name).is_some()) {
+            return Ok(true);
+        }
         match fs::symlink_metadata(self.path(name)?) {
             Ok(m) if m.is_file() => Ok(true),
             Ok(_) => Err(Error::Invalid),
@@ -311,8 +314,12 @@ impl FileStore {
     // barrier before a root or recovery descriptor can reference them.
     pub(super) fn begin_objects(&mut self) {
         if self.monitor.as_ref().is_some_and(|m| m.packed()) {
-            self.pending = Some(Box::default());
+            self.begin_packed();
         }
+        self.staging_objects = true;
+    }
+    pub(super) fn begin_packed(&mut self) {
+        self.pending = Some(Box::default());
         self.staging_objects = true;
     }
     pub(super) fn finish_objects(&mut self, changed: bool) -> Result<(), Error> {

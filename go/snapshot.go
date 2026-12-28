@@ -22,7 +22,17 @@ func ExportSnapshot(ctx context.Context, source, destination string, generation 
 	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 {
 		return SnapshotReport{}, ErrInvalid
 	}
-	return native.Snapshot(ctx, source, destination, generation, "", false)
+	return native.Snapshot(ctx, source, destination, generation, "", "export_snapshot")
+}
+
+// SyncSnapshot incrementally installs a verified generation from a leased
+// directory or immutable pack. Use one dedicated destination per collection.
+// Supply a trusted digest and keep the source stable through the call.
+func SyncSnapshot(ctx context.Context, source, destination string, generation uint64, digest string) (SnapshotReport, error) {
+	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 || len(digest) != 64 {
+		return SnapshotReport{}, ErrInvalid
+	}
+	return native.Snapshot(ctx, source, destination, generation, digest, "sync_snapshot")
 }
 
 // VerifySnapshot checks the stored bytes reachable from a retained generation.
@@ -31,7 +41,7 @@ func VerifySnapshot(ctx context.Context, source string, generation uint64) (Snap
 	if source == "" || !utf8.ValidString(source) || generation == 0 {
 		return SnapshotReport{}, ErrInvalid
 	}
-	return native.Snapshot(ctx, source, "", generation, "", false)
+	return native.Snapshot(ctx, source, "", generation, "", "verify_snapshot")
 }
 
 // CreateOverlay forks one trusted plaintext snapshot into an empty private directory.
@@ -42,7 +52,7 @@ func CreateOverlay(ctx context.Context, source, destination string, generation u
 	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 || len(digest) != 64 {
 		return SnapshotReport{}, ErrInvalid
 	}
-	return native.Snapshot(ctx, source, destination, generation, digest, false)
+	return native.Snapshot(ctx, source, destination, generation, digest, "create_overlay")
 }
 
 // PackSnapshot publishes a new immutable file for OpenSnapshot. The source
@@ -51,7 +61,7 @@ func PackSnapshot(ctx context.Context, source, destination string, generation ui
 	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 {
 		return SnapshotReport{}, ErrInvalid
 	}
-	return native.Snapshot(ctx, source, destination, generation, "", true)
+	return native.Snapshot(ctx, source, destination, generation, "", "pack_snapshot")
 }
 
 // StorageHints reports advisory capabilities. Nil rotation means unknown.

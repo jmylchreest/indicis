@@ -62,6 +62,7 @@ Reads JSON from stdin and stores unencrypted data. Use a fresh directory for cre
   verify DIR                  Check the current generation
   export DIR                  Write the live records to stdout
   create-overlay DIR N DIGEST DEST  Fork a trusted snapshot into an empty private directory
+  sync-snapshot DIR N DIGEST DEST  Install an authenticated generation in portable packs
   export-snapshot DIR N DEST  Copy generation N into an existing private directory
   snapshot-capabilities       List supported snapshot requirements
   describe-snapshot DIR N COLLECTION [FILE]  Describe a retained snapshot and optionally create its inventory
@@ -347,6 +348,7 @@ fn snapshot_command(op: &str) -> bool {
         op,
         "commit-ranges"
             | "create-overlay"
+            | "sync-snapshot"
             | "export-snapshot"
             | "verify-snapshot"
             | "describe-snapshot"
@@ -377,6 +379,13 @@ fn snapshot(op: &str, path: &Path, args: &[OsString], input: impl BufRead) -> Re
             emit(&contract)
         }
         ("create-overlay", [n, digest, dest]) => emit(&indicis::create_overlay(
+            path,
+            dest,
+            number(n)?,
+            digest.to_str().ok_or(Error::Invalid)?,
+            || false,
+        )?),
+        ("sync-snapshot", [n, digest, dest]) => emit(&indicis::sync_snapshot(
             path,
             dest,
             number(n)?,
