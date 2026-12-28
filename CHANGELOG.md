@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0-rc.4
+
 ### Added
 
 - [Portable generation sync and hot block placement](docs/embedded.md#moving-a-committed-generation) verify reachable objects and support staging complete packs on multiple hosts.
