@@ -981,7 +981,7 @@ For each output, optionally supply the previous-generation file and its trusted 
 
 ## Physical layout and ordered reads
 
-For a v4 stream import or subsequent range edits, call Rust `configure_block_rows` or Go `ConfigureBlockRows` on the private store directory with no writer open. The value persists locally. A cap of 128 keeps independently compressed records in smaller groups. The default 4096 restores ordinary packing. Leaf targets still govern routing splits. Smaller blocks can increase directory size, object count, sync traffic and broad scan cost. Measure both mixed updates and queries before changing the default for a collection. Old generations stay readable.
+For new file-backed bucket writes, v4 stream imports or subsequent range edits, call Rust `configure_block_rows` or Go `ConfigureBlockRows` on the private store directory with no writer open. The value persists locally. A cap of 128 keeps independently compressed records in smaller groups. The default 4096 restores ordinary packing. Leaf targets still govern routing splits. Smaller blocks can increase directory size, object count, sync traffic and broad scan cost. Measure both mixed updates and queries before changing the default for a collection. Old generations stay readable.
 
 Choose a retrieval method by the required result.
 

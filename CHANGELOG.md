@@ -9,6 +9,8 @@
 
 ### Changed
 
+- Paged weighted searches reuse sparse candidates and verified row offsets within the reader budget. The block row cap now applies to new file-backed bucket writes as well as range writes.
+
 - Local publication, checkpoint packing, overlays and secondary shard installation no longer require hard links. New overlays copy their reachable base. Upgrade readers before enabling the portable layout. Existing stores remain readable.
 - Paged primary reads can group adjacent blocks and cache exact row offsets within the reader budget.
 

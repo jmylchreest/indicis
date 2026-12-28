@@ -216,7 +216,8 @@ impl RowIndex {
         &self,
         bytes: &[u8],
         candidates: impl Iterator<Item = usize>,
-        target: (&str, &str),
+        target: Option<(&str, &str)>,
+        needed: impl Fn(&str) -> bool,
     ) -> Result<Vec<Record>, Error> {
         let mut positions = Vec::new();
         let mut out = Vec::new();
@@ -224,7 +225,7 @@ impl RowIndex {
         for i in candidates {
             let [ns, id, text] = *self.columns.get(i).ok_or(Error::Invalid)?;
             let pair = (input(ns as usize)?.text()?, input(id as usize)?.text()?);
-            if pair != target {
+            if target.is_some_and(|key| pair != key) {
                 continue;
             }
             let mut row = Record::new(pair.0, pair.1, input(text as usize)?.text()?);
@@ -239,7 +240,7 @@ impl RowIndex {
                 self.modern,
                 &mut out,
                 |i| positions.binary_search(&i).ok(),
-                |_| true,
+                needed,
             )?;
         }
         Ok(out)
@@ -596,15 +597,16 @@ impl<'a> Page<'a> {
         self.fill_columns(
             &mut out,
             |i| positions.map_or(Some(i), |p| p.binary_search(&i).ok()),
-            |k| {
-                q.aggregate.is_some()
-                    || q.facets.contains(k)
-                    || Self::needs(&q.filter, k)
-                    || weights.is_some_and(|w| w.fields.contains_key(k))
-                    || q.vector.as_ref().is_some_and(|v| v.field == k)
-            },
+            |k| Self::needed(q, weights, k),
         )?;
         Ok(out)
+    }
+    pub(super) fn needed(q: &crate::Request, weights: Option<&crate::Weights>, k: &str) -> bool {
+        q.aggregate.is_some()
+            || q.facets.contains(k)
+            || Self::needs(&q.filter, k)
+            || weights.is_some_and(|w| w.fields.contains_key(k))
+            || q.vector.as_ref().is_some_and(|v| v.field == k)
     }
     fn fill(
         &self,

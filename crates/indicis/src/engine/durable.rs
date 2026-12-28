@@ -1106,6 +1106,15 @@ impl<S: Storage> Database<S> {
         monitor: Option<&ranges::Monitor>,
         reuse: &mut ranges::Reuse,
     ) -> Result<(), Error> {
+        // Range writers already apply the policy before grouping their rows.
+        let cap = if self.head.version >= 4 || sorted.is_empty() {
+            binary::ROWS
+        } else {
+            self.store.block_row_limit()?
+        };
+        if !(1..=binary::ROWS).contains(&cap) {
+            return Err(Error::Invalid);
+        }
         let mut pack = |part: &[&Record]| {
             if let Some(block) = reuse.take(part) {
                 if let Some(m) = monitor {
@@ -1124,9 +1133,9 @@ impl<S: Storage> Database<S> {
                 .then_with(|| a.id.cmp(&b.id))
         });
         let mut capacity = if sorted.len() >= 512 && (compact || sorted.len() >= binary::ROWS) {
-            64
+            64.min(cap)
         } else {
-            binary::ROWS
+            cap
         };
         let mut part = Vec::new();
         let mut size = 2;
@@ -1134,7 +1143,7 @@ impl<S: Storage> Database<S> {
             let length = binary::estimated_size(row);
             if !part.is_empty() && (size + length >= CHUNK || part.len() >= capacity) {
                 pack(&part)?;
-                capacity = binary::ROWS;
+                capacity = cap;
                 part.clear();
                 size = 2;
             }

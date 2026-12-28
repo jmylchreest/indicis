@@ -2046,3 +2046,97 @@ fn exact_frequency_runs_preserve_page_and_scope() -> Result<(), Error> {
     assert!(matches!(small.search(&q), Err(Error::Limit)));
     Ok(())
 }
+#[test]
+fn weighted_sparse_cache_keeps_source_ordinals_and_scope() -> Result<(), Error> {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let rows = (0..8192)
+        .map(|i| {
+            let mut row = Record::new("docs", format!("{i:04}"), "common");
+            let title = match i % 137 {
+                0 => "needle",
+                1 => "second",
+                _ => "other",
+            };
+            row.fields.insert("title".into(), title.into());
+            row.fields.insert("payload".into(), "x".repeat(512));
+            row
+        })
+        .collect();
+    let mut db = Database::import(store.clone(), weights, Options::default(), rows)?;
+    db.publish_postings()?;
+    let mut reader = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 512 << 10,
+            workspace: 4 << 20,
+            shared: None,
+        },
+    )?;
+    let run = |r: &mut PagedReader<_>, text: &str, deny: &str| {
+        let mut q = Request::literal(text);
+        q.limit = 100;
+        r.search_until(&q, |_, id| id != deny, || false)
+    };
+    for term in ["needle", "second"] {
+        assert_eq!(run(&mut reader, term, "")?.total, 60);
+    }
+    let before = reader.stats();
+    let hits = run(&mut reader, "needle", "0000")?;
+    assert_eq!(hits.total, 59);
+    assert!(
+        hits.hits
+            .iter()
+            .all(|h| h.id != "0000" && h.id.parse::<usize>().expect("id") % 137 == 0)
+    );
+    assert_eq!(reader.stats().decoded, before.decoded);
+    assert_eq!(run(&mut reader, "common", "")?.total, 8192);
+    Ok(())
+}
+
+#[test]
+fn compressed_weighted_import_honours_block_row_policy() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("dir");
+    indicis::configure_block_rows(dir.path(), 16)?;
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let rows = (0..4096)
+        .map(|i| {
+            let mut row = Record::new("docs", format!("{i:04}"), "common");
+            row.fields.insert(
+                "title".into(),
+                if i == 555 {
+                    "needle".into()
+                } else {
+                    "x".repeat(512)
+                },
+            );
+            row
+        })
+        .collect();
+    let mut db = Database::import(
+        FileStore::open(dir.path())?,
+        weights,
+        Options::default(),
+        rows,
+    )?;
+    db.publish_postings()?;
+    drop(db);
+    let mut reader = PagedReader::open(
+        FileStore::open_readonly(dir.path())?,
+        PageOptions {
+            cache: 0,
+            workspace: 4 << 20,
+            shared: None,
+        },
+    )?;
+    let hits = reader.search_until(&Request::literal("needle"), |_, _| true, || false)?;
+    assert_eq!(hits.hits[0].id, "0555");
+    assert!(
+        reader.stats().decoded < 16 << 10,
+        "{:?}",
+        reader.stats().decoded
+    );
+    Ok(())
+}

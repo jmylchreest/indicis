@@ -110,7 +110,7 @@ func ConfigurePages(ctx context.Context, path string, pages PageLayout) error {
 	return err
 }
 
-// ConfigureBlockRows sets the compressed block row cap for subsequent range writes.
+// ConfigureBlockRows sets the compressed block row cap for future file-backed bucket and range writes.
 func ConfigureBlockRows(ctx context.Context, path string, rows int) error {
 	if path == "" || !utf8.ValidString(path) || rows < 1 || rows > 4096 {
 		return ErrInvalid
