@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Budgeted v4 point and batch reads reuse verified routing pages within the existing auxiliary cache limit (#220).
+
 ## 0.3.0-rc.3
 
 ### Changed

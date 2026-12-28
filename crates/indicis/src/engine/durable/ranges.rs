@@ -898,50 +898,63 @@ impl<'a> LeafWalk<'a> {
 }
 
 // Partition the request at each authenticated fork. A shared path is read once.
-pub(super) fn locate_many(
-    root: &Manifest,
-    store: &impl Storage,
-    keys: &[crate::Key],
-    positions: Vec<usize>,
-    cancel: &impl Fn() -> bool,
-    mut visit: impl FnMut(directory::DirEntry, Vec<usize>) -> Result<(), Error>,
-) -> Result<(), Error> {
-    if root.version != 4 {
-        return Err(Error::Invalid);
-    }
-    let bits = |i: usize| hash(&keys[i].namespace, &keys[i].id);
-    let mut groups = Map::<u64, Vec<usize>>::new();
-    for i in positions {
-        groups.entry(bits(i) & (BASE - 1)).or_default().push(i);
-    }
-    let mut stack: Vec<_> = groups
-        .into_iter()
-        .filter_map(|(id, v)| root.ranges.get(&id).map(|name| (id, name.clone(), v)))
-        .collect();
-    while let Some((id, name, v)) = stack.pop() {
-        if cancel() {
-            return Err(Error::Cancelled);
+pub(super) struct LookupWalk<'a> {
+    keys: &'a [crate::Key],
+    stack: Vec<(u64, String, Vec<usize>)>,
+}
+
+impl<'a> LookupWalk<'a> {
+    pub(super) fn new(
+        root: &Manifest,
+        keys: &'a [crate::Key],
+        positions: Vec<usize>,
+    ) -> Result<Self, Error> {
+        if root.version != 4 {
+            return Err(Error::Invalid);
         }
-        match parse(id, &name, &store.get(&name)?, root.summaries.is_some())? {
-            Node::Leaf { directory, .. } => visit(directory, v)?,
-            Node::Branch(pair) => {
-                let sides: (Vec<_>, Vec<_>) =
-                    v.into_iter().partition(|&i| bits(i) & marker(id) == 0);
-                for ((child, name), positions) in children(id)
-                    .into_iter()
-                    .zip(pair)
-                    .zip(<[_; 2]>::from(sides))
-                {
-                    if let Some(name) = name
-                        && !positions.is_empty()
+        let bits = |i: usize| hash(&keys[i].namespace, &keys[i].id);
+        let mut groups = Map::<u64, Vec<usize>>::new();
+        for i in positions {
+            groups.entry(bits(i) & (BASE - 1)).or_default().push(i);
+        }
+        let stack = groups
+            .into_iter()
+            .filter_map(|(id, v)| root.ranges.get(&id).map(|name| (id, name.clone(), v)))
+            .collect();
+        Ok(Self { keys, stack })
+    }
+    // As with LeafWalk, release the routing cache borrow before reading data.
+    pub(super) fn next(
+        &mut self,
+        cancel: &dyn Fn() -> bool,
+        mut load: impl FnMut(u64, &str) -> Result<Node, Error>,
+    ) -> Result<Option<(directory::DirEntry, Vec<usize>)>, Error> {
+        let bits = |i: usize| hash(&self.keys[i].namespace, &self.keys[i].id);
+        while let Some((id, name, v)) = self.stack.pop() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            match load(id, &name)? {
+                Node::Leaf { directory, .. } => return Ok(Some((directory, v))),
+                Node::Branch(pair) => {
+                    let sides: (Vec<_>, Vec<_>) =
+                        v.into_iter().partition(|&i| bits(i) & marker(id) == 0);
+                    for ((child, name), positions) in children(id)
+                        .into_iter()
+                        .zip(pair)
+                        .zip(<[_; 2]>::from(sides))
                     {
-                        stack.push((child, name, positions));
+                        if let Some(name) = name
+                            && !positions.is_empty()
+                        {
+                            self.stack.push((child, name, positions));
+                        }
                     }
                 }
             }
         }
+        Ok(None)
     }
-    Ok(())
 }
 
 /// Finish an interrupted or staged publication under the exclusive lease.
