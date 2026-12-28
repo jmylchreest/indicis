@@ -1,0 +1,49 @@
+name: Requeue cancelled CI jobs
+
+# A queued job can be cancelled when no runner picks it up, which macOS jobs hit
+# most often. Requeue each cancelled job once so a run is not left incomplete.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: requeue-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  requeue:
+    # Only runs from this repository, and only the first attempt, so a requeue
+    # can never trigger another one.
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      # No checkout: this workflow only talks to the API, so it never executes
+      # code from the run it inspects.
+      - name: Rerun jobs that were cancelled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "cancelled") | .databaseId] | join(" ")')
+          if [[ -z "$jobs" ]]; then
+            echo "no cancelled jobs on run $RUN_ID"
+            exit 0
+          fi
+          for job in $jobs; do
+            if gh run rerun "$RUN_ID" --job "$job"; then
+              echo "requeued job $job"
+            else
+              echo "::warning::could not requeue job $job"
+            fi
+          done
