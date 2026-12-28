@@ -40,30 +40,75 @@ pub fn export_snapshot(
     number: u64,
     cancel: impl Fn() -> bool,
 ) -> Result<SnapshotReport, Error> {
+    copy_snapshot(source.as_ref(), destination.as_ref(), number, None, &cancel)
+}
+
+/// Incrementally install an authenticated generation from a leased directory
+/// or a retained immutable pack.
+///
+/// Use a dedicated destination per collection.
+/// A retry reuses verified members. Acknowledged but unpublished journal edits
+/// are excluded. Keep the previous generation until all readers release it.
+///
+/// # Errors
+/// Refuses digest mismatch, rollback, contention, conflicting roots and I/O errors.
+pub fn sync_snapshot(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    number: u64,
+    digest: &str,
+    cancel: impl Fn() -> bool,
+) -> Result<SnapshotReport, Error> {
+    copy_snapshot(
+        source.as_ref(),
+        destination.as_ref(),
+        number,
+        Some(digest),
+        &cancel,
+    )
+}
+fn copy_snapshot(
+    source: &Path,
+    destination: &Path,
+    number: u64,
+    expected: Option<&str>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<SnapshotReport, Error> {
     if number == 0 {
         return Err(Error::Invalid);
     }
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let source = source
-        .as_ref()
-        .canonicalize()
-        .map_err(|_| Error::Unavailable)?;
-    let destination = destination
-        .as_ref()
-        .canonicalize()
-        .map_err(|_| Error::Unavailable)?;
+    let source = source.canonicalize().map_err(|_| Error::Unavailable)?;
+    let destination = destination.canonicalize().map_err(|_| Error::Unavailable)?;
     if source == destination {
         return Err(Error::Invalid);
     }
-    let source = FileStore::open_readonly(source)?;
-    let _lease = source.acquire_lease(number)?;
-    let destination = FileStore::open(destination)?;
+    let source = FileStore::open_snapshot_source(source)?;
+    let _lease = if source.pack.is_none() {
+        Some(source.acquire_lease(number)?)
+    } else {
+        None
+    };
+    let mut destination = FileStore::open(destination)?;
     if destination.base.is_some() {
         return Err(Error::Invalid);
     }
-    Transfer::run(source, Some(destination), number, None, None, &cancel)
+    if expected.is_some() {
+        if super::ranges::latest(&destination, cancel)? > number {
+            return Err(Error::AlreadyExists);
+        }
+        destination.begin_packed();
+    }
+    Transfer::run(
+        source,
+        Some(destination),
+        number,
+        expected.map(Pin::Sync),
+        None,
+        cancel,
+    )
 }
 
 /// Verify the content identities of every object reachable from a retained
@@ -92,17 +137,16 @@ pub fn verify_snapshot(
     )
 }
 
-/// Fork a trusted plaintext snapshot into an empty private directory on the
-/// same filesystem.
+/// Fork a trusted plaintext snapshot into an empty private directory.
 ///
-/// Immutable dependencies are hard-linked under a private
+/// Immutable dependencies are copied under a private
 /// retention directory. Open the result normally at generation one.
 ///
 /// Supply the source commit digest through a trusted channel. Keep the source
 /// stable through creation. Both directories must be in one trust domain.
 ///
 /// # Errors
-/// Rejects an unexpected identity, non-empty destination, unsupported links,
+/// Rejects an unexpected identity, non-empty destination,
 /// cancellation or I/O failure. After uncertain I/O check for generation one.
 pub fn create_overlay(
     source: impl AsRef<Path>,
@@ -127,7 +171,14 @@ pub fn create_overlay(
     }
     let stage = tempfile::tempdir_in(&destination.root).map_err(|_| Error::Unavailable)?;
     let files = FileStore::open(stage.path())?;
-    let report = Transfer::run(source, Some(files), number, Some(digest), None, &cancel)?;
+    let report = Transfer::run(
+        source,
+        Some(files),
+        number,
+        Some(Pin::Overlay(digest)),
+        None,
+        &cancel,
+    )?;
     if cancel() {
         return Err(Error::Cancelled);
     }
@@ -142,6 +193,12 @@ pub fn create_overlay(
     Ok(report)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Pin<'a> {
+    Overlay(&'a str),
+    Sync(&'a str),
+}
+
 pub(super) struct Transfer<'a> {
     pack: Option<&'a mut super::pack::Writer>,
     inventory: Option<&'a mut contract::Inventory>,
@@ -149,7 +206,6 @@ pub(super) struct Transfer<'a> {
     destination: Option<FileStore>,
     report: SnapshotReport,
     budget: u64,
-    link: bool,
     cancel: &'a dyn Fn() -> bool,
 }
 
@@ -158,7 +214,7 @@ impl<'a> Transfer<'a> {
         source: FileStore,
         destination: Option<FileStore>,
         number: u64,
-        expected: Option<&str>,
+        expected: Option<Pin<'_>>,
         pack: Option<&'a mut super::pack::Writer>,
         cancel: &'a dyn Fn() -> bool,
     ) -> Result<SnapshotReport, Error> {
@@ -183,14 +239,16 @@ impl<'a> Transfer<'a> {
             root_digest: crate::digest_path("", &Sha256::digest(&bytes), ""),
             ..SnapshotReport::default()
         };
-        if expected.is_some_and(|digest| digest != report.root_digest) {
+        let overlay = matches!(expected, Some(Pin::Overlay(_)));
+        if let Some(Pin::Overlay(digest) | Pin::Sync(digest)) = expected
+            && digest != report.root_digest
+        {
             return Err(Error::Invalid);
         }
         let mut transfer = Self {
             pack,
             inventory: None,
             budget: u64::MAX,
-            link: expected.is_some(),
             source,
             destination,
             report,
@@ -200,7 +258,13 @@ impl<'a> Transfer<'a> {
         if cancel() {
             return Err(Error::Cancelled);
         }
-        transfer.record(if transfer.link { "root" } else { &name }, &bytes, existing)?;
+        if let Some(dst) = &mut transfer.destination {
+            dst.finish_objects(true)?;
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+        }
+        transfer.record(if overlay { "root" } else { &name }, &bytes, existing)?;
         Ok(transfer.report)
     }
 
@@ -245,13 +309,6 @@ impl<'a> Transfer<'a> {
         let (data, existing) = if let Some(dst) = &self.destination
             && dst.contains(name)?
         {
-            (dst.get(name)?, true)
-        } else if self.link {
-            // Verify the pinned inode itself. A concurrent unlink before the
-            // link succeeds can only abort the unpublished transfer.
-            let dst = self.destination.as_ref().ok_or(Error::Invalid)?;
-            std::fs::hard_link(self.source.read_path(name)?, dst.path(name)?)
-                .map_err(|_| Error::Unavailable)?;
             (dst.get(name)?, true)
         } else {
             (self.source.get(name)?, false)
@@ -449,7 +506,6 @@ pub fn stage_replica(
         inventory: None,
         source,
         destination: Some(dst),
-        link: false,
         cancel: &cancel,
         budget: plan.budget,
         report: SnapshotReport {
@@ -490,7 +546,6 @@ pub(super) fn verify_pending(
         destination: None,
         report: SnapshotReport::default(),
         budget: u64::MAX,
-        link: false,
         cancel,
     }
     .visit_since(root, prior)

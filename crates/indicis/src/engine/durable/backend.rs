@@ -7,7 +7,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod objects;
-pub use objects::{PackCompaction, PackCompactionStep, compact_packs, compact_packs_step};
+use objects::catalog;
+pub use objects::{
+    PackCompaction, PackCompactionStep, cluster_keys, compact_packs, compact_packs_step,
+    replicate_pack,
+};
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
@@ -36,6 +40,13 @@ pub trait Storage {
     /// # Errors
     /// Fail on missing objects or I/O errors.
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error>;
+    /// Optionally return a contiguous prefix of encoded objects in request order.
+    /// The caller checks every identity. Empty means use individual reads.
+    /// # Errors
+    /// Rejects damaged extents or failed I/O.
+    fn adjacent(&self, _names: &[&str], _budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        Ok(Vec::new())
+    }
     /// Create and sync an immutable object. Never overwrite an existing name.
     /// # Errors
     /// Fail on conflict or uncertain durability.
@@ -122,6 +133,7 @@ impl Drop for ReaderLease {
 
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
+    catalog: Arc<std::sync::Mutex<()>>,
     pub(super) monitor: Option<Arc<super::ranges::Monitor>>,
     pub(super) pack: Option<Arc<super::pack::Pack>>,
     pub(super) root: PathBuf,
@@ -149,6 +161,7 @@ impl FileStore {
             None => None,
         };
         Ok(Self {
+            catalog: self.catalog.clone(),
             root: self.root.clone(),
             pack: self.pack.clone(),
             base: self.base.clone(),
@@ -170,12 +183,22 @@ impl FileStore {
         self.path(name)
     }
     pub(super) fn size(&self, name: &str) -> Result<u64, Error> {
-        let m = fs::symlink_metadata(self.read_path(name)?).map_err(io)?;
+        let path = self.read_path(name)?;
+        let packed_size = || Ok(u64::from(self.extent(name)?.ok_or(Error::Unavailable)?.len));
+        let m = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return packed_size(),
+            Err(e) => return Err(io(e)),
+        };
         if !m.is_file() {
             return Err(Error::Invalid);
         }
         if objects::eligible(name) && m.len() >= 8 {
-            let mut file = File::open(self.read_path(name)?).map_err(io)?;
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return packed_size(),
+                Err(e) => return Err(io(e)),
+            };
             if objects::packed(&mut file)? {
                 return Ok(objects::member(file, name)?.len() as u64);
             }
@@ -204,6 +227,7 @@ impl FileStore {
         lease.try_lock().map_err(|_| Error::Cancelled)?;
         Ok(Self {
             base: Base::load(&root)?,
+            catalog: Arc::default(),
             pack: None,
             root,
             lease: Some(lease),
@@ -232,9 +256,10 @@ impl FileStore {
             ..Self::plain(root)
         })
     }
-    pub(super) const fn plain(root: PathBuf) -> Self {
+    pub(super) fn plain(root: PathBuf) -> Self {
         Self {
             base: None,
+            catalog: Arc::default(),
             pack: None,
             root,
             lease: None,
@@ -266,7 +291,7 @@ impl FileStore {
             .ok_or(Error::Invalid)?;
         let lock_path = dir.join(format!("lease-{id}.lock"));
         let gen_path = dir.join(format!("lease-{id}.gen"));
-        let lock = file.persist_noclobber(&lock_path).map_err(io)?;
+        let lock = crate::install::new_file(file, &lock_path).map_err(io)?;
         let lease = ReaderLease {
             _lock: lock,
             lock_path,
@@ -276,10 +301,13 @@ impl FileStore {
         Ok(lease)
     }
     pub(super) fn contains(&self, name: &str) -> Result<bool, Error> {
+        if self.pending.as_ref().is_some_and(|b| b.get(name).is_some()) {
+            return Ok(true);
+        }
         match fs::symlink_metadata(self.path(name)?) {
             Ok(m) if m.is_file() => Ok(true),
             Ok(_) => Err(Error::Invalid),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(self.extent(name)?.is_some()),
             Err(e) => Err(io(e)),
         }
     }
@@ -300,15 +328,19 @@ impl FileStore {
     // barrier before a root or recovery descriptor can reference them.
     pub(super) fn begin_objects(&mut self) {
         if self.monitor.as_ref().is_some_and(|m| m.packed()) {
-            self.pending = Some(Box::default());
+            self.begin_packed();
         }
         self.staging_objects = true;
     }
+    pub(super) fn begin_packed(&mut self) {
+        self.pending = Some(Box::default());
+        self.staging_objects = true;
+    }
     pub(super) fn finish_objects(&mut self, changed: bool) -> Result<(), Error> {
-        self.flush_objects()?;
+        let synced = self.flush_objects()?;
         // A retry may reuse every object left by an interrupted writer.
         // Compare roots, not the number of newly created files.
-        if changed {
+        if changed && !synced {
             self.sync_directory("objects")?;
         }
         self.staging_objects = false;
@@ -332,12 +364,28 @@ impl FileStore {
         #[cfg(test)]
         tests::interrupt("retire");
         for batch in objects.chunks(256) {
-            for name in batch {
-                self.unlink(name)?;
-            }
+            self.unlink_batch(batch)?;
             barrier()?;
         }
         Ok(())
+    }
+    fn unlink_batch(&self, names: &[String]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
+        let mut changes = catalog::Changes::new();
+        let packed = self.root.join("locator-").try_exists().map_err(io)?;
+        for name in names {
+            // Interrupted migration can leave both representations in place.
+            if packed && self.extent(name)?.is_some() {
+                changes.insert(catalog::key(name)?, None);
+                if !self.path(name)?.try_exists().map_err(io)? {
+                    continue;
+                }
+            }
+            self.unlink(name)?;
+        }
+        catalog::apply(self, changes)
     }
     fn unlink(&self, name: &str) -> Result<(), Error> {
         if self.read_only {
@@ -385,6 +433,46 @@ impl FileStore {
     }
 }
 impl Storage for FileStore {
+    fn adjacent(&self, names: &[&str], budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        if names.len() < 2 || self.pack.is_some() || self.base.is_some() {
+            return Ok(Vec::new());
+        }
+        let Some(first) = self.extent(names[0])? else {
+            return Ok(Vec::new());
+        };
+        let mut len = first.len;
+        let mut sizes = vec![len as usize];
+        for &name in names.iter().skip(1).take(31) {
+            let Some(e) = self.extent(name)? else { break };
+            if e.id != first.id
+                || e.start != first.start + len
+                || (len + e.len) as usize > budget / 2
+            {
+                break;
+            }
+            sizes.push(e.len as usize);
+            len += e.len;
+        }
+        if sizes.len() == 1 {
+            return Ok(Vec::new());
+        }
+        let file = match File::open(self.root.join(first.file())) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(e)),
+        };
+        let mut buf = Zeroizing::new(vec![0; len as usize]);
+        super::pack::read(&file, u64::from(first.start), &mut buf)?;
+        let mut start = 0;
+        Ok(sizes
+            .into_iter()
+            .map(|n| {
+                let out = Zeroizing::new(buf[start..start + n].to_vec());
+                start += n;
+                out
+            })
+            .collect())
+    }
     fn latest_generation(&self) -> Result<u64, Error> {
         match super::ranges::latest(self, &|| false)? {
             0 => Err(Error::Unavailable),
@@ -392,10 +480,17 @@ impl Storage for FileStore {
         }
     }
     fn list(&self) -> Result<Vec<String>, Error> {
-        fs::read_dir(&self.root)
+        let mut out: Vec<String> = fs::read_dir(&self.root)
             .map_err(io)?
             .map(|entry| entry.map_err(io)?.file_name().into_string().map_err(io))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        let physical = out.len();
+        catalog::list(self, &mut out)?;
+        if physical != out.len() {
+            out.sort_unstable();
+            out.dedup();
+        }
+        Ok(out)
     }
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
         if let Some(pack) = &self.pack {
@@ -405,12 +500,24 @@ impl Storage for FileStore {
             return Ok(data.clone());
         }
         let path = self.read_path(name)?;
-        let meta = fs::symlink_metadata(&path).map_err(io)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && objects::eligible(name) => {
+                return self.read_member(name);
+            }
+            Err(e) => return Err(io(e)),
+        };
         if !meta.is_file() {
             return Err(Error::Invalid);
         }
         let mut data = Zeroizing::new(Vec::new());
-        let mut file = File::open(path).map_err(io)?;
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && objects::eligible(name) => {
+                return self.read_member(name);
+            }
+            Err(e) => return Err(io(e)),
+        };
         if objects::eligible(name) && meta.len() >= 8 {
             data.resize(8, 0);
             file.read_exact(&mut data).map_err(io)?;
@@ -458,8 +565,8 @@ impl Storage for FileStore {
         };
         let path = self.path(name)?;
         // Immutable objects often survive a sparse rewrite. The caller verifies
-        // existing content. Keep persist_noclobber for races after this check.
-        if path.try_exists().map_err(io)? {
+        // existing content. Keep no-replace publication for races after this check.
+        if self.contains(name)? {
             return Err(Error::AlreadyExists);
         }
         if let Some(remaining) = &mut self.remaining {
@@ -483,8 +590,8 @@ impl Storage for FileStore {
             "create"
         };
         let duration = self.sync_file(file.as_file(), kind)?;
-        file.persist_noclobber(path).map_err(|e| {
-            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+        crate::install::new_file(file, path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
                 Error::AlreadyExists
             } else {
                 io(e)
@@ -502,11 +609,16 @@ impl Storage for FileStore {
         }
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
-        self.unlink(name)?;
+        self.unlink_batch(&[name.to_owned()])?;
         self.sync_directory("remove")
     }
     fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
-        self.retire_with(generations, objects, || self.sync())
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
+        self.retire_with(generations, objects, || self.sync())?;
+        // An interrupted first checkpoint may leave a pack before any locator exists.
+        catalog::sweep(self)
     }
     fn leased_generations(&self) -> Result<Vec<u64>, Error> {
         let dir = self.root.join("leases");
@@ -573,6 +685,32 @@ mod tests {
         }
     }
 
+    fn checkpoint_for_interrupt(path: &Path, change: crate::Changes) -> Result<(), Error> {
+        use crate::{CheckpointLayout, GroupOptions, GroupPolicy, GroupWriter};
+        let writer = GroupWriter::open_with_layout(
+            path,
+            1,
+            GroupOptions {
+                requests: 1,
+                bytes: 8192,
+                delay: std::time::Duration::ZERO,
+                policy: GroupPolicy::Checkpointed {
+                    batches: 4,
+                    bytes: 8192,
+                    interval: std::time::Duration::from_secs(60),
+                },
+            },
+            false,
+            CheckpointLayout {
+                parallel: false,
+                packed: true,
+            },
+        )?;
+        writer.commit(change)?;
+        writer.flush()?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "run in isolation because fork can temporarily inherit unrelated writer leases"]
     fn interrupted_checkpoint_and_collection() -> Result<(), Error> {
@@ -580,7 +718,16 @@ mod tests {
             Changes, Database, Options, Record, WalBudget, Weights, append_ranges, import_stream,
             recover_ranges,
         };
+        let change = || Changes {
+            records: vec![Record::new("n", "1", "new")],
+            delete: vec![],
+        };
+        let packed = |point: &str| matches!(point, "bundle" | "locator");
         if let Some(path) = std::env::var_os(ROOT) {
+            if packed(&std::env::var(POINT).expect("point")) {
+                checkpoint_for_interrupt(Path::new(&path), change())?;
+                panic!("missed packed interruption");
+            }
             recover_ranges(&path, || false)?;
             let mut db = Database::open(FileStore::open(path)?, Options::default())?;
             db.collect(2, 1, true)?;
@@ -588,6 +735,8 @@ mod tests {
         }
         for point in [
             "object",
+            "bundle",
+            "locator",
             super::super::ranges::PENDING,
             "commit-2",
             "retire",
@@ -602,19 +751,18 @@ mod tests {
                 tmp.path(),
                 || false,
             )?;
-            append_ranges(
-                path,
-                1,
-                &Changes {
-                    records: vec![Record::new("n", "1", "new")],
-                    delete: vec![],
-                },
-                WalBudget {
-                    bytes: 8192,
-                    batches: 2,
-                },
-                || false,
-            )?;
+            if !packed(point) {
+                append_ranges(
+                    path,
+                    1,
+                    &change(),
+                    WalBudget {
+                        bytes: 8192,
+                        batches: 2,
+                    },
+                    || false,
+                )?;
+            }
             let status = std::process::Command::new(std::env::current_exe().expect("test"))
                 .args([
                     "--ignored",
@@ -634,6 +782,9 @@ mod tests {
             let mut db = Database::open(FileStore::open(path)?, Options::default())?;
             db.collect(2, 1, true)?;
             assert_eq!(db.collect(2, 1, false)?, 0);
+            if point == "bundle" {
+                assert!(!db.store.list()?.iter().any(|n| n.starts_with("bundle-")));
+            }
             assert_eq!(
                 db.walk_records(
                     2,

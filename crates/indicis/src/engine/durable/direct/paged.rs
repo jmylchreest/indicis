@@ -1,4 +1,5 @@
 //! Read a committed generation without constructing a resident view.
+use super::super::binary::RowIndex;
 use super::super::postings::{PostingSegment, weighted};
 use super::super::{Block, Bytes, Options, ranges, read_block};
 use super::{
@@ -157,13 +158,14 @@ impl Loaded {
 }
 
 struct KeyHints {
+    index: RowIndex,
     tags: Zeroizing<Box<[u16]>>,
     _charge: Option<Charge>,
 }
 
 impl KeyHints {
     const fn size_for(rows: usize) -> usize {
-        size_of::<Self>() + rows * size_of::<u16>()
+        size_of::<Self>() + rows * size_of::<u16>() + RowIndex::extra(rows)
     }
 }
 
@@ -211,57 +213,88 @@ impl Pages {
     }
     // Build hints while opening a point candidate, even when a batch or
     // search warmed the page first. Never evict a record to make them fit.
-    fn point_page<'a>(
+    fn select_rows(
         &mut self,
         block: &Block,
-        bytes: &'a Bytes,
-        tag: Option<u16>,
-    ) -> Result<Option<Page<'a>>, Error> {
-        let open = || Page::open(bytes, block.count);
-        let Some(key) = tag else {
-            return open().map(Some);
-        };
-        let Some(cached) = self
+        bytes: &Bytes,
+        point: Option<(&str, &str)>,
+        targets: &Map<(&str, &str), Vec<usize>>,
+    ) -> Result<Vec<crate::Record>, Error> {
+        let cached = self
             .blocks
             .get_mut(&block.name)
-            .filter(|p| p.data.positions.is_none() && Arc::ptr_eq(&p.data.bytes, bytes))
-        else {
-            return open().map(Some);
-        };
-        if let Some(hints) = &cached.hints {
-            return hints.tags.contains(&key).then(open).transpose();
-        }
-        let page = open()?;
-        let size = KeyHints::size_for(page.rows.len());
-        let budget = self
-            .primary_limit
-            .min(self.options.cache.saturating_sub(self.dir_bytes));
-        if size <= budget.saturating_sub(self.stats.used) {
-            let charge = self
-                .options
-                .shared
-                .as_ref()
-                .and_then(|pool| pool.claim_primary(size));
-            if self.options.shared.is_none() || charge.is_some() {
-                let tags = page
-                    .rows
+            .filter(|p| p.data.positions.is_none() && Arc::ptr_eq(&p.data.bytes, bytes));
+        if let Some(target) = point
+            && let Some(hints) = cached.as_ref().and_then(|p| p.hints.as_ref())
+        {
+            let tag = key_tag(target.0, target.1);
+            if !hints.tags.contains(&tag) {
+                return Ok(Vec::new());
+            }
+            return hints.index.selected(
+                bytes,
+                hints
+                    .tags
                     .iter()
-                    .map(|row| key_tag(row.ns, row.id))
-                    .collect();
-                cached.hints = Some(Box::new(KeyHints {
-                    tags: Zeroizing::new(tags),
-                    _charge: charge,
-                }));
-                self.stats.used += size;
+                    .enumerate()
+                    .filter_map(|(i, &t)| (t == tag).then_some(i)),
+                target,
+            );
+        }
+        let page = Page::open(bytes, block.count)?;
+        if point.is_some()
+            && let Some(cached) = cached
+        {
+            let size = KeyHints::size_for(page.rows.len());
+            let budget = self
+                .primary_limit
+                .min(self.options.cache.saturating_sub(self.dir_bytes));
+            if size <= budget.saturating_sub(self.stats.used) {
+                let charge = self
+                    .options
+                    .shared
+                    .as_ref()
+                    .and_then(|pool| pool.claim_primary(size));
+                if self.options.shared.is_none() || charge.is_some() {
+                    let tags = page
+                        .rows
+                        .iter()
+                        .map(|row| key_tag(row.ns, row.id))
+                        .collect();
+                    cached.hints = Some(Box::new(KeyHints {
+                        index: page.index(bytes)?,
+                        tags: Zeroizing::new(tags),
+                        _charge: charge,
+                    }));
+                    self.stats.used += size;
+                }
             }
         }
-        Ok(Some(page))
+        let selected: Vec<_> = page
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| targets.contains_key(&(row.ns, row.id)).then_some(i))
+            .collect();
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        page.materialise_selected(&selected)
     }
     fn load_rows(
         &mut self,
         store: &impl Storage,
         block: &Block,
         rows: Option<&[usize]>,
+    ) -> Result<Loaded, Error> {
+        self.load_grouped(store, block, rows, None)
+    }
+    fn load_grouped(
+        &mut self,
+        store: &impl Storage,
+        block: &Block,
+        rows: Option<&[usize]>,
+        encoded: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<Loaded, Error> {
         let stamp = self.stats.hits + self.stats.misses;
         if let Some(page) = self.blocks.get_mut(&block.name)
@@ -277,7 +310,11 @@ impl Pages {
             return Ok(page.data.clone());
         }
         self.stats.misses += 1;
-        let bytes = Arc::new(read_block(store, block)?);
+        let bytes = Arc::new(if let Some(encoded) = encoded {
+            super::super::decode_block(store, block, encoded)?
+        } else {
+            read_block(store, block)?
+        });
         let page = Page::open(&bytes, block.count)?;
         self.stats.decoded = self.stats.decoded.saturating_add(bytes.len() as u64);
         let mut data = Loaded {
@@ -1902,8 +1939,8 @@ impl<S: Storage> PagedReader<S> {
         })? {
             let targets = wanted(keys, group);
             let leaf_rows = dir.rows;
-            let tag = if targets.len() == 1 {
-                targets.keys().next().map(|&(ns, id)| key_tag(ns, id))
+            let point = if targets.len() == 1 {
+                targets.keys().next().copied()
             } else {
                 None
             };
@@ -1932,7 +1969,9 @@ impl<S: Storage> PagedReader<S> {
                     );
                     continue;
                 }
-                for block in load_dir(store, &mut self.pages, &node)? {
+                let blocks = load_dir(store, &mut self.pages, &node)?;
+                let mut queued = Vec::new().into_iter();
+                for (i, block) in blocks.iter().enumerate() {
                     if cancel() {
                         return Err(Error::Cancelled);
                     }
@@ -1945,26 +1984,30 @@ impl<S: Storage> PagedReader<S> {
                     if !block.binary {
                         return Err(Error::Invalid);
                     }
-                    let bytes = self.pages.load(store, &block)?;
-                    // A successful lookup cannot skip the only block in its leaf.
-                    let Some(page) = self.pages.point_page(
-                        &block,
-                        &bytes,
-                        tag.filter(|_| block.count < leaf_rows),
-                    )?
-                    else {
-                        continue;
-                    };
-                    let selected: Vec<_> = page
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, row)| targets.contains_key(&(row.ns, row.id)).then_some(i))
-                        .collect();
-                    if selected.is_empty() {
-                        continue;
+                    if queued.len() == 0
+                        && candidates.is_none()
+                        && i + 1 < blocks.len()
+                        && !self.pages.blocks.contains_key(&block.name)
+                    {
+                        let names: Vec<_> = blocks[i..]
+                            .iter()
+                            .take(32)
+                            .take_while(|b| !self.pages.blocks.contains_key(&b.name))
+                            .map(|b| b.name.as_str())
+                            .collect();
+                        queued = store.adjacent(&names, *batch.budget)?.into_iter();
                     }
-                    for record in page.materialise_selected(&selected)? {
+                    let bytes = self
+                        .pages
+                        .load_grouped(store, block, None, queued.next())?
+                        .bytes;
+                    // A successful lookup cannot skip the only block in its leaf.
+                    for record in self.pages.select_rows(
+                        block,
+                        &bytes,
+                        point.filter(|_| block.count < leaf_rows),
+                        &targets,
+                    )? {
                         root.weights.check_record(&record)?;
                         let indices = targets
                             .get(&(record.namespace.as_str(), record.id.as_str()))

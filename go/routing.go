@@ -128,7 +128,7 @@ func LogRanges(ctx context.Context, path string, expected uint64, changes Change
 }
 
 // PackCompaction reports file lengths for the selected packs. External
-// hard links or open readers can keep the original files allocated.
+// copies and open readers can keep the original files allocated.
 type PackCompaction struct {
 	Packs       uint64 `json:"packs"`
 	Members     uint64 `json:"members"`
@@ -184,4 +184,45 @@ func CompactPacksStep(ctx context.Context, path string, names []string, maxPacks
 		return PackCompactionStep{}, ErrInvalid
 	}
 	return step, nil
+}
+
+// ClusterKeys groups the blocks containing up to 32 hot keys into one pack.
+// The scan budget counts encoded block bytes. All neighbouring rows in those
+// blocks travel together. The operation preserves the logical generation.
+func ClusterKeys(ctx context.Context, path string, expected uint64, keys []Key, scanBytes uint64) (string, error) {
+	if path == "" || !utf8.ValidString(path) || expected == 0 || len(keys) == 0 || len(keys) > 32 {
+		return "", ErrInvalid
+	}
+	for _, key := range keys {
+		if !key.validText() {
+			return "", ErrInvalid
+		}
+	}
+	req := struct {
+		Op        string `json:"op"`
+		Action    string `json:"action"`
+		Path      string `json:"path"`
+		Expected  uint64 `json:"expected"`
+		Keys      []Key  `json:"keys"`
+		ScanBytes uint64 `json:"scan_bytes"`
+	}{"database_v1", "cluster_keys", path, expected, keys, scanBytes}
+	var name string
+	if _, err := native.DatabaseCall(ctx, req, &name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// ReplicatePack copies a complete verified pack to a trusted replica directory.
+// The host controls placement and publishes routing after staging succeeds.
+func ReplicatePack(ctx context.Context, path, destination, name string) error {
+	if path == "" || destination == "" || !utf8.ValidString(path) || !utf8.ValidString(destination) || !utf8.ValidString(name) {
+		return ErrInvalid
+	}
+	var ok bool
+	_, err := native.DatabaseCall(ctx, map[string]string{"op": "database_v1", "action": "replicate_pack", "path": path, "destination": destination, "name": name}, &ok)
+	if err == nil && !ok {
+		return ErrInvalid
+	}
+	return err
 }

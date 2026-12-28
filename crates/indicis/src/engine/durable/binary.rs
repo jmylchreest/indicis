@@ -201,6 +201,50 @@ pub(super) struct Page<'a> {
     terms: Option<&'a [u8]>,
     tail: Input<'a>,
 }
+/// Offsets are valid only for the same complete, verified backing buffer.
+pub(super) struct RowIndex {
+    columns: Zeroizing<Box<[[u32; 3]]>>,
+    times: usize,
+    tail: usize,
+    modern: bool,
+}
+impl RowIndex {
+    pub const fn extra(count: usize) -> usize {
+        count * size_of::<[u32; 3]>()
+    }
+    pub fn selected(
+        &self,
+        bytes: &[u8],
+        candidates: impl Iterator<Item = usize>,
+        target: (&str, &str),
+    ) -> Result<Vec<Record>, Error> {
+        let mut positions = Vec::new();
+        let mut out = Vec::new();
+        let input = |offset: usize| bytes.get(offset..).map(Input).ok_or(Error::Invalid);
+        for i in candidates {
+            let [ns, id, text] = *self.columns.get(i).ok_or(Error::Invalid)?;
+            let pair = (input(ns as usize)?.text()?, input(id as usize)?.text()?);
+            if pair != target {
+                continue;
+            }
+            let mut row = Record::new(pair.0, pair.1, input(text as usize)?.text()?);
+            row.time = input(self.times + i * 8)?.integer()?;
+            positions.push(i);
+            out.push(row);
+        }
+        if !out.is_empty() {
+            Page::decode_columns(
+                input(self.tail)?,
+                self.columns.len(),
+                self.modern,
+                &mut out,
+                |i| positions.binary_search(&i).ok(),
+                |_| true,
+            )?;
+        }
+        Ok(out)
+    }
+}
 impl<'a> Page<'a> {
     pub fn open(bytes: &'a [u8], count: usize) -> Result<Self, Error> {
         let adaptive = bytes.starts_with(MAGIC);
@@ -277,6 +321,28 @@ impl<'a> Page<'a> {
             },
             terms: if current { Some(input.blob()?) } else { None },
             tail: input,
+        })
+    }
+    pub fn index(&self, bytes: &[u8]) -> Result<RowIndex, Error> {
+        let start = |s: &str| {
+            u32::try_from(
+                s.as_ptr()
+                    .addr()
+                    .checked_sub(bytes.as_ptr().addr() + 4)
+                    .ok_or(Error::Invalid)?,
+            )
+            .map_err(|_| Error::Limit)
+        };
+        let mut columns = Vec::with_capacity(self.rows.len());
+        for r in &self.rows {
+            columns.push([start(r.ns)?, start(r.id)?, start(r.text)?]);
+        }
+        let last = self.rows.last().ok_or(Error::Invalid)?.text;
+        Ok(RowIndex {
+            columns: Zeroizing::new(columns.into_boxed_slice()),
+            times: start(last)? as usize + 4 + last.len(),
+            tail: bytes.len() - self.tail.0.len(),
+            modern: self.terms.is_some(),
         })
     }
     pub fn mask(&self, terms: &[&str]) -> u64 {
@@ -469,13 +535,13 @@ impl<'a> Page<'a> {
         Ok(())
     }
     fn read_vectors(
-        &self,
+        count: usize,
         needed: impl Fn(&str) -> bool,
         s: &mut Input<'_>,
         out: &mut [Record],
         index: impl Fn(usize) -> Option<usize>,
     ) -> Result<(), Error> {
-        for i in 0..self.rows.len() {
+        for i in 0..count {
             let n = s.size()?;
             if n > 256 {
                 return Err(Error::Limit);
@@ -553,7 +619,23 @@ impl<'a> Page<'a> {
         index: impl Fn(usize) -> Option<usize>,
         needed: impl Fn(&str) -> bool,
     ) -> Result<(), Error> {
-        let mut s = self.tail;
+        Self::decode_columns(
+            self.tail,
+            self.rows.len(),
+            self.terms.is_some(),
+            out,
+            index,
+            needed,
+        )
+    }
+    fn decode_columns(
+        mut s: Input<'_>,
+        count: usize,
+        modern: bool,
+        out: &mut [Record],
+        index: impl Fn(usize) -> Option<usize>,
+        needed: impl Fn(&str) -> bool,
+    ) -> Result<(), Error> {
         for numeric in [false, true] {
             for _ in 0..s.size()? {
                 let k = s.text()?;
@@ -563,7 +645,7 @@ impl<'a> Page<'a> {
                 let keep = needed(k);
                 for _ in 0..s.size()? {
                     let i = s.size()?;
-                    if i >= self.rows.len() {
+                    if i >= count {
                         return Err(Error::Invalid);
                     }
                     let Some(target) = index(i).filter(|_| keep) else {
@@ -593,7 +675,7 @@ impl<'a> Page<'a> {
                 return Err(Error::Invalid);
             }
             prev = Some(i);
-            if i >= self.rows.len() {
+            if i >= count {
                 return Err(Error::Invalid);
             }
             let Some(target) = index(i) else {
@@ -601,7 +683,7 @@ impl<'a> Page<'a> {
                 continue;
             };
             let r = out.get_mut(target).ok_or(Error::Invalid)?;
-            if self.terms.is_some() {
+            if modern {
                 (r.tags, r.metrics, r.nulls) =
                     serde_json::from_slice(s.blob()?).map_err(|_| Error::Invalid)?;
             } else {
@@ -609,8 +691,8 @@ impl<'a> Page<'a> {
                     serde_json::from_slice(s.blob()?).map_err(|_| Error::Invalid)?;
             }
         }
-        if self.terms.is_some() {
-            self.read_vectors(needed, &mut s, out, index)?;
+        if modern {
+            Self::read_vectors(count, needed, &mut s, out, index)?;
         }
         if !s.0.is_empty() {
             return Err(Error::Invalid);

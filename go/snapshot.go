@@ -19,39 +19,34 @@ type SnapshotReport = native.SnapshotReport
 // Retry with the same destination to reuse verified objects. The source must support leases.
 // Requires a native library with snapshot export support.
 func ExportSnapshot(ctx context.Context, source, destination string, generation uint64) (SnapshotReport, error) {
-	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 {
-		return SnapshotReport{}, ErrInvalid
-	}
-	return native.Snapshot(ctx, source, destination, generation, "", false)
+	return native.Snapshot(ctx, source, destination, generation, "", "export_snapshot")
+}
+
+// SyncSnapshot incrementally installs a verified generation from a leased
+// directory or immutable pack. Use one dedicated destination per collection.
+// Supply a trusted digest and keep the source stable through the call.
+func SyncSnapshot(ctx context.Context, source, destination string, generation uint64, digest string) (SnapshotReport, error) {
+	return native.Snapshot(ctx, source, destination, generation, digest, "sync_snapshot")
 }
 
 // VerifySnapshot checks the stored bytes reachable from a retained generation.
 // Keep the source stable and compare RootDigest with a trusted value.
 func VerifySnapshot(ctx context.Context, source string, generation uint64) (SnapshotReport, error) {
-	if source == "" || !utf8.ValidString(source) || generation == 0 {
-		return SnapshotReport{}, ErrInvalid
-	}
-	return native.Snapshot(ctx, source, "", generation, "", false)
+	return native.Snapshot(ctx, source, "", generation, "", "verify_snapshot")
 }
 
 // CreateOverlay forks one trusted plaintext snapshot into an empty private directory.
 // Supply its authenticated root digest and keep the source stable during creation.
-// Both directories must be trusted and on one filesystem with hard link support.
+// The destination retains its own verified copy of the trusted base.
 // The report describes the source. Open the new overlay at generation one.
 func CreateOverlay(ctx context.Context, source, destination string, generation uint64, digest string) (SnapshotReport, error) {
-	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 || len(digest) != 64 {
-		return SnapshotReport{}, ErrInvalid
-	}
-	return native.Snapshot(ctx, source, destination, generation, digest, false)
+	return native.Snapshot(ctx, source, destination, generation, digest, "create_overlay")
 }
 
 // PackSnapshot publishes a new immutable file for OpenSnapshot. The source
 // must support leases. Authenticate the file before distributing it.
 func PackSnapshot(ctx context.Context, source, destination string, generation uint64) (SnapshotReport, error) {
-	if source == "" || destination == "" || !utf8.ValidString(source) || !utf8.ValidString(destination) || generation == 0 {
-		return SnapshotReport{}, ErrInvalid
-	}
-	return native.Snapshot(ctx, source, destination, generation, "", true)
+	return native.Snapshot(ctx, source, destination, generation, "", "pack_snapshot")
 }
 
 // StorageHints reports advisory capabilities. Nil rotation means unknown.

@@ -127,6 +127,17 @@ pub(super) enum Action {
         changes: Changes,
         rows: usize,
     },
+    ClusterKeys {
+        path: String,
+        expected: u64,
+        keys: Vec<indicis::Key>,
+        scan_bytes: u64,
+    },
+    ReplicatePack {
+        path: String,
+        destination: String,
+        name: String,
+    },
     CompactPacksStep {
         path: String,
         names: Vec<String>,
@@ -275,6 +286,12 @@ pub(super) enum Action {
         destination: String,
         generation: u64,
     },
+    SyncSnapshot {
+        path: String,
+        destination: String,
+        generation: u64,
+        digest: String,
+    },
     ExportSnapshot {
         path: String,
         destination: String,
@@ -326,6 +343,11 @@ pub(super) enum Action {
         weights: Box<Weights>,
         #[serde(default)]
         records: Vec<Record>,
+    },
+    LookupStrings {
+        id: u64,
+        keys: Vec<indicis::Key>,
+        fields: Vec<String>,
     },
     LookupMany {
         id: u64,
@@ -894,12 +916,32 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             indicis::verify_contract(path, &contract, || cancelled(host))?;
             host.reply(&contract)
         }
-        other => run_indexes(host, other),
+        other => run_packs(host, other),
     }
 }
 
-fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
+fn run_packs(host: &Host, action: Action) -> Result<(), Error> {
     match action {
+        Action::ClusterKeys {
+            path,
+            expected,
+            keys,
+            scan_bytes,
+        } => host.reply(&indicis::cluster_keys(
+            path,
+            expected,
+            &keys,
+            scan_bytes,
+            || cancelled(host),
+        )?),
+        Action::ReplicatePack {
+            path,
+            destination,
+            name,
+        } => {
+            indicis::replicate_pack(path, destination, &name, || cancelled(host))?;
+            host.reply(&true)
+        }
         Action::CompactPacksStep {
             path,
             names,
@@ -915,6 +957,12 @@ fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
                 cancelled(host)
             })?)
         }
+        other => run_indexes(host, other),
+    }
+}
+
+fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
         Action::ConfigurePages { path, pages } => {
             indicis::configure_pages(path, &pages)?;
             host.reply(&true)
@@ -1095,6 +1143,20 @@ fn run_storage(host: &Host, action: Action) -> Result<(), Error> {
             Err(Error::AlreadyExists) => failure(host, "conflict"),
             Err(err) => Err(err),
         },
+        Action::SyncSnapshot {
+            path,
+            destination,
+            generation,
+            digest,
+        } => {
+            match indicis::sync_snapshot(path, destination, generation, &digest, || cancelled(host))
+            {
+                Ok(report) => host.reply(&report),
+                Err(Error::AlreadyExists) => failure(host, "conflict"),
+                Err(Error::Cancelled) => failure(host, "busy"),
+                Err(err) => Err(err),
+            }
+        }
         Action::ExportSnapshot {
             path,
             destination,
@@ -1137,6 +1199,8 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CommitRanges { .. }
         | Action::CommitIndexed { .. }
         | Action::CommitSplit { .. }
+        | Action::ClusterKeys { .. }
+        | Action::ReplicatePack { .. }
         | Action::CompactPacksStep { .. }
         | Action::CompactPacks { .. }
         | Action::ConfigurePages { .. }
@@ -1158,6 +1222,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::SearchPartitions { .. }
         | Action::CreateOverlay { .. }
         | Action::PackSnapshot { .. }
+        | Action::SyncSnapshot { .. }
         | Action::ExportSnapshot { .. }
         | Action::VerifySnapshot { .. }
         | Action::OpenUnified(_)
@@ -1189,15 +1254,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
             revision,
             weights,
             records,
-        } => {
-            let view = Resident::from_batch(Batch {
-                version: 1,
-                weights: *weights,
-                records,
-                queries: vec![],
-            })?;
-            return register(host, None, Some(view), 1, revision);
-        }
+        } => return open_host(host, revision, *weights, records),
         Action::PageCache { id, .. }
         | Action::LimitPages { id, .. }
         | Action::FrequencyScratch { id, .. }
@@ -1205,6 +1262,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CoverPage { id, .. }
         | Action::AttachShards { id, .. }
         | Action::AttachSecondary { id, .. }
+        | Action::LookupStrings { id, .. }
         | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
         | Action::ReadDiagnostics { id, .. }
@@ -1228,6 +1286,20 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
     dispatch(host, id, action)
 }
 
+fn open_host(
+    host: &Host,
+    revision: u64,
+    weights: Weights,
+    records: Vec<Record>,
+) -> Result<(), Error> {
+    let view = Resident::from_batch(Batch {
+        version: 1,
+        weights,
+        records,
+        queries: vec![],
+    })?;
+    register(host, None, Some(view), 1, revision)
+}
 fn dispatch(host: &Host, id: u64, action: Action) -> Result<(), Error> {
     let obj = object(id)?;
     if let Object::Unified(reader) = &*obj {
@@ -1317,16 +1389,49 @@ fn reply(host: &Host, result: indicis::Results, snapshot: Stats) -> Result<(), E
 
 // Go already exposes each field as raw JSON. Framing preserves that value
 // without parsing an enclosing object for every hit on the receiving side.
+fn length(bytes: &mut Vec<u8>, size: usize) -> Result<(), Error> {
+    bytes.extend_from_slice(&u32::try_from(size).map_err(|_| Error::Limit)?.to_le_bytes());
+    Ok(())
+}
+fn string(bytes: &mut Vec<u8>, s: &str) -> Result<(), Error> {
+    length(bytes, s.len())?;
+    bytes.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn send_strings(
+    host: &Host,
+    generation: u64,
+    fields: &[String],
+    values: &[Option<indicis::Projection>],
+) -> Result<(), Error> {
+    let [field] = fields else {
+        return Err(Error::Invalid);
+    };
+    let mut bytes = Zeroizing::new(b"ISTR1".to_vec());
+    bytes.extend(generation.to_le_bytes());
+    length(&mut bytes, values.len())?;
+    for (i, item) in values.iter().enumerate() {
+        if i.is_multiple_of(128) && cancelled(host) {
+            return Err(Error::Cancelled);
+        }
+        if let Some(row) = item {
+            match row.get(field) {
+                None => bytes.push(1),
+                Some(indicis::Value::Null) => bytes.push(2),
+                Some(indicis::Value::Text(text)) => {
+                    bytes.push(3);
+                    string(&mut bytes, text)?;
+                }
+                Some(_) => return Err(Error::Invalid),
+            }
+        } else {
+            bytes.push(0);
+        }
+    }
+    send_bytes(host, &bytes)
+}
 fn send_cover(host: &Host, page: &indicis::CoverPage) -> Result<(), Error> {
-    fn length(bytes: &mut Vec<u8>, size: usize) -> Result<(), Error> {
-        bytes.extend_from_slice(&u32::try_from(size).map_err(|_| Error::Limit)?.to_le_bytes());
-        Ok(())
-    }
-    fn string(bytes: &mut Vec<u8>, s: &str) -> Result<(), Error> {
-        length(bytes, s.len())?;
-        bytes.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
     let mut bytes = Zeroizing::new(b"ICPG1".to_vec());
     bytes.extend_from_slice(&(page.count as u64).to_le_bytes());
     length(&mut bytes, page.hits.len())?;
@@ -1353,17 +1458,17 @@ fn send_cover(host: &Host, page: &indicis::CoverPage) -> Result<(), Error> {
             return Err(Error::Limit);
         }
     }
-    if host.send(0, "", &bytes) != 0 {
-        return Err(Error::Unavailable);
-    }
-    Ok(())
+    send_bytes(host, &bytes)
 }
 fn send_search(host: &Host, report: &impl Serialize) -> Result<(), Error> {
     let bytes = Zeroizing::new(serde_json::to_vec(report).map_err(|_| Error::Invalid)?);
+    send_bytes(host, &bytes)
+}
+fn send_bytes(host: &Host, bytes: &[u8]) -> Result<(), Error> {
     if bytes.len() > 64 << 20 {
         return Err(Error::Limit);
     }
-    if host.send(0, "", &bytes) != 0 {
+    if host.send(0, "", bytes) != 0 {
         return Err(Error::Unavailable);
     }
     Ok(())
@@ -1484,6 +1589,7 @@ fn unified(
 
 fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) -> Result<(), Error> {
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
+    let strings = matches!(action, Action::LookupStrings { .. });
     match action {
         Action::Stats { .. } => {
             let generation = reader.generation();
@@ -1517,9 +1623,7 @@ fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) ->
             host.reply(&stats)
         }
         Action::LimitPages {
-            id: _,
-            primary,
-            auxiliary,
+            primary, auxiliary, ..
         } => {
             reader.limit_pages(primary, auxiliary)?;
             drop(guard);
@@ -1539,11 +1643,15 @@ fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) ->
             drop(guard);
             host.reply(&generation)
         }
-        Action::LookupMany { keys, fields, .. } => {
+        Action::LookupStrings { keys, fields, .. } | Action::LookupMany { keys, fields, .. } => {
             let values = reader.lookup_many_until(&keys, &fields, || cancelled(host))?;
             let generation = reader.generation();
             drop(guard);
-            send_search(host, &BatchReply { generation, values })
+            if strings {
+                send_strings(host, generation, &fields, &values)
+            } else {
+                send_search(host, &BatchReply { generation, values })
+            }
         }
         Action::Lookup { key, fields, .. } => {
             let values = reader.lookup_until(&key, &fields, || cancelled(host))?;

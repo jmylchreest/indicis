@@ -121,15 +121,14 @@ pub(super) fn dir_id(data: &[u8]) -> String {
 }
 
 pub(super) fn valid_dir(name: &str) -> bool {
-    name.strip_prefix("dir-").is_some_and(|v| {
-        v.len() == 64
-            && v.bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    })
+    super::content_name(name, "dir-")
 }
 
-fn parse_digest(name: &str) -> Result<[u8; 32], Error> {
-    let hex = name.strip_prefix("block-").ok_or(Error::Invalid)?;
+fn parse_digest(name: &str, prefix: &str) -> Result<[u8; 32], Error> {
+    parse_hex(name.strip_prefix(prefix).ok_or(Error::Invalid)?)
+}
+
+pub(super) fn parse_hex(hex: &str) -> Result<[u8; 32], Error> {
     if hex.len() != 64 {
         return Err(Error::Invalid);
     }
@@ -183,7 +182,7 @@ pub(super) fn encode(
         rows = rows.checked_add(b.count).ok_or(Error::Limit)?;
         all_binary &= b.binary;
 
-        raw.extend_from_slice(&parse_digest(&b.name)?);
+        raw.extend_from_slice(&parse_digest(&b.name, "block-")?);
         let b_count = u32::try_from(b.count).map_err(|_| Error::Limit)?;
         raw.extend_from_slice(&b_count.to_le_bytes());
 
@@ -232,21 +231,6 @@ pub(super) fn encode(
     Ok((entry, payload))
 }
 
-fn parse_dir_digest(name: &str) -> Result<[u8; 32], Error> {
-    let hex = name.strip_prefix("dir-").ok_or(Error::Invalid)?;
-    if hex.len() != 64 {
-        return Err(Error::Invalid);
-    }
-    let mut out = [0u8; 32];
-    let bytes = hex.as_bytes();
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
 /// Encode a non-empty list of child directory nodes into an `IDRN` v1 internal node.
 pub(super) fn encode_node(
     children: &[DirChild],
@@ -276,7 +260,7 @@ pub(super) fn encode_node(
         rows = rows.checked_add(child.entry.rows).ok_or(Error::Limit)?;
         all_binary &= child.entry.all_binary;
 
-        raw.extend_from_slice(&parse_dir_digest(&child.entry.name)?);
+        raw.extend_from_slice(&parse_digest(&child.entry.name, "dir-")?);
         let c_count = u32::try_from(child.entry.count).map_err(|_| Error::Limit)?;
         raw.extend_from_slice(&c_count.to_le_bytes());
         let c_rows = u64::try_from(child.entry.rows).map_err(|_| Error::Limit)?;

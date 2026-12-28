@@ -124,24 +124,8 @@ func (p *CoverPage) frames(data []byte, limit int, cols *CoverColumns) error {
 	if uint64(n) > uint64(limit) || limit != 0 && uint64(n) != p.Count {
 		return ErrInvalid
 	}
-	data = data[17:]
-	readSize := func() (uint32, bool) {
-		if len(data) < 4 {
-			return 0, false
-		}
-		size := binary.LittleEndian.Uint32(data)
-		data = data[4:]
-		return size, true
-	}
-	read := func() []byte {
-		size, ok := readSize()
-		if !ok || uint64(size) > uint64(len(data)) {
-			return nil
-		}
-		part := data[:size]
-		data = data[size:]
-		return part
-	}
+	frame := wireFrame(data[17:])
+	readSize, read := frame.size, frame.part
 	cursor := read()
 	if !json.Valid(cursor) {
 		return ErrInvalid
@@ -164,7 +148,7 @@ func (p *CoverPage) frames(data []byte, limit int, cols *CoverColumns) error {
 	for i := uint32(0); i < n; i++ {
 		ns, id := read(), read()
 		count, ok := readSize()
-		if !ok || len(ns) == 0 || len(id) == 0 || !utf8.Valid(ns) || !utf8.Valid(id) || uint64(count) > uint64(len(data)/9) {
+		if !ok || len(ns) == 0 || len(id) == 0 || !utf8.Valid(ns) || !utf8.Valid(id) || uint64(count) > uint64(len(frame)/9) {
 			return ErrInvalid
 		}
 		if cols != nil {
@@ -204,7 +188,7 @@ func (p *CoverPage) frames(data []byte, limit int, cols *CoverColumns) error {
 			return ErrInvalid
 		}
 	}
-	if len(data) != 0 {
+	if len(frame) != 0 {
 		return ErrInvalid
 	}
 	return nil

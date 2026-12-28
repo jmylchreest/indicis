@@ -13,7 +13,7 @@ import (
 type CheckpointOptions struct {
 	AdaptiveJournal bool          // choose inline or segmented per checkpoint, incompatible with InlineJournal
 	InlineJournal   bool          // replace a single coalesced journal on each durable receipt
-	Packed          bool          // store small objects in shared files, requires hard links and compatible readers
+	Packed          bool          // store small objects in indexed packs, requires compatible readers
 	Parallel        bool          // allow two independent ranges to be constructed concurrently
 	Batches         int           // 1..65536 durable groups
 	Bytes           int           // at least GroupOptions.Bytes and at most 63 MiB

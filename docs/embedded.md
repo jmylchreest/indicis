@@ -95,9 +95,8 @@ for a single publication and share it only with authorised recipients.
 Use a private overlay when several writers need independent edits to one
 immutable plaintext snapshot. Each writer gets a separate directory and
 generation sequence. All participants must be trusted to read **every
-base record**, including records later hidden by private edits. Use a
-filesystem that supports hard links within one volume. Keep shared objects
-immutable. Editing a linked file in place can damage every copy.
+base record**, including records later hidden by private edits. Each overlay has an
+independent base copy. Allow space for all reachable data on the destination.
 
 Start with a retained source generation and an empty private destination.
 Obtain `DIGEST` from the publisher through a trusted channel. It is the
@@ -119,11 +118,9 @@ Both return a report for the **source**. The overlay starts at generation
 Use overlay-aware tools and a matching Go native library. The operation
 accepts a read-only source. Keep it stable until creation finishes.
 
-Creation checks the expected root, links the reachable objects into
-`.indicis-base`, verifies each link and writes a private copy of the
-source manifest. Only the manifest counts as copied data in the report.
-Each overlay adds one directory entry per distinct object. Filesystem
-link counts and directory capacity limit the number of overlays.
+Creation checks the expected root, copies the reachable objects into
+`.indicis-base` and writes a private copy of the source manifest. The
+report counts copied objects and bytes, including that manifest.
 After creation the source can be collected or removed. The private
 directory must retain its hidden base directory for its entire lifetime.
 After uncertain I/O check for a valid generation one. If creation stopped
@@ -767,34 +764,83 @@ let writer = indicis::GroupWriter::open_with_layout(path, generation, options, f
 ```
 
 Packing works with both checkpoint policies and with parallel construction.
-The writer probes hard links on the destination volume before accepting
-edits. Use ordinary files on volumes without hard links. Packing requires
-positioned reads on Unix or Windows. The default remains separate files.
+Separate files remain the default. Publication requires atomic, same-directory
+installation without replacement. Linux and Android use `RENAME_NOREPLACE`,
+Apple targets use exclusive rename and Windows uses a non-replacing move.
+Unsupported systems and filesystems can fail publication. No fallback creates
+a hard link. Keep the store private and use a filesystem with reliable locking.
+Directory sync guarantees depend on the OS and filesystem.
 
-Each construction worker buffers at most 32 small immutable objects or
+Each construction worker batches up to 32 small immutable objects or
 256 KiB of encoded payload per pack, plus names, offsets and temporary
-I/O buffers. Larger objects stay separate. A worker syncs the complete
-pack once, installs its first name without replacement and hard-links
-the remaining names. Both workers finish before the directory sync.
-The journal, staged root and visible commit remain separate files.
-After an interruption, run normal range recovery. Replay can verify
-installed members and recreate missing ones as ordinary files.
+buffers. Larger objects stay separate. A worker syncs the complete
+`bundle-<sha256>` file and installs it once. It publishes locator pages
+after the pack names are durable. The journal, staged root and visible
+commit remain separate files. After interruption run normal range recovery.
 
-Upgrade every reader and recovery tool before enabling this layout.
-The v4 root and logical object names are unchanged. Older directory
-readers cannot decode packed members. Switching the option off only
-affects new writes. Export a snapshot into an **empty** directory for
-ordinary files, or use `pack_snapshot` for a portable snapshot. Both
-copy only reachable logical objects. Hard-linked overlays share whole
-files and must stay in the same trust domain. Never distribute raw
-directory entries as individual objects. They can contain other records
-and data from retired generations.
+Upgrade every reader and recovery tool before enabling packing or syncing
+to a new directory. Existing loose objects and older packed aliases remain
+readable, even after ordinary copying. Switching off packing affects future
+writes. Use `export_snapshot` into an empty directory for loose objects or
+`pack_snapshot` for one immutable snapshot file.
 
-Collection removes unreferenced names. One live link can retain the
-whole file. Compare allocated blocks and logical bytes separately.
+Collection removes unreferenced logical names. One live member can retain
+a whole pack. Compare allocated blocks and logical bytes separately.
 Writer statistics count logical objects and payload bytes in `objects`
-and `object_bytes`. The `object_files` counter counts physical files
-installed, including one per pack. See [checkpoint packing measurements](benchmarks/modular-storage.md#checkpoint-packing).
+and `object_bytes`. The `object_files` counter counts payload files,
+including one per pack. Locator updates incur additional metadata and syncs.
+See [checkpoint packing measurements](benchmarks/modular-storage.md#checkpoint-packing).
+
+##### Moving a committed generation
+
+Flush the writer first if the transfer must include acknowledged journal
+edits. Obtain the resolved root digest through a trusted channel. Create a
+dedicated private destination on the receiving machine.
+
+```sh
+mkdir -m 700 replica
+indicis db sync-snapshot source 3 "$DIGEST" replica
+indicis db verify replica
+```
+
+Rust `sync_snapshot` and Go `SyncSnapshot` accept a readable source directory
+or immutable snapshot file. Directory sources need lease access. The walk
+checks reusable objects at the destination and copies missing objects before
+publishing the commit. A retry still walks and verifies the generation.
+A newer destination head or a conflicting commit at the same number stops
+the transfer. Keep one source lineage per destination. After uncertain I/O,
+verify the destination before serving. A corrupt destination may require
+a fresh directory.
+
+For a cross-platform move, stage a fresh generation and close the destination
+before copying it. Preserve the entire staged directory including locator
+pages and verify the digest at the receiver. Writer locks, reader leases
+and unpublished edits belong to the original host. Avoid bidirectional
+synchronisation of live directories. The host handles transport, permissions,
+writer fencing and routing. Retain old generations until readers drain.
+
+##### Placing hot blocks
+
+A node can store many packs. Rust `cluster_keys` and Go `ClusterKeys` move
+the complete primary blocks containing up to 32 requested keys into a pack
+at the expected v4 head. The caller bounds encoded scan bytes. The selected
+blocks must fit the 256 KiB payload limit. The operation takes the writer
+lease and preserves the generation and root digest. Run collection and
+bounded compaction separately to reclaim displaced data.
+
+Use `replicate_pack` or `ReplicatePack` for each trusted destination.
+Only intact, fully live packs qualify. **Authorise all neighbouring records**
+in the selected blocks. Replication stages data only. Keep it out of
+collection until a root references it. Sync the complete generation to each
+serving directory before routing searches. For read failover across complete
+immutable snapshots use `snapshot_replicas`. The host selects hot keys and
+replicas and controls failover. There is no automatic cross-node rebalancer.
+
+Batch lookups can combine adjacent physical reads and reuse row offsets
+within the existing cache budget. Go `LookupStrings` projects one text field
+in key order and distinguishes absent records, absent fields, null and empty
+strings. Denied records appear absent. These Go additions require a matching
+native build. The published RC3 modules predate them.
 
 ##### IOBJ0001 directory format
 
@@ -811,12 +857,25 @@ retains its existing format. An ordinary object has no envelope.
    64-bit integers, then the 32-byte SHA-256 of the payload.
 3. Append the absolute table offset as a little-endian unsigned 64-bit
    integer and the eight ASCII bytes `IPACK001`. The table ends exactly
-   16 bytes before EOF. All links expose the same bytes.
-4. Validate the table extent and entry count before looking up the
-   requested name. Require its interval to lie entirely between byte 8
-   and the table. Check the payload against both digests before decoding.
-   Unrelated members need no payload read. A full snapshot verification
-   checks every reachable member.
+   16 bytes before EOF.
+4. Legacy lookups validate the table extent and entry count before
+   looking up the requested name. Require its interval to lie entirely
+   between byte 8 and the table. Check the payload against both digests.
+
+The portable locator maps the 32-byte logical digest plus a one-byte kind
+(`block`, `dir`, `range` in order from zero) to a 32-byte pack digest,
+offset and length. Both numbers are little-endian 32-bit integers.
+The root is `locator-`. A branch starts with `IFAN0002` and has 16 children
+named by appending a lowercase hex digit of the logical digest. A leaf
+starts with `ILOC0001`. Both store 257 little-endian 16-bit offsets in rows, up to
+2,048 sorted 73-byte entries and a SHA-256 checksum of all preceding
+bytes. Offsets partition the rows by digest byte at half the prefix
+length rounded down. A branch buffers new mappings until full, then
+spills the busiest prefixes into children. Children become durable before
+the parent drops those entries. Lookups check the parent first and verify
+the selected payload digest.
+Editors and full directory walks also check page checksums. The locator
+is local to a store. Repacking leaves logical names and v4 roots intact.
 
 The executable vector in `backend/objects.rs` constructs the expected
 bytes independently for payloads `abc` and `defg` at offsets 8 and 11
@@ -841,7 +900,7 @@ After generation collection, close the writer and pass a bounded batch
 of directory entry names to Rust `compact_packs(path, &names, apply,
 cancel)` or Go `CompactPacks(ctx, path, names, apply)`. Stream names with
 Rust `read_dir` or Go `File.Readdirnames` to limit work per call. Any
-surviving member selects its pack. Duplicate members within the same
+physical bundle name or surviving member selects its pack. Duplicate members within the same
 call, loose files, non-object entries and missing names are skipped.
 Each supplied name selects at most one pack of up to 32 members.
 Deduplication memory scales with the batch. A later directory sweep
@@ -865,17 +924,14 @@ shows one scheduling policy for independent stores sharing a device.
 
 Use `apply=false` to preview. The report counts selected packs, surviving
 members and combined file lengths before and after rewriting. These are
-estimates of storage savings. Other links, including overlays, can keep
-the previous file allocated. The operation takes the exclusive writer
-lease on a plain directory. Readers with pinned generations can continue.
+estimates of storage savings. Open handles and legacy aliases can keep
+old bytes allocated. The operation takes the exclusive writer lease on a
+plain directory. Readers with pinned generations can continue.
 
-For each partial pack the compactor checks the table and surviving
-payloads, syncs the new pack, atomically replaces each surviving name
-and syncs the directory. Cancellation can stop work before a pack's
-first replacement. An I/O failure can leave links split between two
-files. Both provide the same logical payloads. Retry with all surviving
-names to compact both sides. No generation changes and no retired name
-is recreated. See [the compaction probe](benchmarks/modular-storage.md#reclaiming-retired-pack-members).
+For each partial pack the compactor verifies surviving payloads, syncs
+the replacement, then publishes the new mappings before retiring the old
+file. An interruption may leave equivalent copies. Rescan and retry with
+the remaining names. No generation changes and no retired name is recreated. See [the compaction probe](benchmarks/modular-storage.md#reclaiming-retired-pack-members).
 
 #### Incremental checkpoint verification
 
@@ -945,7 +1001,7 @@ page, err := reader.ReadCover(ctx, q)
 
 Pass a non-null `page.Next` as `q.Cursor` for the next page. Stop at JSON null. Keep cursors private to the reader. A zero limit counts remaining authorised matches without loading projected fields. The page limit is 10,000 and the logical payload allowance is 16 MiB. This path orders by label, number, namespace and ID. It does not produce relevance scores. The extra file duplicates the selected fields and requires rebuilding on generation changes.
 
-For incremental field maintenance, call `build_shards` or `BuildShards` in a trusted, dedicated directory outside the store on a filesystem supporting hard links. Attach with `attach_shards` or `AttachShards`. Rust `commit_sharded` verifies reused files and builds changed roots before publication. Refresh retains verified handles for unchanged roots, validates replacement files and drops an incomplete attachment. Plain range commits remain safe with scan fallback. A reader which dropped its attachment requires explicit reattachment. Retain files needed by old generations and remove unreferenced files through the host retention policy. Protect the entire directory because adjacent checksums cannot authenticate a malicious replacement.
+For incremental field maintenance, call `build_shards` or `BuildShards` in a trusted, dedicated directory outside the store. Attach with `attach_shards` or `AttachShards`. Rust `commit_sharded` verifies reused files and builds changed roots before publication. Refresh retains verified handles for unchanged roots, validates replacement files and drops an incomplete attachment. Plain range commits remain safe with scan fallback. A reader which dropped its attachment requires explicit reattachment. Retain files needed by old generations and remove unreferenced files through the host retention policy. Protect the entire directory because adjacent checksums cannot authenticate a malicious replacement.
 
 ## Segmented logs
 

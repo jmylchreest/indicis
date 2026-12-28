@@ -22,11 +22,7 @@ impl Writer {
         let mut file = if magic.is_empty() {
             NamedTempFile::new_in(parent)
         } else {
-            // Reuse the orphan namespace collected under the writer lease.
-            tempfile::Builder::new()
-                .prefix(super::ranges::LOG_STAGE)
-                .rand_bytes(16)
-                .tempfile_in(parent)
+            super::ranges::staged_file(parent)
         }
         .map_err(io)?;
         file.write_all(magic).map_err(io)?;
@@ -98,8 +94,8 @@ pub fn pack_snapshot(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    file.persist_noclobber(path).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+    crate::install::new_file(file, path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
             Error::AlreadyExists
         } else {
             Error::Unavailable
@@ -136,7 +132,7 @@ pub(super) struct Pack<F = File> {
     count: u64,
     table: Vec<u8>,
 }
-fn number(bytes: &[u8]) -> Result<u64, Error> {
+pub(super) fn number(bytes: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(bytes.try_into().map_err(io)?))
 }
 impl Pack {

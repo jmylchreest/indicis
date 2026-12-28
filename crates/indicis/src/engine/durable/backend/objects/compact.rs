@@ -1,13 +1,14 @@
 //! Recover space after collection without changing a generation or its logical names.
+use super::catalog;
+use super::pack;
 use super::{
-    COUNT, Error, File, FileStore, MAGIC, MAX_BYTES, Read, Zeroizing, eligible, fs, io, pack,
-    packed,
+    COUNT, Error, File, FileStore, MAGIC, MAX_BYTES, Read, Zeroizing, eligible, fs, io, packed,
 };
-use crate::engine::durable::{Digest, Set, Sha256};
+use crate::engine::durable::{Digest, Set, Sha256, Storage};
 use std::path::Path;
 const MAX_FILE: usize = MAX_BYTES + COUNT * 80 + 24;
 
-/// File lengths exclude other hard links, filesystem overhead and open readers.
+/// File lengths exclude other copies, filesystem overhead and open readers.
 #[derive(Debug, Default, serde::Serialize, PartialEq, Eq)]
 pub struct PackCompaction {
     /// Distinct partial packs selected.
@@ -21,7 +22,7 @@ pub struct PackCompaction {
 }
 
 fn number(data: &[u8]) -> Result<usize, Error> {
-    usize::try_from(u64::from_le_bytes(data.try_into().map_err(io)?)).map_err(io)
+    usize::try_from(pack::number(data)?).map_err(io)
 }
 
 fn member_name(entry: &[u8]) -> Result<String, Error> {
@@ -36,18 +37,35 @@ fn member_name(entry: &[u8]) -> Result<String, Error> {
 
 struct Source {
     data: Zeroizing<Vec<u8>>,
-    #[cfg(unix)]
-    meta: fs::Metadata,
+    id: Option<[u8; 32]>,
 }
 impl Source {
     fn open(store: &FileStore, name: &str) -> Result<Option<Self>, Error> {
+        let physical = name
+            .strip_prefix("bundle-")
+            .and_then(|id| super::directory::parse_hex(id).ok());
+        if physical.is_none() && !eligible(name) {
+            return Ok(None);
+        }
         if !store.contains(name)? {
             return Ok(None);
         }
-        let mut file = File::open(store.path(name)?).map_err(io)?;
+        let path = store.path(name)?;
+        let extent = if path.try_exists().map_err(io)? {
+            None
+        } else {
+            store.extent(name)?
+        };
+        let id = physical.or_else(|| extent.map(|e| e.id));
+        let mut file =
+            File::open(extent.map_or(path, |e| store.root.join(e.file()))).map_err(io)?;
         let meta = file.metadata().map_err(io)?;
         if meta.len() < 8 || !packed(&mut file)? {
-            return Ok(None);
+            return if id.is_some() {
+                Err(Error::Invalid)
+            } else {
+                Ok(None)
+            };
         }
         let mut data = Zeroizing::new(MAGIC.to_vec());
         file.take((MAX_FILE - 7) as u64)
@@ -56,27 +74,19 @@ impl Source {
         if data.len() > MAX_FILE || data.len() < 104 || !data.ends_with(b"IPACK001") {
             return Err(Error::Invalid);
         }
-        Ok(Some(Self {
-            data,
-            #[cfg(unix)]
-            meta,
-        }))
+        if id.is_some_and(|digest| Sha256::digest(&data)[..] != digest) {
+            return Err(Error::Invalid);
+        }
+        Ok(Some(Self { data, id }))
     }
 
-    fn linked(&self, store: &FileStore, name: &str) -> Result<bool, Error> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let m = match fs::symlink_metadata(store.path(name)?) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => return Err(Error::Invalid),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(io(e)),
-            };
-            Ok(m.dev() == self.meta.dev() && m.ino() == self.meta.ino())
+    fn owns(&self, store: &FileStore, name: &str) -> Result<bool, Error> {
+        if let Some(id) = self.id {
+            return Ok(store.extent(name)?.is_some_and(|e| e.id == id));
         }
-        #[cfg(not(unix))]
-        Ok(Self::open(store, name)?.is_some_and(|other| other.data == self.data))
+        // Legacy files may have been copied to independent paths.
+        Ok(Self::open(store, name)?
+            .is_some_and(|other| other.id.is_none() && other.data == self.data))
     }
 
     fn live<'a>(&'a self, store: &FileStore, seed: &str) -> Result<Vec<(String, &'a [u8])>, Error> {
@@ -102,7 +112,7 @@ impl Source {
             if offset < 8 || offset > table || len > table - offset {
                 return Err(Error::Invalid);
             }
-            if self.linked(store, &name)? {
+            if self.owns(store, &name)? {
                 let bytes = &self.data[offset..offset + len];
                 if Sha256::digest(bytes)[..] != entry[48..] {
                     return Err(Error::Invalid);
@@ -110,46 +120,37 @@ impl Source {
                 rows.push((name, bytes));
             }
         }
-        if !rows.iter().any(|(name, _)| name == seed)
+        if (eligible(seed) && !rows.iter().any(|(name, _)| name == seed))
             || rows.iter().map(|(_, b)| b.len()).sum::<usize>() > MAX_BYTES
         {
             return Err(Error::Invalid);
         }
+        rows.sort_by_key(|(_, data)| data.as_ptr());
         Ok(rows)
     }
 }
 
-fn replace(
+pub(super) fn replace(
     store: &FileStore,
     rows: &[(String, &[u8])],
     cancel: &dyn Fn() -> bool,
-) -> Result<(), Error> {
-    let mut out = pack::Writer::new(&store.root, MAGIC)?;
-    for (name, bytes) in rows {
-        if !out.append(name, bytes)? {
-            return Err(Error::Invalid);
-        }
-    }
-    let file = out.finish(cancel)?;
-    file.as_file().sync_all().map_err(io)?;
+) -> Result<String, Error> {
+    let mut changes = catalog::Changes::new();
+    let name = store.install_pack(rows, &mut changes, cancel)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
-    // Once the first name moves, finish this bounded pack before observing
-    // cancellation. Either inode supplies identical bytes for every live name.
-    let first = store.path(&rows[0].0)?;
-    file.persist(&first).map_err(io)?;
-    for (name, _) in &rows[1..] {
-        let link = tempfile::Builder::new()
-            .prefix(super::ranges::LOG_STAGE)
-            .rand_bytes(16)
-            .make_in(&store.root, |p| fs::hard_link(&first, p))
-            .map_err(io)?;
-        link.into_temp_path()
-            .persist(store.path(name)?)
-            .map_err(io)?;
+    catalog::apply(store, changes)?;
+    // Legacy names shadow the directory until removed. Both versions resolve
+    // to the same verified logical object across an interrupted migration.
+    for (name, _) in rows {
+        let path = store.path(name)?;
+        if path.try_exists().map_err(io)? {
+            fs::remove_file(path).map_err(io)?;
+        }
     }
-    store.sync()
+    store.sync()?;
+    Ok(name)
 }
 
 /// Reclaim retired members of packs identified by a bounded batch of directory
@@ -218,17 +219,28 @@ fn scan(
         if cancel() {
             return Err(Error::Cancelled);
         }
-        if !eligible(name) || seen.contains(name) {
+        if seen.contains(name) {
             continue;
         }
         let Some(source) = Source::open(&store, name)? else {
             continue;
         };
         let rows = source.live(&store, name)?;
+        if rows.is_empty() {
+            continue;
+        }
+        if let Some(id) = source.id {
+            seen.insert(crate::digest_path("bundle-", &id, ""));
+        }
         let size = 24 + rows.iter().map(|(_, data)| 80 + data.len()).sum::<usize>();
         if size < source.data.len() {
             if apply {
                 replace(&store, &rows, cancel)?;
+                if let Some(id) = source.id {
+                    fs::remove_file(store.root.join(crate::digest_path("bundle-", &id, "")))
+                        .map_err(io)?;
+                    store.sync()?;
+                }
             }
             stats.packs += 1;
             stats.members += rows.len() as u64;
@@ -246,6 +258,64 @@ fn scan(
     })
 }
 
+/// Replicate an intact, fully live pack into a dedicated trusted replica.
+///
+/// Only the object data is installed. The host publishes routing separately.
+/// Every record in the selected blocks must be authorised for the destination.
+///
+/// # Errors
+/// Rejects partial packs, invalid identities, damaged data and conflicting files.
+pub fn replicate_pack(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    name: &str,
+    cancel: impl Fn() -> bool,
+) -> Result<(), Error> {
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    if !crate::engine::durable::content_name(name, "bundle-") {
+        return Err(Error::Invalid);
+    }
+    let from = FileStore::open_readonly(source)?;
+    let to = FileStore::open(destination)?;
+    if from.root == to.root || from.base.is_some() || to.base.is_some() {
+        return Err(Error::Invalid);
+    }
+    let pack = Source::open(&from, name)?.ok_or(Error::Unavailable)?;
+    let rows = pack.live(&from, name)?;
+    if rows.is_empty()
+        || 24 + rows.iter().map(|(_, b)| 80 + b.len()).sum::<usize>() != pack.data.len()
+    {
+        return Err(Error::Expired);
+    }
+    let mut existing = Vec::new();
+    for (n, bytes) in &rows {
+        if to.contains(n)? {
+            if to.get(n)?.as_slice() != *bytes {
+                return Err(Error::Invalid);
+            }
+            existing.push(catalog::key(n)?);
+        }
+    }
+    if existing.len() == rows.len()
+        && let Some(other) = Source::open(&to, name)?
+        && other.data == pack.data
+    {
+        return to.sync();
+    }
+    let mut changes = catalog::Changes::new();
+    if to.install_pack(&rows, &mut changes, &cancel)? != name {
+        return Err(Error::Invalid);
+    }
+    for key in existing {
+        changes.remove(&key);
+    }
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    catalog::apply(&to, changes)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,7 +323,7 @@ mod tests {
     use crate::engine::durable::object;
 
     #[test]
-    fn interrupted_link_replacement_converges() -> Result<(), Error> {
+    fn interrupted_legacy_replacement_converges() -> Result<(), Error> {
         let dir = tempfile::tempdir().expect("store");
         let path = dir.path();
         let names = [object(b"a"), object(b"b"), object(b"c")];
@@ -268,7 +338,7 @@ mod tests {
             Ok(())
         };
         write(3)?;
-        fs::hard_link(path.join(&names[0]), path.join(&names[1])).map_err(io)?;
+        fs::copy(path.join(&names[0]), path.join(&names[1])).map_err(io)?;
         // Collection already removed c. Interrupt after only a switches.
         write(2)?;
         let check = || -> Result<(), Error> {

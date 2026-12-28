@@ -13,8 +13,8 @@ pub use wal::*;
 mod upgrade;
 use super::{
     Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
-    Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, decode, directory, generation,
-    partition, postings, publish, read_block,
+    Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, content_name, decode, directory,
+    generation, partition, postings, publish, read_block,
     routing::{MAX_DEPTH, children, hash, marker},
 };
 use std::path::Path;
@@ -43,7 +43,15 @@ pub(super) enum Node {
     },
 }
 
-pub(super) const LOG_STAGE: &str = "staged-edits-v1-";
+const LOG_STAGE: &str = "staged-edits-v1-";
+/// Caller holds the writer lease. Collection can reclaim interrupted installs.
+pub(super) fn staged_file(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(LOG_STAGE)
+        .rand_bytes(16)
+        .tempfile_in(parent)
+}
+
 pub(super) fn journal_object(name: &str) -> bool {
     content_name(name, "wal-")
         || content_name(name, "wal-a-")
@@ -54,13 +62,6 @@ pub(super) fn journal_object(name: &str) -> bool {
 }
 pub(super) fn valid(name: &str) -> bool {
     content_name(name, "range-")
-}
-fn content_name(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix).is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    })
 }
 
 pub(super) fn validate(root: &Manifest) -> Result<(), Error> {
@@ -1364,11 +1365,7 @@ fn replace_log(
     // Keep the original acknowledgement recoverable until the complete
     // replacement has reached stable storage. Never truncate a live log.
     use std::io::Write;
-    let mut file = tempfile::Builder::new()
-        .prefix(LOG_STAGE)
-        .rand_bytes(16)
-        .tempfile_in(&store.root)
-        .map_err(|_| Error::Unavailable)?;
+    let mut file = staged_file(&store.root).map_err(|_| Error::Unavailable)?;
     file.write_all(bytes).map_err(|_| Error::Unavailable)?;
     store.sync_file(file.as_file(), "replace_log")?;
     if cancel() {

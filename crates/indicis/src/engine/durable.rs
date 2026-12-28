@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 mod backend;
-pub use backend::{PackCompaction, PackCompactionStep, compact_packs, compact_packs_step};
+pub use backend::{
+    PackCompaction, PackCompactionStep, cluster_keys, compact_packs, compact_packs_step,
+    replicate_pack,
+};
 pub(super) mod binary;
 mod bulk;
 pub use bulk::*;
@@ -254,12 +257,15 @@ fn bucket(ns: &str, id: &str) -> u64 {
 fn object(data: &[u8]) -> String {
     crate::digest_path("block-", &Sha256::digest(data), "")
 }
-fn valid_block(name: &str) -> bool {
-    name.strip_prefix("block-").is_some_and(|v| {
-        v.len() == 64
-            && v.bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+fn content_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     })
+}
+fn valid_block(name: &str) -> bool {
+    content_name(name, "block-")
 }
 fn generation(n: u64) -> String {
     format!("commit-{n}")
@@ -450,7 +456,13 @@ fn encode_root(m: &Manifest) -> Result<Zeroizing<Vec<u8>>, Error> {
 }
 
 fn read_block(store: &impl Storage, block: &Block) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let data = store.get(&block.name)?;
+    decode_block(store, block, store.get(&block.name)?)
+}
+fn decode_block(
+    store: &impl Storage,
+    block: &Block,
+    data: Zeroizing<Vec<u8>>,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     codec::check_size(data.len())?;
     if store.block_id(&data) != block.name {
         return Err(Error::Invalid);
