@@ -37,6 +37,13 @@ pub trait Storage {
     /// # Errors
     /// Fail on missing objects or I/O errors.
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error>;
+    /// Optionally return a contiguous prefix of encoded objects in request order.
+    /// The caller checks every identity. Empty means use individual reads.
+    /// # Errors
+    /// Rejects damaged extents or failed I/O.
+    fn adjacent(&self, _names: &[&str], _budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        Ok(Vec::new())
+    }
     /// Create and sync an immutable object. Never overwrite an existing name.
     /// # Errors
     /// Fail on conflict or uncertain durability.
@@ -418,6 +425,46 @@ impl FileStore {
     }
 }
 impl Storage for FileStore {
+    fn adjacent(&self, names: &[&str], budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        if names.len() < 2 || self.pack.is_some() || self.base.is_some() {
+            return Ok(Vec::new());
+        }
+        let Some(first) = self.extent(names[0])? else {
+            return Ok(Vec::new());
+        };
+        let mut len = first.len;
+        let mut sizes = vec![len as usize];
+        for &name in names.iter().skip(1).take(31) {
+            let Some(e) = self.extent(name)? else { break };
+            if e.id != first.id
+                || e.start != first.start + len
+                || (len + e.len) as usize > budget / 2
+            {
+                break;
+            }
+            sizes.push(e.len as usize);
+            len += e.len;
+        }
+        if sizes.len() == 1 {
+            return Ok(Vec::new());
+        }
+        let file = match File::open(self.root.join(first.file())) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(e)),
+        };
+        let mut buf = Zeroizing::new(vec![0; len as usize]);
+        super::pack::read(&file, u64::from(first.start), &mut buf)?;
+        let mut start = 0;
+        Ok(sizes
+            .into_iter()
+            .map(|n| {
+                let out = Zeroizing::new(buf[start..start + n].to_vec());
+                start += n;
+                out
+            })
+            .collect())
+    }
     fn latest_generation(&self) -> Result<u64, Error> {
         match super::ranges::latest(self, &|| false)? {
             0 => Err(Error::Unavailable),

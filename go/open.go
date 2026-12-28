@@ -348,27 +348,15 @@ func (c *CollectionReader) Lookup(ctx context.Context, key Key, fields []string)
 
 // LookupMany projects keys in order on one generation. Missing keys return nil entries.
 func (c *CollectionReader) LookupMany(ctx context.Context, keys []Key, fields []string) ([]map[string]json.RawMessage, uint64, error) {
-	for _, key := range keys {
-		if !utf8.ValidString(key.Namespace) || !utf8.ValidString(key.ID) {
-			return nil, 0, ErrInvalid
-		}
-	}
-	for _, field := range fields {
-		if !utf8.ValidString(field) {
-			return nil, 0, ErrInvalid
-		}
-	}
-	if fields == nil {
-		fields = []string{}
-	}
-	if keys == nil {
-		keys = []Key{}
+	req, err := batchRequest(keys, fields)
+	if err != nil {
+		return nil, 0, err
 	}
 	var out struct {
 		Generation uint64
 		Values     []map[string]json.RawMessage
 	}
-	if err := c.callQuery(ctx, "lookup_many", false, nil, &lookupRequest{Keys: &keys, Fields: fields}, &out); err != nil {
+	if err := c.callQuery(ctx, "lookup_many", false, nil, req, &out); err != nil {
 		return nil, 0, err
 	}
 	if out.Generation == 0 || len(out.Values) != len(keys) {
@@ -388,4 +376,24 @@ func (c *CollectionReader) LimitPages(ctx context.Context, primary, auxiliary ui
 		return ErrInvalid
 	}
 	return nil
+}
+
+func batchRequest(keys []Key, fields []string) (*lookupRequest, error) {
+	for _, key := range keys {
+		if !utf8.ValidString(key.Namespace) || !utf8.ValidString(key.ID) {
+			return nil, ErrInvalid
+		}
+	}
+	for _, field := range fields {
+		if !utf8.ValidString(field) {
+			return nil, ErrInvalid
+		}
+	}
+	if fields == nil {
+		fields = []string{}
+	}
+	if keys == nil {
+		keys = []Key{}
+	}
+	return &lookupRequest{Keys: &keys, Fields: fields}, nil
 }

@@ -171,6 +171,9 @@ func TestLookupProjection(t *testing.T) {
 	if _, err = CommitRanges(ctx, dir, gen, Changes{Delete: []Key{key}}); err != nil {
 		t.Fatal(err)
 	}
+	if v, n, e := r.LookupStrings(ctx, []Key{key, {Namespace: "ns", ID: "missing"}, key}, "text"); e != nil || n != gen || len(v) != 3 || v[0] != (StringProjection{Found: true, Present: true, Value: "original"}) || v[1].Found || v[2] != v[0] {
+		t.Fatal(v, n, e)
+	}
 	if v, n, e := r.LookupMany(ctx, []Key{key, {Namespace: "ns", ID: "missing"}, key}, []string{"text"}); e != nil || n != gen || len(v) != 3 || v[1] != nil || string(v[0]["text"]) != `"original"` || string(v[2]["text"]) != `"original"` {
 		t.Fatal(v, n, e)
 	}

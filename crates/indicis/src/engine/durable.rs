@@ -450,7 +450,13 @@ fn encode_root(m: &Manifest) -> Result<Zeroizing<Vec<u8>>, Error> {
 }
 
 fn read_block(store: &impl Storage, block: &Block) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let data = store.get(&block.name)?;
+    decode_block(store, block, store.get(&block.name)?)
+}
+fn decode_block(
+    store: &impl Storage,
+    block: &Block,
+    data: Zeroizing<Vec<u8>>,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     codec::check_size(data.len())?;
     if store.block_id(&data) != block.name {
         return Err(Error::Invalid);
