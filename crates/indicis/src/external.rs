@@ -1,5 +1,7 @@
-//! Binary carry merge. At most one anonymous scratch file survives per
-//! level, and each merge needs only its two current records.
+//! Generic JSON sorts use two-way carry merges. Stream imports use
+//! length-delimited records with a bounded multiway merge.
+#[cfg(feature = "durable")]
+pub mod frames;
 use crate::Error;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -69,6 +71,12 @@ fn rows<T: DeserializeOwned>(file: Spill) -> impl Iterator<Item = Result<T, Erro
     })
 }
 
+fn writer(dir: &Path) -> Result<BufWriter<File>, Error> {
+    Ok(BufWriter::with_capacity(
+        65536,
+        tempfile::tempfile_in(dir).map_err(io)?,
+    ))
+}
 fn rewind(mut output: BufWriter<File>, count: usize) -> Result<Spill, Error> {
     output.flush().map_err(io)?;
     let mut file = output.into_inner().map_err(|_| Error::Unavailable)?;
@@ -135,7 +143,7 @@ impl<'a, T: Serialize + DeserializeOwned + Ord> Sort<'a, T> {
     }
     fn file(&self, items: Vec<T>) -> Result<Spill, Error> {
         let count = items.len();
-        let mut out = BufWriter::with_capacity(65536, tempfile::tempfile_in(self.dir).map_err(io)?);
+        let mut out = writer(self.dir)?;
         for item in items {
             serde_json::to_writer(&mut out, &item).map_err(|_| Error::Unavailable)?;
             out.write_all(b"\n").map_err(io)?;
@@ -144,7 +152,7 @@ impl<'a, T: Serialize + DeserializeOwned + Ord> Sort<'a, T> {
     }
     fn merge(&self, a: Spill, b: Spill) -> Result<Spill, Error> {
         let count = a.count.checked_add(b.count).ok_or(Error::Limit)?;
-        let mut out = BufWriter::with_capacity(65536, tempfile::tempfile_in(self.dir).map_err(io)?);
+        let mut out = writer(self.dir)?;
         let mut left = Run::new(a);
         let mut right = Run::new(b);
         let mut left_head = left.next::<T>()?;
