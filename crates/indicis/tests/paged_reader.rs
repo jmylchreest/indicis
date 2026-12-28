@@ -265,6 +265,7 @@ fn immutable_reader_never_lists_writes_or_advances() {
 
 #[derive(Clone)]
 struct CountingStore {
+    pause_post: Option<std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<()>>>,
     fail_post: std::sync::Arc<std::sync::atomic::AtomicBool>,
     inner: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -275,6 +276,7 @@ struct CountingStore {
 impl CountingStore {
     fn new() -> Self {
         Self {
+            pause_post: None,
             fail_post: std::sync::Arc::default(),
             inner: std::sync::Arc::default(),
             reads: std::sync::Arc::default(),
@@ -321,6 +323,15 @@ impl indicis::Storage for CountingStore {
             .ok_or(Error::Unavailable)
     }
     fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        if name.starts_with("post-")
+            && let Some(started) = self.pause_post.take()
+        {
+            let (resume, waiting) = std::sync::mpsc::sync_channel(1);
+            started.send(resume).expect("notify reader");
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("reader made progress");
+        }
         if name.starts_with("post-") && self.fail_post.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Unavailable);
         }
@@ -1911,6 +1922,64 @@ fn weighted_snapshot_and_damaged_pages() -> Result<(), Error> {
 }
 
 #[test]
+fn pinned_search_progresses_during_weighted_publication() -> Result<(), Error> {
+    use std::sync::mpsc::sync_channel;
+    let mut store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let row = |id: &str| {
+        let mut row = Record::new("docs", id, "common");
+        row.fields.insert("title".into(), "needle".into());
+        row
+    };
+    let mut db = Database::import(
+        store.clone(),
+        weights,
+        Options::default(),
+        vec![row("a"), row("b")],
+    )?;
+    let first = db.publish_postings()?;
+    let mut reader = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 0,
+            workspace: 1 << 20,
+            shared: None,
+        },
+    )?;
+    let query = Request::literal("needle");
+    let search = |r: &mut PagedReader<_>| {
+        let result = r.search_until(&query, |_, _| true, || false)?;
+        Ok::<_, Error>(serde_json::to_value(result.hits).expect("ordered hits"))
+    };
+    let before = search(&mut reader)?;
+    db.commit(
+        first,
+        indicis::Changes {
+            records: vec![row("c")],
+            ..Default::default()
+        },
+    )?;
+    drop(db);
+
+    // Keep the writer inside the first posting write until an uncached
+    // query has finished. A fast publication cannot mask serialization.
+    let (started, waiting) = sync_channel(1);
+    store.pause_post = Some(started);
+    let writer =
+        std::thread::spawn(move || Database::open(store, Options::default())?.publish_postings());
+    let resume = waiting.recv().expect("writer entered posting creation");
+    assert_eq!(search(&mut reader)?, before);
+    resume.send(()).expect("writer still waiting");
+    let published = writer.join().expect("publisher")?;
+    assert_eq!(reader.generation(), first);
+    assert_eq!(search(&mut reader)?, before);
+    assert_eq!(reader.refresh()?, published);
+    assert_eq!(reader.search_until(&query, |_, _| true, || false)?.total, 3);
+    Ok(())
+}
+
+#[test]
 fn interrupted_weighted_publication_retries_verified_pages() -> Result<(), Error> {
     use std::sync::atomic::Ordering;
     let store = CountingStore::new();
@@ -2044,5 +2113,129 @@ fn exact_frequency_runs_preserve_page_and_scope() -> Result<(), Error> {
     assert_eq!(tmp.path().read_dir().expect("scratch").count(), 0);
     small.set_frequency_scratch(None)?;
     assert!(matches!(small.search(&q), Err(Error::Limit)));
+    Ok(())
+}
+#[test]
+fn weighted_sparse_cache_keeps_source_ordinals_and_scope() -> Result<(), Error> {
+    let store = CountingStore::new();
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let rows = (0..8192)
+        .map(|i| {
+            let mut row = Record::new("docs", format!("{i:04}"), "common");
+            let title = match i % 137 {
+                0 => "needle",
+                1 => "second",
+                _ if i % 5 == 2 => "frequent",
+                _ if i % 10 == 3 => "medium",
+                _ => "other",
+            };
+            row.fields.insert("title".into(), title.into());
+            row.fields.insert("payload".into(), "x".repeat(512));
+            row
+        })
+        .collect();
+    let mut db = Database::import(store.clone(), weights, Options::default(), rows)?;
+    db.publish_postings()?;
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new(512 << 10));
+    let mut reader = PagedReader::open(
+        store.clone(),
+        PageOptions {
+            cache: 512 << 10,
+            workspace: 4 << 20,
+            shared: Some(pool.clone()),
+        },
+    )?;
+    let run = |r: &mut PagedReader<_>, text: &str, deny: &str| {
+        let mut q = Request::literal(text);
+        q.limit = 100;
+        r.search_until(&q, |_, id| id != deny, || false)
+    };
+    for term in ["needle", "second"] {
+        assert_eq!(run(&mut reader, term, "")?.total, 60);
+    }
+    let many = run(&mut reader, "frequent", "")?;
+    assert!(many.total > 1500);
+    let before = reader.stats();
+    let hits = run(&mut reader, "needle", "0000")?;
+    assert_eq!(hits.total, 59);
+    assert!(
+        hits.hits
+            .iter()
+            .all(|h| h.id != "0000" && h.id.parse::<usize>().expect("id") % 137 == 0)
+    );
+    assert_eq!(reader.stats().decoded, before.decoded);
+    assert!(pool.used() <= 512 << 10);
+    assert_eq!(run(&mut reader, "common", "")?.total, 8192);
+    drop(reader);
+    assert_eq!(pool.used(), 0);
+
+    // A sustained shift to full scans must still warm the cache.
+    let mut roomy = PagedReader::open(
+        store,
+        PageOptions {
+            cache: 8 << 20,
+            workspace: 4 << 20,
+            shared: None,
+        },
+    )?;
+    assert_eq!(run(&mut roomy, "needle", "")?.total, 60);
+    assert!(run(&mut roomy, "medium", "")?.total > 750);
+    let sparse = roomy.stats();
+    assert!(run(&mut roomy, "medium", "")?.total > 750);
+    assert!(roomy.stats().decoded - sparse.decoded < 2 << 20);
+    assert!(roomy.stats().used < 3 << 20);
+    for _ in 0..2 {
+        assert_eq!(run(&mut roomy, "common", "")?.total, 8192);
+    }
+    let warm = roomy.stats();
+    assert_eq!(run(&mut roomy, "common", "")?.total, 8192);
+    assert_eq!(roomy.stats().decoded, warm.decoded);
+    Ok(())
+}
+
+#[test]
+fn compressed_weighted_import_honours_block_row_policy() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("dir");
+    indicis::configure_block_rows(dir.path(), 16)?;
+    let mut weights = Weights::default();
+    weights.fields.insert("title".into(), 2.);
+    let rows = (0..4096)
+        .map(|i| {
+            let mut row = Record::new("docs", format!("{i:04}"), "common");
+            row.fields.insert(
+                "title".into(),
+                if i == 555 {
+                    "needle".into()
+                } else {
+                    "x".repeat(512)
+                },
+            );
+            row
+        })
+        .collect();
+    let mut db = Database::import(
+        FileStore::open(dir.path())?,
+        weights,
+        Options::default(),
+        rows,
+    )?;
+    db.publish_postings()?;
+    drop(db);
+    let mut reader = PagedReader::open(
+        FileStore::open_readonly(dir.path())?,
+        PageOptions {
+            cache: 0,
+            workspace: 4 << 20,
+            shared: None,
+        },
+    )?;
+    let hits = reader.search_until(&Request::literal("needle"), |_, _| true, || false)?;
+    assert_eq!(hits.hits[0].id, "0555");
+    assert!(
+        reader.stats().decoded < 16 << 10,
+        "{:?}",
+        reader.stats().decoded
+    );
     Ok(())
 }

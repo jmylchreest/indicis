@@ -16,6 +16,13 @@ pub use objects::{
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
 pub trait Storage {
+    /// Maximum rows per independently compressed block for bucket writes.
+    /// Existing blocks keep their layout until rewritten.
+    /// # Errors
+    /// Rejects unavailable or malformed local packing policies.
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        Ok(super::binary::ROWS)
+    }
     /// Discard any retained objects before verification. Uncached stores need no action.
     fn clear_cache(&self) {}
     /// Stable content identifier. Confidential backends should key it.
@@ -433,6 +440,9 @@ impl FileStore {
     }
 }
 impl Storage for FileStore {
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        super::ranges::rows(self)
+    }
     fn adjacent(&self, names: &[&str], budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
         if names.len() < 2 || self.pack.is_some() || self.base.is_some() {
             return Ok(Vec::new());

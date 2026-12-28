@@ -149,6 +149,9 @@ impl Loaded {
             ids.binary_search(&original).map_err(|_| Error::Invalid)
         })
     }
+    fn locals(&self, ids: &[usize]) -> Result<Vec<usize>, Error> {
+        ids.iter().map(|&i| self.local(i)).collect()
+    }
     fn open(&self, count: usize) -> Result<Page<'_>, Error> {
         Page::open(
             &self.bytes,
@@ -174,6 +177,7 @@ struct Cached {
     hints: Option<Box<KeyHints>>,
     _charge: Option<Charge>,
     stamp: u64,
+    promote: bool,
 }
 
 impl Cached {
@@ -208,42 +212,17 @@ impl Pages {
         self.stats.evictions += 1;
         Ok(())
     }
-    fn load(&mut self, store: &impl Storage, block: &Block) -> Result<Bytes, Error> {
-        Ok(self.load_rows(store, block, None)?.bytes)
-    }
-    // Build hints while opening a point candidate, even when a batch or
-    // search warmed the page first. Never evict a record to make them fit.
-    fn select_rows(
+    // Never evict records for optional offsets. A replaced subset of the
+    // same source block has a different ordinal space and backing buffer.
+    fn remember_offsets(
         &mut self,
         block: &Block,
         bytes: &Bytes,
-        point: Option<(&str, &str)>,
-        targets: &Map<(&str, &str), Vec<usize>>,
-    ) -> Result<Vec<crate::Record>, Error> {
-        let cached = self
-            .blocks
-            .get_mut(&block.name)
-            .filter(|p| p.data.positions.is_none() && Arc::ptr_eq(&p.data.bytes, bytes));
-        if let Some(target) = point
-            && let Some(hints) = cached.as_ref().and_then(|p| p.hints.as_ref())
-        {
-            let tag = key_tag(target.0, target.1);
-            if !hints.tags.contains(&tag) {
-                return Ok(Vec::new());
-            }
-            return hints.index.selected(
-                bytes,
-                hints
-                    .tags
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &t)| (t == tag).then_some(i)),
-                target,
-            );
-        }
-        let page = Page::open(bytes, block.count)?;
-        if point.is_some()
-            && let Some(cached) = cached
+        page: &Page<'_>,
+    ) -> Result<(), Error> {
+        if let Some(cached) = self.blocks.get_mut(&block.name)
+            && cached.hints.is_none()
+            && Arc::ptr_eq(&cached.data.bytes, bytes)
         {
             let size = KeyHints::size_for(page.rows.len());
             let budget = self
@@ -269,6 +248,75 @@ impl Pages {
                     self.stats.used += size;
                 }
             }
+        }
+        Ok(())
+    }
+    fn weighted_rows(
+        &mut self,
+        block: &Block,
+        data: &Loaded,
+        positions: Option<&[usize]>,
+        q: &Request,
+        weights: &super::super::Weights,
+        complete: bool,
+    ) -> Result<Vec<crate::Record>, Error> {
+        if let Some(ids) = positions
+            && let Some(hints) = self
+                .blocks
+                .get(&block.name)
+                .filter(|p| Arc::ptr_eq(&p.data.bytes, &data.bytes))
+                .and_then(|p| p.hints.as_ref())
+        {
+            return hints
+                .index
+                .selected(&data.bytes, ids.iter().copied(), None, |key| {
+                    complete || Page::needed(q, Some(weights), key)
+                });
+        }
+        let page = data.open(block.count)?;
+        if positions.is_some() {
+            self.remember_offsets(block, &data.bytes, &page)?;
+        }
+        if !complete {
+            page.candidates(q, positions, Some(weights))
+        } else if let Some(ids) = positions {
+            page.materialise_selected(ids)
+        } else {
+            page.materialise()
+        }
+    }
+    fn select_rows(
+        &mut self,
+        block: &Block,
+        bytes: &Bytes,
+        point: Option<(&str, &str)>,
+        targets: &Map<(&str, &str), Vec<usize>>,
+    ) -> Result<Vec<crate::Record>, Error> {
+        let cached = self
+            .blocks
+            .get_mut(&block.name)
+            .filter(|p| p.data.positions.is_none() && Arc::ptr_eq(&p.data.bytes, bytes));
+        if let Some(target) = point
+            && let Some(hints) = cached.as_ref().and_then(|p| p.hints.as_ref())
+        {
+            let tag = key_tag(target.0, target.1);
+            if !hints.tags.contains(&tag) {
+                return Ok(Vec::new());
+            }
+            return hints.index.selected(
+                bytes,
+                hints
+                    .tags
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &t)| (t == tag).then_some(i)),
+                Some(target),
+                |_| true,
+            );
+        }
+        let page = Page::open(bytes, block.count)?;
+        if point.is_some() {
+            self.remember_offsets(block, bytes, &page)?;
         }
         let selected: Vec<_> = page
             .rows
@@ -306,6 +354,7 @@ impl Pages {
             self.stats.hits += 1;
             self.order.remove(&page.stamp);
             page.stamp = stamp;
+            page.promote = false;
             self.order.insert(stamp, block.name.clone());
             return Ok(page.data.clone());
         }
@@ -324,9 +373,9 @@ impl Pages {
         };
         // A loop over widely scattered matches can evict its own working set.
         // Keep complete records independent of query, projection and permissions.
-        // A handful of selected rows can exceed one sixteenth of a small
+        // A handful of selected rows can exceed one eighth of a small
         // subpage. Still require a measured twofold byte saving below.
-        let sparse_limit = block.count / if bytes.len() < 64 << 10 { 4 } else { 16 };
+        let sparse_limit = block.count / if bytes.len() < 64 << 10 { 4 } else { 8 };
         if self.options.cache != 0
             && self.primary_limit != 0
             && let Some(ids) = rows
@@ -346,7 +395,11 @@ impl Pages {
                 combined.sort_unstable();
                 combined.dedup();
             }
-            let ids = if combined.is_empty() || combined.len() > sparse_limit {
+            // Allow two individually sparse selections to straddle the
+            // original cutoff without repeatedly discarding each other.
+            let ids = if combined.is_empty()
+                || combined.len() > (2 * sparse_limit).min(block.count / 4)
+            {
                 ids
             } else {
                 &combined
@@ -393,6 +446,17 @@ impl Pages {
             self.stats.bypasses += 1;
             return Ok(data);
         }
+        // Give a compact selection one chance to survive a broad scan.
+        // Two full-page demands without a subset hit promote it normally.
+        if data.positions.is_none()
+            && let Some(old) = self.blocks.get_mut(&block.name)
+            && old.data.positions.is_some()
+            && !old.promote
+        {
+            old.promote = true;
+            self.stats.bypasses += 1;
+            return Ok(data);
+        }
         if let Some(old) = self.blocks.remove(&block.name) {
             self.order.remove(&old.stamp);
             self.stats.used -= old.size();
@@ -434,6 +498,7 @@ impl Pages {
                 hints: None,
                 _charge: charge,
                 stamp,
+                promote: false,
             },
         );
         Ok(data)
@@ -1374,7 +1439,8 @@ fn visit_general_block(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let bytes = pages.load(store, &block)?;
+    let positions = sparse_rows(candidates, block.count);
+    let data = pages.load_rows(store, &block, positions.as_deref())?;
     // IRB stores text and sparse strings verbatim. A required literal absent
     // from the whole decoded buffer cannot occur in any searchable field.
     // Matches in metadata or across boundaries still need exact verification.
@@ -1388,19 +1454,25 @@ fn visit_general_block(
             .is_some_and(|fields| fields.values().any(|f| f.analyser.is_some()))
         && let Some(term) = terms.iter().max_by_key(|t| t.len())
         && term.len() >= 3
-        && memchr::memmem::find(&bytes, term.as_bytes()).is_none()
+        && data.positions.is_none()
+        && memchr::memmem::find(&data.bytes, term.as_bytes()).is_none()
     {
         return Ok(());
     }
-    let page = Page::open(&bytes, block.count)?;
-    let positions = sparse_rows(candidates, block.count);
-    let records = if matches.runs.is_none() {
-        page.candidates(q, positions.as_deref(), Some(w))?
-    } else if let Some(ids) = &positions {
-        page.materialise_selected(ids)?
-    } else {
-        page.materialise()?
-    };
+    // Candidate evaluation uses local offsets. Winners retain source ordinals
+    // even if a later query replaces the cached subset before projection.
+    let local = positions
+        .as_deref()
+        .map(|ids| data.locals(ids))
+        .transpose()?;
+    let records = pages.weighted_rows(
+        &block,
+        &data,
+        local.as_deref(),
+        q,
+        w,
+        matches.runs.is_some(),
+    )?;
     let block = Arc::new(block);
     pages.rows_examined = pages.rows_examined.saturating_add(records.len() as u64);
     let recent = q.order == Order::Recent;
@@ -1502,10 +1574,7 @@ fn visit_block(
         return Ok(());
     }
     if let Some(ids) = sparse {
-        let local = ids
-            .iter()
-            .map(|&i| data.local(i))
-            .collect::<Result<Vec<_>, _>>()?;
+        let local = data.locals(&ids)?;
         pages.rows_examined = pages.rows_examined.saturating_add(ids.len() as u64);
         for ((record, i), index) in page
             .candidates(q, Some(&local), None)?

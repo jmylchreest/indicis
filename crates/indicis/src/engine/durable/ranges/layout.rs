@@ -5,7 +5,7 @@ use super::{
 };
 use std::io::Write;
 const POLICY: &str = "range-layout-v1";
-pub(super) fn rows(store: &FileStore) -> Result<usize, Error> {
+pub(in crate::engine::durable) fn rows(store: &FileStore) -> Result<usize, Error> {
     if !store.contains(POLICY)? {
         return Ok(binary::ROWS);
     }
@@ -108,8 +108,8 @@ pub fn configure_pages(path: impl AsRef<Path>, pages: &PageLayout) -> Result<(),
     )
 }
 
-/// Set the maximum independently compressed rows per block for future range
-/// writes and stream imports. Use 4096 to restore ordinary packing.
+/// Set the maximum independently compressed rows per block for new file-backed
+/// bucket and range writes, including imports. Use 4096 to restore ordinary packing.
 /// # Errors
 /// Rejects invalid targets, busy stores and uncertain I/O.
 pub fn configure_block_rows(path: impl AsRef<Path>, rows: usize) -> Result<(), Error> {

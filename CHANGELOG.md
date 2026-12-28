@@ -9,6 +9,11 @@
 
 ### Changed
 
+- Stream imports write length-delimited scratch records and merge up to 16 runs at once. Resident and durable imports retain last-write-wins semantics (#225).
+
+- Paged searches retain more sparse candidates across alternating queries. A single broad scan can no longer immediately replace a cached subset with a full page (#227).
+- Paged weighted searches reuse sparse candidates and verified row offsets within the reader budget. The block row cap now applies to new file-backed bucket writes as well as range writes.
+
 - Local publication, checkpoint packing, overlays and secondary shard installation no longer require hard links. New overlays copy their reachable base. Upgrade readers before enabling the portable layout. Existing stores remain readable.
 - Paged primary reads can group adjacent blocks and cache exact row offsets within the reader budget.
 

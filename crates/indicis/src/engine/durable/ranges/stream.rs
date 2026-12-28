@@ -5,20 +5,20 @@ use super::{
     Record, TARGET, Writer, belongs, binary, children, divide, hash, latest, marker, publish, put,
     size,
 };
-use crate::external::Sort;
-use std::{cmp::Reverse, iter::Peekable};
+use crate::external::frames::Frames;
+use std::iter::Peekable;
 
 type Row = Result<(u64, Record), Error>;
 
-pub(in crate::engine::durable) fn stage<I: IntoIterator<Item = Result<Record, Error>>>(
+pub(in crate::engine::durable) fn stage<'a, I: IntoIterator<Item = Result<Record, Error>>>(
     weights: &Weights,
     input: I,
-    scratch: &Path,
+    scratch: &'a Path,
     routed: bool,
-    cancel: &dyn Fn() -> bool,
-) -> Result<(u64, impl Iterator<Item = Row> + use<I>), Error> {
+    cancel: &'a dyn Fn() -> bool,
+) -> Result<(u64, impl Iterator<Item = Row> + use<'a, I>), Error> {
     Index::new(weights.clone())?;
-    let mut sort = Sort::new(scratch);
+    let mut sort = Frames::new(scratch, cancel);
     let mut count = 0_u64;
     for item in input {
         if count % 1024 == 0 && cancel() {
@@ -32,37 +32,9 @@ pub(in crate::engine::durable) fn stage<I: IntoIterator<Item = Result<Record, Er
         } else {
             0
         };
-        let data = serde_json::to_string(&r).map_err(|_| Error::Invalid)?;
-        let heap = data.len() + r.namespace.len() + r.id.len();
-        sort.push(
-            (
-                bits,
-                r.namespace.clone(),
-                r.id.clone(),
-                Reverse(count),
-                data,
-            ),
-            heap,
-        )?;
+        sort.push(bits, count, &r)?;
     }
-    let mut previous = None;
-    let rows = sort.finish()?.filter_map(move |item| {
-        let (bits, ns, id, _, data) = match item {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        let key = (ns, id);
-        if previous.as_ref() == Some(&key) {
-            return None;
-        }
-        previous = Some(key);
-        Some(
-            serde_json::from_str(&data)
-                .map(|r| (bits.reverse_bits(), r))
-                .map_err(|_| Error::Invalid),
-        )
-    });
-    Ok((count, rows))
+    Ok((count, sort.finish()?))
 }
 
 impl Writer<'_> {
@@ -90,7 +62,7 @@ impl Writer<'_> {
             }
             match input.peek() {
                 Some(Ok((bits, _))) if belongs(id, *bits) => (),
-                Some(Err(_)) => return Err(Error::Unavailable),
+                Some(Err(error)) => return Err(*error),
                 _ => return self.build(id, rows),
             }
             let (_, r) = input.next().ok_or(Error::Invalid)??;
@@ -174,4 +146,41 @@ pub fn import_stream_with_leaf_rows(
     writer.check()?;
     publish(&mut writer.db.store, &writer.db.head)?;
     Ok(1)
+}
+
+#[cfg(test)]
+mod probe;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_spills_payload_once_across_small_fan_in() -> Result<(), Error> {
+        let tmp = tempfile::tempdir().expect("scratch");
+        let mut payload = 0;
+        let input = (0..4096).map(|n| {
+            let mut r = Record::new(
+                "n\0é",
+                format!("{}\n", n % 97),
+                r#"{"text":"a\\b"}"#.repeat(256),
+            );
+            r.time = n;
+            payload += serde_json::to_vec(&r).expect("json").len();
+            Ok(r)
+        });
+        let (count, rows) = stage(&Weights::default(), input, tmp.path(), true, &|| false)?;
+        assert_eq!(count, 4096);
+        let live = rows.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(live.len(), 97);
+        for (_, r) in live {
+            assert!(r.time >= 4096 - 97);
+            assert_eq!(r.id, format!("{}\n", r.time % 97));
+        }
+        let stats = crate::external::frames::SCRATCH.take();
+        assert!(stats.runs > 1);
+        assert_eq!(stats.merges, 0);
+        assert!(stats.initial_bytes < payload as u64 + 4096 * 64);
+        Ok(())
+    }
 }
