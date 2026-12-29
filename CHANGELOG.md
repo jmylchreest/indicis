@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.3.0-rc.6
+
+### Added
+
+- Store opaque fields with Rust `Record.blobs` or Go `Record.Blobs`. A `bytes` policy enables explicit projection. Go `LookupBytes` returns owned byte slices in key order. Range imports and journals carry the payload as raw bytes.
+
+### Migration
+
+- Upgrade readers, writers and recovery tools before writing opaque fields. They require IRB6 pages and binary journal frames. Existing data stays readable. Existing Base64 strings retain their original type until the application decodes and rewrites them.
+- Update exhaustive Rust matches for `Value::Bytes` and `Kind::Bytes`. Use `Record::new` or defaults for new fields and update exhaustive Rust patterns and unkeyed Go literals for `Record`, `GroupStats` and `PackCompactionStep`.
+
 ### Changed
 
 - Checkpoint pack compaction batches locator updates and retirement syncs across packs. Bounded steps report locator bytes and file and directory sync counts in Rust and Go. Writer statistics also report locator bytes. [#231](https://github.com/jmylchreest/indicis/issues/231)
