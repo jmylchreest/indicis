@@ -18,7 +18,10 @@ export INDICIS_LIB_DIR="$stage/native"
 INDICIS_RANKED_MODULES=1 scripts/package-purego
 cargo package --locked -p indicis --target-dir target
 cp "target/package/$name.crate" "$dest/"
-git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md docs/embedded.md docs/go-platforms.md | tar -x -C "$dest"
+git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md \
+    docs/embedded.md docs/go-platforms.md docs/benchmarks/go-ranked-codecs.md \
+    docs/index-only.md docs/ranked-columns-bench.md docs/range-reuse.md \
+    docs/reader-timings.md | tar -x -C "$dest"
 cp docs/candidate.md "$dest/README.md"
 # Pinning the modules is a separate commit from building their libraries.
 engine=$(python3 - "v$version" <<'PYTHON'

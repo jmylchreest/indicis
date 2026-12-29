@@ -59,3 +59,6 @@ a query. Measure first and warm reads separately. Test restart, refresh,
 checkpoint recovery and compaction with active snapshots. Record the
 revision, platform, capabilities, workspace and cache limits with results.
 Check the changelog and docs/embedded.md for options and compatibility.
+For concurrent ingestion, use the [reader timing guide](docs/reader-timings.md)
+to separate queueing from execution and compare the
+[range reuse counters](docs/range-reuse.md) across checkpoint schedules.
