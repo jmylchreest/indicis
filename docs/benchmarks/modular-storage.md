@@ -1309,3 +1309,52 @@ cd go
 CGO_ENABLED=0 GOMAXPROCS=2 go test -tags indicis_local -run '^$' \
   -bench 'BenchmarkWarmPoint|BenchmarkProjectionTransport' -benchmem -benchtime=350ms -count=3 .
 ```
+
+## Batching checkpoint pack relocations
+
+[Issue 231](https://github.com/jmylchreest/indicis/issues/231) reported
+high write volume during post-collection maintenance. Compare the
+instrumented baseline `f3265e1` with the batched implementation on the
+same filesystem. Allow at least 2 GiB of private temporary storage.
+
+```sh
+INDICIS_PACKS=6798 INDICIS_STEP=256 cargo test --release --locked \
+  -p indicis --lib pack_churn_probe -- --ignored --nocapture
+```
+
+The probe constructs deterministic synthetic checkpoint bundles. The
+larger fixture matches the issue's 6,798 partial packs and 9,463 surviving
+members, with one retired object per partial pack and 6,798 additional
+objects in unaffected packs. Both versions replaced 1,523,409,532 bytes
+with 597,657,892 bytes. The probe previews once, steps through a sorted
+listing in slices of 256 names, compares cumulative results with the
+preview and reads every live object back by digest. Timing and Linux
+`/proc/self/io` write_bytes cover the step loop only. This excludes setup,
+preview and final verification. The probe isolates physical relocation
+from the original application's replay, generation recovery and search.
+
+| Implementation and pack limit | Calls | File syncs | Directory syncs | Locator bytes | Pack + locator bytes per moved member | Linux write GB | Wall s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unbatched, 256 | 28 | 16,099 | 27,192 | 619,015,594 | 128,572 | 6.80 | 146.83 |
+| Batched, 256 | 28 | 7,246 | 84 | 29,753,332 | 66,302 | 1.46–1.53 | 59.13–92.87 |
+| Batched, 32 | 220 | 10,085 | 660 | 218,452,002 | 86,242 | 2.22 | 63.15 |
+
+Linux amd64 on Btrfs, shared host with varying build and test load.
+There was one run per case and a second 256-pack batched run. The
+two batched runs at 256 had identical sync and locator counts. Their
+wall times and per-call tails varied substantially. File syncs include
+one per replacement pack. Linux write counts include filesystem effects
+and do not measure device traffic.
+
+At 32 packs the median step took 143 ms and p95 took 778 ms. At 256
+packs p95 ranged from 6.62 to 9.20 s across only 28 calls per run.
+Choose smaller steps where the exclusive writer lease competes with
+foreground work. No step can guarantee a deadline.
+
+On the smaller 512-pack fixture the 256-pack limit reduced locator
+bytes from 46,031,872 to 269,718. A one-pack limit still wrote
+46,031,872 locator bytes because no calls could share edits. In an
+initial comparison elapsed time rose from 5.36 to 6.32 s despite lower
+write volume. Two more runs in alternating order measured 8.97 and
+12.73 s unbatched against 2.14 and 3.39 s batched. Use the byte and sync
+counts to compare work and remeasure latency on the target device.

@@ -130,26 +130,63 @@ impl Source {
     }
 }
 
+// Bound both the number of pending files and the locator edit size. Only
+// names and extents survive staging, never a batch of decoded payloads.
+const MAX_RELOCATIONS: usize = 256;
+
+#[derive(Default)]
+struct Relocations {
+    changes: catalog::Changes,
+    retire: Vec<std::path::PathBuf>,
+}
+
+impl Relocations {
+    fn stage(
+        &mut self,
+        store: &FileStore,
+        rows: &[(String, &[u8])],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, Error> {
+        let name = store.install_pack(rows, &mut self.changes, cancel)?;
+        // A legacy alias can still shadow a locator after interrupted migration.
+        for (key, _) in rows {
+            let path = store.path(key)?;
+            if path.try_exists().map_err(io)? {
+                self.retire.push(path);
+            }
+        }
+        Ok(name)
+    }
+
+    fn publish(&mut self, store: &FileStore, cancel: &dyn Fn() -> bool) -> Result<(), Error> {
+        if self.changes.is_empty() {
+            return Ok(());
+        }
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        // apply fences the new bundles before editing locators, then fences
+        // every edit before any source can disappear. A partial edit leaves
+        // both copies readable. Collection can reclaim abandoned bundles.
+        catalog::apply(store, std::mem::take(&mut self.changes))?;
+        if !self.retire.is_empty() {
+            for path in self.retire.drain(..) {
+                fs::remove_file(path).map_err(io)?;
+            }
+            store.sync()?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn replace(
     store: &FileStore,
     rows: &[(String, &[u8])],
     cancel: &dyn Fn() -> bool,
 ) -> Result<String, Error> {
-    let mut changes = catalog::Changes::new();
-    let name = store.install_pack(rows, &mut changes, cancel)?;
-    if cancel() {
-        return Err(Error::Cancelled);
-    }
-    catalog::apply(store, changes)?;
-    // Legacy names shadow the directory until removed. Both versions resolve
-    // to the same verified logical object across an interrupted migration.
-    for (name, _) in rows {
-        let path = store.path(name)?;
-        if path.try_exists().map_err(io)? {
-            fs::remove_file(path).map_err(io)?;
-        }
-    }
-    store.sync()?;
+    let mut batch = Relocations::default();
+    let name = batch.stage(store, rows, cancel)?;
+    batch.publish(store, cancel)?;
     Ok(name)
 }
 
@@ -221,6 +258,7 @@ fn scan(
         return Err(Error::Unavailable);
     }
     let mut seen = Set::new();
+    let mut batch = Relocations::default();
     let mut stats = PackCompaction::default();
     let mut consumed = 0;
     for name in names {
@@ -234,6 +272,10 @@ fn scan(
         let Some(source) = Source::open(&store, name)? else {
             continue;
         };
+        if source.id.is_none() {
+            // Legacy ownership depends on the files visible at logical paths.
+            batch.publish(&store, cancel)?;
+        }
         let rows = source.live(&store, name)?;
         if rows.is_empty() {
             continue;
@@ -244,11 +286,19 @@ fn scan(
         let size = 24 + rows.iter().map(|(_, data)| 80 + data.len()).sum::<usize>();
         if size < source.data.len() {
             if apply {
-                replace(&store, &rows, cancel)?;
                 if let Some(id) = source.id {
-                    fs::remove_file(store.root.join(crate::digest_path("bundle-", &id, "")))
-                        .map_err(io)?;
-                    store.sync()?;
+                    if batch.changes.len() + rows.len() > catalog::MAX {
+                        batch.publish(&store, cancel)?;
+                    }
+                    batch.stage(&store, &rows, cancel)?;
+                    batch
+                        .retire
+                        .push(store.root.join(crate::digest_path("bundle-", &id, "")));
+                    if batch.retire.len() >= MAX_RELOCATIONS {
+                        batch.publish(&store, cancel)?;
+                    }
+                } else {
+                    replace(&store, &rows, cancel)?;
                 }
             }
             stats.packs += 1;
@@ -261,6 +311,7 @@ fn scan(
         }
         seen.extend(rows.into_iter().map(|(key, _)| key));
     }
+    batch.publish(&store, cancel)?;
     let io = store
         .monitor
         .as_ref()
@@ -338,6 +389,166 @@ mod tests {
     use super::*;
     use crate::Storage;
     use crate::engine::durable::object;
+
+    fn partial_packs(path: &Path) -> Result<[String; 3], Error> {
+        let mut store = FileStore::open(path)?;
+        store.begin_packed();
+        let mut retired = Vec::new();
+        for i in 0..COUNT * 3 {
+            let data = i.to_le_bytes();
+            let name = object(&data);
+            store.create(&name, &data)?;
+            if i % COUNT != 0 {
+                retired.push(name);
+            }
+        }
+        store.finish_objects(true)?;
+        store.retire(&[], &retired)?;
+        Ok(std::array::from_fn(|i| object(&(i * COUNT).to_le_bytes())))
+    }
+
+    #[test]
+    fn batched_relocation_respects_limits_and_retries() -> Result<(), Error> {
+        let dir = tempfile::tempdir().map_err(io)?;
+        let path = dir.path();
+        let live = partial_packs(path)?;
+        let reader = FileStore::open_readonly(path)?;
+        let _lease = reader.acquire_lease(1)?;
+        let old = live
+            .each_ref()
+            .map(|key| reader.extent(key).expect("lookup").expect("extent").file());
+        let names = [
+            "ignored".to_owned(),
+            old[0].clone(),
+            live[0].clone(),
+            old[1].clone(),
+            live[2].clone(),
+        ];
+        let plan = compact_packs(path, &names, false, || false)?;
+        assert_eq!((plan.packs, plan.members), (3, 3));
+        let verify = || -> Result<(), Error> {
+            for (i, key) in live.iter().enumerate() {
+                assert_eq!(reader.get(key)?.as_slice(), (i * COUNT).to_le_bytes());
+            }
+            Ok(())
+        };
+        // Cancel with two new files already installed, before changing locators.
+        let cancel = || {
+            reader
+                .list()
+                .expect("list")
+                .iter()
+                .filter(|s| s.starts_with("bundle-"))
+                .count()
+                == 5
+        };
+        assert_eq!(
+            compact_packs_step(path, &names, 2, cancel),
+            Err(Error::Cancelled)
+        );
+        verify()?;
+        assert_eq!(compact_packs(path, &names, false, || false)?, plan);
+        let step = compact_packs_step(path, &names, 2, || false)?;
+        assert_eq!((step.consumed, step.report.packs), (4, 2));
+        // Two new files share one locator rewrite and a single retirement barrier.
+        assert_eq!(step.file_syncs, 3);
+        assert_eq!(
+            step.locator_bytes,
+            fs::metadata(path.join("locator-")).map_err(io)?.len()
+        );
+        #[cfg(unix)]
+        assert_eq!(step.directory_syncs, 3);
+        assert!(!path.join(&old[0]).exists() && !path.join(&old[1]).exists());
+        assert!(path.join(&old[2]).exists());
+        verify()?;
+        let last = compact_packs(path, &names[step.consumed..], true, || false)?;
+        assert_eq!(last.packs, 1);
+        assert_eq!(step.report.after_bytes + last.after_bytes, plan.after_bytes);
+        let retry = compact_packs_step(path, &names, 2, || false)?;
+        assert_eq!(retry.consumed, names.len());
+        assert_eq!(
+            (
+                retry.report.packs,
+                retry.file_syncs,
+                retry.directory_syncs,
+                retry.locator_bytes
+            ),
+            (0, 0, 0, 0)
+        );
+        verify()
+    }
+
+    #[test]
+    fn relocation_spans_locator_pages_and_batches() -> Result<(), Error> {
+        let dir = tempfile::tempdir().map_err(io)?;
+        let path = dir.path();
+        let mut store = FileStore::open(path)?;
+        store.begin_packed();
+        let mut retired = Vec::new();
+        let mut live = Vec::new();
+        for i in 0..(catalog::MAX + 8 * COUNT) {
+            let bytes = i.to_le_bytes();
+            let key = object(&bytes);
+            store.create(&key, &bytes)?;
+            if i % COUNT == 0 {
+                retired.push(key);
+            } else {
+                live.push(key);
+            }
+        }
+        store.finish_objects(true)?;
+        store.retire(&[], &retired)?;
+        drop(store);
+        let report = compact_packs(path, &live, true, || false)?;
+        assert_eq!(report.packs, retired.len() as u64);
+        assert_eq!(report.members, live.len() as u64);
+        let reader = FileStore::open_readonly(path)?;
+        for name in live {
+            assert_eq!(object(&reader.get(&name)?), name);
+        }
+        assert_eq!(
+            reader
+                .list()?
+                .iter()
+                .filter(|n| n.starts_with("bundle-"))
+                .count(),
+            retired.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_batch_retirement_is_collectible() -> Result<(), Error> {
+        let dir = tempfile::tempdir().map_err(io)?;
+        let path = dir.path();
+        let live = partial_packs(path)?;
+        let store = FileStore::open(path)?;
+        let mut batch = Relocations::default();
+        for key in &live {
+            let bytes = store.get(key)?;
+            batch.stage(&store, &[(key.clone(), &bytes)], &|| false)?;
+        }
+        catalog::apply(&store, batch.changes)?;
+        // Simulate losing the entire retirement list after locator publication.
+        drop(store);
+        assert_eq!(compact_packs(path, &live, true, || false)?.packs, 0);
+        let mut store = FileStore::open(path)?;
+        let count = |store: &FileStore| {
+            store
+                .list()
+                .expect("list")
+                .iter()
+                .filter(|s| s.starts_with("bundle-"))
+                .count()
+        };
+        assert_eq!(count(&store), 6);
+        store.retire(&[], &[])?;
+        assert_eq!(count(&store), 3);
+        for key in live {
+            assert_eq!(object(&store.get(&key)?), key);
+        }
+        Ok(())
+    }
 
     #[test]
     fn interrupted_legacy_replacement_converges() -> Result<(), Error> {

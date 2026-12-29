@@ -928,10 +928,28 @@ estimates of storage savings. Open handles and legacy aliases can keep
 old bytes allocated. The operation takes the exclusive writer lease on a
 plain directory. Readers with pinned generations can continue.
 
-For each partial pack the compactor verifies surviving payloads, syncs
-the replacement, then publishes the new mappings before retiring the old
-file. An interruption may leave equivalent copies. Rescan and retry with
-the remaining names. No generation changes and no retired name is recreated. See [the compaction probe](benchmarks/modular-storage.md#reclaiming-retired-pack-members).
+The compactor verifies each surviving payload and syncs each replacement
+file. It publishes locator edits together for up to 256 partial packs or
+2,048 surviving members, whichever fills the batch first. A step boundary
+or legacy file can end a batch earlier. Only after publishing the mappings
+does it retire the old files and sync the directory. Cancellation or an
+interruption may leave equivalent copies. Retry the current slice and
+run collection to reclaim unreferenced bundles. No generation changes
+and no retired logical name is recreated. The [pinned-reader probe](benchmarks/modular-storage.md#reclaiming-retired-pack-members) checks the generation digest.
+
+To pace background work, measure elapsed time and inspect
+`step.locator_bytes`, `step.file_syncs` and `step.directory_syncs` in Rust
+or `step.LocatorBytes`, `step.FileSyncs` and `step.DirectorySyncs` in Go.
+Directory sync counts are zero on platforms without that barrier.
+Older native libraries omit these counters. The Go SDK then reports zeros.
+A checkpoint writer also counts locator bytes in its group statistics.
+
+For a step with surviving members, divide the sum of replacement lengths
+and locator bytes by the member count to estimate bytes written per live
+member. This excludes filesystem metadata and device amplification.
+A one-pack budget minimises the number of packs per lease. Larger budgets
+let neighbouring replacements share locator edits and syncs. See the
+[post-collection measurements](benchmarks/modular-storage.md#batching-checkpoint-pack-relocations).
 
 #### Incremental checkpoint verification
 
