@@ -384,6 +384,7 @@ impl Writer<'_> {
                     self.check()?;
                     let (part, next) = rest.split_at(self.block_rows.end(rest));
                     self.db.pack_rows(
+                        id,
                         &mut blocks,
                         part.to_vec(),
                         false,
@@ -393,8 +394,14 @@ impl Writer<'_> {
                     rest = next;
                 }
             } else {
-                self.db
-                    .pack_rows(&mut blocks, records, true, monitor.as_deref(), &mut reuse)?;
+                self.db.pack_rows(
+                    id,
+                    &mut blocks,
+                    records,
+                    true,
+                    monitor.as_deref(),
+                    &mut reuse,
+                )?;
             }
             if let Some((m, start)) = packing {
                 m.add(start, |s| &mut s.pack_ns);

@@ -727,3 +727,84 @@ fn zero_lease_is_rejected_without_mutation() -> Result<(), Error> {
     assert_eq!(db.snapshots()?, [2]);
     Ok(())
 }
+
+#[test]
+fn reopened_writer_learns_unchanged_blocks() -> Result<(), Error> {
+    use std::cell::Cell;
+    struct Count<'a>(FileStore, &'a Cell<usize>);
+    impl Storage for Count<'_> {
+        fn block_row_limit(&self) -> Result<usize, Error> {
+            Ok(2)
+        }
+        fn list(&self) -> Result<Vec<String>, Error> {
+            self.0.list()
+        }
+        fn get(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+            if name.starts_with("block-") {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0.get(name)
+        }
+        fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+            self.0.create(name, bytes)
+        }
+        fn remove(&mut self, name: &str) -> Result<(), Error> {
+            self.0.remove(name)
+        }
+    }
+    let dir = tempfile::tempdir().expect("directory");
+    let reads = Cell::new(0);
+    let store = || -> Result<_, Error> { Ok(Count(FileStore::open(dir.path())?, &reads)) };
+    let mut db = Database::create(store()?, Weights::default(), Options::default())?;
+    let keys: Vec<_> = (0..)
+        .map(|i| Key {
+            namespace: "n".into(),
+            id: format!("{i:06}"),
+        })
+        .filter(|key| db.locate(key).partition == 0)
+        .take(8)
+        .collect();
+    let row = |i: usize| Record::new("n", &keys[i].id, "original");
+    db.commit(
+        1,
+        Changes {
+            records: (0..7).map(row).collect(),
+            delete: vec![],
+        },
+    )?;
+    drop(db);
+    let mut db = Database::open(store()?, Options::default())?;
+    reads.set(0);
+    let miss = || Changes {
+        records: vec![],
+        delete: vec![Key {
+            namespace: "n".into(),
+            id: keys[7].id.clone(),
+        }],
+    };
+    db.commit(2, miss())?;
+    assert_eq!(reads.replace(0), 4);
+    db.commit(3, miss())?;
+    assert_eq!(reads.replace(0), 1, "only the packing tail needs a read");
+    db.commit(
+        4,
+        Changes {
+            records: vec![Record::new("n", &keys[0].id, "replacement")],
+            delete: vec![Key {
+                namespace: "n".into(),
+                id: keys[2].id.clone(),
+            }],
+        },
+    )?;
+    assert_eq!(reads.get(), 3, "load both matches and the tail");
+    drop(db);
+    let mut db = Database::open(store()?, Options::default())?;
+    assert_eq!(db.verify()?, 6);
+    let (_, rows) = db.export()?;
+    assert!(
+        rows.iter()
+            .any(|r| r.id == keys[0].id && r.text == "replacement")
+    );
+    assert!(!rows.iter().any(|r| r.id == keys[2].id));
+    Ok(())
+}
