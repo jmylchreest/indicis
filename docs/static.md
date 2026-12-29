@@ -62,6 +62,20 @@ Use `errors.Is(err, search.ErrLimit)` to detect a resource limit. Built-in analy
 
 Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors retain an immutable Rust snapshot and encoded files for re-emission. Custom analysers must be concurrency-safe and are for in-memory queries only. Select a built-in profile with `BuildOptions.AnalyserID` for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. Eager opening allows 256 MiB of decoded shards, cards, passage directories and text windows. It reads every referenced passage so `Emit` can republish to an empty destination after the original filesystem is gone. Use valid UTF-8 document IDs. Close readers and indexes when finished. Rust publication budgets also apply. A body larger than 1 MiB can still supply ranking terms when Go skips its oversized passages.
 
+### Give titles or headings more weight
+
+Use a [weighted fields collection](composition.md#publish-a-collection)
+when a title match should outrank an otherwise equal body match.
+For example, give the title weight 4 and the body weight 1. Indicis
+scores the fields separately and keeps the original title and body
+on the result card. Supply headings as a custom field only if they
+are public.
+
+Use `search.BuildCollection` for v2 or [`search.BuildCompact`](static-v3.md)
+for v3. Readers must support the chosen collection format. A v1 index
+uses one set of term frequencies and lengths for the combined title and
+body. Repeating a title changes those lengths and produces different scores.
+
 ## Loading shards
 
 Use `search.OpenLazy(fsys)` for occasional queries. It reads the manifest, then loads postings on demand and opens cards only for the requested hits. Handle the error from `hits, err := reader.Search(query, limit)` because a later read can fail. Use `search.Open(fsys)` to load the index up front for repeated searches.

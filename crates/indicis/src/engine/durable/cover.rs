@@ -607,3 +607,34 @@ fn projection(weights: &crate::Weights, spec: &CoverFields) -> Result<Request, E
     weights.check_query(&q)?;
     Ok(q)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Window};
+    use std::io::Write;
+
+    #[test]
+    fn cover_window_respects_section_bounds_and_rewinds() -> Result<(), Error> {
+        let mut file = tempfile::tempfile().expect("cover");
+        file.write_all(b"abcdefghijklmnopmore").expect("fixture");
+        let mut window = Window {
+            ahead: 4,
+            ..Window::default()
+        };
+        assert_eq!(window.read(&file, 1, 2, 16)?, b"bc");
+        assert_eq!(window.read(&file, 3, 2, 16)?, b"de");
+        assert_eq!(window.start, 1);
+        assert_eq!(window.read(&file, 4, 7, 16)?, b"efghijk");
+        // Even a cached slice must be inside the requested section.
+        assert!(matches!(window.read(&file, 4, 7, 10), Err(Error::Invalid)));
+        assert_eq!(window.read(&file, 15, 1, 16)?, b"p");
+        assert_eq!(window.bytes.len(), 1);
+        assert!(matches!(window.read(&file, 15, 2, 16), Err(Error::Invalid)));
+        assert!(matches!(
+            window.read(&file, u64::MAX, 1, 16),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(window.read(&file, 0, 2, 16)?, b"ab");
+        Ok(())
+    }
+}
