@@ -155,10 +155,14 @@ func CompactPacks(ctx context.Context, path string, names []string, apply bool) 
 }
 
 // PackCompactionStep counts input names consumed, including skipped names,
-// and reports completed replacements.
+// and reports completed replacements. LocatorBytes excludes replacement packs.
+// Sync counts cover this step only. Older native builds omit these counters.
 type PackCompactionStep struct {
-	Consumed int            `json:"consumed"`
-	Report   PackCompaction `json:"report"`
+	Consumed       int            `json:"consumed"`
+	Report         PackCompaction `json:"report"`
+	LocatorBytes   uint64         `json:"locator_bytes"`
+	FileSyncs      uint64         `json:"file_syncs"`
+	DirectorySyncs uint64         `json:"directory_syncs"`
 }
 
 // CompactPacksStep applies at most maxPacks replacements and releases the

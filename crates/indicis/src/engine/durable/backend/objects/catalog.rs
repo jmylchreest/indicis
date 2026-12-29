@@ -11,7 +11,7 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"ILOC0001";
 const BRANCH: &[u8; 8] = b"IFAN0002";
-const MAX: usize = 2048;
+pub(super) const MAX: usize = 2048;
 const HEADER: usize = 8 + 257 * 2;
 const WIDTH: usize = 73;
 const PREFIX: [&str; 3] = ["block-", "dir-", "range-"];
@@ -165,6 +165,9 @@ fn write(store: &FileStore, prefix: &str, data: &[u8]) -> Result<(), Error> {
     temp.write_all(data).map_err(io)?;
     store.sync_file(temp.as_file(), "objects")?;
     temp.persist(path(store, prefix)).map_err(io)?;
+    if let Some(m) = &store.monitor {
+        m.count(data.len() as u64, |s| &mut s.locator_bytes);
+    }
     Ok(())
 }
 fn save(

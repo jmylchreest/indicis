@@ -263,6 +263,7 @@ type GroupStats struct {
 	ObjectFiles          uint64 `json:"object_files"`
 	Objects              uint64 `json:"objects"`
 	ObjectBytes          uint64 `json:"object_bytes"`
+	LocatorBytes         uint64 `json:"locator_bytes"`
 	VerifyNS             uint64 `json:"verify_ns"`
 	FileSyncs            uint64 `json:"file_syncs"`
 	FileSyncNS           uint64 `json:"file_sync_ns"`

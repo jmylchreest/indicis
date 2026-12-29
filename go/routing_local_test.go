@@ -793,6 +793,9 @@ func TestCompactPacks(t *testing.T) {
 		if e != nil || step.Consumed < 1 || step.Consumed > len(names) || step.Report.Packs > 1 {
 			t.Fatal(step, e)
 		}
+		if step.Report.Packs > 0 && (step.LocatorBytes == 0 || step.FileSyncs <= step.Report.Packs) {
+			t.Fatalf("missing locator write counters: %+v", step)
+		}
 		applied.Packs += step.Report.Packs
 		applied.Members += step.Report.Members
 		applied.BeforeBytes += step.Report.BeforeBytes

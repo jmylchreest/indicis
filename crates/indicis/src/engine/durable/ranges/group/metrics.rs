@@ -59,6 +59,8 @@ pub struct GroupStats {
     pub objects: u64,
     /// Bytes in newly installed immutable files.
     pub object_bytes: u64,
+    /// Locator page bytes written, including page headers and checksums.
+    pub locator_bytes: u64,
     /// Verifying successors, excluding initial verification at open.
     pub verify_ns: u64,
     /// Successful file syncs across writer threads.
@@ -99,6 +101,12 @@ fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 impl Monitor {
+    pub(in super::super::super) fn snapshot(&self) -> GroupStats {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats
+    }
     pub(super) fn new(layout: super::CheckpointLayout) -> Self {
         Self(Mutex::default(), layout)
     }
@@ -245,19 +253,12 @@ impl GroupWriter {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stats = self
-            .shared
-            .monitor
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stats;
         GroupStats {
             accepted: q.accepted,
             published: q.published,
             peak_queue_bytes: q.peak_queue_bytes,
             peak_backlog: q.peak_backlog,
-            ..stats
+            ..self.shared.monitor.snapshot()
         }
     }
 }

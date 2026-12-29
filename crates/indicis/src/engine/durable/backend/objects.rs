@@ -84,7 +84,7 @@ impl FileStore {
             batch.entries.clear();
             batch.bytes = 0;
         }
-        if batch.changes.len() >= 2048 {
+        if batch.changes.len() >= catalog::MAX {
             catalog::apply(self, std::mem::take(&mut batch.changes))?;
         }
         self.pending = Some(batch);
@@ -392,3 +392,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod churn;

@@ -178,6 +178,12 @@ pub struct PackCompactionStep {
     pub consumed: usize,
     /// Replacements completed before releasing the writer lease.
     pub report: PackCompaction,
+    /// Bytes written to locator pages, in addition to replacement pack lengths.
+    pub locator_bytes: u64,
+    /// Successful file syncs for replacement packs and locator pages.
+    pub file_syncs: u64,
+    /// Successful directory syncs on platforms supporting them.
+    pub directory_syncs: u64,
 }
 
 /// Reclaim at most `max_packs` partial packs, releasing the lease on return.
@@ -207,7 +213,10 @@ fn scan(
     max_packs: u64,
     cancel: &dyn Fn() -> bool,
 ) -> Result<PackCompactionStep, Error> {
-    let store = FileStore::open(path)?;
+    let mut store = FileStore::open(path)?;
+    if apply {
+        store.monitor = Some(std::sync::Arc::default());
+    }
     if store.base.is_some() {
         return Err(Error::Unavailable);
     }
@@ -252,9 +261,17 @@ fn scan(
         }
         seen.extend(rows.into_iter().map(|(key, _)| key));
     }
+    let io = store
+        .monitor
+        .as_ref()
+        .map(|m| m.snapshot())
+        .unwrap_or_default();
     Ok(PackCompactionStep {
         consumed,
         report: stats,
+        locator_bytes: io.locator_bytes,
+        file_syncs: io.file_syncs,
+        directory_syncs: io.directory_syncs,
     })
 }
 
