@@ -1,4 +1,5 @@
 //! Aggregate wall times. Directory sync is nested in the enclosing operations.
+use super::super::reuse::{Bounds, Routes};
 use super::{GroupWriter, Map, Mutex};
 use std::time::Instant;
 
@@ -37,6 +38,20 @@ pub struct GroupStats {
     pub leaf_read_ns: u64,
     /// Existing leaves visited by checkpoint rewrites, counting repeat visits.
     pub leaf_visits: u64,
+    /// Different routing slots visited under this lease, up to 65,536.
+    pub distinct_leaves: u64,
+    /// Visits outside the bounded distinct slot set, including any repeats.
+    pub untracked_leaf_visits: u64,
+    /// Logical primary block fetches during construction, excluding publication verification.
+    pub leaf_block_reads: u64,
+    /// Stored bytes from those fetches, before outer decompression.
+    pub leaf_read_bytes: u64,
+    /// Decoded bytes of blocks that packing subsequently reused intact.
+    pub leaf_reused_decoded_bytes: u64,
+    /// Unchanged blocks carried forward without decoding during construction.
+    pub leaf_skipped_blocks: u64,
+    /// Peak charged bytes for retained key boundaries, excluding the distinct slot set.
+    pub peak_leaf_route_bytes: u64,
     /// Uncompressed record block bytes read while rewriting leaves.
     pub leaf_decoded_bytes: u64,
     /// Binary record bytes encoded before compression during checkpoint construction.
@@ -90,10 +105,12 @@ pub struct GroupStats {
 }
 
 #[derive(Default)]
-pub(in super::super::super) struct Monitor(Mutex<State>, super::CheckpointLayout);
+pub(in super::super::super) struct Monitor(Mutex<State>, super::CheckpointLayout, bool);
 #[derive(Default)]
 struct State {
     stats: GroupStats,
+    routes: Routes,
+    seen: std::collections::BTreeSet<u64>,
     first: Map<u64, Instant>,
 }
 
@@ -107,8 +124,39 @@ impl Monitor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stats
     }
-    pub(super) fn new(layout: super::CheckpointLayout) -> Self {
-        Self(Mutex::default(), layout)
+    pub(super) fn new(layout: super::CheckpointLayout, incremental: bool) -> Self {
+        Self(Mutex::default(), layout, incremental)
+    }
+    pub(in super::super) const fn incremental(&self) -> bool {
+        self.2
+    }
+    pub(in super::super) fn visit(&self, id: u64) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stats.leaf_visits = state.stats.leaf_visits.saturating_add(1);
+        if state.seen.len() < 65536 {
+            state.seen.insert(id);
+            state.stats.distinct_leaves = state.seen.len() as u64;
+        } else if !state.seen.contains(&id) {
+            state.stats.untracked_leaf_visits = state.stats.untracked_leaf_visits.saturating_add(1);
+        }
+    }
+    pub(in super::super) fn take_bounds(&self, id: u64) -> Option<Bounds> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .routes
+            .take(id)
+    }
+    pub(in super::super) fn retain_bounds(&self, id: u64, bounds: Bounds) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = state.routes.retain(id, bounds);
+        state.stats.peak_leaf_route_bytes = state.stats.peak_leaf_route_bytes.max(bytes as u64);
     }
     pub(in super::super) const fn parallel(&self) -> bool {
         self.1.parallel

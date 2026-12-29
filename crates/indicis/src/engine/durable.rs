@@ -1145,9 +1145,10 @@ impl<S: Storage> Database<S> {
             return Err(Error::Invalid);
         }
         let mut pack = |part: &[&Record]| {
-            if let Some(block) = reuse.take(part) {
+            if let Some((block, decoded)) = reuse.take(part) {
                 if let Some(m) = monitor {
                     m.count(1, |s| &mut s.reused_blocks);
+                    m.count(decoded, |s| &mut s.leaf_reused_decoded_bytes);
                 }
                 chunks.push(block);
                 Ok(())

@@ -77,6 +77,12 @@ pub(super) fn target(store: &FileStore) -> Result<Packing, Error> {
     })
 }
 impl Packing {
+    // The ordered edit map determines group membership only under this policy.
+    pub(super) fn fixed_rows(&self) -> Option<usize> {
+        let p = &self.pages;
+        (self.rows < binary::ROWS && p.bytes == 0 && p.cluster.is_empty() && p.number.is_empty())
+            .then_some(self.rows)
+    }
     pub(super) fn groups<'a>(&self, records: &mut [&'a super::Record]) -> bool {
         let p = &self.pages;
         if p.bytes == 0 && p.cluster.is_empty() && p.number.is_empty() && self.rows == binary::ROWS

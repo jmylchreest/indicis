@@ -253,7 +253,9 @@ frequency, hybrid and distinct plans can spill sorted runs to disk.
 The coordinator repeats the search on each page. For an ordered list
 of queries use [ranked batch pages](ranked-batch.md).
 
-`decoded_bytes` limits total decompressed primary bytes admitted per page.
+`decoded_bytes` limits total decoded primary input admitted per page.
+Each materialised IRB7 block costs the larger of its decompressed length
+and its expanded string charge, including repeated values.
 `workspace` estimates ranking storage. Below 1 MiB the cumulative match
 charge must fit. Larger budgets can be reused as runs flush. Individual
 matches must fit the allowance. Directory data, thread stacks, transient
@@ -824,11 +826,24 @@ streams, use arrival order unless the application can prove independence.
 Larger checkpoints trade fewer revisits for more buffered data and longer
 waits for visibility. The writer never reorders the checkpoint sequence.
 
-The v4 writer still reads and verifies every block of each affected leaf.
-When the target layout produces the exact same sequence of unchanged rows
-with a compatible codec, the writer can reuse that block without encoding
-it again. This check uses the original in-memory records and only lasts
-for the current leaf. It needs no on-disk metadata or conversion.
+A v4 writer can reuse a verified block without encoding it again when
+the layout produces exactly the same sequence of unchanged records with
+a compatible codec. Incremental journalled writers can also skip fetching
+and decoding whole blocks during construction on later visits to that leaf.
+Set a fixed block row cap below 4,096 and leave the byte target and
+clustering fields unset to use this optimisation. No on-disk changes are
+required.
+
+After building a leaf, the writer remembers the last exact key of each
+group before sorting its rows by time. The writer checks the routing slot,
+immutable leaf identity, codec and grouping policy before using the keys.
+If inserts or deletes shift a boundary, the writer decodes affected groups
+until they line up again. A possible split, missing metadata or a different
+layout takes the full path. The writer retains up to 4 MiB of charged
+boundary metadata per lease. Publication still checks the content of every
+block referenced by a changed leaf. An unchanged leaf is checked during
+construction when the publication walk would skip it. The index is never
+used for restart recovery.
 
 Rust `GroupStats` reports `leaf_visits` including revisits,
 `leaf_decoded_bytes` for uncompressed input, `leaf_encoded_bytes`
@@ -838,7 +853,22 @@ and `ReusedBlocks`. Use a matching native library. These counters cover
 construction and exclude verification reads. Compare with `object_bytes`
 for newly installed object payload, and account for journal writes,
 manifest files, pack headers and filesystem overhead separately.
-See the [burst measurements](benchmarks/modular-storage.md#v4-checkpoint-bursts).
+The [range reuse measurements](range-reuse.md) compare input order with
+grouping independent edits by routing root. Only reorder work if visibility
+and edit dependencies allow it.
+
+| Rust counter | Go counter | Meaning |
+| --- | --- | --- |
+| `distinct_leaves` | `DistinctLeaves` | Distinct routing slots, capped at 65,536 per lease |
+| `untracked_leaf_visits` | `UntrackedLeafVisits` | Visits outside that set after the cap, possibly including repeats |
+| `leaf_block_reads` | `LeafBlockReads` | Logical primary fetches during construction |
+| `leaf_read_bytes` | `LeafReadBytes` | Stored bytes fetched before outer decompression |
+| `leaf_reused_decoded_bytes` | `LeafReusedDecodedBytes` | Decoded bytes that were subsequently reused without encoding |
+| `leaf_skipped_blocks` | `LeafSkippedBlocks` | Blocks reused without decoding, included in `reused_blocks` |
+| `peak_leaf_route_bytes` | `PeakLeafRouteBytes` | Peak charge for retained boundaries, excluding distinct slot tracking |
+
+See the [burst measurements](benchmarks/modular-storage.md#v4-checkpoint-bursts)
+and [reader timings](reader-timings.md) for concurrent workloads.
 
 #### Packed checkpoint objects
 

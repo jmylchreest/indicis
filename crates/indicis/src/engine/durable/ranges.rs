@@ -15,7 +15,7 @@ mod upgrade;
 use super::{
     Arc, Changes, Database, Deserialize, Digest, Error, FileStore, Manifest, Map, Options, Record,
     Serialize, Sha256, Storage, WriteKeys, Zeroizing, binary, content_name, decode, directory,
-    generation, partition, postings, publish, read_block,
+    generation, partition, postings, publish,
     routing::{MAX_DEPTH, children, hash, marker},
 };
 use std::path::Path;
@@ -355,75 +355,136 @@ impl Writer<'_> {
         self.build_with(id, rows, Reuse::default())
     }
 
-    fn build_with(
-        &mut self,
-        id: u64,
-        rows: Edits,
-        mut reuse: Reuse,
-    ) -> Result<Option<String>, Error> {
+    fn build_with(&mut self, id: u64, rows: Edits, reuse: Reuse) -> Result<Option<String>, Error> {
         self.check()?;
-        if rows.is_empty() {
+        if rows.is_empty() && reuse.skipped.is_empty() {
             return Ok(None);
         }
-        let node = if rows.len() > self.leaf_rows || (rows.len() > 1 && size(&rows) > TARGET) {
+        if rows.len() > self.leaf_rows || (rows.len() > 1 && size(&rows) > TARGET) {
+            if !reuse.skipped.is_empty() {
+                return Err(Error::Invalid);
+            }
             if marker(id).ilog2() >= MAX_DEPTH {
                 return Err(Error::Limit);
             }
             drop(reuse);
             let [a, b] = children(id);
             let [left, right] = divide(id, rows);
-            Node::Branch([self.build(a, left)?, self.build(b, right)?])
-        } else {
-            let packing = self.db.store.clock();
-            let monitor = self.db.store.monitor.clone();
-            let mut blocks = Vec::new();
-            let mut records: Vec<_> = rows.values().flatten().map(AsRef::as_ref).collect();
-            if self.block_rows.groups(&mut records) {
-                let mut rest = records.as_slice();
-                while !rest.is_empty() {
-                    self.check()?;
-                    let (part, next) = rest.split_at(self.block_rows.end(rest));
-                    self.db.pack_rows(
-                        id,
-                        &mut blocks,
-                        part.to_vec(),
-                        false,
-                        monitor.as_deref(),
-                        &mut reuse,
-                    )?;
-                    rest = next;
+            let node = Node::Branch([self.build(a, left)?, self.build(b, right)?]);
+            return put(&mut self.db.store, id, node).map(Some);
+        }
+        self.pack_leaf(id, &rows, reuse).map(Some)
+    }
+
+    fn pack_leaf(&mut self, id: u64, rows: &Edits, mut reuse: Reuse) -> Result<String, Error> {
+        let monitor = self.db.store.monitor.clone();
+        let cap = self
+            .block_rows
+            .fixed_rows()
+            .filter(|_| monitor.as_ref().is_some_and(|m| m.incremental()));
+        let mut ends = Vec::new();
+        let mut skipped = Vec::with_capacity(reuse.skipped.len());
+        let packing = self.db.store.clock();
+        let mut blocks = Vec::new();
+        let mut records: Vec<_> = rows.values().flatten().map(AsRef::as_ref).collect();
+        if self.block_rows.groups(&mut records) {
+            let mut rest = records.as_slice();
+            while !rest.is_empty() || !reuse.skipped.is_empty() {
+                self.check()?;
+                let consumed = records.len() - rest.len();
+                if reuse.skipped.front().is_some_and(|s| s.0 == consumed) {
+                    let (_, block, end) = reuse.skipped.pop_front().ok_or(Error::Invalid)?;
+                    skipped.push(blocks.len());
+                    ends.push(end);
+                    blocks.push(block);
+                    continue;
                 }
-            } else {
+                if rest.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                let (part, next) = rest.split_at(self.block_rows.end(rest));
+                if cap.is_some() {
+                    let last = part.last().ok_or(Error::Invalid)?;
+                    ends.push(reuse::Boundary {
+                        upper: (last.namespace.clone(), last.id.clone()),
+                        bytes: part.iter().map(|r| binary::estimated_size(r)).sum(),
+                    });
+                }
                 self.db.pack_rows(
                     id,
                     &mut blocks,
-                    records,
-                    true,
+                    part.to_vec(),
+                    false,
                     monitor.as_deref(),
                     &mut reuse,
                 )?;
+                rest = next;
             }
-            if let Some((m, start)) = packing {
-                m.add(start, |s| &mut s.pack_ns);
+        } else {
+            self.db.pack_rows(
+                id,
+                &mut blocks,
+                records,
+                true,
+                monitor.as_deref(),
+                &mut reuse,
+            )?;
+        }
+        if let Some((m, start)) = packing {
+            m.add(start, |s| &mut s.pack_ns);
+        }
+        self.db.write_keys = WriteKeys::default();
+        let name = self.write_leaf(id, &blocks)?;
+        // Incremental publication rechecks every object in a changed leaf.
+        // A no-op produces an identical node and is pruned by that walk.
+        if reuse.prior.as_ref() == Some(&name) {
+            let reading = self.db.store.clock();
+            for i in skipped {
+                let block = &blocks[i];
+                let data = self.fetch_stored(block)?;
+                if self.db.store.block_id(&data) != block.name {
+                    return Err(Error::Invalid);
+                }
             }
-            self.db.write_keys = WriteKeys::default();
-            let compression = self.db.compression();
-            let directory = directory::write_tree(&mut self.db.store, &blocks, compression)?;
-            if directory::read_all(&self.db.store, &directory)? != blocks {
-                return Err(Error::Invalid);
+            if let Some((m, start)) = reading {
+                m.add(start, |s| &mut s.leaf_read_ns);
             }
-            Node::Leaf {
-                directory,
-                summary: self
-                    .db
-                    .head
-                    .summaries
-                    .as_ref()
-                    .map(|_| partition::summary(&blocks)),
-                posting: None,
-            }
+        }
+        // An oversized group may have split again inside pack_rows. Only
+        // retain boundaries when every group emitted exactly one block.
+        if let (Some(m), Some(rows)) = (monitor, cap)
+            && ends.len() > 1
+            && ends.len() == blocks.len()
+        {
+            m.retain_bounds(
+                id,
+                reuse::Bounds {
+                    name: name.clone(),
+                    rows,
+                    ends: ends.into_boxed_slice(),
+                },
+            );
+        }
+        Ok(name)
+    }
+
+    fn write_leaf(&mut self, id: u64, blocks: &[super::Block]) -> Result<String, Error> {
+        let compression = self.db.compression();
+        let directory = directory::write_tree(&mut self.db.store, blocks, compression)?;
+        if directory::read_all(&self.db.store, &directory)? != blocks {
+            return Err(Error::Invalid);
+        }
+        let node = Node::Leaf {
+            directory,
+            summary: self
+                .db
+                .head
+                .summaries
+                .as_ref()
+                .map(|_| partition::summary(blocks)),
+            posting: None,
         };
-        put(&mut self.db.store, id, node).map(Some)
+        put(&mut self.db.store, id, node)
     }
 
     fn edit(
@@ -456,7 +517,32 @@ impl Writer<'_> {
                 }
                 Node::Leaf {
                     directory, summary, ..
-                } => return self.rewrite(id, directory, summary, edits, insert_only),
+                } => {
+                    let mut bounds = None;
+                    if let Some(m) = &self.db.store.monitor {
+                        m.visit(id);
+                        if m.incremental() && !insert_only {
+                            bounds = m.take_bounds(id);
+                        }
+                    }
+                    if let Some(index) = bounds
+                        && index.name == name
+                        && self.block_rows.fixed_rows() == Some(index.rows)
+                        && directory.codec == Some(self.db.compression())
+                        && directory.count == index.ends.len()
+                        && directory.rows.saturating_add(edits.len()) <= self.leaf_rows
+                        && index
+                            .ends
+                            .iter()
+                            .map(|end| end.bytes)
+                            .sum::<usize>()
+                            .saturating_add(size(&edits))
+                            <= TARGET
+                    {
+                        return self.rewrite_indexed(id, &directory, index, edits);
+                    }
+                    return self.rewrite(id, directory, summary, edits, insert_only);
+                }
             }
         }
         let mut rows = edits;
@@ -473,7 +559,6 @@ impl Writer<'_> {
         insert_only: bool,
     ) -> Result<Option<String>, Error> {
         let reading = self.db.store.clock();
-        let mut decoded = 0u64;
         let mut rows = Edits::new();
         let mut staged = None;
         let mut count = 0usize;
@@ -495,36 +580,12 @@ impl Writer<'_> {
             }
             for block in directory::read(&self.db.store, &page)? {
                 self.check()?;
-                block.validate()?;
-                let raw = read_block(&self.db.store, &block)?;
-                decoded = decoded.saturating_add(raw.len() as u64);
-                let batch = decode(&raw, &block)?;
-                drop(raw);
-                if super::fingerprint(batch.iter().map(AsRef::as_ref), &self.db.head.weights)
-                    != block.grams
-                {
-                    return Err(Error::Invalid);
-                }
                 for (word, bits) in mask.iter_mut().zip(&block.grams) {
                     *word |= bits;
                 }
-                count = count.checked_add(batch.len()).ok_or(Error::Limit)?;
-                if cache && staged.is_none() {
-                    reuse.remember(block, &batch, self.db.compression());
-                }
-                for row in batch {
-                    self.db.head.weights.check_record(&row)?;
-                    if !belongs(id, hash(&row.namespace, &row.id)) {
-                        return Err(Error::Invalid);
-                    }
-                    bytes = bytes.saturating_add(binary::estimated_size(&row));
-                    if rows
-                        .insert((row.namespace.clone(), row.id.clone()), Some(row))
-                        .is_some()
-                    {
-                        return Err(Error::Invalid);
-                    }
-                }
+                count = count.checked_add(block.count).ok_or(Error::Limit)?;
+                let remember = (cache && staged.is_none()).then_some(&mut reuse);
+                bytes = bytes.saturating_add(self.load_rows(id, block, &mut rows, remember)?);
                 // Repartition a legacy oversized leaf incrementally. Flush only
                 // between blocks so a single valid large record always fits.
                 if count < expected && (rows.len() >= binary::ROWS || bytes >= TARGET) {
@@ -539,8 +600,6 @@ impl Writer<'_> {
         }
         if let Some((m, start)) = reading {
             m.add(start, |s| &mut s.leaf_read_ns);
-            m.count(1, |s| &mut s.leaf_visits);
-            m.count(decoded, |s| &mut s.leaf_decoded_bytes);
         }
         if staged.is_some() {
             staged = self.edit(id, staged, rows, true)?;

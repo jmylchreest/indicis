@@ -516,3 +516,167 @@ fn portable_resume() -> Result<(), Error> {
     verify_snapshot(&path, 3, || false)?;
     search(&path, 3, 127)
 }
+
+fn fixed_groups(path: &Path, scratch: &Path, n: usize) -> Result<Vec<String>, Error> {
+    let mut heat = indicis::RangeHeat::default();
+    let ids: Vec<_> = (0..)
+        .map(|i| format!("κ{i:08}"))
+        .filter(|id| heat.record("n", id, 0) == 0)
+        .take(n + 4)
+        .collect();
+    indicis::configure_block_rows(path, 4)?;
+    import_stream(
+        path,
+        Weights::default(),
+        ids[2..n + 2].iter().enumerate().map(|(i, id)| {
+            let mut r = Record::new("n", id, "old");
+            r.time = i64::try_from(i % 4).expect("time");
+            r.blobs.insert(
+                "payload".into(),
+                vec![u8::try_from(i % 256).expect("byte"); 32],
+            );
+            Ok(r)
+        }),
+        scratch,
+        || false,
+    )?;
+    Ok(ids)
+}
+
+const fn journal_options() -> GroupOptions {
+    GroupOptions {
+        policy: GroupPolicy::Journalled,
+        requests: 1,
+        bytes: 65536,
+        delay: Duration::ZERO,
+    }
+}
+
+#[test]
+fn repeated_leaf_edits_match_full_rewrite_through_boundary_shifts() -> Result<(), Error> {
+    // Cross the 64-descriptor directory boundary and leave a short final group.
+    let mut expected = Vec::new();
+    for incremental in [false, true] {
+        let dir = tempfile::tempdir().expect("store");
+        let tmp = tempfile::tempdir().expect("scratch");
+        let p = dir.path();
+        let ids = fixed_groups(p, tmp.path(), 261)?;
+        let mut pinned = CollectionReader::open_snapshot(
+            FileStore::open_snapshot_source(p)?,
+            1,
+            OpenOptions::default(),
+            |_, _| true,
+        )?;
+        let w = if incremental {
+            GroupWriter::open_incremental(p, 1, journal_options())?
+        } else {
+            GroupWriter::open(p, 1, journal_options())?
+        };
+        let operations: &[(&[usize], &[usize])] = &[
+            (&[5], &[]),
+            (&[5, 5, 47], &[]),
+            (&[0], &[]),
+            (&[], &[0]),
+            (&[1], &[122]),
+            (&[263], &[]),
+            (&[11, 15], &[11, 260]),
+            (&[], &[263, 264]),
+            (&[11, 122, 260], &[]),
+            (&[142], &[]),
+        ];
+        for (i, &(writes, deletes)) in operations.iter().enumerate() {
+            let changes = Changes {
+                records: writes
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &index)| {
+                        let mut row = Record::new("n", &ids[index], format!("edit {i} {j}"));
+                        row.time = 17;
+                        row
+                    })
+                    .collect(),
+                delete: deletes
+                    .iter()
+                    .map(|&index| indicis::Key {
+                        namespace: "n".into(),
+                        id: ids[index].clone(),
+                    })
+                    .collect(),
+            };
+            let generation = w.commit(changes)?;
+            assert_eq!(w.flush()?, generation);
+            let digest = verify_snapshot(p, generation, || false)?.root_digest;
+            if incremental {
+                assert_eq!(digest, expected[i]);
+            } else {
+                expected.push(digest);
+            }
+            if i == 1 {
+                let s = w.stats();
+                assert_eq!(s.distinct_leaves, 1);
+                assert_eq!(s.leaf_visits, 2);
+                assert_eq!(s.leaf_skipped_blocks, if incremental { 64 } else { 0 });
+                assert_eq!(s.leaf_block_reads, if incremental { 68 } else { 132 });
+                assert!(s.leaf_reused_decoded_bytes > 0);
+                assert!(s.leaf_read_bytes > 0);
+                assert_eq!(s.peak_leaf_route_bytes > 0, incremental);
+                assert!(s.peak_leaf_route_bytes <= 4 << 20);
+            }
+        }
+        drop(w);
+        assert_eq!(pinned.search(&Request::literal("old"))?.total, 261);
+        drop(pinned);
+        let mut db = Database::open(FileStore::open(p)?, Options::default())?;
+        assert_eq!(db.verify()?, 262);
+    }
+    Ok(())
+}
+
+#[test]
+fn skipped_block_damage_blocks_publication_and_allows_recovery() -> Result<(), Error> {
+    for noop in [false, true] {
+        let dir = tempfile::tempdir().expect("store");
+        let tmp = tempfile::tempdir().expect("scratch");
+        let p = dir.path();
+        let ids = fixed_groups(p, tmp.path(), 32)?;
+        let changes = |text| Changes {
+            records: vec![Record::new("n", &ids[4], text)],
+            delete: vec![],
+        };
+        // Every untouched primary object survives the first replacement.
+        let before = FileStore::open_readonly(p)?.list()?;
+        let w = GroupWriter::open_incremental(p, 1, journal_options())?;
+        assert_eq!(w.commit(changes("warm"))?, 2);
+        assert_eq!(w.flush()?, 2);
+        let file = tmp.path().join("inventory.jsonl");
+        indicis::describe_snapshot(p, 2, "damage", Some(&file), || false)?;
+        let inventory = fs::read_to_string(file).expect("inventory");
+        let name = before
+            .iter()
+            .find(|n| n.starts_with("block-") && inventory.contains(n.as_str()))
+            .expect("unchanged primary");
+        let target = p.join(name);
+        let content = fs::read(&target).expect("primary block");
+        fs::write(&target, b"wrong bytes").expect("damage");
+        assert_eq!(
+            w.commit(changes(if noop { "warm" } else { "replacement" }))?,
+            3
+        );
+        assert!(w.flush().is_err());
+        assert!(w.stats().leaf_skipped_blocks > 0);
+        drop(w);
+        assert_eq!(FileStore::open_readonly(p)?.latest_generation()?, 2);
+        fs::write(target, content).expect("repair");
+        assert_eq!(indicis::recover_ranges(p, || false)?, 3);
+        assert_eq!(indicis::recover_ranges(p, || false)?, 3);
+        search(p, 3, 0)?;
+        let mut db = Database::open(FileStore::open(p)?, Options::default())?;
+        assert_eq!(db.verify()?, 32);
+        assert_eq!(
+            db.search_all(&Request::literal(if noop { "warm" } else { "replacement" }))?
+                .total,
+            1
+        );
+    }
+    Ok(())
+}

@@ -323,7 +323,10 @@ impl GroupWriter {
         }
         let shared = Arc::new(Shared {
             journal,
-            monitor: Arc::new(Monitor::new(layout)),
+            monitor: Arc::new(Monitor::new(
+                layout,
+                verification == Verification::Incremental,
+            )),
             verification,
             queue: Mutex::new(Queue {
                 generation: expected,

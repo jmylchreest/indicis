@@ -809,3 +809,58 @@ func TestCompactPacks(t *testing.T) {
 		t.Fatal(after, e)
 	}
 }
+
+func TestGroupWriterLeafReuse(t *testing.T) {
+	ctx := context.Background()
+	p := t.TempDir()
+	if err := ConfigureBlockRows(ctx, p, 4); err != nil {
+		t.Fatal(err)
+	}
+	var rows []Record
+	for i := 0; len(rows) < 32; i++ {
+		id := fmt.Sprintf("%06d", i)
+		root, err := RangeRoot(Key{Namespace: "n", ID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if root == 0 {
+			rows = append(rows, Record{Namespace: "n", ID: id, Text: "old"})
+		}
+	}
+	client := NativeClient{}
+	pos := 0
+	gen, err := client.ImportStream(ctx, p, t.TempDir(), func() (Record, error) {
+		if pos == len(rows) {
+			return Record{}, io.EOF
+		}
+		pos++
+		return rows[pos-1], nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := client.OpenGroupWriter(ctx, p, gen, GroupOptions{
+		Journalled: true, Incremental: true, Requests: 1, Bytes: 65536,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for _, text := range []string{"warm", "changed"} {
+		row := rows[6]
+		row.Text = text
+		gen, err = w.Commit(ctx, Changes{Records: []Record{row}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if head, e := w.Flush(); e != nil || head != gen {
+			t.Fatal(head, gen, e)
+		}
+	}
+	s, err := w.Stats()
+	if err != nil || s.LeafVisits != 2 || s.DistinctLeaves != 1 || s.UntrackedLeafVisits != 0 ||
+		s.LeafSkippedBlocks != 7 || s.LeafBlockReads != 9 || s.ReusedBlocks != 14 ||
+		s.LeafReadBytes == 0 || s.LeafReusedDecodedBytes == 0 || s.PeakLeafRouteBytes == 0 {
+		t.Fatal(s, err)
+	}
+}
