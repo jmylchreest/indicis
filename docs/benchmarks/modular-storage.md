@@ -1328,8 +1328,8 @@ members, with one retired object per partial pack and 6,798 additional
 objects in unaffected packs. Both versions replaced 1,523,409,532 bytes
 with 597,657,892 bytes. The probe previews once, steps through a sorted
 listing in slices of 256 names, compares cumulative results with the
-preview and reads every live object back by digest. Timing and Linux
-`/proc/self/io` write_bytes cover the step loop only. This excludes setup,
+preview and reads every live object back by digest. The table below uses
+wall time and Linux `/proc/self/io` `write_bytes` for the step loop only. This excludes setup,
 preview and final verification. The probe isolates physical relocation
 from the original application's replay, generation recovery and search.
 
@@ -1358,3 +1358,58 @@ initial comparison elapsed time rose from 5.36 to 6.32 s despite lower
 write volume. Two more runs in alternating order measured 8.97 and
 12.73 s unbatched against 2.14 and 3.39 s batched. Use the byte and sync
 counts to compare work and remeasure latency on the target device.
+
+### End-to-end check on 512 partial packs
+
+For a paired check, use the RC6 `objects/churn.rs` in both the
+instrumented baseline and `6ee13d7` with `INDICIS_PACKS=512` and
+`INDICIS_STEP=256`. The probe emits one JSON result after verification.
+`step_io` covers relocation. `total_io` starts before fixture creation
+and ends after reopening and verifying the store. The operating system
+fields are null where unavailable.
+
+Both runs verified all 1,224 surviving objects by digest, including
+712 moved members. The compactor copied 44,944,000 payload bytes
+without decoding records. The store shrank from 114,901,426 to
+45,177,266 bytes in both runs. Files occupied 115,564,544 allocated
+bytes before compaction and 46,358,528 afterwards, using the Unix
+block counts.
+
+| Linux amd64, Btrfs | Unbatched | Batched |
+| --- | ---: | ---: |
+| Peak process RSS through verification, KiB | 7,088 | 6,988 |
+| Step loop read calls, bytes returned (`rchar`) | 207,466,826 | 161,704,672 |
+| Step loop `read_bytes` | 52,269,056 | 94,724,096 |
+| Step loop `write_bytes` | 313,540,608 | 96,526,336 |
+| Whole fixture `rchar` | 485,263,806 | 439,501,653 |
+| Whole fixture `read_bytes` | 105,660,416 | 195,420,160 |
+| Whole fixture `write_bytes` | 476,622,848 | 282,234,880 |
+| Step loop wall time, s | 10.18 | 8.59 |
+| Median / maximum step, s | 2.21 / 7.00 | 2.69 / 5.55 |
+
+The batched run returned fewer bytes to the process, but Linux
+attributed more storage reads to it. Cache state was uncontrolled.
+Each run made only three calls on a shared host, so p95 and p99 both
+select the maximum. This pair checks accounting and result parity.
+Use larger repeated runs for latency and cache comparisons.
+
+### RC6 opaque field size
+
+A Linux amd64 probe selected nonempty symbol files by CRC32(path) modulo
+32 equal to zero in a Linux 7.4 source index. It compressed the same
+31,493,271 JSON bytes per file with Snappy (6,896,771 bytes in aggregate)
+and split each compressed payload into at most 24,000 bytes per record.
+Each fresh v4 store used the raw block codec, eight rows per block,
+a 128-row initial leaf target and a 32 MiB budgeted reader. Four runs
+alternated the formats in ABBA order. Each reopened store returned all
+1,909 chunks, reconstructing all 1,867 original files byte for byte.
+
+| Record field and lookup | Retained file lengths | Import ms, both runs | Read and verify ms, both runs |
+| --- | ---: | ---: | ---: |
+| Base64 keyword with `LookupStrings` | 9,904,784 | 3,278 / 823 | 304 / 229 |
+| Opaque bytes with `LookupBytes` | 7,604,441 | 2,671 / 934 | 189 / 228 |
+
+Opaque fields saved 2,300,343 bytes (23.22% of the Base64 store). These
+are regular file lengths after import. The measurement excludes allocated
+block rounding, device traffic, update journals and compaction. Timing
+varied between runs and does not establish a throughput change.

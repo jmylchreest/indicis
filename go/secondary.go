@@ -87,7 +87,7 @@ func commitOutputs(ctx context.Context, action, path string, expected uint64, ch
 	if expected == 0 || path == "" || !utf8.ValidString(path) || !changes.validText() {
 		return 0, nil, ErrInvalid
 	}
-	return native.ApplyRanges(ctx, action, path, expected, changes, outputs, len(outputs), rows)
+	return native.ApplyRanges(ctx, action, path, expected, changes.frame(), outputs, len(outputs), rows)
 }
 
 // PageLayout controls physical packing inside each v4 routing leaf.
@@ -150,7 +150,7 @@ func AppendRanges(ctx context.Context, path string, expected uint64, changes Cha
 	if path == "" || !utf8.ValidString(path) || expected == 0 || maxBytes == 0 || maxBatches == 0 || !changes.validText() {
 		return WalReceipt{}, ErrInvalid
 	}
-	r, err := native.AppendRanges(ctx, path, expected, changes, maxBytes, maxBatches)
+	r, err := native.AppendRanges(ctx, path, expected, changes.frame(), maxBytes, maxBatches)
 	return WalReceipt(r), err
 }
 

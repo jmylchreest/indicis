@@ -3,7 +3,6 @@ package native
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -19,6 +18,7 @@ type LoadRow struct {
 	Time      int64                `json:"time,omitempty"`
 	Fields    map[string]string    `json:"fields,omitempty"`
 	Numbers   map[string]int64     `json:"numbers,omitempty"`
+	Blobs     Blobs                `json:"blobs,omitempty"`
 	Vectors   map[string][]float32 `json:"vectors,omitempty"`
 }
 
@@ -48,7 +48,7 @@ func validNames[T any](values map[string]T) bool {
 	return true
 }
 func (row LoadRow) ValidText() bool {
-	if !utf8.ValidString(row.Namespace) || !utf8.ValidString(row.ID) || !utf8.ValidString(row.Text) || !validNames(row.Vectors) || !validNames(row.Metrics) || !validNames(row.Numbers) {
+	if !utf8.ValidString(row.Namespace) || !utf8.ValidString(row.ID) || !utf8.ValidString(row.Text) || !validNames(row.Blobs) || !validNames(row.Vectors) || !validNames(row.Metrics) || !validNames(row.Numbers) {
 		return false
 	}
 	for key, value := range row.Fields {
@@ -86,12 +86,21 @@ func appendRow(dst []byte, row LoadRow, compact bool) ([]byte, error) {
 		dst = appendField(dst, []byte(row.ID))
 		dst = appendField(dst, []byte(row.Text))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(row.Time))
-		if len(row.Tags)+len(row.Metrics)+len(row.Nulls)+len(row.Fields)+len(row.Numbers)+len(row.Vectors) == 0 {
+		if len(row.Tags)+len(row.Metrics)+len(row.Nulls)+len(row.Fields)+len(row.Numbers)+len(row.Vectors)+len(row.Blobs) == 0 {
 			return appendField(dst, nil), nil
 		}
 		row.Namespace, row.ID, row.Text, row.Time = "", "", "", 0
 	}
-	data, err := json.Marshal(row)
+	var request any = row
+	if len(row.Blobs) > 0 {
+		fields := row.Blobs
+		row.Blobs = nil
+		request = Frame{Metadata: row, Limit: maxFrame, Rows: []BlobRow{{Index: 0, Fields: fields}}}
+	}
+	data, err := MarshalRequest(request)
+	if err == ErrLimit {
+		return dst, err
+	}
 	if err != nil {
 		return dst, ErrInvalid
 	}
@@ -143,6 +152,11 @@ func OpenChunked(ctx context.Context, weights map[string]any, count int, at func
 			copy(frame, "IRJ1")
 			frame = append(frame, '[')
 		}
+		framed := !compact && next < count && len(at(next).Blobs) > 0
+		if framed {
+			copy(frame, "IRS1")
+			frame = frame[:12]
+		}
 		first := next
 		for next < count && len(frame) < 1<<20 {
 			if err := ctx.Err(); err != nil {
@@ -150,11 +164,21 @@ func OpenChunked(ctx context.Context, weights map[string]any, count int, at func
 				return nil, err
 			}
 			before := len(frame)
-			if !compact && next != first {
+			row := at(next)
+			if !compact && !framed && len(row.Blobs) > 0 {
+				break
+			}
+			if !compact && !framed && next != first {
 				frame = append(frame, ',')
 			}
 			var err error
-			frame, err = appendRow(frame, at(next), compact)
+			if framed {
+				frame = append(frame, 0, 0, 0, 0)
+			}
+			frame, err = appendRow(frame, row, compact)
+			if framed && err == nil {
+				binary.LittleEndian.PutUint32(frame[before:], uint32(len(frame)-before-4))
+			}
 			if err != nil {
 				clear(frame)
 				return nil, err
@@ -170,7 +194,7 @@ func OpenChunked(ctx context.Context, weights map[string]any, count int, at func
 			}
 			next++
 		}
-		if !compact {
+		if !compact && !framed {
 			frame = append(frame, ']')
 		}
 		binary.LittleEndian.PutUint32(frame[8:], uint32(len(frame)-12))

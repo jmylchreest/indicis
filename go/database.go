@@ -116,7 +116,7 @@ func openIndex(ctx context.Context, req dbRequest) (*Database, error) {
 		return nil, ErrInvalid
 	}
 	var id native.DatabaseID
-	n, err := native.DatabaseCall(ctx, req, &id)
+	n, err := native.DatabaseCall(ctx, req.frame(), &id)
 	if err != nil {
 		return nil, err
 	}
@@ -178,6 +178,9 @@ func OpenWriter(ctx context.Context, path string) (*Database, error) {
 
 // OpenHost builds a disposable view of pre-authorised records at a source revision.
 func (c NativeClient) OpenHost(ctx context.Context, revision uint64, rows []Record) (*Database, error) {
+	if !(Changes{Records: rows}).validText() {
+		return nil, ErrInvalid
+	}
 	return openIndex(ctx, dbRequest{Action: "host", Revision: revision, Records: rows, Weights: c.Weights})
 }
 
@@ -216,7 +219,7 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 	check := s.check(ctx)
 	var n int
 	var err error
-	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
+	call := func() { n, err = native.DatabaseCallUntil(check, req.frame(), &reply, nil) }
 	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_weighted_pages" || req.Action == "publish_postings_batch" || req.Action == "publish_directory" || req.Action == "split_partition" || req.Action == "merge_partition" || req.Action == "partition_summaries") {
 		if err := check(); err != nil {
 			return Result{}, DatabaseStats{}, err

@@ -473,6 +473,18 @@ fn static_cache(host: &Host, id: u64, trim: bool) -> Result<(), Error> {
     host.reply(&snapshot.stats())
 }
 
+fn decode_request(input: &[u8]) -> Result<Request, Error> {
+    let (blobs, metadata) = Record::split_frame(input)?;
+    let mut request = serde_json::from_slice(metadata).map_err(|_| Error::Invalid)?;
+    if !blobs.is_empty() {
+        let Request::DatabaseV1(action) = &mut request else {
+            return Err(Error::Invalid);
+        };
+        Record::attach_blobs(blobs, action.records_mut()?)?;
+    }
+    Ok(request)
+}
+
 fn run(host: &Host, request: Request) -> Result<(), Error> {
     let open = |name: &str| Reader::open_manifest(|path| host.file(path), name);
     match request {
@@ -595,8 +607,9 @@ pub extern "C" fn indicis_call_v1(
     std::panic::catch_unwind(|| {
         let mut input = Zeroizing::new(vec![0; len]);
         read(id, input.as_mut_ptr(), len);
-        let Ok(request) = serde_json::from_slice(&input) else {
-            return 1;
+        let request = match decode_request(&input) {
+            Ok(request) => request,
+            Err(e) => return super::status(e),
         };
         drop(input);
         match run(&Host { id, event }, request) {

@@ -144,11 +144,12 @@ func (w *GroupWriter) admit(ctx context.Context, c Changes, timeout time.Duratio
 		return nil, ErrInvalid
 	}
 	t := new(GroupTicket)
+	changes := c.frame()
 	req := map[string]any{
 		"op":      "database_v1",
 		"action":  "group_submit",
 		"id":      w.id,
-		"changes": c,
+		"changes": changes.Metadata,
 	}
 	if timeout != 0 {
 		req["action"] = "group_submit_wait"
@@ -158,7 +159,7 @@ func (w *GroupWriter) admit(ctx context.Context, c Changes, timeout time.Duratio
 		req["action"] = "group_try_submit"
 		req["timeout_ns"] = timeout
 	}
-	_, err := native.DatabaseCall(context.Background(), req, &t.id)
+	_, err := native.DatabaseCall(context.Background(), native.Frame{Metadata: req, Rows: changes.Rows}, &t.id)
 	if err != nil {
 		return nil, err
 	}

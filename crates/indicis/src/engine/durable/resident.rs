@@ -113,7 +113,8 @@ impl Chunk {
                 && r.tags.is_empty()
                 && r.metrics.is_empty()
                 && r.nulls.is_empty()
-                && r.vectors.is_empty())
+                && r.vectors.is_empty()
+                && r.blobs.is_empty())
             {
                 r.namespace = String::new();
                 r.id = String::new();
@@ -958,4 +959,46 @@ impl Resident {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "equality"))]
+#[test]
+fn resident_byte_fields_are_charged_and_indexed_by_presence() -> Result<(), Error> {
+    let mut a = Record::new("ns", "a", "needle");
+    let mut b = Record::new("ns", "b", "needle");
+    let c = Record::new("ns", "c", "needle");
+    a.blobs.insert("payload".into(), vec![255; 32768]);
+    b.blobs.insert("payload".into(), Vec::new());
+    let resident = Resident::from_batch(Batch {
+        version: 1,
+        weights: Weights::default(),
+        records: vec![a, b, c],
+        queries: vec![],
+    })?
+    .configured(ResidentOptions {
+        engines: vec![Engine::Equality],
+        budget: 65536,
+        ..ResidentOptions::default()
+    })?;
+    assert!(resident.memory().base >= 32768);
+    let selection = Selection {
+        engines: vec![Engine::Equality],
+        ..Selection::default()
+    };
+    for (filter, expected) in [
+        (Filter::Exists("payload".into()), 2),
+        (Filter::Missing("payload".into()), 1),
+    ] {
+        let mut q = Request::literal("needle");
+        q.filter = filter;
+        let mut stats = Diagnostics::default();
+        assert_eq!(
+            resident
+                .search_with(&q, &selection, Some(&mut stats))?
+                .total,
+            expected
+        );
+        assert_eq!(stats.filter_rows, expected);
+    }
+    Ok(())
 }

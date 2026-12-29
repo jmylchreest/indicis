@@ -2,7 +2,7 @@
 mod paged;
 use super::{
     Database, Error, Map, Request, Results, Storage,
-    binary::{Page, Row},
+    binary::{Columns, Page, Row},
 };
 use crate::{Filter, Hit, Order};
 pub use paged::*;
@@ -327,7 +327,7 @@ impl Ranked<'_> {
         budget: &mut usize,
     ) -> Result<Hit, Error> {
         let mut record = page
-            .attributes(Some(self.position.1))?
+            .attributes(Some(self.position.1), Columns::Projection(q))?
             .pop()
             .ok_or(Error::Invalid)?;
         if q.select.contains("text") {

@@ -157,6 +157,10 @@ fn sparse_bytes(r: &crate::Record) -> usize {
             .iter()
             .map(|(k, v)| k.capacity() + v.capacity())
             .sum::<usize>()
+        + r.blobs
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>()
         + r.tags
             .iter()
             .map(|(k, v)| k.capacity() + v.iter().map(String::capacity).sum::<usize>())

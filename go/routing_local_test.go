@@ -683,7 +683,7 @@ func TestCheckpointGroups(t *testing.T) {
 		t.Fatal(e)
 	}
 	stats, e := async.Stats()
-	if e == nil && (stats.LeafVisits == 0 || stats.LeafDecodedBytes == 0 || stats.LeafEncodedBytes == 0) {
+	if e == nil && (stats.LeafVisits == 0 || stats.LeafDecodedBytes == 0 || stats.LeafEncodedBytes == 0 || stats.LocatorBytes == 0) {
 		t.Fatal(stats)
 	}
 	if e != nil || stats.Accepted != 2 || stats.Published != 2 || stats.JournalGroups != 2 || stats.JournalFiles != 2 || stats.JournalBytes == 0 || stats.Generations == 0 || stats.PeakBacklog == 0 || stats.ObjectFiles == 0 || stats.ObjectFiles >= stats.Objects || stats.ObjectBytes == 0 || stats.ObjectNS < stats.ObjectSyncNS || stats.StageNS == 0 || stats.VerifyNS == 0 || stats.MaxLagNS == 0 || stats.PublisherWaitNS == 0 {

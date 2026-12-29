@@ -20,7 +20,7 @@ func TestRangeStatus(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, _, err := ApplyRanges(cancelled, "recover_ranges", "", 0, nil, nil, 0, 0); !errors.Is(err, context.Canceled) {
+	if _, _, err := ApplyRanges(cancelled, "recover_ranges", "", 0, Frame{}, nil, 0, 0); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }

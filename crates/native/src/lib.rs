@@ -117,7 +117,7 @@ fn resident(
         let mut input = Zeroizing::new(vec![0; length]);
         read(handle, input.as_mut_ptr(), length);
         if id == 0 {
-            let batch = serde_json::from_slice(&input).map_err(|_| Error::Invalid)?;
+            let batch = v1::decode_batch(&input)?;
             drop(input);
             let index = indicis::Resident::from_batch(batch)?;
             register(index)

@@ -2,7 +2,7 @@
 use super::{Changes, Database, Error, Key, Record, Storage};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Bounds on pending operations and their summed JSON payload sizes.
+/// Bounds on pending operations and their summed encoded payload sizes.
 #[derive(Clone, Copy)]
 pub struct BulkOptions {
     /// Maximum operations per commit.
@@ -82,11 +82,14 @@ impl<S: Storage> BulkWriter<'_, S> {
     /// # Errors
     /// Rejects oversized items and propagates commit failures.
     pub fn upsert(&mut self, record: Record) -> Result<(), Error> {
+        if !record.blobs.is_empty() {
+            record.validate_arrays()?;
+        }
         self.reserve(
-            serde_json::to_vec(&record)
-                .map_err(|_| Error::Invalid)?
-                .len()
-                + 1,
+            record
+                .frame_size(self.options.bytes)?
+                .checked_add(1)
+                .ok_or(Error::Limit)?,
             self.deleted
                 .get(&record.namespace)
                 .is_some_and(|ids| ids.contains(&record.id)),
@@ -226,6 +229,26 @@ mod tests {
             assert!(w.deleted.is_empty());
         }
         assert_eq!(db.verify()?, 1001);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_admission_counts_raw_blob_bytes() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut db = Database::create(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options::default(),
+        )?;
+        let mut row = Record::new("ns", "id", "item");
+        row.blobs.insert("data".into(), vec![255; 8192]);
+        let bytes = row.encode_frame()?.len() + 1;
+        assert!(bytes < 8500);
+        let mut w = db.bulk_writer(BulkOptions { records: 2, bytes })?;
+        w.upsert(row.clone())?;
+        assert_eq!(w.generation(), 2);
+        row.blobs.get_mut("data").expect("field").push(1);
+        assert_eq!(w.upsert(row), Err(Error::Limit));
         Ok(())
     }
 }

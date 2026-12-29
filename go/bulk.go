@@ -1,12 +1,14 @@
 package indicis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/jmylchreest/indicis/go/internal/native"
 	"strings"
 )
 
-// BulkOptions limits the operation count and summed JSON item sizes (including
+// BulkOptions limits the operation count and summed metadata and binary entry sizes (including
 // one separator per item). Zero values select 50,000 operations and 16 MiB.
 type BulkOptions struct{ Records, Bytes int }
 
@@ -46,6 +48,7 @@ func (w *BulkWriter) Generation() uint64 { return w.generation }
 // Each Marshal result is an owned snapshot. Keep the exact bytes used for
 // admission so flushing cannot observe later mutations to nested maps or slices.
 type bulkChanges struct {
+	blobs   []native.BlobRow
 	Records []json.RawMessage `json:"records,omitempty"`
 	Delete  []json.RawMessage `json:"delete,omitempty"`
 }
@@ -71,11 +74,21 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, key Key, insert b
 			}
 		}
 	}
+	var fields Blobs
+	if row, ok := item.(Record); ok && len(row.Blobs) > 0 {
+		fields = row.Blobs
+		row.Blobs = nil
+		item = row
+	}
+	size, err := fields.Size()
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(item)
 	if err != nil {
 		return ErrInvalid
 	}
-	n := len(data) + 1
+	n := len(data) + 1 + size
 	if n > w.options.Bytes {
 		return ErrLimit
 	}
@@ -89,6 +102,13 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, key Key, insert b
 	previous := w.pending
 	w.bytes += n
 	if insert {
+		if len(fields) > 0 {
+			owned := make(Blobs, len(fields))
+			for name, v := range fields {
+				owned[strings.Clone(name)] = bytes.Clone(v)
+			}
+			w.pending.blobs = append(w.pending.blobs, native.BlobRow{Index: len(w.pending.Records), Fields: owned})
+		}
 		w.pending.Records = append(w.pending.Records, data)
 	} else {
 		w.pending.Delete = append(w.pending.Delete, data)
@@ -99,6 +119,7 @@ func (w *BulkWriter) appendItem(ctx context.Context, item any, key Key, insert b
 		if w.pipeline != nil {
 			if insert {
 				w.pending.Records[len(previous.Records)] = nil
+				clear(w.pending.blobs[len(previous.blobs):])
 			} else {
 				w.pending.Delete[len(previous.Delete)] = nil
 			}

@@ -57,6 +57,11 @@ With mixed analysers the query is divided into whitespace fragments unless expli
 
 `hit.highlights("symbol", original)?` returns borrowed `(slice, highlighted)` pairs. It coalesces overlaps and rejects invalid byte boundaries. Use the same authorised field and snapshot, then escape each slice for the rendering target. The helper does not generate markup.
 
+A field with `kind: "bytes"` holds an opaque value. Enable `project` to
+select it and `filter` to permit presence, missing and null predicates.
+Content matching, ordering, highlighting, aggregation and similarity are
+unavailable on bytes. See [opaque record fields](embedded.md#opaque-record-fields).
+
 ## Ranking and scope
 
 Set `weights.context` for client defaults. A request `context` replaces the entire default, including preferences. Use an empty object to disable defaults. Context is added after lexical, vector or reciprocal rank fusion scoring. Inspect the five numeric contributions on each hit. Strict recent, frequency, frecency and numeric orders ignore client context and reject explicit request context.

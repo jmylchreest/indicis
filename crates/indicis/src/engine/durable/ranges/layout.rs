@@ -199,7 +199,7 @@ pub fn repack_range(
         cancel: &cancel,
     };
     writer.db.store.remaining = Some(budget.write_bytes);
-    let mut sorted = crate::external::Sort::bounded(scratch, budget.workspace);
+    let mut sorted = crate::external::frames::Frames::bounded(scratch, &cancel, budget.workspace);
     for item in leaves_for(&head, &store, &cancel, Some(slot)) {
         let leaf = item?;
         stats.before += 1;
@@ -231,25 +231,14 @@ pub fn repack_range(
                 if !super::belongs(leaf.id, bits) {
                     return Err(Error::Invalid);
                 }
-                let bytes = serde_json::to_vec(&*row).map_err(|_| Error::Invalid)?;
-                let size = bytes.len();
-                sorted.push((bits.reverse_bits(), bytes), size)?;
+                sorted.push(bits.reverse_bits(), 0, &row)?;
             }
         }
         if count != leaf.directory.rows {
             return Err(Error::Invalid);
         }
     }
-    let mut input = sorted
-        .ordered()?
-        .map(|item| {
-            let (key, bytes) = item?;
-            Ok((
-                key.reverse_bits(),
-                serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?,
-            ))
-        })
-        .peekable();
+    let mut input = sorted.ordered_unique()?.peekable();
     let Some(name) = writer.consume(slot, Map::new(), budget.leaf_rows, &mut input)? else {
         return Ok(stats);
     };

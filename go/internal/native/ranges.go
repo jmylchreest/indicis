@@ -54,13 +54,13 @@ func (r rangeReply) validate(ctx context.Context, expected uint64, count int) er
 	return nil
 }
 
-func ApplyRanges(ctx context.Context, action, path string, expected uint64, changes, outputs any, count, rows int) (uint64, []string, error) {
-	req := rangeRequest{Op: "database_v1", Action: action, Path: path, Expected: expected, Changes: changes, Rows: rows}
+func ApplyRanges(ctx context.Context, action, path string, expected uint64, changes Frame, outputs any, count, rows int) (uint64, []string, error) {
+	req := rangeRequest{Op: "database_v1", Action: action, Path: path, Expected: expected, Changes: changes.Metadata, Rows: rows}
 	if action == "commit_indexed" {
 		req.Outputs = outputs
 	}
 	var r rangeReply
-	if _, err := DatabaseCall(ctx, req, &r); err != nil {
+	if _, err := DatabaseCall(ctx, Frame{Metadata: req, Rows: changes.Rows}, &r); err != nil {
 		return 0, nil, err
 	}
 	if err := r.validate(ctx, expected, count); err != nil {
@@ -71,13 +71,13 @@ func ApplyRanges(ctx context.Context, action, path string, expected uint64, chan
 
 type WalReceipt struct{ Generation, Bytes, Batches uint64 }
 
-func AppendRanges(ctx context.Context, path string, expected uint64, changes any, maxBytes, maxBatches uint64) (WalReceipt, error) {
-	req := rangeRequest{Op: "database_v1", Action: "append_ranges", Path: path, Expected: expected, Changes: changes, Bytes: maxBytes, Batches: maxBatches}
+func AppendRanges(ctx context.Context, path string, expected uint64, changes Frame, maxBytes, maxBatches uint64) (WalReceipt, error) {
+	req := rangeRequest{Op: "database_v1", Action: "append_ranges", Path: path, Expected: expected, Changes: changes.Metadata, Bytes: maxBytes, Batches: maxBatches}
 	var r struct {
 		WalReceipt
 		Failure string
 	}
-	if _, err := DatabaseCall(ctx, req, &r); err != nil {
+	if _, err := DatabaseCall(ctx, Frame{Metadata: req, Rows: changes.Rows}, &r); err != nil {
 		return WalReceipt{}, err
 	}
 	if err := databaseStatus(ctx, r.Failure); err != nil {

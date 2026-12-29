@@ -221,9 +221,12 @@ func call(request any, host *host, out any) error {
 	if host != nil && host.timing != nil {
 		start = time.Now()
 	}
-	input, err := json.Marshal(request)
+	input, err := MarshalRequest(request)
 	if !start.IsZero() {
 		host.timing.MarshalNS = time.Since(start).Nanoseconds()
+	}
+	if errors.Is(err, ErrLimit) {
+		return ErrLimit
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalid, err)

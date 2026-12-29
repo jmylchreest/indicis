@@ -1,6 +1,7 @@
 package indicis
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"unicode/utf8"
@@ -39,25 +40,54 @@ type StringProjection struct {
 // Missing and denied rows both have Found=false. Non-text values fail the batch.
 // Requires a native build with the lookup_strings action.
 func (c *CollectionReader) LookupStrings(ctx context.Context, keys []Key, field string) ([]StringProjection, uint64, error) {
+	return lookupColumn(c, ctx, keys, field, "lookup_strings", decodeStrings)
+}
+
+// ByteProjection owns its payload independently of the reader and other results.
+// Use the flags to distinguish absent rows, missing fields, null and empty bytes.
+type ByteProjection struct {
+	Found, Present, Null bool
+	Value                []byte
+}
+
+// LookupBytes projects one opaque field in key order, including duplicates.
+// Missing and denied rows both have Found=false. Non-byte values fail the batch.
+func (c *CollectionReader) LookupBytes(ctx context.Context, keys []Key, field string) ([]ByteProjection, uint64, error) {
+	return lookupColumn(c, ctx, keys, field, "lookup_bytes", decodeBytes)
+}
+
+func lookupColumn[T any](c *CollectionReader, ctx context.Context, keys []Key, field, action string, parse func([]byte, int) ([]T, uint64, error)) ([]T, uint64, error) {
 	req, err := batchRequest(keys, []string{field})
 	if err != nil || field == "" {
 		return nil, 0, ErrInvalid
 	}
-	var values []StringProjection
+	var values []T
 	var gen uint64
 	decode := native.ResponseDecoder(func(data []byte) error {
 		var err error
-		values, gen, err = decodeStrings(data, len(keys))
+		values, gen, err = parse(data, len(keys))
 		return err
 	})
-	if err = c.callQuery(ctx, "lookup_strings", false, nil, req, decode); err != nil {
+	if err = c.callQuery(ctx, action, false, nil, req, decode); err != nil {
 		return nil, 0, err
 	}
 	return values, gen, nil
 }
 
 func decodeStrings(data []byte, n int) ([]StringProjection, uint64, error) {
-	if len(data) < 17 || string(data[:5]) != "ISTR1" {
+	return decodeColumn(data, n, "ISTR1", func(tag byte, v []byte) (StringProjection, bool) {
+		return StringProjection{Found: tag != 0, Present: tag >= 2, Null: tag == 2, Value: string(v)}, utf8.Valid(v)
+	})
+}
+
+func decodeBytes(data []byte, n int) ([]ByteProjection, uint64, error) {
+	return decodeColumn(data, n, "IBYT1", func(tag byte, v []byte) (ByteProjection, bool) {
+		return ByteProjection{Found: tag != 0, Present: tag >= 2, Null: tag == 2, Value: bytes.Clone(v)}, true
+	})
+}
+
+func decodeColumn[T any](data []byte, n int, magic string, project func(byte, []byte) (T, bool)) ([]T, uint64, error) {
+	if len(data) < 17 || string(data[:5]) != magic {
 		return nil, 0, ErrInvalid
 	}
 	gen := binary.LittleEndian.Uint64(data[5:])
@@ -66,7 +96,7 @@ func decodeStrings(data []byte, n int) ([]StringProjection, uint64, error) {
 	if !ok || gen == 0 || uint64(count) != uint64(n) || n > len(f) {
 		return nil, 0, ErrInvalid
 	}
-	out := make([]StringProjection, n)
+	out := make([]T, n)
 	for i := range out {
 		if len(f) == 0 {
 			return nil, 0, ErrInvalid
@@ -76,13 +106,16 @@ func decodeStrings(data []byte, n int) ([]StringProjection, uint64, error) {
 		if tag > 3 {
 			return nil, 0, ErrInvalid
 		}
-		out[i] = StringProjection{Found: tag != 0, Present: tag >= 2, Null: tag == 2}
+		var v []byte
 		if tag == 3 {
-			v := f.part()
-			if v == nil || !utf8.Valid(v) {
+			v = f.part()
+			if v == nil {
 				return nil, 0, ErrInvalid
 			}
-			out[i].Value = string(v)
+		}
+		out[i], ok = project(tag, v)
+		if !ok {
+			return nil, 0, ErrInvalid
 		}
 	}
 	if len(f) > 0 {

@@ -14,8 +14,30 @@ pub enum Value {
     Keywords(Vec<String>),
     /// Multiple measurements.
     Integers(Vec<i64>),
+    /// Opaque data. The JSON wrapper distinguishes bytes from numeric arrays.
+    Bytes(#[serde(with = "projected_bytes")] Vec<u8>),
     /// Explicit null.
     Null,
+}
+mod projected_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Output<'a> {
+            bytes: &'a [u8],
+        }
+        Output { bytes }.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            bytes: Vec<u8>,
+        }
+        Ok(Input::deserialize(d)?.bytes)
+    }
 }
 impl Drop for Value {
     fn drop(&mut self) {
@@ -24,6 +46,7 @@ impl Drop for Value {
             Self::Integer(n) => n.zeroize(),
             Self::Keywords(v) => v.zeroize(),
             Self::Integers(v) => v.zeroize(),
+            Self::Bytes(v) => v.zeroize(),
             Self::Null => {}
         }
     }
@@ -64,6 +87,7 @@ impl Record {
             .keys()
             .chain(self.numbers.keys())
             .chain(self.vectors.keys())
+            .chain(self.blobs.keys())
             .chain(self.tags.keys())
             .chain(self.metrics.keys())
             .chain(&self.nulls)
@@ -78,6 +102,7 @@ impl Record {
             }
         }
         if names.len() > 256
+            || self.blobs.values().map(Vec::len).sum::<usize>() > 1 << 20
             || self.tags.values().map(Vec::len).sum::<usize>()
                 + self.metrics.values().map(Vec::len).sum::<usize>()
                 > 4096
@@ -95,6 +120,7 @@ impl Record {
             || self.fields.contains_key(k)
             || self.number(k).is_some()
             || self.vectors.contains_key(k)
+            || self.blobs.contains_key(k)
             || self.tags.contains_key(k)
             || self.metrics.contains_key(k)
             || self.nulls.contains(k)
@@ -119,6 +145,7 @@ impl Record {
             .or_else(|| self.fields.get(k).cloned().map(Value::Text))
             .or_else(|| self.tags.get(k).cloned().map(Value::Keywords))
             .or_else(|| self.metrics.get(k).cloned().map(Value::Integers))
+            .or_else(|| self.blobs.get(k).cloned().map(Value::Bytes))
     }
     pub(super) fn project(
         &self,
@@ -143,6 +170,7 @@ impl Record {
             if let Some(value) = value {
                 let size = match &value {
                     Value::Text(s) => s.len(),
+                    Value::Bytes(v) => v.len(),
                     Value::Keywords(v) => v.iter().map(|s| s.len() + 24).sum(),
                     Value::Integers(v) => v.len() * 8,
                     Value::Null | Value::Integer(_) => 8,

@@ -363,7 +363,7 @@ Literal fragments can skip blocks using a trigram bitmap. Syntax and analysed se
 
 ### Binary blocks
 
-New blocks use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace, ID and primary content, little-endian timestamps, sparse keyword and numeric columns and a JSON extension for arrays and nulls. Vectors use little-endian f32 values. Each block holds an inverted list per case-sensitive whitespace term, referring to its byte offset in the first matching row and delta-coded row IDs. Full verification reconstructs the dictionary. Size and row count determine boundaries with a 4,096-row ceiling. For larger blocks the writer records selected sparse trigram posting masks over 64-row pages. Absent postings never exclude a page. The reader checks the actual fragments before accepting a result. IRB4 adds [frequent fragment bitmaps and time ordering](benchmarks/fresh.md). IRB4, IRB3, IRB2 and JSON blocks remain readable. Run `db compact DIR HEAD` to upgrade the live generation. Older executables cannot read the new manifests.
+Blocks without opaque values use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace, ID and primary content, little-endian timestamps, sparse keyword and numeric columns and a JSON extension for arrays and nulls. Vectors use little-endian f32 values. Each block holds an inverted list per case-sensitive whitespace term, referring to its byte offset in the first matching row and delta-coded row IDs. Full verification reconstructs the dictionary. Size and row count determine boundaries with a 4,096-row ceiling. For larger blocks the writer records selected sparse trigram posting masks over 64-row pages. Absent postings never exclude a page. The reader checks the actual fragments before accepting a result. IRB4 adds [frequent fragment bitmaps and time ordering](benchmarks/fresh.md). IRB4, IRB3, IRB2 and JSON blocks remain readable. Run `db compact DIR HEAD` to upgrade the live generation. Older executables cannot read the new manifests.
 
 For vector-only relevance searches with no extra output, grouping, analytics, filters, distinct or context scoring, `db explain` can report `direct`. This path uses a bounded heap and checks authorisation before scoring. The same flag applies to literal primary-text searches ordered by relevance or time without context, syntax, highlighting, vector scoring or legacy stats and grouping. This path filters and accumulates facets and nested metrics per block, retains a bounded heap for the requested prefix and fetches projections for winners. Time bounds can skip ranking older blocks after the heap fills. Scoped searches compute exact totals and duplicate frequencies over eligible matches. Unrestricted recent searches can use generation summaries via Rust `search_all`, CLI `query` and `shell`. The path retains candidate block buffers and per-text counts. Distinct requests also keep a best candidate per text. Multi-field scoring, batches, historical reads and mixed legacy stores use the general path.
 
@@ -432,6 +432,52 @@ Each call uses the pinned generation. To combine separate calls use a
 fixed snapshot or coordinate refresh and check generation numbers. For a
 page of ranked hits prefer selecting fields during search. Individual
 lookups can repeatedly decode the same leaf.
+
+## Opaque record fields
+
+Use `Record.blobs` in Rust or `Record.Blobs` in Go for compressed messages,
+encoded structures or other bytes that search should leave untouched. Keep
+the terms used for retrieval in primary text or separate indexed fields.
+Indicis preserves the bytes exactly. The caller controls the payload codec
+and its version.
+
+```go
+client := indicis.NativeClient{Weights: map[string]any{
+    "policy": map[string]any{
+        "text": map[string]any{"kind": "text"},
+        "data": map[string]any{"kind": "bytes", "project": true},
+    },
+}}
+row := indicis.Record{
+    Namespace: "docs", ID: "42", Text: "searchable title",
+    Blobs: indicis.Blobs{"data": {0, 255, 10}},
+}
+// Import row using client.ImportStream, then open the collection.
+values, generation, err := reader.LookupBytes(ctx, []indicis.Key{{Namespace: "docs", ID: "42"}}, "data")
+```
+
+`LookupBytes` returns owned buffers in key order. Check `Found` for an
+authorised record, `Present` for a field and `Null` for explicit null.
+A present zero-length slice is empty. A missing or denied record has
+`Found == false`. A present non-byte value fails the batch. Use the same
+selection rules in Rust with `Value::Bytes`. Each record accepts up to
+1 MiB of combined bytes in addition to the text budget. The 256 attribute
+limit includes blob keys.
+
+The Go storage adapter, import runs, range journals, and the new IRB6
+page columns carry length-delimited bytes. Use `LookupBytes` for bulk reads.
+Public JSON represents a record as `"blobs":{"data":[0,255,10]}` and an
+explicitly projected value as `{"bytes":[0,255,10]}`. This wrapper keeps
+measurements and byte fields distinct. Generic JSON results, selected
+fields in spilled queries and INDS segment extras still incur JSON costs.
+
+Upgrade readers and recovery tools before the first byte-bearing write.
+An older reader can still use a retained compatible generation. Roll back
+to that generation or migrate into a separate store before downgrading.
+Existing string values are never decoded automatically. To migrate Base64,
+decode once at the application boundary, write to a new field or collection
+with a bytes policy and check the original payloads before switching.
+See the [physical layout](../SPEC.md#32-irb5-decoded-page).
 
 ## Immutable snapshot packs
 

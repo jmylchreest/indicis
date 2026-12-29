@@ -183,4 +183,68 @@ mod tests {
         assert!(stats.initial_bytes < payload as u64 + 4096 * 64);
         Ok(())
     }
+
+    #[test]
+    fn binary_import_and_repack_use_raw_frames() -> Result<(), Error> {
+        use crate::{RepackBudget, range_root, repack_range};
+        let dir = tempfile::tempdir().expect("store");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let path = dir.path();
+        let ids = (0..)
+            .map(|n| n.to_string())
+            .filter(|id| range_root("n", id) == 0)
+            .take(32);
+        let input = ids.map(|id| {
+            let mut row = Record::new("n", id, "item");
+            let mut data = vec![255; 8192];
+            data.extend_from_slice(row.id.as_bytes());
+            row.blobs.insert("raw".into(), data);
+            Ok(row)
+        });
+        crate::external::frames::SCRATCH.take();
+        let mut head = import_stream_with_leaf_rows(
+            path,
+            Weights::default(),
+            input,
+            scratch.path(),
+            128,
+            || false,
+        )?;
+        let initial = crate::external::frames::SCRATCH.take();
+        assert!((32 * 8192..32 * 8500).contains(&initial.initial_bytes));
+        for (workspace, leaf_rows) in [(1, 4), (1 << 20, 128)] {
+            let budget = RepackBudget {
+                rows: 32,
+                bytes: 1 << 20,
+                write_bytes: 1 << 20,
+                workspace,
+                leaf_rows,
+            };
+            let report = repack_range(path, head, 0, budget, scratch.path(), || false)?;
+            assert_eq!(report.generation, head + 1);
+            head = report.generation;
+            let stats = crate::external::frames::SCRATCH.take();
+            if workspace == 1 {
+                assert_eq!(stats.initial_bytes, initial.initial_bytes);
+                assert!(stats.merges > 0);
+            } else {
+                assert_eq!(stats.runs, 0);
+            }
+            let mut db = Database::open(FileStore::open(path)?, Options::default())?;
+            assert_eq!(
+                db.walk_records(
+                    head,
+                    || false,
+                    |row| {
+                        let bytes = &row.blobs["raw"];
+                        assert!(bytes[..8192].iter().all(|&v| v == 255));
+                        assert_eq!(&bytes[8192..], row.id.as_bytes());
+                        Ok(())
+                    }
+                )?,
+                32
+            );
+        }
+        Ok(())
+    }
 }

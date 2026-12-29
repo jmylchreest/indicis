@@ -135,6 +135,10 @@ Read the following in order. Repetition by N has no count prefix. Map entries us
 | 8 | `list(row:u32 data:blob)` for rows with tags, metrics or nulls. Data is JSON `[tags,metrics,nulls]` using empty maps and array for absent collections |
 | 9 | For each row, `list(name:str values:list(f32))` of vectors |
 
+For a page containing stored byte fields, replace the magic with `IRB6` and append one column list after the vectors, `list(name:str entries:list(row:u32 value:blob))`. Both the column list and each entries list are nonempty. Apply the same key ordering and sparse row rules as for string fields. A zero-length value is present. Nulls remain in row metadata. Attribute names must be unique across types within each row, 1 to 256 UTF-8 bytes, excluding `text` and `time`. Each row allows up to 256 attribute names and 1 MiB of combined opaque bytes. Pages without these columns keep the IRB5 encoding. A generation can contain both page types.
+
+Journal batches and import records with opaque values have a common binary prefix. Read ASCII `IBLB0001`, a little-endian u32 byte count and exactly that many bytes of entries. Each entry is `row:u32 name:str value:blob` in strictly increasing order by zero-based row and UTF-8 name. There must be at least one entry. The remaining bytes are the existing JSON metadata without inline blobs. Reject duplicate, truncated, out-of-range or conflicting fields. Check the enclosing journal digest over the complete framed data. Payload-free batches retain their previous encoding. Upgrade all readers, recovery tools and writers before using these formats.
+
 Rows follow chronological order. All accelerators use only primary text. Word splitting uses the Unicode White_Space property, case sensitive, without normalisation. Use byte offsets and allow byte windows within multibyte characters.
 
 **Page postings.** For N ≤ 64 write count zero. Otherwise compute the same 14-bit trigram hash as grams. For each key set bit floor(row/64) in a u64 mask. Keep nonzero masks with at most half of ceil(N/64) bits set, ordered by increasing key, taking the first floor(N/4). An omitted key gives no information.

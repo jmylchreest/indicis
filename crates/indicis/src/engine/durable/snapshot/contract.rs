@@ -49,6 +49,7 @@ const FORMATS: &[&str] = &[
     "irb3",
     "irb4",
     "irb5",
+    "irb6",
     "idir-1",
     "idrn-1",
     "ipst-1",
@@ -111,6 +112,7 @@ impl Kind {
                 Some(b"IRB3") => "irb3",
                 Some(b"IRB4") => "irb4",
                 Some(b"IRB5") => "irb5",
+                Some(b"IRB6") => "irb6",
                 _ => return Err(Error::Invalid),
             },
             Self::Directory(true, _) => "idrn-1",
@@ -379,4 +381,35 @@ fn publish(file: NamedTempFile, path: &Path) -> Result<(), Error> {
         .and_then(|d| d.sync_all())
         .map_err(|_| Error::Unavailable)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, Options, Record, Weights, configure_block_rows};
+
+    #[test]
+    fn mixed_blocks_require_both_irb_formats() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        configure_block_rows(dir.path(), 1)?;
+        let mut blob = Record::new("ns", "blob", "two");
+        blob.blobs.insert("payload".into(), vec![0, 255]);
+        Database::import(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options::default(),
+            vec![Record::new("ns", "text", "one"), blob],
+        )?;
+        let mut contract = describe_snapshot(dir.path(), 1, "mixed", None, || false)?;
+        for tag in ["irb5", "irb6"] {
+            assert!(contract.required.iter().any(|r| r == tag));
+        }
+        verify_contract(dir.path(), &contract, || false)?;
+        contract.required.retain(|r| r != "irb6");
+        assert_eq!(
+            verify_contract(dir.path(), &contract, || false),
+            Err(Error::Invalid)
+        );
+        Ok(())
+    }
 }

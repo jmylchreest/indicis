@@ -1,10 +1,17 @@
-//! IRB5 stores primary columns, sparse attributes and optional page postings.
+//! IRB6 extends IRB5 with sparse opaque byte columns after the vector rows.
 //! Numeric and string columns borrow the decompressed buffer during search.
 use super::fragments::Fragments;
 use super::{Error, Map, Record, Zeroizing, gram};
 use std::io::Read;
 
-const MAGIC: &[u8] = b"IRB5";
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Format {
+    Irb2,
+    Irb3,
+    Irb4,
+    Irb5,
+    Irb6,
+}
 pub(super) const ROWS: usize = 4096;
 const PAGE: usize = 64;
 
@@ -15,6 +22,19 @@ fn put(out: &mut Vec<u8>, n: usize) -> Result<(), Error> {
 fn string(out: &mut Vec<u8>, s: &str) -> Result<(), Error> {
     put(out, s.len())?;
     out.extend(s.as_bytes());
+    Ok(())
+}
+fn sparse_bytes(out: &mut Vec<u8>, columns: Map<&str, Vec<(usize, &[u8])>>) -> Result<(), Error> {
+    put(out, columns.len())?;
+    for (key, column) in columns {
+        string(out, key)?;
+        put(out, column.len())?;
+        for (i, bytes) in column {
+            put(out, i)?;
+            put(out, bytes.len())?;
+            out.extend_from_slice(bytes);
+        }
+    }
     Ok(())
 }
 fn postings<'a>(texts: impl Iterator<Item = &'a str>, count: usize) -> Vec<(u16, u64)> {
@@ -80,7 +100,7 @@ pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
     if rows.is_empty() || rows.len() > ROWS {
         return Err(Error::Limit);
     }
-    let mut buf = Zeroizing::new(MAGIC.to_vec());
+    let mut buf = Zeroizing::new(b"IRB5".to_vec());
     let out = &mut *buf;
     put(out, rows.len())?;
     for r in rows {
@@ -108,12 +128,16 @@ pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
     let dict = dictionary(rows.iter().map(|r| r.text.as_str()))?;
     put(out, dict.len())?;
     out.extend_from_slice(&dict);
-    let mut fields = Map::<&str, Vec<(usize, &str)>>::new();
+    let mut fields = Map::<&str, Vec<(usize, &[u8])>>::new();
+    let mut blobs = Map::<&str, Vec<(usize, &[u8])>>::new();
     let mut numbers = Map::<&str, Vec<(usize, i64)>>::new();
     let mut extras = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         for (k, v) in &r.fields {
-            fields.entry(k).or_default().push((i, v));
+            fields.entry(k).or_default().push((i, v.as_bytes()));
+        }
+        for (k, v) in &r.blobs {
+            blobs.entry(k).or_default().push((i, v));
         }
         for (k, v) in &r.numbers {
             numbers.entry(k).or_default().push((i, *v));
@@ -122,15 +146,7 @@ pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
             extras.push((i, *r));
         }
     }
-    put(out, fields.len())?;
-    for (k, col) in fields {
-        string(out, k)?;
-        put(out, col.len())?;
-        for (i, v) in col {
-            put(out, i)?;
-            string(out, v)?;
-        }
-    }
+    sparse_bytes(out, fields)?;
     put(out, numbers.len())?;
     for (k, col) in numbers {
         string(out, k)?;
@@ -158,6 +174,10 @@ pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
                 out.extend(value.to_le_bytes());
             }
         }
+    }
+    if !blobs.is_empty() {
+        out[..4].copy_from_slice(b"IRB6");
+        sparse_bytes(out, blobs)?;
     }
     Ok(buf)
 }
@@ -197,16 +217,40 @@ pub(super) struct Page<'a> {
     lists: Vec<(u16, u64)>,
     pub fragments: Fragments,
     pub ordered: bool,
-    adaptive: bool,
+    format: Format,
     terms: Option<&'a [u8]>,
     tail: Input<'a>,
 }
+#[derive(Clone, Copy)]
+pub(super) enum Columns<'a> {
+    All,
+    Candidates(&'a crate::Request, Option<&'a crate::Weights>),
+    Projection(&'a crate::Request),
+    Vector(&'a str),
+}
+
+impl Columns<'_> {
+    fn needed(self, key: &str) -> bool {
+        match self {
+            Self::All | Self::Projection(_) => true,
+            Self::Candidates(q, weights) => {
+                q.aggregate.is_some()
+                    || q.facets.contains(key)
+                    || Page::needs(&q.filter, key)
+                    || weights.is_some_and(|w| w.fields.contains_key(key))
+                    || q.vector.as_ref().is_some_and(|v| v.field == key)
+            }
+            Self::Vector(field) => key == field,
+        }
+    }
+}
+
 /// Offsets are valid only for the same complete, verified backing buffer.
 pub(super) struct RowIndex {
     columns: Zeroizing<Box<[[u32; 3]]>>,
     times: usize,
     tail: usize,
-    modern: bool,
+    format: Format,
 }
 impl RowIndex {
     pub const fn extra(count: usize) -> usize {
@@ -217,7 +261,7 @@ impl RowIndex {
         bytes: &[u8],
         candidates: impl Iterator<Item = usize>,
         target: Option<(&str, &str)>,
-        needed: impl Fn(&str) -> bool,
+        columns: Columns<'_>,
     ) -> Result<Vec<Record>, Error> {
         let mut positions = Vec::new();
         let mut out = Vec::new();
@@ -237,10 +281,10 @@ impl RowIndex {
             Page::decode_columns(
                 input(self.tail)?,
                 self.columns.len(),
-                self.modern,
+                self.format,
                 &mut out,
                 |i| positions.binary_search(&i).ok(),
-                needed,
+                columns,
             )?;
         }
         Ok(out)
@@ -248,17 +292,17 @@ impl RowIndex {
 }
 impl<'a> Page<'a> {
     pub fn open(bytes: &'a [u8], count: usize) -> Result<Self, Error> {
-        let adaptive = bytes.starts_with(MAGIC);
-        let ordered = adaptive || bytes.starts_with(b"IRB4");
-        let current = ordered || bytes.starts_with(b"IRB3");
-        let mut input = Input(
-            bytes
-                .strip_prefix(MAGIC)
-                .or_else(|| bytes.strip_prefix(b"IRB4"))
-                .or_else(|| bytes.strip_prefix(b"IRB3"))
-                .or_else(|| bytes.strip_prefix(b"IRB2"))
-                .ok_or(Error::Invalid)?,
-        );
+        let (magic, rest) = bytes.split_at_checked(4).ok_or(Error::Invalid)?;
+        let format = match magic {
+            b"IRB2" => Format::Irb2,
+            b"IRB3" => Format::Irb3,
+            b"IRB4" => Format::Irb4,
+            b"IRB5" => Format::Irb5,
+            b"IRB6" => Format::Irb6,
+            _ => return Err(Error::Invalid),
+        };
+        let ordered = format >= Format::Irb4;
+        let mut input = Input(rest);
         if !(1..=ROWS).contains(&count) || input.size()? != count {
             return Err(Error::Invalid);
         }
@@ -314,13 +358,17 @@ impl<'a> Page<'a> {
             rows,
             lists,
             ordered,
-            adaptive,
+            format,
             fragments: if ordered {
                 Fragments::decode(input.blob()?, count)?
             } else {
                 Fragments::default()
             },
-            terms: if current { Some(input.blob()?) } else { None },
+            terms: if format >= Format::Irb3 {
+                Some(input.blob()?)
+            } else {
+                None
+            },
             tail: input,
         })
     }
@@ -343,7 +391,7 @@ impl<'a> Page<'a> {
             columns: Zeroizing::new(columns.into_boxed_slice()),
             times: start(last)? as usize + 4 + last.len(),
             tail: bytes.len() - self.tail.0.len(),
-            modern: self.terms.is_some(),
+            format: self.format,
         })
     }
     pub fn mask(&self, terms: &[&str]) -> u64 {
@@ -423,7 +471,7 @@ impl<'a> Page<'a> {
             && (self.fragments.encode()
                 != Fragments::select(
                     &self.rows.iter().map(|r| r.text).collect::<Vec<_>>(),
-                    self.adaptive,
+                    self.format >= Format::Irb5,
                 )
                 .encode())
         {
@@ -448,12 +496,16 @@ impl<'a> Page<'a> {
                 v
             })
             .collect();
-        self.fill(&mut out, Some)?;
+        self.fill_columns(&mut out, Some, Columns::All)?;
         Ok(out)
     }
     // Keep page ordinals separate from compact output positions. Sparse
     // columns are traversed once, regardless of the number of selected rows.
-    pub fn materialise_selected(&self, positions: &[usize]) -> Result<Vec<Record>, Error> {
+    pub fn materialise_selected(
+        &self,
+        positions: &[usize],
+        columns: Columns<'_>,
+    ) -> Result<Vec<Record>, Error> {
         let mut out = Vec::with_capacity(positions.len());
         for &pos in positions {
             let r = self.rows.get(pos).ok_or(Error::Invalid)?;
@@ -461,11 +513,15 @@ impl<'a> Page<'a> {
             v.time = r.time;
             out.push(v);
         }
-        self.fill(&mut out, |pos| positions.binary_search(&pos).ok())?;
+        self.fill_columns(&mut out, |pos| positions.binary_search(&pos).ok(), columns)?;
         Ok(out)
     }
 
-    pub fn attributes(&self, only: Option<usize>) -> Result<Vec<Record>, Error> {
+    pub fn attributes(
+        &self,
+        only: Option<usize>,
+        columns: Columns<'_>,
+    ) -> Result<Vec<Record>, Error> {
         let mut out: Vec<_> = self
             .rows
             .iter()
@@ -477,9 +533,11 @@ impl<'a> Page<'a> {
                 v
             })
             .collect();
-        self.fill(&mut out, |pos| {
-            only.map_or(Some(pos), |n| (n == pos).then_some(0))
-        })?;
+        self.fill_columns(
+            &mut out,
+            |pos| only.map_or(Some(pos), |n| (n == pos).then_some(0)),
+            columns,
+        )?;
         Ok(out)
     }
     // Stream the common vector-only layout. Rich and legacy blocks use the
@@ -491,7 +549,11 @@ impl<'a> Page<'a> {
     ) -> Result<(), Error> {
         let mut s = self.tail;
         if self.terms.is_none() || s.size()? != 0 || s.size()? != 0 || s.size()? != 0 {
-            for (i, r) in self.attributes(None)?.iter().enumerate() {
+            for (i, r) in self
+                .attributes(None, Columns::Vector(field))?
+                .iter()
+                .enumerate()
+            {
                 if let Some(v) = r.vectors.get(field) {
                     visit(i, v)?;
                 }
@@ -530,8 +592,76 @@ impl<'a> Page<'a> {
                 }
             }
         }
+        if self.format == Format::Irb6 {
+            Self::read_blobs(
+                self.rows.len(),
+                Columns::Vector(field),
+                &mut s,
+                &mut [],
+                |_| None,
+            )?;
+        }
         if !s.0.is_empty() {
             return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn read_blobs(
+        count: usize,
+        columns: Columns<'_>,
+        s: &mut Input<'_>,
+        out: &mut [Record],
+        index: impl Fn(usize) -> Option<usize>,
+    ) -> Result<(), Error> {
+        let fields = s.size()?;
+        if !(1..=count * 256).contains(&fields) {
+            return Err(Error::Invalid);
+        }
+        let mut sizes = vec![0usize; count];
+        let mut last_key = None;
+        for _ in 0..fields {
+            let key = s.text()?;
+            let entries = s.size()?;
+            if !(1..=256).contains(&key.len())
+                || matches!(key, "time" | "text")
+                || last_key.is_some_and(|previous| previous >= key)
+                || !(1..=count).contains(&entries)
+            {
+                return Err(Error::Invalid);
+            }
+            last_key = Some(key);
+            let (keep, copy) = match columns {
+                Columns::All => (true, true),
+                Columns::Projection(q) => (true, q.select.contains(key)),
+                Columns::Candidates(q, _) => (Self::needs(&q.filter, key), false),
+                Columns::Vector(_) => (false, false),
+            };
+            let mut previous = None;
+            for _ in 0..entries {
+                let i = s.size()?;
+                if i >= count || previous.is_some_and(|n| n >= i) {
+                    return Err(Error::Invalid);
+                }
+                previous = Some(i);
+                let bytes = s.blob()?;
+                sizes[i] += bytes.len();
+                if sizes[i] > 1 << 20 {
+                    return Err(Error::Limit);
+                }
+                if let Some(target) = index(i).filter(|_| keep) {
+                    let row = out.get_mut(target).ok_or(Error::Invalid)?;
+                    if row.present(key) {
+                        return Err(Error::Invalid);
+                    }
+                    if row.blobs.len() >= 256 {
+                        return Err(Error::Limit);
+                    }
+                    // Presence filters and policy checks only need the key.
+                    // Selected fields are always loaded from the backing page.
+                    row.blobs
+                        .insert(key.into(), if copy { bytes.to_vec() } else { Vec::new() });
+                }
+            }
         }
         Ok(())
     }
@@ -573,8 +703,7 @@ impl<'a> Page<'a> {
         }
         Ok(())
     }
-    // Keep projection-only scalar fields borrowed until the winners are known.
-    // Aggregations may depend on additional columns and use the complete path.
+    // Keep projection-only fields borrowed until the winners are known.
     pub(super) fn candidates(
         &self,
         q: &crate::Request,
@@ -597,54 +726,34 @@ impl<'a> Page<'a> {
         self.fill_columns(
             &mut out,
             |i| positions.map_or(Some(i), |p| p.binary_search(&i).ok()),
-            |k| Self::needed(q, weights, k),
+            Columns::Candidates(q, weights),
         )?;
         Ok(out)
-    }
-    pub(super) fn needed(q: &crate::Request, weights: Option<&crate::Weights>, k: &str) -> bool {
-        q.aggregate.is_some()
-            || q.facets.contains(k)
-            || Self::needs(&q.filter, k)
-            || weights.is_some_and(|w| w.fields.contains_key(k))
-            || q.vector.as_ref().is_some_and(|v| v.field == k)
-    }
-    fn fill(
-        &self,
-        out: &mut [Record],
-        index: impl Fn(usize) -> Option<usize>,
-    ) -> Result<(), Error> {
-        self.fill_columns(out, index, |_| true)
     }
     fn fill_columns(
         &self,
         out: &mut [Record],
         index: impl Fn(usize) -> Option<usize>,
-        needed: impl Fn(&str) -> bool,
+        columns: Columns<'_>,
     ) -> Result<(), Error> {
-        Self::decode_columns(
-            self.tail,
-            self.rows.len(),
-            self.terms.is_some(),
-            out,
-            index,
-            needed,
-        )
+        Self::decode_columns(self.tail, self.rows.len(), self.format, out, index, columns)
     }
     fn decode_columns(
         mut s: Input<'_>,
         count: usize,
-        modern: bool,
+        format: Format,
         out: &mut [Record],
         index: impl Fn(usize) -> Option<usize>,
-        needed: impl Fn(&str) -> bool,
+        columns: Columns<'_>,
     ) -> Result<(), Error> {
+        let modern = format >= Format::Irb3;
         for numeric in [false, true] {
             for _ in 0..s.size()? {
                 let k = s.text()?;
                 if k.len() > 256 {
                     return Err(Error::Limit);
                 }
-                let keep = needed(k);
+                let keep = columns.needed(k);
                 for _ in 0..s.size()? {
                     let i = s.size()?;
                     if i >= count {
@@ -694,7 +803,13 @@ impl<'a> Page<'a> {
             }
         }
         if modern {
-            Self::read_vectors(count, needed, &mut s, out, index)?;
+            Self::read_vectors(count, |k| columns.needed(k), &mut s, out, &index)?;
+        }
+        if format == Format::Irb6 {
+            Self::read_blobs(count, columns, &mut s, out, index)?;
+            for row in out {
+                row.validate_arrays()?;
+            }
         }
         if !s.0.is_empty() {
             return Err(Error::Invalid);
@@ -729,10 +844,114 @@ mod tests {
         assert_eq!(rows[0].numbers["line"], 11);
         assert!(rows[0].vectors.is_empty());
         assert!(!rows[0].fields.contains_key("payload"));
-        let full = page.materialise_selected(&[0]).expect("winner");
+        let full = page
+            .materialise_selected(&[0], Columns::All)
+            .expect("winner");
         assert_eq!(full[0].fields["payload"], r.fields["payload"]);
         assert_eq!(full[0].vectors, r.vectors);
     }
+    #[test]
+    fn irb6_wire_vector_and_irb5_compatibility() -> Result<(), Error> {
+        let mut row = Record::new("n", "a", "");
+        let mut expected = b"IRB5\x01\0\0\0\x01\0\0\0n\x01\0\0\0a".to_vec();
+        // Empty text, timestamp, postings, fragments, dictionary, scalar
+        // columns, JSON extensions and vector count.
+        expected.extend([0; 40]);
+        assert_eq!(encode(&[&row])?.as_slice(), expected);
+        row.blobs.insert("b".into(), vec![0, 255, 128]);
+        expected[..4].copy_from_slice(b"IRB6");
+        expected.extend([
+            1, 0, 0, 0, 1, 0, 0, 0, b'b', 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 255, 128,
+        ]);
+        assert_eq!(encode(&[&row])?.as_slice(), expected);
+        assert_eq!(Page::open(&expected, 1)?.records()?[0].blobs, row.blobs);
+        for len in 0..expected.len() {
+            assert!(
+                Page::open(&expected[..len], 1)
+                    .and_then(|p| p.records())
+                    .is_err()
+            );
+        }
+        expected[..4].copy_from_slice(b"IRB5");
+        assert!(Page::open(&expected, 1)?.records().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn irb6_sparse_columns_are_loaded_on_demand() -> Result<(), Error> {
+        let mut a = Record::new("n", "a", "first");
+        let b = Record::new("n", "b", "second");
+        let mut c = Record::new("n", "c", "third");
+        a.blobs.insert("payload".into(), vec![]);
+        c.blobs.insert("payload".into(), vec![0xfe; 8192]);
+        c.blobs.insert("other".into(), vec![0xff; 32]);
+        c.vectors.insert("vec".into(), vec![1., 2.]);
+        let data = encode(&[&a, &b, &c])?;
+        let page = Page::open(&data, 3)?;
+        let rows = page.records()?;
+        assert_eq!(rows[0].blobs, a.blobs);
+        assert!(rows[1].blobs.is_empty());
+        assert_eq!(rows[2].blobs, c.blobs);
+        let mut visited = vec![];
+        page.column("vec", |i, vector| {
+            assert_eq!(vector, [1., 2.]);
+            visited.push(i);
+            Ok(())
+        })?;
+        assert_eq!(visited, [2]);
+        let mut q = crate::Request::literal("third");
+        q.select.insert("payload".into());
+        assert!(page.candidates(&q, Some(&[2]), None)?[0].blobs.is_empty());
+        q.filter = crate::Filter::Exists("payload".into());
+        let candidates = page.candidates(&q, None, None)?;
+        assert!(q.filter.accepts(&candidates[0]));
+        assert!(!q.filter.accepts(&candidates[1]));
+        assert!(q.filter.accepts(&candidates[2]));
+        assert_eq!(candidates[2].blobs["payload"], Vec::<u8>::new());
+        let index = page.index(&data)?;
+        let projected = index.selected(&data, 0..3, Some(("n", "c")), Columns::Projection(&q))?;
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].blobs["payload"], c.blobs["payload"]);
+        assert_eq!(projected[0].blobs["other"], Vec::<u8>::new());
+        let attrs = page.attributes(Some(2), Columns::Projection(&q))?;
+        assert_eq!(attrs[0].blobs, projected[0].blobs);
+        Ok(())
+    }
+
+    #[test]
+    fn irb6_rejects_invalid_sparse_columns() -> Result<(), Error> {
+        let mut a = Record::new("n", "a", "");
+        a.fields.insert("x".into(), "text".into());
+        let b = Record::new("n", "b", "");
+        let mut buf = encode(&[&a, &b])?;
+        buf[..4].copy_from_slice(b"IRB6");
+        let prefix = buf.len();
+        let mut invalid = |fields: &[(&str, &[usize])]| -> Result<(), Error> {
+            buf.truncate(prefix);
+            put(&mut buf, fields.len())?;
+            for (key, rows) in fields {
+                string(&mut buf, key)?;
+                put(&mut buf, rows.len())?;
+                for &i in *rows {
+                    put(&mut buf, i)?;
+                    put(&mut buf, 0)?;
+                }
+            }
+            assert!(Page::open(&buf, 2)?.records().is_err());
+            Ok(())
+        };
+        invalid(&[])?;
+        for key in ["", "text", "time", "x"] {
+            invalid(&[(key, &[0])])?;
+        }
+        for ordinals in [&[][..], &[0, 0], &[1, 0], &[2]] {
+            invalid(&[("b", ordinals)])?;
+        }
+        invalid(&[("b", &[0]), ("b", &[1])])?;
+        invalid(&[("b", &[0]), ("a", &[1])])?;
+        Ok(())
+    }
+
     #[test]
     fn shared_trigrams_match_full_page_scan() {
         let mut texts = vec!["unrelated"; 257];
@@ -810,7 +1029,7 @@ mod tests {
                 let mut changed = original.clone();
                 changed[n] ^= 1 << bit;
                 if let Ok(page) = Page::open(&changed, 1) {
-                    let _ = page.attributes(Some(0));
+                    let _ = page.attributes(Some(0), Columns::All);
                     let _ = page.records();
                 }
             }

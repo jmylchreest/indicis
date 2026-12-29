@@ -62,6 +62,9 @@ pub struct Record {
     /// Integer metrics, timestamps and durations.
     #[serde(default)]
     pub numbers: Map<String, i64>,
+    /// Opaque stored attributes returned only by explicit projection.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub blobs: Map<String, Vec<u8>>,
     /// Named caller-generated embeddings.
     #[serde(default)]
     pub vectors: Map<String, Vec<f32>>,
@@ -104,6 +107,9 @@ impl Record {
 impl Drop for Record {
     fn drop(&mut self) {
         self.text.zeroize();
+        for v in self.blobs.values_mut() {
+            v.zeroize();
+        }
         for v in self.tags.values_mut() {
             v.zeroize();
         }
@@ -760,6 +766,8 @@ pub enum Kind {
     Timestamp,
     /// Nonnegative elapsed time.
     Duration,
+    /// Opaque bytes with no text or numeric interpretation.
+    Bytes,
     /// Fixed embedding dimensions.
     Vector(usize),
 }
@@ -774,6 +782,7 @@ impl Schema {
     fn accepts(&self, r: &Record) -> bool {
         r.tags.keys().all(|k| matches!(self.fields.get(k), Some(Kind::Keywords))) &&
         r.metrics.keys().all(|k| matches!(self.fields.get(k), Some(Kind::Integers))) &&
+        r.blobs.keys().all(|k| matches!(self.fields.get(k), Some(Kind::Bytes))) &&
         r.nulls.iter().all(|k|self.fields.contains_key(k)) &&
         r.fields.keys().all(|name|matches!(self.fields.get(name),Some(Kind::Text|Kind::Keyword|Kind::Path)))&&
  r.numbers.iter().all(|(name,n)|match self.fields.get(name){Some(Kind::Integer|Kind::Timestamp)=>true,Some(Kind::Duration)=>*n>=0,_=>false})&&
@@ -1006,6 +1015,10 @@ fn estimated_size(r: &Record) -> usize {
         .iter()
         .map(|(k, v)| 16 + k.len() + v.len())
         .sum::<usize>()
+        + r.blobs
+            .iter()
+            .map(|(k, v)| 16 + k.len() + v.len())
+            .sum::<usize>()
         + r.numbers.keys().map(|k| 20 + k.len()).sum::<usize>()
         + r.tags
             .iter()

@@ -53,7 +53,7 @@ pub enum GroupPolicy {
 pub struct GroupOptions {
     /// Maximum submissions per group (1..=65536).
     pub requests: usize,
-    /// Sum of JSON edit sizes before merging (1..=63 MiB).
+    /// Sum of encoded edit sizes before merging (1..=63 MiB).
     pub bytes: usize,
     /// Maximum batching delay once the worker is free (up to 60 seconds).
     pub delay: Duration,
@@ -389,17 +389,10 @@ impl GroupWriter {
             return Err(Error::Invalid);
         }
         super::validate_edits(&self.weights, &changes, &|| false)?;
-        let mut size = Size(0, self.options.bytes);
-        serde_json::to_writer(&mut size, &changes).map_err(|e| {
-            if e.is_io() {
-                Error::Limit
-            } else {
-                Error::Invalid
-            }
-        })?;
+        let size = super::encoding::changes_size(&changes, self.options.bytes)?;
         let mut q = self.shared.queue.lock().map_err(|_| Error::Unavailable)?;
         let full = |q: &Queue| {
-            q.edits.len() >= self.options.requests || size.0 > self.options.bytes - q.bytes
+            q.edits.len() >= self.options.requests || size > self.options.bytes - q.bytes
         };
         if !timeout.is_zero() && full(&q) && q.error.is_none() {
             // A byte-limited group may never fill exactly. Seal it now.
@@ -420,7 +413,7 @@ impl GroupWriter {
         }
         q.accepted = q.accepted.checked_add(1).ok_or(Error::Limit)?;
         let (tx, rx) = mpsc::channel();
-        q.bytes += size.0;
+        q.bytes += size;
         q.peak_queue_bytes = q.peak_queue_bytes.max(q.bytes);
         q.peak_backlog = q.peak_backlog.max(q.accepted - q.published);
         q.enqueued.get_or_insert_with(std::time::Instant::now);
@@ -465,20 +458,6 @@ impl Drop for GroupWriter {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-    }
-}
-
-struct Size(usize, usize);
-impl std::io::Write for Size {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if b.len() > self.1 - self.0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        self.0 += b.len();
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -829,6 +808,74 @@ mod tests {
         assert_eq!(store.latest_generation()?, 2);
         std::fs::write(p.join(&sibling.name), saved.as_slice()).expect("restore");
         assert_eq!(recover_ranges(p, || false), Ok(3));
+        Ok(())
+    }
+
+    #[test]
+    fn asynchronous_admission_and_inline_promotion_preserve_bytes() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let tmp = tempfile::tempdir().expect("scratch");
+        let p = dir.path();
+        import_stream_with_leaf_rows(
+            p,
+            Weights::default(),
+            [Ok(Record::new("n", "1", "old"))],
+            tmp.path(),
+            16,
+            || false,
+        )?;
+        let change = |id: &str, n: usize| {
+            let mut row = Record::new("n", id, "value");
+            row.blobs.insert("data".into(), vec![255; n]);
+            Changes {
+                records: vec![row],
+                delete: vec![],
+            }
+        };
+        let size = 40 << 10;
+        let bytes = super::super::encoding::changes_size(&change("1", size), 41 << 10)?;
+        let options = GroupOptions {
+            requests: 1,
+            bytes,
+            delay: Duration::ZERO,
+            policy: GroupPolicy::AsyncCheckpointed {
+                batches: 2,
+                bytes: bytes * 2,
+                interval: Duration::from_secs(30),
+            },
+        };
+        let writer = GroupWriter::open_adaptive(
+            p,
+            1,
+            options,
+            true,
+            CheckpointLayout {
+                packed: true,
+                parallel: false,
+            },
+        )?;
+        assert_eq!(writer.commit(change("1", size + 1)), Err(Error::Limit));
+        for id in ["1", "2", "3", "4"] {
+            writer.commit(change(id, size))?;
+        }
+        assert_eq!(writer.flush()?, 3);
+        let stats = writer.stats();
+        assert_eq!(stats.peak_queue_bytes, bytes);
+        assert_eq!(stats.journal_promotions, 2);
+        drop(writer);
+        assert_eq!(recover_ranges(p, || false)?, 3);
+        let mut db = crate::Database::open(FileStore::open(p)?, crate::Options::default())?;
+        assert_eq!(
+            db.walk_records(
+                3,
+                || false,
+                |r| {
+                    assert_eq!(r.blobs["data"], vec![255; size]);
+                    Ok(())
+                }
+            )?,
+            4
+        );
         Ok(())
     }
 }

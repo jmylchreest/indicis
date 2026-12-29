@@ -1,5 +1,6 @@
 //! Version four keeps only the first five routing bits in the commit.
 //! The incremental writer never expands the complete tree.
+mod encoding;
 mod group;
 pub(super) use group::Monitor;
 pub use group::*;
@@ -1171,12 +1172,7 @@ fn decode_inline(bytes: &[u8], binding: &[u8; 32]) -> Result<Changes, Error> {
     if Sha256::digest(payload)[..] != *digest {
         return Err(Error::Invalid);
     }
-    let (base, changes): ([u8; 32], Changes) =
-        serde_json::from_slice(payload).map_err(|_| Error::Invalid)?;
-    if *binding != base {
-        return Err(Error::Expired);
-    }
-    Ok(changes)
+    encoding::read_changes(payload, Some(binding))
 }
 
 /// Point-in-time writer view. Contains unrestricted plaintext edits.
@@ -1336,13 +1332,7 @@ fn write_log(
     cancel: &dyn Fn() -> bool,
 ) -> Result<usize, Error> {
     let mut bytes = Zeroizing::new(vec![0; 32]);
-    serde_json::to_writer(LogBuffer(&mut bytes), &(base, changes)).map_err(|e| {
-        if e.is_io() {
-            Error::Limit
-        } else {
-            Error::Invalid
-        }
-    })?;
+    encoding::write_changes(LogBuffer(&mut bytes), changes, Some(&base))?;
     let digest = Sha256::digest(&bytes[32..]);
     bytes[..32].copy_from_slice(&digest);
     if cancel() {

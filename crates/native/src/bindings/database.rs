@@ -83,6 +83,8 @@ pub(super) enum Action {
         id: u64,
     },
     WalkRecords {
+        #[serde(default)]
+        frames: bool,
         path: String,
         expected: u64,
     },
@@ -344,6 +346,11 @@ pub(super) enum Action {
         #[serde(default)]
         records: Vec<Record>,
     },
+    LookupBytes {
+        id: u64,
+        keys: Vec<indicis::Key>,
+        fields: Vec<String>,
+    },
     LookupStrings {
         id: u64,
         keys: Vec<indicis::Key>,
@@ -427,6 +434,27 @@ pub(super) enum Action {
         revision: u64,
         changes: Changes,
     },
+}
+
+impl Action {
+    pub(super) fn records_mut(&mut self) -> Result<&mut [Record], Error> {
+        match self {
+            Self::Host { records, .. } => Ok(records),
+            Self::GroupTrySubmit { changes, .. }
+            | Self::GroupSubmitWait { changes, .. }
+            | Self::GroupSubmit { changes, .. }
+            | Self::ExtendRanges { changes, .. }
+            | Self::LogRanges { changes, .. }
+            | Self::JournalRanges { changes, .. }
+            | Self::CommitRanges { changes, .. }
+            | Self::CommitIndexed { changes, .. }
+            | Self::CommitSplit { changes, .. }
+            | Self::AppendRanges { changes, .. }
+            | Self::Commit { changes, .. }
+            | Self::Publish { changes, .. } => Ok(&mut changes.records),
+            _ => Err(Error::Invalid),
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Copy)]
@@ -613,7 +641,7 @@ impl State {
         if self.db.is_some() || self.pin.is_some() {
             return Err(Error::Invalid);
         }
-        let encoded = Zeroizing::new(serde_json::to_vec(&changes).map_err(|_| Error::Invalid)?);
+        let encoded = changes.encode_frame()?;
         if revision == self.stats.revision
             && self
                 .replay
@@ -796,7 +824,7 @@ fn open_paged(
     store(host, Object::Paged(Box::new(Mutex::new(Some(reader)))))
 }
 
-fn walk_records(host: &Host, path: &str, expected: u64) -> Result<(), Error> {
+fn walk_records(host: &Host, path: &str, expected: u64, frames: bool) -> Result<(), Error> {
     let store = match FileStore::open(path) {
         Err(Error::Cancelled) => return failure(host, "busy"),
         other => other?,
@@ -818,7 +846,11 @@ fn walk_records(host: &Host, path: &str, expected: u64) -> Result<(), Error> {
         expected,
         || cancelled(host),
         |row| {
-            serde_json::to_writer(&mut *buffer, row).map_err(|_| Error::Invalid)?;
+            if frames && !row.blobs.is_empty() {
+                buffer.extend_from_slice(&row.encode_frame()?);
+            } else {
+                serde_json::to_writer(&mut *buffer, row).map_err(|_| Error::Invalid)?;
+            }
             buffer.push(b'\n');
             if buffer.len() >= 512 << 10 {
                 flush(&mut buffer)?;
@@ -835,7 +867,11 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
         return Err(Error::Cancelled);
     }
     match action {
-        Action::WalkRecords { path, expected } => walk_records(host, &path, expected),
+        Action::WalkRecords {
+            path,
+            expected,
+            frames,
+        } => walk_records(host, &path, expected, frames),
         Action::SearchPacked {
             size,
             generation,
@@ -1263,6 +1299,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::AttachShards { id, .. }
         | Action::AttachSecondary { id, .. }
         | Action::LookupStrings { id, .. }
+        | Action::LookupBytes { id, .. }
         | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
         | Action::ReadDiagnostics { id, .. }
@@ -1399,8 +1436,9 @@ fn string(bytes: &mut Vec<u8>, s: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn send_strings(
+fn send_projection(
     host: &Host,
+    binary: bool,
     generation: u64,
     fields: &[String],
     values: &[Option<indicis::Projection>],
@@ -1408,7 +1446,8 @@ fn send_strings(
     let [field] = fields else {
         return Err(Error::Invalid);
     };
-    let mut bytes = Zeroizing::new(b"ISTR1".to_vec());
+    let magic = if binary { b"IBYT1" } else { b"ISTR1" };
+    let mut bytes = Zeroizing::new(magic.to_vec());
     bytes.extend(generation.to_le_bytes());
     length(&mut bytes, values.len())?;
     for (i, item) in values.iter().enumerate() {
@@ -1419,7 +1458,12 @@ fn send_strings(
             match row.get(field) {
                 None => bytes.push(1),
                 Some(indicis::Value::Null) => bytes.push(2),
-                Some(indicis::Value::Text(text)) => {
+                Some(indicis::Value::Bytes(data)) if binary => {
+                    bytes.push(3);
+                    length(&mut bytes, data.len())?;
+                    bytes.extend_from_slice(data);
+                }
+                Some(indicis::Value::Text(text)) if !binary => {
                     bytes.push(3);
                     string(&mut bytes, text)?;
                 }
@@ -1587,8 +1631,19 @@ fn unified(
     }
 }
 
+impl Stats {
+    const fn generation(generation: u64) -> Self {
+        Self {
+            generation,
+            revision: 0,
+            chunks_reused: 0,
+        }
+    }
+}
+
 fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) -> Result<(), Error> {
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
+    let binary = matches!(action, Action::LookupBytes { .. });
     let strings = matches!(action, Action::LookupStrings { .. });
     match action {
         Action::Stats { .. } => {
@@ -1605,11 +1660,7 @@ fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) ->
         Action::Refresh { .. } => {
             let generation = reader.refresh()?;
             drop(guard);
-            host.reply(&Stats {
-                generation,
-                revision: 0,
-                chunks_reused: 0,
-            })
+            host.reply(&Stats::generation(generation))
         }
         Action::PageCache { trim, .. } => {
             if cancelled(host) {
@@ -1643,12 +1694,14 @@ fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) ->
             drop(guard);
             host.reply(&generation)
         }
-        Action::LookupStrings { keys, fields, .. } | Action::LookupMany { keys, fields, .. } => {
+        Action::LookupBytes { keys, fields, .. }
+        | Action::LookupStrings { keys, fields, .. }
+        | Action::LookupMany { keys, fields, .. } => {
             let values = reader.lookup_many_until(&keys, &fields, || cancelled(host))?;
             let generation = reader.generation();
             drop(guard);
-            if strings {
-                send_strings(host, generation, &fields, &values)
+            if strings || binary {
+                send_projection(host, binary, generation, &fields, &values)
             } else {
                 send_search(host, &BatchReply { generation, values })
             }
@@ -1675,15 +1728,7 @@ fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) ->
             let result = reader.search_until(&query, || cancelled(host))?;
             drop(guard);
             let generation = result.generation;
-            reply(
-                host,
-                result,
-                Stats {
-                    generation,
-                    revision: 0,
-                    chunks_reused: 0,
-                },
-            )
+            reply(host, result, Stats::generation(generation))
         }
         _ => Err(Error::Invalid),
     }

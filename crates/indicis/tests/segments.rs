@@ -920,3 +920,22 @@ fn rotate_large_timeline() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn compact_preserves_opaque_attributes() -> Result<(), Error> {
+    let mut row = Record::new("n", "id", "searchable");
+    row.blobs.insert("raw".into(), vec![0, 255, 10]);
+    let segment = Segment::build([row], [])?;
+    let mut before = Vec::new();
+    segment.write_to(&mut before)?;
+    let mut layers = Segments::default();
+    layers.append(Segment::read_from(before.as_slice())?)?;
+    layers.compact()?;
+    let mut after = Vec::new();
+    layers
+        .single()
+        .ok_or(Error::Invalid)?
+        .write_to(&mut after)?;
+    assert_eq!(after, before);
+    Ok(())
+}

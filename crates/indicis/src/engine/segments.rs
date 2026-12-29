@@ -118,6 +118,7 @@ impl Segment {
             let time = r.time;
             let extra = if r.tags.is_empty()
                 && r.metrics.is_empty()
+                && r.blobs.is_empty()
                 && r.nulls.is_empty()
                 && r.fields.is_empty()
                 && r.numbers.is_empty()
@@ -394,6 +395,7 @@ impl Layer {
                     record.fields.clone_from(&extra.fields);
                     record.tags.clone_from(&extra.tags);
                     record.metrics.clone_from(&extra.metrics);
+                    record.blobs.clone_from(&extra.blobs);
                     record.nulls.clone_from(&extra.nulls);
                     record.numbers.clone_from(&extra.numbers);
                     record.vectors.clone_from(&extra.vectors);

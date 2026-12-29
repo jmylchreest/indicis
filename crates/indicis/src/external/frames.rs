@@ -110,13 +110,18 @@ pub struct Frames<'a> {
     buffer: Vec<Frame>,
     bytes: usize,
     max_payload: u64,
+    limit: usize,
     levels: Vec<Vec<Spill>>,
 }
 
 impl<'a> Frames<'a> {
     pub(crate) const fn new(dir: &'a Path, cancel: &'a dyn Fn() -> bool) -> Self {
+        Self::bounded(dir, cancel, BUFFER)
+    }
+    pub(crate) const fn bounded(dir: &'a Path, cancel: &'a dyn Fn() -> bool, limit: usize) -> Self {
         Self {
             dir,
+            limit,
             cancel,
             buffer: Vec::new(),
             bytes: 0,
@@ -126,12 +131,12 @@ impl<'a> Frames<'a> {
     }
 
     pub(crate) fn push(&mut self, bits: u64, seq: u64, row: &Record) -> Result<(), Error> {
-        let data = Zeroizing::new(serde_json::to_vec(row).map_err(|_| Error::Invalid)?);
+        let data = row.encode_frame()?;
         let key = (bits, row.namespace.clone(), row.id.clone(), Reverse(seq));
         self.max_payload = self.max_payload.max(data.len() as u64);
         self.bytes += size_of::<Frame>() + key.1.len() + key.2.len() + data.capacity();
         self.buffer.push((key, data));
-        if self.bytes >= BUFFER {
+        if self.bytes >= self.limit {
             self.flush()?;
         }
         Ok(())
@@ -189,6 +194,25 @@ impl<'a> Frames<'a> {
         Ok(file)
     }
 
+    // Repacking sees unique keys and can keep an entire small range off disk.
+    pub(crate) fn ordered_unique(
+        mut self,
+    ) -> Result<impl Iterator<Item = Result<(u64, Record), Error>> + 'a, Error> {
+        let mut memory = Vec::new();
+        if self.levels.is_empty() {
+            memory = std::mem::take(&mut self.buffer);
+            memory.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        let cancel = self.cancel;
+        let rows = memory.into_iter().map(move |((bits, ..), bytes)| {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            Ok((bits.reverse_bits(), Record::decode_frame(&bytes)?))
+        });
+        Ok(rows.chain(self.finish()?))
+    }
+
     pub(crate) fn finish(
         mut self,
     ) -> Result<impl Iterator<Item = Result<(u64, Record), Error>> + 'a, Error> {
@@ -228,8 +252,7 @@ impl<'a> Frames<'a> {
                 }
                 payload.clear();
                 runs.transfer(slot, len, &mut *payload)?;
-                let row: Record =
-                    serde_json::from_slice(&payload).map_err(|_| Error::Unavailable)?;
+                let row = Record::decode_frame(&payload).map_err(|_| Error::Unavailable)?;
                 if row.namespace != key.0 || row.id != key.1 {
                     return Err(Error::Unavailable);
                 }

@@ -1,5 +1,5 @@
 //! Read a committed generation without constructing a resident view.
-use super::super::binary::RowIndex;
+use super::super::binary::{Columns, RowIndex};
 use super::super::postings::{PostingSegment, weighted};
 use super::super::{Block, Bytes, Options, ranges, read_block};
 use super::{
@@ -267,11 +267,14 @@ impl Pages {
                 .filter(|p| Arc::ptr_eq(&p.data.bytes, &data.bytes))
                 .and_then(|p| p.hints.as_ref())
         {
+            let columns = if complete {
+                Columns::All
+            } else {
+                Columns::Candidates(q, Some(weights))
+            };
             return hints
                 .index
-                .selected(&data.bytes, ids.iter().copied(), None, |key| {
-                    complete || Page::needed(q, Some(weights), key)
-                });
+                .selected(&data.bytes, ids.iter().copied(), None, columns);
         }
         let page = data.open(block.count)?;
         if positions.is_some() {
@@ -280,7 +283,7 @@ impl Pages {
         if !complete {
             page.candidates(q, positions, Some(weights))
         } else if let Some(ids) = positions {
-            page.materialise_selected(ids)
+            page.materialise_selected(ids, Columns::All)
         } else {
             page.materialise()
         }
@@ -291,6 +294,7 @@ impl Pages {
         bytes: &Bytes,
         point: Option<(&str, &str)>,
         targets: &Map<(&str, &str), Vec<usize>>,
+        q: &Request,
     ) -> Result<Vec<crate::Record>, Error> {
         let cached = self
             .blocks
@@ -311,7 +315,7 @@ impl Pages {
                     .enumerate()
                     .filter_map(|(i, &t)| (t == tag).then_some(i)),
                 Some(target),
-                |_| true,
+                Columns::Projection(q),
             );
         }
         let page = Page::open(bytes, block.count)?;
@@ -327,7 +331,7 @@ impl Pages {
         if selected.is_empty() {
             return Ok(Vec::new());
         }
-        page.materialise_selected(&selected)
+        page.materialise_selected(&selected, Columns::Projection(q))
     }
     fn load_rows(
         &mut self,
@@ -404,7 +408,7 @@ impl Pages {
             } else {
                 &combined
             };
-            let records = page.materialise_selected(ids)?;
+            let records = page.materialise_selected(ids, Columns::All)?;
             let refs = records.iter().collect::<Vec<_>>();
             if let Ok(mut small) = super::super::binary::encode(&refs)
                 && small.len() + std::mem::size_of_val(ids) < bytes.len() / 2
@@ -1947,7 +1951,7 @@ impl Matches<'_> {
             let data = pages.load_rows(store, block, Some(&ids))?;
             let page = data.open(block.count)?;
             let records = if q.highlight {
-                Some(page.materialise()?)
+                Some(page.candidates(q, None, Some(w))?)
             } else {
                 None
             };
@@ -2076,6 +2080,7 @@ impl<S: Storage> PagedReader<S> {
                         &bytes,
                         point.filter(|_| block.count < leaf_rows),
                         &targets,
+                        batch.q,
                     )? {
                         root.weights.check_record(&record)?;
                         let indices = targets

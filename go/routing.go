@@ -111,7 +111,7 @@ func runRanges(ctx context.Context, action, path string, expected uint64, change
 	if path == "" || !utf8.ValidString(path) || (expected == 0 && action != "recover_ranges") || !changes.validText() {
 		return 0, ErrInvalid
 	}
-	n, _, err := native.ApplyRanges(ctx, action, path, expected, changes, nil, 0, 0)
+	n, _, err := native.ApplyRanges(ctx, action, path, expected, changes.frame(), nil, 0, 0)
 	return n, err
 }
 

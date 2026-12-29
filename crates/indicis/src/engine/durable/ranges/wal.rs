@@ -145,13 +145,7 @@ pub(super) fn append_locked(
         return Err(Error::Limit);
     }
     let mut payload = Zeroizing::new(Vec::new());
-    serde_json::to_writer(LogBuffer(&mut payload), changes).map_err(|e| {
-        if e.is_io() {
-            Error::Limit
-        } else {
-            Error::Invalid
-        }
-    })?;
+    super::encoding::write_changes(LogBuffer(&mut payload), changes, None)?;
     bytes = bytes
         .checked_add(payload.len() as u64)
         .filter(|&n| n <= budget.bytes)
@@ -232,7 +226,7 @@ pub(super) fn replay_from(
         if Sha256::digest(raw.as_slice()).as_slice() != id {
             return Err(Error::Invalid);
         }
-        let batch: Changes = serde_json::from_slice(&raw).map_err(|_| Error::Invalid)?;
+        let batch = super::encoding::read_changes(&raw, None)?;
         for row in batch.records {
             state.insert((row.namespace.clone(), row.id.clone()), Some(row));
         }
@@ -378,6 +372,81 @@ mod tests {
         let replayed = replay_from(&store, LOG, &base, &store.get(LOG)?, &|| false)?;
         assert!(replayed.records.is_empty());
         assert_eq!(replayed.delete[0].id, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_segments_and_inline_updates_survive_reopen() -> Result<(), Error> {
+        use crate::{Weights, extend_ranges, import_stream, pending_edits, recover_ranges};
+        let dir = tempfile::tempdir().expect("store");
+        let tmp = tempfile::tempdir().expect("scratch");
+        let p = dir.path();
+        let edits = |data: &[u8]| {
+            let mut row = crate::Record::new("n", "id", "value");
+            row.blobs.insert("raw".into(), data.to_vec());
+            Changes {
+                records: vec![row],
+                delete: vec![],
+            }
+        };
+        import_stream(
+            p,
+            Weights::default(),
+            [Ok(crate::Record::new("n", "id", "old"))],
+            tmp.path(),
+            || false,
+        )?;
+        let older = edits(&[0, 255]);
+        let newer = edits(&[0, 128, 254]);
+        let text = Changes {
+            records: vec![crate::Record::new("n", "id", "no blob")],
+            delete: vec![],
+        };
+        for (generation, segmented) in [(1, false), (2, true)] {
+            let mut bytes = 0;
+            for batch in [&older, &text, &newer] {
+                if segmented {
+                    bytes += super::super::encoding::changes_size(batch, 4096)? as u64;
+                    let mut budget = WalBudget {
+                        bytes: bytes - 1,
+                        batches: 3,
+                    };
+                    assert!(matches!(
+                        append_ranges(p, generation, batch, budget, || false),
+                        Err(Error::Limit)
+                    ));
+                    budget.bytes = bytes;
+                    assert_eq!(
+                        append_ranges(p, generation, batch, budget, || false)?.bytes,
+                        bytes
+                    );
+                } else {
+                    assert_eq!(
+                        extend_ranges(p, generation, batch, || false)?,
+                        generation + 1
+                    );
+                }
+                let pending = pending_edits(p, generation)?;
+                assert_eq!(
+                    pending.lookup("n", "id").flatten().expect("present").blobs,
+                    batch.records[0].blobs
+                );
+            }
+            assert_eq!(recover_ranges(p, || true), Err(Error::Cancelled));
+            assert_eq!(recover_ranges(p, || false)?, generation + 1);
+            let mut db = Database::open(FileStore::open(p)?, Options::default())?;
+            assert_eq!(
+                db.walk_records(
+                    generation + 1,
+                    || false,
+                    |r| {
+                        assert_eq!(r.blobs, newer.records[0].blobs);
+                        Ok(())
+                    }
+                )?,
+                1
+            );
+        }
         Ok(())
     }
 }
