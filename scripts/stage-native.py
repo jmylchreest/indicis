@@ -11,19 +11,21 @@ import sys
 import tempfile
 import zipfile
 
-from native_release import ORIGIN, PLATFORMS, archives, inspect_archive
+from native_release import ORIGIN, PLATFORMS, archives, inspect_archive, profiles
 
 
 def prepare(source, version, revision, ranked=False):
     manifest = dict(origin=ORIGIN, version=version, engineRevision=revision,
-                    rust="1.97.1", zig="0.17.1", platforms={})
+                    rust="1.97.1", zig="0.17.1")
     for key, directory in [("platforms", source), ("ranked", source / "ranked")]:
         if key == "ranked" and not ranked:
             continue
-        manifest[key] = {p: hashlib.sha256((directory / f"{p}.gz").read_bytes()).hexdigest()
-                         for p in PLATFORMS}
-    for platform, _, path, _ in archives(source, manifest):
-        inspect_archive(platform, path.read_bytes())
+        manifest[key] = {}
+        for platform in PLATFORMS:
+            data = (directory / f"{platform}.gz").read_bytes()
+            inspect_archive(platform, data)
+            manifest[key][platform] = hashlib.sha256(data).hexdigest()
+    profiles(manifest)
     (source / "native-release.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
@@ -37,7 +39,7 @@ def modules(source, version, revision):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise SystemExit(f"archive mismatch for {name}")
-        inspect_archive(platform, data)
+        inspect_archive(platform, data, exports=False)
         meta = dict(platform=platform, version=version, engineRevision=revision,
                     sha256=digest, rust=manifest["rust"], zig=manifest["zig"])
         yield platform, name, {

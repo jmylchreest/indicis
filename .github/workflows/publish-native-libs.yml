@@ -63,6 +63,7 @@ jobs:
           INDICIS_RANKED_MODULES=1 ./scripts/package-purego
       - name: Generate native-release.json
         run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
           python3 scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" --prepare --ranked
           cat "$RUNNER_TEMP/out/native-release.json"
           sha256sum "$RUNNER_TEMP/out/native-release.json"

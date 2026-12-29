@@ -36,6 +36,45 @@ class ReleaseChecks(unittest.TestCase):
                                         env={"EXPECTED": expected, "RUNNER_TEMP": directory})
                 self.assertEqual(result.returncode == 0, expected == digest)
 
+    def test_ranked_default_output(self):
+        import os
+        import shutil
+        with tempfile.TemporaryDirectory() as directory:
+            scripts = Path(directory, "scripts")
+            scripts.mkdir()
+            shutil.copy("scripts/package-purego", scripts)
+            for name, command in [
+                ("rustc", "echo rustc 1.97.1"),
+                ("zig", "echo 0.17.1"),
+                ("build-purego", 'echo "$INDICIS_RANKED_CODECS $INDICIS_LIB_DIR"'),
+            ]:
+                path = scripts / name
+                path.write_text("#!/bin/sh\n" + command + "\n")
+                path.chmod(0o700)
+            env = {"PATH": str(scripts) + os.pathsep + os.environ["PATH"], "INDICIS_RANKED_MODULES": "1"}
+            package = [str(scripts / "package-purego")]
+            paths = subprocess.check_output(package, env=env, text=True).splitlines()
+            self.assertEqual(paths, ["0 go/internal/native/lib", "1 go/internal/native/lib/ranked"] * 5)
+            bad = subprocess.run(package, env=dict(env, INDICIS_RANKED_MODULES="2"), capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertFalse(bad.stdout)
+
+    def test_symbol_strings_are_not_exports(self):
+        import gzip
+        # A valid header and four names in the image used to pass, even
+        # when the legacy entry point was absent from the dynamic table.
+        elf = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00"
+        names = b"indicis_batch_v1 indicis_call_v1 indicis_resident_v1 indicis_resident_v2"
+        data = gzip.compress(elf + names)
+        table = b"000 T indicis_batch_v1\n001 T indicis_call_v1\n002 T indicis_resident_v2\n"
+        with patch.object(subprocess, "check_output", return_value=table + b"003 T indicis_resident_v10\n"):
+            with self.assertRaisesRegex(SystemExit, "missing native exports.*indicis_resident_v1"):
+                stage["inspect_archive"]("linux_amd64", data)
+        with patch.object(subprocess, "check_output", side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(SystemExit, "cannot inspect.*llvm-nm"):
+                stage["inspect_archive"]("linux_amd64", data)
+            stage["inspect_archive"]("linux_amd64", data, exports=False)
+
     def test_placeholder_rejected(self):
         import gzip
         with tempfile.TemporaryDirectory() as directory:
@@ -46,7 +85,7 @@ class ReleaseChecks(unittest.TestCase):
                 stage["prepare"](root, "v0.3.0-rc.7", "a" * 40)
             self.assertFalse((root / "native-release.json").exists())
 
-    @patch.dict(stage["prepare"].__globals__, inspect_archive=lambda *_: None)
+    @patch.dict(stage["prepare"].__globals__, inspect_archive=lambda *_, **kw: None)
     def test_archive_mismatch(self):
         import json
         version = "v0.3.0-rc.3"
@@ -87,7 +126,7 @@ class ReleaseChecks(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "windows_amd64"):
                     stage["install"](root, version, revision, dest)
 
-    @patch.dict(stage["prepare"].__globals__, inspect_archive=lambda *_: None)
+    @patch.dict(stage["prepare"].__globals__, inspect_archive=lambda *_, **kw: None)
     def test_ranked_profiles(self):
         import json
         with tempfile.TemporaryDirectory() as directory:

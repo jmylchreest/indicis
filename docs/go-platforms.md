@@ -14,14 +14,18 @@ gitignored `go/go.work` referencing the local platform module.
 The release job verifies each selected profile and `scripts/package-purego --check`
 compares a fresh build against `native-release.json`.
 
-| GOOS | GOARCH | CI links Go consumer tests | CI runs native queries with CGO disabled |
+| GOOS | GOARCH | CI links Go consumer tests | Release gate runs native queries with CGO disabled |
 | --- | --- | --- | --- |
 | linux (glibc) | amd64 | Yes | Yes |
 | linux (glibc) | arm64 | Yes | Yes |
-| darwin | amd64 | Yes | Yes |
-| darwin | arm64 | Yes | Yes |
+| darwin | amd64 | Yes | No |
+| darwin | arm64 | Yes | No |
 | windows | amd64 | Yes | Yes |
 | windows | arm64 | Yes | No DLL shipped, host fallback only |
+
+The release job checks both macOS architectures by inspecting their native
+exports. The separate macOS CI job is best effort. Exercise the packaged
+libraries on your target Mac before deploying.
 
 The release linker and native execution jobs cover Windows amd64 only.
 Windows arm64 builds omit the native bridge. CI exercises the same fallback
@@ -91,8 +95,11 @@ if !slices.Contains(caps, "lz4") || !slices.Contains(caps, "gzip") {
   preference alone does not make a mixed store compatible with minimal
   readers. In Rust, select the same codec with `Options.compression`.
 * For a conversion, use a reader supporting every stored codec, set the
-  target policy and force compaction of the live buckets. Rebuild dependent
-  postings and verify the complete snapshot with the intended reader.
+  target policy and force compaction with budgets covering all live buckets
+  and their rewritten bytes in one pass. Repeating a small forced job can
+  select the same buckets again. If the full pass would exceed your budget,
+  rebuild into a separate store. Rebuild dependent postings and verify the
+  complete snapshot with the intended reader.
   Keep a verified copy of the previous generation until verification and
   reader cutover finish. To roll back, use a compatible tool to republish
   that retained generation or restore its copy. Keep readers for all retained
@@ -151,6 +158,10 @@ actual lib.gz files and the fresh builds for both profiles must match
 the recorded digests. Linux amd64 and arm64 and Windows amd64 run the feature suite
 with GOWORK off. A failed job blocks both publication paths. Keep the
 development pins separate from local test builds.
+
+When preparing a manifest, the release builder uses LLVM to check the
+four exported ABI symbols on each target. Put `llvm-nm`, `llvm-objdump` and
+`llvm-readobj` on the builder's PATH. Consumers only need the Go toolchain.
 
 Before publishing native modules, run the native library workflow in
 dry-run mode on the candidate branch. It stages both sets of five modules

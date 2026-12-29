@@ -405,6 +405,54 @@ fn codec_migration() {
     assert_eq!(db.verify().expect("verify"), 2);
 }
 
+#[cfg(feature = "lz4")]
+#[test]
+fn raw_conversion_rewrites_compressed_directories_over_unchanged_blocks() -> Result<(), Error> {
+    for staged in [false, true] {
+        let tmp = tempfile::tempdir().expect("store");
+        let path = tmp.path();
+        let raw = Options {
+            compression: 0,
+            ..Options::default()
+        };
+        let compressed = Options {
+            compression: Options::LZ4,
+            ..raw
+        };
+        let needs_lz4 = |n| {
+            indicis::describe_snapshot(path, n, "codecs", None, || false)
+                .map(|s| s.required.iter().any(|v| v == "lz4"))
+        };
+        drop(Database::import(
+            FileStore::open(path)?,
+            Weights::default(),
+            raw,
+            vec![Record::new("n", "a", "text")],
+        )?);
+        let mut db = Database::open(FileStore::open(path)?, compressed)?;
+        assert_eq!(db.publish_directory(1)?, 2);
+        drop(db);
+        assert!(needs_lz4(2)?);
+        let mut db = Database::open(FileStore::open(path)?, raw)?;
+        let generation = if staged {
+            let budget = indicis::CompactionBudget {
+                buckets: 32,
+                bytes: 1 << 20,
+                force: true,
+            };
+            let job = db.plan_compaction(budget)?.prepare(|_| false)?;
+            db.publish_compaction(job)?
+        } else {
+            db.compact(2)?
+        };
+        assert_eq!(db.verify()?, 1);
+        drop(db);
+        assert!(!needs_lz4(generation)?);
+        assert!(needs_lz4(2)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn index_codec_tracks_successful_generations() {
     let tmp = tempfile::tempdir().expect("dir");
@@ -806,5 +854,35 @@ fn reopened_writer_learns_unchanged_blocks() -> Result<(), Error> {
             .any(|r| r.id == keys[0].id && r.text == "replacement")
     );
     assert!(!rows.iter().any(|r| r.id == keys[2].id));
+    Ok(())
+}
+
+#[cfg(feature = "providers")]
+#[test]
+fn object_adapter_collection_keeps_pinned_generations() -> Result<(), Error> {
+    let tmp = tempfile::tempdir().expect("store");
+    let path = tmp.path();
+    let store = indicis::providers::Objects::new(FileStore::open(path)?);
+    let mut db = Database::import(
+        store,
+        Weights::default(),
+        Options::default(),
+        vec![Record::new("n", "a", "old")],
+    )?;
+    let lease = FileStore::open_readonly(path)?.acquire_lease(1)?;
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("n", "a", "new")],
+            delete: vec![],
+        },
+    )?;
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [1, 2]);
+    indicis::verify_snapshot(path, 1, || false)?;
+    drop(lease);
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [2]);
+    assert_eq!(db.verify()?, 1);
     Ok(())
 }

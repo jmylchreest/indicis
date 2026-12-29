@@ -198,6 +198,15 @@ impl Compaction {
         for slot in self.slots {
             let blocks = self.db.rewrite(slot, Changes::default())?;
             self.db.head.blocks.insert(slot, blocks);
+            if self
+                .db
+                .head
+                .directory
+                .get(&slot)
+                .is_some_and(|entry| entry.codec != Some(self.db.compression()))
+            {
+                self.db.head.directory.remove(&slot);
+            }
             // Compaction may reorder or merge blocks; invalidate bucket postings.
             self.db.head.postings.remove(&slot);
             self.stats.completed += 1;

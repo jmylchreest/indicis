@@ -421,6 +421,7 @@ fn publish_paged(
         }
         if let Some(old) = previous
             && let Some(entry) = old.directory.get(&slot)
+            && m.directory.get(&slot) == Some(entry)
             && old.blocks.get(&slot) == Some(blocks)
         {
             root.directory.insert(slot, entry.clone());
@@ -1273,6 +1274,10 @@ impl<S: Storage> Database<S> {
         for (slot, blocks) in &mut next.blocks {
             *blocks = self.rewrite(*slot, Changes::default())?;
         }
+        // Even identical primary blocks can sit under a directory that
+        // requires a codec the target reader cannot load.
+        next.directory
+            .retain(|_, entry| entry.codec == next.compression);
         next.postings.clear();
         self.summarise(&mut next)?;
         self.advance(next)

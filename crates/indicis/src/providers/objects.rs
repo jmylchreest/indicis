@@ -164,6 +164,15 @@ impl<S: Storage, C: Cache, B: Codec> Storage for Objects<S, C, B> {
             self.inner.create(name, bytes)
         }
     }
+    fn leased_generations(&self) -> Result<Vec<u64>, Error> {
+        self.inner.leased_generations()
+    }
+    fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
+        for name in objects {
+            self.cache.evict(name);
+        }
+        self.inner.retire(generations, objects)
+    }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
         self.cache.evict(name);
         self.inner.remove(name)

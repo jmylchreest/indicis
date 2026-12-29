@@ -17,12 +17,11 @@ case "${1:-}" in
     export INDICIS_LIB_DIR
     INDICIS_RANKED_MODULES=$(python3 -c 'import json;print(int("ranked" in json.load(open("native-release.json"))))') ;;
   '')
-    if [ -n "${INDICIS_LIB_DIR:-}" ]; then
-        mkdir -p "$INDICIS_LIB_DIR"
-        export INDICIS_LIB_DIR
-    else
-        unset INDICIS_LIB_DIR
-    fi ;;
+    export INDICIS_LIB_DIR="${INDICIS_LIB_DIR:-go/internal/native/lib}"
+    case "${INDICIS_RANKED_MODULES:-0}" in
+      0|1) ;;
+      *) echo 'INDICIS_RANKED_MODULES must be 0 or 1' >&2; exit 2 ;;
+    esac ;;
   *) echo 'usage: scripts/package-purego [--check]' >&2; exit 2 ;;
 esac
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \

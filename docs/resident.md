@@ -143,7 +143,9 @@ done
 ### Large full collection readers
 
 A full collection reader checks the sum of decoded input block sizes at
-open and refresh, including reused blocks. The default allowance is 512 MiB.
+open and refresh, including reused blocks. Each IRB7 block is charged at
+the larger of its decoded length and expanded string charge. The result can
+exceed the snapshot inventory's decoded byte count. The default allowance is 512 MiB.
 For larger trusted stores use Rust `CollectionReader::open_with_decoded_limit`
 or Go `OpenOptions.ResidentDecodedBytes` with a matching native library.
 Pass zero for the existing default. The Rust snapshot argument is `None`
