@@ -214,6 +214,7 @@ impl<S: Storage> Database<S> {
                         blocks.push(block.clone());
                     } else {
                         self.pack_rows(
+                            target,
                             blocks,
                             group,
                             false,

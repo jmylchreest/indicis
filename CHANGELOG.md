@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Reopened durable search writers now remember keys from unchanged blocks within the existing fingerprint budget. Later edits can skip reads of those blocks when the keys are disjoint.
+- Reopened durable search writers cache key fingerprints for unchanged blocks within the existing budget. Later edits can skip a read when the block stays in the same bucket and none of its keys match the edits.
 
 ## 0.3.0-rc.6
 

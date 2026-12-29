@@ -965,16 +965,17 @@ impl<S: Storage> Database<S> {
     // overhead. Retry only sizing errors before any backend operation.
     fn pack_chunk(
         &mut self,
+        slot: u64,
         chunks: &mut Vec<Block>,
         rows: &[&Record],
         monitor: Option<&ranges::Monitor>,
     ) -> Result<(), Error> {
         match Self::encode_chunk(rows, self.compression(), monitor) {
-            Ok(data) => chunks.push(self.put_chunk(rows, &data)?),
+            Ok(data) => chunks.push(self.put_chunk(slot, rows, &data)?),
             Err(Error::Limit) if rows.len() > 1 => {
                 let (a, b) = rows.split_at(rows.len() / 2);
-                self.pack_chunk(chunks, a, monitor)?;
-                self.pack_chunk(chunks, b, monitor)?;
+                self.pack_chunk(slot, chunks, a, monitor)?;
+                self.pack_chunk(slot, chunks, b, monitor)?;
             }
             Err(error) => return Err(error),
         }
@@ -982,7 +983,13 @@ impl<S: Storage> Database<S> {
     }
     #[cfg(test)]
     fn write_chunk(&mut self, rows: &[&Record]) -> Result<Block, Error> {
-        self.put_chunk(rows, &Self::encode_chunk(rows, self.compression(), None)?)
+        let first = rows.first().ok_or(Error::Invalid)?;
+        let slot = self.head.route(&first.namespace, &first.id);
+        self.put_chunk(
+            slot,
+            rows,
+            &Self::encode_chunk(rows, self.compression(), None)?,
+        )
     }
     fn encode_chunk(
         rows: &[&Record],
@@ -1001,7 +1008,7 @@ impl<S: Storage> Database<S> {
         m.add(start, |s| &mut s.codec_ns);
         result
     }
-    fn put_chunk(&mut self, rows: &[&Record], data: &[u8]) -> Result<Block, Error> {
+    fn put_chunk(&mut self, slot: u64, rows: &[&Record], data: &[u8]) -> Result<Block, Error> {
         let level = self.compression();
         let name = self.store.block_id(data);
         if let Err(err) = self.store.create(&name, data)
@@ -1009,7 +1016,7 @@ impl<S: Storage> Database<S> {
         {
             return Err(err);
         }
-        self.write_keys.remember(&name, rows);
+        self.write_keys.remember(&name, slot, rows);
         Ok(Block {
             latest: rows.first().map(|r| r.time),
             name,
@@ -1051,7 +1058,7 @@ impl<S: Storage> Database<S> {
         let mut learned_rows = 0;
         for (i, b) in blocks.iter().enumerate() {
             let reusable = !compact && i + 1 < blocks.len();
-            if reusable && self.write_keys.disjoint(&b.name, &probes) {
+            if reusable && self.write_keys.disjoint(&b.name, slot, &probes) {
                 chunks.push(b.clone());
                 continue;
             }
@@ -1082,7 +1089,7 @@ impl<S: Storage> Database<S> {
                         .map(|(ns, id)| self.write_keys.digest(ns, id))
                         .collect();
                     learned_rows += hashes.len();
-                    learned.push((b.name.clone(), hashes));
+                    learned.push((b.name.clone(), BlockKeys { slot, hashes }));
                 }
                 chunks.push(b.clone());
             }
@@ -1108,6 +1115,7 @@ impl<S: Storage> Database<S> {
         // stay large to preserve compression and bound directory growth.
         let sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
         self.pack_rows(
+            slot,
             &mut chunks,
             sorted,
             compact || blocks.is_empty(),
@@ -1118,6 +1126,7 @@ impl<S: Storage> Database<S> {
     }
     fn pack_rows(
         &mut self,
+        slot: u64,
         chunks: &mut Vec<Block>,
         mut sorted: Vec<&Record>,
         compact: bool,
@@ -1141,7 +1150,7 @@ impl<S: Storage> Database<S> {
                 chunks.push(block);
                 Ok(())
             } else {
-                self.pack_chunk(chunks, part, monitor)
+                self.pack_chunk(slot, chunks, part, monitor)
             }
         };
         sorted.sort_unstable_by(|a, b| {
@@ -1529,8 +1538,12 @@ pub struct StoragePlan {
 #[derive(Default)]
 struct WriteKeys {
     seed: std::collections::hash_map::RandomState,
-    blocks: Map<String, Box<[u64]>>,
+    blocks: Map<String, BlockKeys>,
     count: usize,
+}
+struct BlockKeys {
+    slot: u64,
+    hashes: Box<[u64]>,
 }
 impl WriteKeys {
     fn digest(&self, ns: &str, id: &str) -> u64 {
@@ -1539,29 +1552,37 @@ impl WriteKeys {
     }
     fn forget(&mut self, name: &str) {
         if let Some(keys) = self.blocks.remove(name) {
-            self.count -= keys.len();
+            self.count -= keys.hashes.len();
         }
     }
     fn fits(&self, blocks: usize, rows: usize) -> bool {
         self.blocks.len() + blocks <= 32768 && self.count + rows <= 4_000_000
     }
-    fn remember(&mut self, name: &str, rows: &[&Record]) {
+    fn remember(&mut self, name: &str, slot: u64, rows: &[&Record]) {
         self.forget(name);
         if !self.fits(1, rows.len()) {
             // Cache misses always fall back to reading the block.
             return;
         }
-        let keys = rows
+        let hashes = rows
             .iter()
             .map(|r| self.digest(&r.namespace, &r.id))
             .collect();
-        self.blocks.insert(name.to_owned(), keys);
+        self.blocks
+            .insert(name.to_owned(), BlockKeys { slot, hashes });
         self.count += rows.len();
     }
-    fn disjoint(&self, name: &str, probes: &std::collections::HashSet<u64>) -> bool {
-        self.blocks
-            .get(name)
-            .is_some_and(|keys| keys.iter().all(|h| !probes.contains(h)))
+    fn disjoint(&mut self, name: &str, slot: u64, probes: &std::collections::HashSet<u64>) -> bool {
+        let Some(keys) = self.blocks.get(name) else {
+            return false;
+        };
+        // A split or merge can move an intact block. Validate the new route
+        // before reusing its fingerprints, just as for a misplaced reference.
+        if keys.slot != slot {
+            self.forget(name);
+            return false;
+        }
+        keys.hashes.iter().all(|h| !probes.contains(h))
     }
 }
 
@@ -1624,7 +1645,7 @@ mod legacy {
             .collect();
         for n in [binary::ROWS - 1, binary::ROWS, binary::ROWS + 1] {
             let mut blocks = Vec::new();
-            db.pack_chunk(&mut blocks, &rows[..n].iter().collect::<Vec<_>>(), None)
+            db.pack_chunk(0, &mut blocks, &rows[..n].iter().collect::<Vec<_>>(), None)
                 .expect("pack");
             assert_eq!(blocks.len(), n.div_ceil(binary::ROWS));
             let mut count = 0;
@@ -1644,13 +1665,13 @@ mod legacy {
         let mut cache = WriteKeys::default();
         let r = Record::new("a", "1", "test");
         let probes = std::collections::HashSet::from([cache.digest("a", "1")]);
-        assert!(!cache.disjoint("missing", &probes));
-        cache.remember("block", &[&r]);
-        assert!(!cache.disjoint("block", &probes));
-        assert!(cache.disjoint(
-            "block",
-            &std::collections::HashSet::from([cache.digest("b", "1")])
-        ));
+        assert!(!cache.disjoint("missing", 0, &probes));
+        cache.remember("block", 0, &[&r]);
+        assert!(!cache.disjoint("block", 0, &probes));
+        let miss = std::collections::HashSet::from([cache.digest("b", "1")]);
+        assert!(cache.disjoint("block", 0, &miss));
+        assert!(!cache.disjoint("block", 1, &miss));
+        assert_eq!(cache.count, 0);
     }
     #[test]
     fn repeated_tail_replacement_tracks_live_keys() {
@@ -1708,6 +1729,47 @@ mod legacy {
         assert!(db.head.blocks[&0].iter().any(|b| b.name == last));
         assert_eq!(db.verify().expect("verify"), binary::ROWS + 9);
     }
+    #[test]
+    fn reopened_writer_checks_the_route_of_shared_blocks() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("directory");
+        let open = || FileStore::open(dir.path());
+        let mut db = Database::create(open()?, Weights::default(), Options::default())?;
+        let ids = |slot| {
+            (0..)
+                .map(|i| i.to_string())
+                .filter(move |id| bucket("n", id) == slot)
+        };
+        let mut left = ids(0);
+        let mut right = ids(1);
+        let mut block = |id: String| db.write_chunk(&[&Record::new("n", id, "item")]);
+        let shared = block(left.next().expect("shared"))?;
+        let left_tail = block(left.next().expect("left tail"))?;
+        let right_tail = block(right.next().expect("right tail"))?;
+        // Only the first reference is correctly routed. Both references precede a
+        // valid tail so that a warmed writer could otherwise skip the second.
+        let mut head = db.head.clone();
+        head.blocks.insert(0, vec![shared.clone(), left_tail]);
+        head.blocks.insert(1, vec![shared, right_tail]);
+        db.advance(head)?;
+        drop(db);
+
+        let mut db = Database::open(open()?, Options::default())?;
+        let miss = |id| Changes {
+            records: vec![],
+            delete: vec![Key {
+                namespace: "n".into(),
+                id,
+            }],
+        };
+        db.commit(2, miss(left.next().expect("disjoint left key")))?;
+        for id in right.take(2) {
+            assert_eq!(db.commit(3, miss(id)), Err(Error::Invalid));
+            assert_eq!(db.generation(), 3);
+        }
+        assert_eq!(db.snapshots()?, [1, 2, 3]);
+        Ok(())
+    }
+
     #[test]
     fn invalid_bucket_cannot_teach_writer_to_skip_duplicates() -> Result<(), Error> {
         let tmp = tempfile::tempdir().expect("directory");
