@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Reopened durable search writers now remember keys from unchanged blocks within the existing fingerprint budget. Later edits can skip reads of those blocks when the keys are disjoint.
+
 ## 0.3.0-rc.6
 
 ### Added

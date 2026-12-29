@@ -1045,10 +1045,13 @@ impl<S: Storage> Database<S> {
             .iter()
             .map(|(ns, id)| self.write_keys.digest(ns, id))
             .collect();
+        // Keep newly learned keys private until the whole bucket passes the
+        // routing and duplicate checks, including a retry after a failed read.
+        let mut learned = Vec::new();
+        let mut learned_rows = 0;
         for (i, b) in blocks.iter().enumerate() {
-            // Keep tail packing and compaction unchanged. Only skip immutable
-            // blocks written by this handle whose keys provably miss every edit.
-            if !compact && i + 1 < blocks.len() && self.write_keys.disjoint(&b.name, &probes) {
+            let reusable = !compact && i + 1 < blocks.len();
+            if reusable && self.write_keys.disjoint(&b.name, &probes) {
                 chunks.push(b.clone());
                 continue;
             }
@@ -1068,6 +1071,19 @@ impl<S: Storage> Database<S> {
                 // only cause an extra exact read on retry, never a false skip.
                 self.write_keys.forget(&b.name);
             } else {
+                if reusable
+                    && !self.write_keys.blocks.contains_key(&b.name)
+                    && self
+                        .write_keys
+                        .fits(learned.len() + 1, learned_rows + keys.len())
+                {
+                    let hashes: Box<[_]> = keys
+                        .iter()
+                        .map(|(ns, id)| self.write_keys.digest(ns, id))
+                        .collect();
+                    learned_rows += hashes.len();
+                    learned.push((b.name.clone(), hashes));
+                }
                 chunks.push(b.clone());
             }
             for (r, key) in rows.into_iter().zip(keys) {
@@ -1079,6 +1095,8 @@ impl<S: Storage> Database<S> {
                 }
             }
         }
+        self.write_keys.count += learned_rows;
+        self.write_keys.blocks.extend(learned);
         drop(pending);
         for r in changes.records {
             live.insert((r.namespace.clone(), r.id.clone()), Some(Arc::new(r)));
@@ -1524,9 +1542,12 @@ impl WriteKeys {
             self.count -= keys.len();
         }
     }
+    fn fits(&self, blocks: usize, rows: usize) -> bool {
+        self.blocks.len() + blocks <= 32768 && self.count + rows <= 4_000_000
+    }
     fn remember(&mut self, name: &str, rows: &[&Record]) {
         self.forget(name);
-        if self.blocks.len() >= 32768 || self.count + rows.len() > 4_000_000 {
+        if !self.fits(1, rows.len()) {
             // Cache misses always fall back to reading the block.
             return;
         }
@@ -1687,6 +1708,38 @@ mod legacy {
         assert!(db.head.blocks[&0].iter().any(|b| b.name == last));
         assert_eq!(db.verify().expect("verify"), binary::ROWS + 9);
     }
+    #[test]
+    fn invalid_bucket_cannot_teach_writer_to_skip_duplicates() -> Result<(), Error> {
+        let tmp = tempfile::tempdir().expect("directory");
+        let keys: Vec<_> = (0..)
+            .map(|i| i.to_string())
+            .filter(|id| bucket("a", id) == 0)
+            .take(2)
+            .collect();
+        let open = || FileStore::open(tmp.path());
+        drop(Database::import(
+            open()?,
+            Weights::default(),
+            Options::default(),
+            vec![Record::new("a", &keys[0], "item")],
+        )?);
+        let mut db = Database::open(open()?, Options::default())?;
+        let first = db.head.blocks[&0][0].clone();
+        db.head.blocks.insert(0, vec![first; 3]);
+        for _ in 0..2 {
+            let edits = Changes {
+                records: vec![],
+                delete: vec![Key {
+                    namespace: "a".into(),
+                    id: keys[1].clone(),
+                }],
+            };
+            assert_eq!(db.commit(1, edits), Err(Error::Invalid));
+            assert!(db.write_keys.blocks.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn verification_rejects_duplicates_and_misplaced_records() {
         let tmp = tempfile::tempdir().expect("directory");
