@@ -15,12 +15,10 @@ mkdir "$dest"
 export RUSTUP_TOOLCHAIN=1.97.1
 unset INDICIS_PROFILE INDICIS_ENGINES INDICIS_DEVICE_HINTS INDICIS_RANKED_CODECS
 export INDICIS_LIB_DIR="$stage/native"
-scripts/package-purego
-INDICIS_ZIG=1 INDICIS_RANKED_CODECS=1 INDICIS_LIB_DIR="$stage/ranked" \
-    scripts/build-purego x86_64-unknown-linux-gnu
+INDICIS_RANKED_MODULES=1 scripts/package-purego
 cargo package --locked -p indicis --target-dir target
 cp "target/package/$name.crate" "$dest/"
-git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md docs/embedded.md | tar -x -C "$dest"
+git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md docs/embedded.md docs/go-platforms.md | tar -x -C "$dest"
 cp docs/candidate.md "$dest/README.md"
 # Pinning the modules is a separate commit from building their libraries.
 engine=$(python3 - "v$version" <<'PYTHON'
@@ -36,7 +34,7 @@ if [[ -n "$engine" ]]; then
     cp native-release.json "$INDICIS_LIB_DIR/"
 else
     engine=$revision
-    python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --prepare
+    python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --prepare --ranked
 fi
 python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$engine" --install "$dest"
 cp "$INDICIS_LIB_DIR/native-release.json" "$dest/"
@@ -64,10 +62,15 @@ for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64;
     module="github.com/jmylchreest/indicis-go/$dir"
     printf 'replace %s => ./%s\n' "$module" "$dir" >>go.work
 done
-mkdir -p ranked/linux_amd64
-cp lib/linux_amd64/{lib.go,go.mod} ranked/linux_amd64/
-cp "$stage/ranked/linux_amd64.gz" ranked/linux_amd64/lib.gz
-sed 's|=> ./lib/linux_amd64|=> ./ranked/linux_amd64|' go.work >go-ranked.work
+if [[ -d ranked ]]; then
+    sed 's|=> ./lib/|=> ./ranked/|' go.work >go-ranked.work
+else
+    # Earlier manifests attest only the minimal builds.
+    mkdir -p ranked/linux_amd64
+    cp lib/linux_amd64/{lib.go,go.mod} ranked/linux_amd64/
+    cp "$INDICIS_LIB_DIR/ranked/linux_amd64.gz" ranked/linux_amd64/lib.gz
+    sed 's|=> ./lib/linux_amd64|=> ./ranked/linux_amd64|' go.work >go-ranked.work
+fi
 find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
 cd "$stage"
 tar -czf "$name.tar.gz" "$name"

@@ -5,6 +5,7 @@
 ### Added
 
 - Rust `configure_compact_columns` and Go `ConfigureCompactColumns` enable [block-local IRB7 string compression](docs/embedded.md#compact-ranked-strings). Upgrade readers and recovery tools before opting in. Existing stores retain their write format by default. [#234](https://github.com/jmylchreest/indicis/issues/234) and [#235](https://github.com/jmylchreest/indicis/issues/235)
+- Go applications can select raw, LZ4 or gzip writes with a compatible native build. [Release tooling](docs/go-platforms.md#choose-ranked-codecs-in-a-go-application) now stages optional ranked-codec modules alongside the minimal modules. [#236](https://github.com/jmylchreest/indicis/issues/236)
 - [Index-only field investigation](docs/index-only.md) documents the values needed to reproduce exact hits, scores and spans. Projection permissions continue to control retrieval. [#237](https://github.com/jmylchreest/indicis/issues/237)
 
 ### Fixed

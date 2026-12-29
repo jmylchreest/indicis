@@ -14,7 +14,8 @@ case "${1:-}" in
         INDICIS_LIB_DIR=$(mktemp -d)
         trap 'rm -rf "$INDICIS_LIB_DIR"' EXIT
     fi
-    export INDICIS_LIB_DIR ;;
+    export INDICIS_LIB_DIR
+    INDICIS_RANKED_MODULES=$(python3 -c 'import json;print(int("ranked" in json.load(open("native-release.json"))))') ;;
   '')
     if [ -n "${INDICIS_LIB_DIR:-}" ]; then
         mkdir -p "$INDICIS_LIB_DIR"
@@ -27,19 +28,24 @@ esac
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-gnullvm
 do
-    INDICIS_ZIG=1 ./scripts/build-purego "$target"
+    INDICIS_ZIG=1 INDICIS_RANKED_CODECS=0 ./scripts/build-purego "$target"
+    if [ "${INDICIS_RANKED_MODULES:-0}" = 1 ]; then
+        INDICIS_ZIG=1 INDICIS_RANKED_CODECS=1 INDICIS_LIB_DIR="${INDICIS_LIB_DIR:?}/ranked" \
+            ./scripts/build-purego "$target"
+    fi
 done
 if [ "${1:-}" = --check ]; then
     python3 - "$INDICIS_LIB_DIR" <<'PY'
 import hashlib, json, pathlib, sys
+sys.path.insert(0, "scripts")
+from native_release import archives
 lib_dir = pathlib.Path(sys.argv[1])
 manifest = json.loads(pathlib.Path("native-release.json").read_text())
 ok = True
-for platform, want in sorted(manifest["platforms"].items()):
-    path = lib_dir / f"{platform}.gz"
+for _, name, path, want in archives(lib_dir, manifest):
     got = hashlib.sha256(path.read_bytes()).hexdigest()
     if got != want:
-        print(f"mismatch {platform}: got={got} want={want}", file=sys.stderr)
+        print(f"mismatch {name}: got={got} want={want}", file=sys.stderr)
         ok = False
 if not ok:
     sys.exit(1)

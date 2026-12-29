@@ -19,3 +19,5 @@
 /node_modules/
 /go/go.work
 /go/go.work.sum
+
+/scripts/__pycache__/

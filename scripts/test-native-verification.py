@@ -36,6 +36,17 @@ class ReleaseChecks(unittest.TestCase):
                                         env={"EXPECTED": expected, "RUNNER_TEMP": directory})
                 self.assertEqual(result.returncode == 0, expected == digest)
 
+    def test_placeholder_rejected(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for platform in stage["PLATFORMS"]:
+                (root / (platform + ".gz")).write_bytes(gzip.compress(b"placeholder"))
+            with self.assertRaisesRegex(SystemExit, "invalid native library"):
+                stage["prepare"](root, "v0.3.0-rc.7", "a" * 40)
+            self.assertFalse((root / "native-release.json").exists())
+
+    @patch.dict(stage["prepare"].__globals__, inspect_archive=lambda *_: None)
     def test_archive_mismatch(self):
         import json
         version = "v0.3.0-rc.3"
@@ -75,6 +86,49 @@ class ReleaseChecks(unittest.TestCase):
                     verify(root)
                 with self.assertRaisesRegex(SystemExit, "windows_amd64"):
                     stage["install"](root, version, revision, dest)
+
+    @patch.dict(stage["prepare"].__globals__, inspect_archive=lambda *_: None)
+    def test_ranked_profiles(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            version, revision = "v0.3.0-rc.7", "a" * 40
+            (root / "ranked").mkdir()
+            for platform in stage["PLATFORMS"]:
+                for prefix in ("", "ranked"):
+                    (root / prefix / (platform + ".gz")).write_bytes((prefix + platform).encode())
+            stage["prepare"](root, version, revision, ranked=True)
+            dest = root / "checkout"
+            stage["install"](root, version, revision, dest)
+            for platform in stage["PLATFORMS"]:
+                self.assertEqual((dest / "ranked" / platform / "lib.gz").read_bytes(),
+                                 ("ranked" + platform).encode())
+                self.assertIn(f"/ranked/{platform}", (dest / "ranked" / platform / "go.mod").read_text())
+            manifest = root / "native-release.json"
+            metadata = json.loads(manifest.read_bytes())
+
+            def module(*args):
+                name, _, pin = args[-1].partition("@")
+                target = dest / name.removeprefix(stage["ORIGIN"] + "/")
+                if "/ranked/" in name:
+                    self.assertEqual(pin, version)
+                return {"Path": name, "Version": version, "Dir": str(target)}
+
+            with patch.dict(verify.__globals__, go=module), patch.object(Path, "read_text", return_value=manifest.read_text()):
+                verify(root)
+                (dest / "ranked/linux_amd64/lib.gz").write_bytes(b"linux_amd64")
+                with self.assertRaisesRegex(SystemExit, "lib.gz"):
+                    verify(root)
+            (root / "ranked/linux_amd64.gz").write_bytes(b"linux_amd64")
+            with self.assertRaisesRegex(SystemExit, "mismatch"):
+                stage["install"](root, version, revision, dest)
+            with self.assertRaisesRegex(SystemExit, "matches the minimal"):
+                stage["prepare"](root, version, revision, ranked=True)
+                stage["install"](root, version, revision, dest)
+            del metadata["ranked"]["windows_amd64"]
+            manifest.write_text(json.dumps(metadata))
+            with self.assertRaisesRegex(SystemExit, "platform"):
+                stage["install"](root, version, revision, dest)
 
     def test_unknown_host(self):
         script = Path("scripts/github-known-hosts").read_text()

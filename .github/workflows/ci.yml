@@ -212,6 +212,11 @@ jobs:
           CGO_ENABLED=0 go test -tags indicis_local -count=1 ./...
           CGO_ENABLED=0 go vet ./...
           go test -tags indicis_local -race -count=1 ./...
+          if [ "$RUNNER_OS" = Linux ]; then
+            INDICIS_RANKED_CODECS=1 ../scripts/build-purego
+            cp "$INDICIS_LIB_DIR/$platform.gz" "$moddir/lib.gz"
+            CGO_ENABLED=0 INDICIS_REQUIRE_RANKED=1 go test -tags indicis_local -count=1 -run '^TestWriterCodec$' .
+          fi
       - name: Benchmark Rust and Go search
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |

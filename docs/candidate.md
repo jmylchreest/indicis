@@ -1,6 +1,6 @@
 # Indicis testing candidate
 
-This archive contains a Rust crate, the Go SDK with five matching native
+This archive contains a Rust crate, the Go SDK with matching native
 modules and the browser library. REVISION identifies the source commit.
 Run `sha256sum -c SHA256SUMS` from the extracted directory on Linux to
 check the files. Use a copy of your data for compatibility testing.
@@ -21,8 +21,7 @@ native modules. With `GOWORK=off` the SDK resolves the published modules
 pinned in go.mod. Before disabling the workspace, check that all five
 platform pins match the version in `native-release.json`. A candidate
 built before publication may still pin an earlier release. The manifest identifies
-the native build
-commit. REVISION identifies the SDK and can include a later pin update.
+the native build commit. REVISION identifies the SDK and can include a later pin update.
 
 To test an application, copy the SDK workspace file to a temporary
 workspace file in the extracted directory. Set GOWORK to the absolute
@@ -33,14 +32,18 @@ own workspace unchanged. Remove the GOWORK override when finished.
 The standard native profile uses the default index engines. It omits
 optional ranked compression. Check BuildCapabilities before opening
 data created with a different build. The Rust default includes ranked
-LZ4 and gzip. On Linux amd64, select the extra ranked-codecs build
-by running the following from the extracted go directory.
+LZ4 and gzip. When the manifest includes a `ranked` map, the archive
+provides both profiles for all five targets. Older archives include the
+extra build only for Linux amd64. To select it, run the following from the
+extracted go directory.
 
 ```sh
 GOWORK="$(cd .. && pwd)/go-ranked.work" CGO_ENABLED=0 go test -tags indicis_local -count=1 ./...
 ```
 
-Use compatible codecs for shared files.
+Use compatible codecs for shared files. See the
+deployment guide shipped as `docs/go-platforms.md`
+for ordinary Go module pins and mixed-generation rollout.
 
 ## Rust
 

@@ -331,15 +331,22 @@ pub(super) enum Action {
         id: u64,
         work: maintenance::Work,
     },
+    // A distinct wire action makes old libraries reject explicit codec choices.
+    #[serde(alias = "create_with_codec")]
     Create {
         path: String,
+        #[serde(default)]
+        options: Options,
         #[serde(default)]
         defer_resident: bool,
         #[serde(default)]
         weights: Box<Weights>,
     },
+    #[serde(alias = "open_with_codec")]
     Open {
         path: String,
+        #[serde(default)]
+        options: Options,
         #[serde(default)]
         defer_resident: bool,
     },
@@ -502,18 +509,20 @@ fn open(
     path: String,
     create: Option<Weights>,
     defer_resident: bool,
+    options: Options,
 ) -> Result<(), Error> {
+    options.validate()?;
     let store = match FileStore::open(path) {
         Err(Error::Cancelled) => return failure(host, "busy"),
         other => other?,
     };
     let db = if let Some(w) = create {
-        match Database::create(store, w, Options::default()) {
+        match Database::create(store, w, options) {
             Err(Error::Unavailable | Error::AlreadyExists) => return failure(host, "ambiguous"),
             other => other?,
         }
     } else {
-        Database::open(store, Options::default())?
+        Database::open(store, options)?
     };
     let view = if defer_resident {
         None
@@ -1289,12 +1298,14 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         Action::Open {
             path,
             defer_resident,
-        } => return open(host, path, None, defer_resident),
+            options,
+        } => return open(host, path, None, defer_resident, options),
         Action::Create {
             path,
             weights,
             defer_resident,
-        } => return open(host, path, Some(*weights), defer_resident),
+            options,
+        } => return open(host, path, Some(*weights), defer_resident, options),
         Action::Host {
             revision,
             weights,

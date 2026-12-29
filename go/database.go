@@ -60,6 +60,7 @@ type databaseState struct {
 }
 
 type dbRequest struct {
+	Options       *writerOptions    `json:"options,omitempty"`
 	Enabled       *bool             `json:"enabled,omitempty"`
 	Partition     *uint64           `json:"partition,omitempty"`
 	Buckets       int               `json:"buckets,omitempty"`
@@ -111,6 +112,9 @@ func (s *databaseState) close() {
 }
 
 func openIndex(ctx context.Context, req dbRequest) (*Database, error) {
+	if o := req.Options; o != nil && o.Compression != CodecRaw && o.Compression != CodecGzip && o.Compression != CodecLZ4 {
+		return nil, ErrInvalid
+	}
 	req.Op = "database_v1"
 	if req.Action != "host" && (req.Path == "" || !utf8.ValidString(req.Path)) {
 		return nil, ErrInvalid
@@ -174,6 +178,31 @@ func (c NativeClient) CreateWriter(ctx context.Context, path string) (*Database,
 // Use a normal open when immediate validation of all records is required.
 func OpenWriter(ctx context.Context, path string) (*Database, error) {
 	return openIndex(ctx, dbRequest{Action: "open", Path: path, DeferResident: true})
+}
+
+// RankedCodec selects the representation of newly written ranked blocks.
+type RankedCodec string
+
+const (
+	CodecRaw  RankedCodec = "raw"
+	CodecLZ4  RankedCodec = "lz4"
+	CodecGzip RankedCodec = "gzip"
+)
+
+type writerOptions struct {
+	Compression RankedCodec `json:"compression"`
+}
+
+// CreateWriterWithCodec creates a deferred writer with an explicit write policy.
+// A missing codec returns ErrUnavailable before creating the store.
+func (c NativeClient) CreateWriterWithCodec(ctx context.Context, path string, codec RankedCodec) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "create_with_codec", Path: path, Weights: c.Weights, DeferResident: true, Options: &writerOptions{codec}})
+}
+
+// OpenWriterWithCodec overrides the next write policy for this handle. A successful
+// commit records the preference. Older blocks still require their original codecs.
+func OpenWriterWithCodec(ctx context.Context, path string, codec RankedCodec) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "open_with_codec", Path: path, DeferResident: true, Options: &writerOptions{codec}})
 }
 
 // OpenHost builds a disposable view of pre-authorised records at a source revision.

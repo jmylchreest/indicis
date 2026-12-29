@@ -41,7 +41,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rebuilt-go-libraries
-          path: ${{ runner.temp }}/rebuilt/*.gz
+          path: ${{ runner.temp }}/rebuilt/**/*.gz
           retention-days: 1
           if-no-files-found: ignore
   runtime:
@@ -69,3 +69,20 @@ jobs:
           go mod download
           go mod verify
           go test -tags indicis_local -count=1 ./...
+      - name: Exercise the optional ranked modules
+        shell: bash
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+          GOWORK: 'off'
+        run: |
+          version=$(python -c 'import json; m=json.load(open("../native-release.json")); print(m["version"] if "ranked" in m else "")')
+          if [ -n "$version" ]; then
+            origin=github.com/jmylchreest/indicis-go
+            for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+              go mod edit "-replace=$origin/lib/$p@$version=$origin/ranked/$p@$version"
+            done
+            go mod download all
+            go mod verify
+            INDICIS_REQUIRE_RANKED=1 go test -mod=readonly -tags indicis_local -count=1 -run '^TestWriterCodec$' .
+          fi

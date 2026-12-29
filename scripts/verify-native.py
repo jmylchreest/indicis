@@ -1,4 +1,4 @@
-"""Verify the five selected Go modules and their release build archives."""
+"""Verify the selected Go modules and their release build archives."""
 import hashlib
 import json
 import os
@@ -6,8 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-PLATFORMS = {"linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64", "windows_amd64"}
-ORIGIN = "github.com/jmylchreest/indicis-go"
+from native_release import ORIGIN, archives
 
 
 def go(*args):
@@ -23,15 +22,17 @@ def compare(path, expected):
 
 def verify(rebuilt):
     manifest = json.loads(Path("native-release.json").read_text())
-    if manifest["origin"] != ORIGIN or set(manifest["platforms"]) != PLATFORMS:
-        raise SystemExit("unexpected origin or incomplete native platform set")
-    for platform in sorted(PLATFORMS):
-        name = f"{ORIGIN}/lib/{platform}"
-        mod = go("list", "-m", "-json", name)
-        if mod.get("Replace") or mod["Path"] != name or mod["Version"] != manifest["version"]:
-            raise SystemExit(f"unexpected selected module for {name}")
-        archive = go("mod", "download", "-json", name)
-        want = manifest["platforms"][platform]
+    for platform, name, path, want in archives(rebuilt, manifest):
+        if name.startswith(f"{ORIGIN}/lib/"):
+            mod = go("list", "-m", "-json", name)
+            if mod.get("Replace") or mod["Path"] != name or mod["Version"] != manifest["version"]:
+                raise SystemExit(f"unexpected selected module for {name}")
+            archive = go("mod", "download", "-json", name)
+        else:
+            # Optional modules must never enter the SDK's default dependency graph.
+            archive = go("mod", "download", "-json", f"{name}@{manifest['version']}")
+            if archive.get("Replace") or archive["Path"] != name or archive["Version"] != manifest["version"]:
+                raise SystemExit(f"unexpected selected module for {name}")
         directory = Path(archive["Dir"])
         compare(directory / "lib.gz", want)
         metadata = json.loads((directory / "manifest.json").read_bytes())
@@ -39,7 +40,7 @@ def verify(rebuilt):
         expected.update(platform=platform, sha256=want)
         if metadata != expected:
             raise SystemExit(f"module metadata mismatch for {platform}")
-        compare(rebuilt / f"{platform}.gz", want)
+        compare(path, want)
 
 
 if __name__ == "__main__":

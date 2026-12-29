@@ -39,8 +39,8 @@ jobs:
       - run: python3 scripts/test-native-verification.py
       - name: Refuse to overwrite existing tags on indicis-go
         run: |
-          for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
-            tag="refs/tags/lib/$p/$VERSION"
+          for p in {lib,ranked}/{darwin_amd64,darwin_arm64,linux_amd64,linux_arm64,windows_amd64}; do
+            tag="refs/tags/$p/$VERSION"
             if git ls-remote --exit-code --tags "https://github.com/$ORIGIN_REPO.git" "$tag" >/dev/null 2>&1; then
               echo "tag already exists on $ORIGIN_REPO: $tag" >&2
               exit 1
@@ -50,7 +50,7 @@ jobs:
         with:
           toolchain: 1.97.1
           targets: aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnullvm
-      - name: Build all five platform libraries
+      - name: Build minimal and ranked libraries for all five platforms
         run: |
           export TMPDIR="$RUNNER_TEMP"
           curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$TMPDIR/zig.tar.xz"
@@ -60,10 +60,10 @@ jobs:
           export PATH="$TMPDIR/zig:/usr/lib/llvm-18/bin:$PATH"
           export INDICIS_LIB_DIR="$RUNNER_TEMP/out"
           mkdir -p "$INDICIS_LIB_DIR"
-          ./scripts/package-purego
+          INDICIS_RANKED_MODULES=1 ./scripts/package-purego
       - name: Generate native-release.json
         run: |
-          python3 scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" --prepare
+          python3 scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" --prepare --ranked
           cat "$RUNNER_TEMP/out/native-release.json"
           sha256sum "$RUNNER_TEMP/out/native-release.json"
       - name: Upload built native libraries and manifest
@@ -72,6 +72,7 @@ jobs:
           name: published-native-libs-${{ inputs.version }}
           path: |
             ${{ runner.temp }}/out/*.gz
+            ${{ runner.temp }}/out/ranked/*.gz
             ${{ runner.temp }}/out/native-release.json
           retention-days: 7
 
@@ -140,11 +141,11 @@ jobs:
           git -C "$work" config user.name "github-actions[bot]"
           git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 scripts/stage-native.py "$RUNNER_TEMP/out" "$VERSION" "$GITHUB_SHA" --install "$work"
-          git -C "$work" add -- lib
+          git -C "$work" add -- lib ranked
           git -C "$work" commit -m "chore: publish $VERSION platform native libraries (${GITHUB_SHA:0:7})"
           refs=(main)
-          for p in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
-            refs+=("refs/tags/lib/$p/$VERSION")
-            git -C "$work" tag -a "lib/$p/$VERSION" -m "Release $p $VERSION (${GITHUB_SHA:0:7})"
+          for p in {lib,ranked}/{darwin_amd64,darwin_arm64,linux_amd64,linux_arm64,windows_amd64}; do
+            refs+=("refs/tags/$p/$VERSION")
+            git -C "$work" tag -a "$p/$VERSION" -m "Release $p $VERSION (${GITHUB_SHA:0:7})"
           done
           git -C "$work" push --atomic origin "${refs[@]}"
