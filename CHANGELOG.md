@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- [Index-only field investigation](docs/index-only.md) documents the values needed to reproduce exact hits, scores and spans. Projection permissions continue to control retrieval. [#237](https://github.com/jmylchreest/indicis/issues/237)
+
 ### Changed
 
 - Reopened durable search writers cache key fingerprints for unchanged blocks within the existing budget. Later edits can skip a read when the block stays in the same bucket and none of its keys match the edits.

@@ -9,6 +9,7 @@ Start with [a search in memory](../README.md#try-it). The [architecture guide](d
 - [Static sites](static.md) shows how to publish in Rust or Go and search in a browser.
 - [History indexes](segments.md) covers files, commands, multiple writers and recovery.
 - [Ranked search](ranked.md) covers field permissions, highlighting, scoring and pagination.
+- [Index-only fields](index-only.md) explains when exact search needs original values.
 - [Embedded storage](embedded.md) covers commits, snapshots, encryption and Go bindings.
 - [Snapshot and partition contracts](storage-contracts.md) describe the planned storage interfaces and migration rules.
 - [Residency architecture](residency-architecture.md) maps retrieval, storage, residency and mutability capabilities across SDKs.
