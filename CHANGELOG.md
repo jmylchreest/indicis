@@ -15,6 +15,7 @@
 
 ### Changed
 
+- The Go SDK and examples pin all five `v0.3.0-rc.6` native modules.
 - Checkpoint pack compaction batches locator updates and retirement syncs across packs. Bounded steps report locator bytes and file and directory sync counts in Rust and Go. Writer statistics also report locator bytes. [#231](https://github.com/jmylchreest/indicis/issues/231)
 
 ## 0.3.0-rc.5
