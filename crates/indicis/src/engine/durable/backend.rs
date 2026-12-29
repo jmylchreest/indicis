@@ -147,6 +147,7 @@ impl Drop for ReaderLease {
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
     compact_columns: std::sync::OnceLock<bool>,
+    block_rows: std::sync::OnceLock<usize>,
     catalog: Arc<std::sync::Mutex<()>>,
     pub(super) monitor: Option<Arc<super::ranges::Monitor>>,
     pub(super) pack: Option<Arc<super::pack::Pack>>,
@@ -164,6 +165,20 @@ fn io<T>(_: T) -> Error {
 }
 
 impl FileStore {
+    // Changing the local layout requires the exclusive writer lease. A single
+    // successful read per handle suffices even for highly subdivided leaves.
+    fn layout_setting<T: Copy>(
+        &self,
+        cached: &std::sync::OnceLock<T>,
+        read: impl FnOnce(&Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if let Some(&value) = cached.get() {
+            return Ok(value);
+        }
+        let value = read(self)?;
+        let _ = cached.set(value);
+        Ok(value)
+    }
     pub(super) fn clock(&self) -> Option<(Arc<super::ranges::Monitor>, std::time::Instant)> {
         self.monitor
             .as_ref()
@@ -176,6 +191,7 @@ impl FileStore {
         };
         Ok(Self {
             compact_columns: self.compact_columns.clone(),
+            block_rows: self.block_rows.clone(),
             catalog: self.catalog.clone(),
             root: self.root.clone(),
             pack: self.pack.clone(),
@@ -243,6 +259,7 @@ impl FileStore {
         Ok(Self {
             base: Base::load(&root)?,
             compact_columns: std::sync::OnceLock::new(),
+            block_rows: std::sync::OnceLock::new(),
             catalog: Arc::default(),
             pack: None,
             root,
@@ -276,6 +293,7 @@ impl FileStore {
         Self {
             base: None,
             compact_columns: std::sync::OnceLock::new(),
+            block_rows: std::sync::OnceLock::new(),
             catalog: Arc::default(),
             pack: None,
             root,
@@ -451,17 +469,10 @@ impl FileStore {
 }
 impl Storage for FileStore {
     fn compact_columns(&self) -> Result<bool, Error> {
-        // A layout change requires the exclusive writer lease. Load this
-        // preference at most once per handle, never on a read-only open.
-        if let Some(&enabled) = self.compact_columns.get() {
-            return Ok(enabled);
-        }
-        let enabled = super::ranges::compact_columns(self)?;
-        let _ = self.compact_columns.set(enabled);
-        Ok(enabled)
+        self.layout_setting(&self.compact_columns, super::ranges::compact_columns)
     }
     fn block_row_limit(&self) -> Result<usize, Error> {
-        super::ranges::rows(self)
+        self.layout_setting(&self.block_rows, super::ranges::rows)
     }
     fn adjacent(&self, names: &[&str], budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
         if names.len() < 2 || self.pack.is_some() || self.base.is_some() {

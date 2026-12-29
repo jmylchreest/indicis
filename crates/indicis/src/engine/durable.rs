@@ -1134,12 +1134,12 @@ impl<S: Storage> Database<S> {
         monitor: Option<&ranges::Monitor>,
         reuse: &mut ranges::Reuse,
     ) -> Result<(), Error> {
-        // Range writers already apply the policy before grouping their rows.
-        let cap = if self.head.version >= 4 || sorted.is_empty() {
-            binary::ROWS
-        } else {
-            self.store.block_row_limit()?
-        };
+        if sorted.is_empty() {
+            return Ok(());
+        }
+        // A v4 head can also be rewritten by a bucket writer or compactor
+        // without passing through the range writer's pre-grouping.
+        let cap = self.store.block_row_limit()?;
         if !(1..=binary::ROWS).contains(&cap) {
             return Err(Error::Invalid);
         }

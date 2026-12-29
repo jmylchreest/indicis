@@ -241,6 +241,10 @@ mod tests {
     use crate::{Options, Record, Weights};
     #[test]
     fn detached_compaction_keeps_the_file_layout() -> Result<(), Error> {
+        check_file_layout(false)?;
+        check_file_layout(true)
+    }
+    fn check_file_layout(ranges: bool) -> Result<(), Error> {
         let dir = tempfile::tempdir().expect("directory");
         crate::configure_block_rows(dir.path(), 8)?;
         crate::configure_compact_columns(dir.path(), true)?;
@@ -248,14 +252,26 @@ mod tests {
             .map(|i| i.to_string())
             .filter(|id| super::super::bucket("n", id) == 0)
             .take(24)
-            .map(|id| Record::new("n", id, "match"))
-            .collect();
-        let db = Database::import(
-            FileStore::open(dir.path())?,
-            Weights::default(),
-            Options::default(),
-            rows,
-        )?;
+            .map(|id| Record::new("n", id, "match"));
+        let mut db = if ranges {
+            let scratch = tempfile::tempdir().expect("scratch");
+            crate::import_stream(
+                dir.path(),
+                Weights::default(),
+                rows.map(Ok),
+                scratch.path(),
+                || false,
+            )?;
+            Database::open(FileStore::open(dir.path())?, Options::default())?
+        } else {
+            Database::import(
+                FileStore::open(dir.path())?,
+                Weights::default(),
+                Options::default(),
+                rows.collect(),
+            )?
+        };
+        assert_eq!(db.head.blocks[&0].len(), 3);
         let mut budget = CompactionBudget {
             buckets: 1,
             bytes: 1 << 20,
@@ -266,6 +282,10 @@ mod tests {
         let job = db.plan_compaction(budget)?.prepare(|_| false)?;
         assert_eq!(job.head.blocks[&0].len(), 3);
         assert_eq!(job.stats().written_bytes, 0);
+        let generation = db.publish_compaction(job)?;
+        db.compact(generation)?;
+        assert_eq!(db.head.blocks[&0].len(), 3);
+        assert_eq!(db.verify()?, 24);
         Ok(())
     }
     #[test]

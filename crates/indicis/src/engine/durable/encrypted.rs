@@ -35,6 +35,9 @@ impl<S: Storage> Storage for Encrypted<S> {
     fn compact_columns(&self) -> Result<bool, Error> {
         self.inner.compact_columns()
     }
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        self.inner.block_row_limit()
+    }
     fn clear_cache(&self) {
         self.inner.clear_cache();
     }

@@ -213,6 +213,26 @@ fn mixed_generations_match_scan_and_walk() -> Result<(), Error> {
     check_generation(path, &rows, false)
 }
 
+#[cfg(any(feature = "encrypted", feature = "providers"))]
+#[test]
+fn storage_adapters_preserve_the_file_layout() -> Result<(), Error> {
+    fn check(store: &impl indicis::Storage) -> Result<(), Error> {
+        assert!(store.compact_columns()?);
+        assert_eq!(store.block_row_limit()?, 8);
+        Ok(())
+    }
+
+    let dir = tempfile::tempdir().expect("store");
+    indicis::configure_block_rows(dir.path(), 8)?;
+    configure_compact_columns(dir.path(), true)?;
+    let open = || FileStore::open(dir.path());
+    #[cfg(feature = "providers")]
+    check(&indicis::providers::Objects::new(open()?))?;
+    #[cfg(feature = "encrypted")]
+    check(&indicis::Encrypted::new(open()?, &[1; 32])?)?;
+    Ok(())
+}
+
 #[test]
 fn range_projection_preserves_missing_null_empty_and_order() -> Result<(), Error> {
     let dir = tempfile::tempdir().expect("store");

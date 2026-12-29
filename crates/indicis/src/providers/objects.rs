@@ -90,6 +90,9 @@ impl<S: Storage, C: Cache, B: Codec> Storage for Objects<S, C, B> {
     fn compact_columns(&self) -> Result<bool, Error> {
         self.inner.compact_columns()
     }
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        self.inner.block_row_limit()
+    }
     fn clear_cache(&self) {
         self.cache.clear();
         self.inner.clear_cache();
