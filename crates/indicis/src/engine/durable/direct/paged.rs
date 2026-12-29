@@ -313,12 +313,14 @@ impl Pages {
                     .tags
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, &t)| (t == tag).then_some(i)),
+                    .filter_map(|(i, &t)| (t == tag).then_some(i))
+                    .inspect(|_| self.rows_examined = self.rows_examined.saturating_add(1)),
                 Some(target),
                 Columns::Projection(q),
             );
         }
         let page = Page::open(bytes, block.count)?;
+        self.rows_examined = self.rows_examined.saturating_add(block.count as u64);
         if point.is_some() {
             self.remember_offsets(block, bytes, &page)?;
         }
@@ -953,6 +955,31 @@ impl<S: Storage> PagedReader<S> {
         self.execute(q, allow, cancel, None)
     }
 
+    // Each reader is borrowed exclusively throughout the operation. Snapshot
+    // scalar counters only, without walking cache entries or fetching pages.
+    pub(in crate::engine::durable) fn start_diagnostics(&self) -> PagedDiagnostics {
+        PagedDiagnostics {
+            directory_reads: self.pages.directory_reads,
+            directory_hits: self.pages.directory_hits,
+            rows_examined: self.pages.rows_examined,
+            hits: self.stats().hits,
+            misses: self.stats().misses,
+            decoded: self.stats().decoded,
+            ..PagedDiagnostics::default()
+        }
+    }
+    pub(in crate::engine::durable) const fn finish_diagnostics(&self, d: &mut PagedDiagnostics) {
+        let after = self.stats();
+        d.directory_reads = self.pages.directory_reads.saturating_sub(d.directory_reads);
+        d.directory_hits = self.pages.directory_hits.saturating_sub(d.directory_hits);
+        d.rows_examined = self.pages.rows_examined.saturating_sub(d.rows_examined);
+        d.hits = after.hits.saturating_sub(d.hits);
+        d.misses = after.misses.saturating_sub(d.misses);
+        d.decoded = after.decoded.saturating_sub(d.decoded);
+        d.auxiliary_bytes = self.pages.dir_bytes;
+        d.primary_bytes = after.used;
+    }
+
     /// Return results and counters from a single execution on the pinned generation.
     /// # Errors
     /// Propagates the same failures as [`Self::search_until`].
@@ -962,25 +989,11 @@ impl<S: Storage> PagedReader<S> {
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
     ) -> Result<(Results, PagedDiagnostics), Error> {
-        let before = self.stats();
-        let reads = self.pages.directory_reads;
-        let hits = self.pages.directory_hits;
-        let rows = self.pages.rows_examined;
-        let mut d = PagedDiagnostics {
-            published: self.db.head.postings.len(),
-            fallback: Some("empty_namespaces"),
-            ..Default::default()
-        };
+        let mut d = self.start_diagnostics();
+        d.published = self.db.head.postings.len();
+        d.fallback = Some("empty_namespaces");
         let result = self.execute(q, allow, cancel, Some(&mut d))?;
-        let after = self.stats();
-        d.directory_reads = self.pages.directory_reads - reads;
-        d.directory_hits = self.pages.directory_hits - hits;
-        d.rows_examined = self.pages.rows_examined - rows;
-        d.hits = after.hits.saturating_sub(before.hits);
-        d.misses = after.misses.saturating_sub(before.misses);
-        d.decoded = after.decoded.saturating_sub(before.decoded);
-        d.auxiliary_bytes = self.pages.dir_bytes;
-        d.primary_bytes = after.used;
+        self.finish_diagnostics(&mut d);
         let total: usize = if self.db.head.version == 4 {
             if d.published == 0 && d.fallback.is_none() {
                 d.fallback = Some("unpublished");

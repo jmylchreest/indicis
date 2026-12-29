@@ -378,6 +378,30 @@ impl<S: Storage> CollectionReader<S> {
             .pop()
             .flatten())
     }
+    /// Project a batch once, returning query-local page counters to trusted callers.
+    /// Full readers have no paged counters. For paged lookups, rows examined
+    /// counts exact key checks after any negative hints.
+    /// # Errors
+    /// Returns the same errors as [`Self::lookup_many_until`] without partial output.
+    pub fn lookup_many_with_diagnostics_until(
+        &mut self,
+        keys: &[crate::Key],
+        fields: &[String],
+        cancel: impl Fn() -> bool,
+    ) -> Result<(Vec<Option<Projection>>, Option<super::PagedDiagnostics>), Error> {
+        let mut counters = match &self.inner {
+            Inner::Paged(reader) => Some(reader.start_diagnostics()),
+            Inner::Full { .. } => None,
+        };
+        let values = self.lookup_many_until(keys, fields, cancel)?;
+        if let (Inner::Paged(reader), Some(d)) = (&self.inner, &mut counters) {
+            reader.finish_diagnostics(d);
+            d.blocks_visited =
+                usize::try_from(d.hits.saturating_add(d.misses)).unwrap_or(usize::MAX);
+        }
+        Ok((values, counters))
+    }
+
     /// Read in input order, including duplicates. Missing and denied rows return None.
     /// # Errors
     /// Rejects invalid keys, unavailable projections, cancellation, corruption or budget exhaustion.

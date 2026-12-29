@@ -357,6 +357,11 @@ pub(super) enum Action {
         #[serde(default)]
         records: Vec<Record>,
     },
+    LookupBytesDiagnostics {
+        id: u64,
+        keys: Vec<indicis::Key>,
+        fields: Vec<String>,
+    },
     LookupBytes {
         id: u64,
         keys: Vec<indicis::Key>,
@@ -1320,6 +1325,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::AttachSecondary { id, .. }
         | Action::LookupStrings { id, .. }
         | Action::LookupBytes { id, .. }
+        | Action::LookupBytesDiagnostics { id, .. }
         | Action::LookupMany { id, .. }
         | Action::Lookup { id, .. }
         | Action::ReadDiagnostics { id, .. }
@@ -1462,12 +1468,31 @@ fn send_projection(
     generation: u64,
     fields: &[String],
     values: &[Option<indicis::Projection>],
+    counters: Option<&indicis::PagedDiagnostics>,
 ) -> Result<(), Error> {
     let [field] = fields else {
         return Err(Error::Invalid);
     };
     let magic = if binary { b"IBYT1" } else { b"ISTR1" };
-    let mut bytes = Zeroizing::new(magic.to_vec());
+    let mut bytes = Zeroizing::new(Vec::new());
+    if let Some(d) = counters {
+        // The timed action prefixes fixed-width counters to an intact IBYT1
+        // frame. The Go decoder checks this version before borrowing any data.
+        bytes.extend_from_slice(b"IBYD1");
+        for value in [
+            d.directory_reads,
+            d.directory_hits,
+            d.rows_examined,
+            d.hits,
+            d.misses,
+            d.decoded,
+            d.primary_bytes as u64,
+            d.auxiliary_bytes as u64,
+        ] {
+            bytes.extend(value.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(magic);
     bytes.extend(generation.to_le_bytes());
     length(&mut bytes, values.len())?;
     for (i, item) in values.iter().enumerate() {
@@ -1602,6 +1627,20 @@ fn unified(
             drop(guard);
             host.reply(&true)
         }
+        Action::AttachShards { path, spec, .. } => {
+            reader.attach_shards(path.as_ref(), spec, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            host.reply(&generation)
+        }
+        Action::AttachSecondary {
+            path, spec, digest, ..
+        } => {
+            reader.attach_secondary(path.as_ref(), spec, &digest, || cancelled(host))?;
+            let generation = reader.generation();
+            drop(guard);
+            host.reply(&generation)
+        }
         Action::AttachCover {
             path,
             cover,
@@ -1663,7 +1702,8 @@ impl Stats {
 
 fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) -> Result<(), Error> {
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
-    let binary = matches!(action, Action::LookupBytes { .. });
+    let timed = matches!(action, Action::LookupBytesDiagnostics { .. });
+    let binary = timed || matches!(action, Action::LookupBytes { .. });
     let strings = matches!(action, Action::LookupStrings { .. });
     match action {
         Action::Stats { .. } => {
@@ -1700,28 +1740,32 @@ fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) ->
             drop(guard);
             host.reply(&true)
         }
-        Action::AttachShards { path, spec, .. } => {
-            reader.attach_shards(path.as_ref(), spec, || cancelled(host))?;
-            let generation = reader.generation();
-            drop(guard);
-            host.reply(&generation)
-        }
-        Action::AttachSecondary {
-            path, spec, digest, ..
-        } => {
-            reader.attach_secondary(path.as_ref(), spec, &digest, || cancelled(host))?;
-            let generation = reader.generation();
-            drop(guard);
-            host.reply(&generation)
-        }
-        Action::LookupBytes { keys, fields, .. }
+        Action::LookupBytesDiagnostics { keys, fields, .. }
+        | Action::LookupBytes { keys, fields, .. }
         | Action::LookupStrings { keys, fields, .. }
         | Action::LookupMany { keys, fields, .. } => {
-            let values = reader.lookup_many_until(&keys, &fields, || cancelled(host))?;
+            let (values, counters) = if timed {
+                let (values, counters) =
+                    reader
+                        .lookup_many_with_diagnostics_until(&keys, &fields, || cancelled(host))?;
+                (values, Some(counters.unwrap_or_default()))
+            } else {
+                (
+                    reader.lookup_many_until(&keys, &fields, || cancelled(host))?,
+                    None,
+                )
+            };
             let generation = reader.generation();
             drop(guard);
             if strings || binary {
-                send_projection(host, binary, generation, &fields, &values)
+                send_projection(
+                    host,
+                    binary,
+                    generation,
+                    &fields,
+                    &values,
+                    counters.as_ref(),
+                )
             } else {
                 send_search(host, &BatchReply { generation, values })
             }

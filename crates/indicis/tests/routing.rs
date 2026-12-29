@@ -796,9 +796,23 @@ fn point_and_batch_lookups_share_budgeted_routes() -> Result<(), Error> {
             || false
         )?))
     };
-    assert_eq!(batch(&mut reader)?, expected);
+    let (values, initial) = reader.lookup_many_with_diagnostics_until(&keys, &fields, || false)?;
+    assert_eq!(serde_json::json!(values), expected);
+    let initial = initial.expect("paged");
     let cold = reads.swap(0, Ordering::Relaxed);
     assert!(cold > 0);
+    assert!(initial.directory_reads > 0 && initial.misses > 0 && initial.decoded > 0);
+    assert!(initial.rows_examined > 0);
+    assert_eq!(initial.blocks_visited as u64, initial.misses + initial.hits);
+    assert!(matches!(
+        reader.lookup_many_with_diagnostics_until(&keys, &fields, || true),
+        Err(Error::Cancelled)
+    ));
+    let (values, warm) = reader.lookup_many_with_diagnostics_until(&keys, &fields, || false)?;
+    assert_eq!(serde_json::json!(values), expected);
+    let warm = warm.expect("paged");
+    assert!(warm.directory_hits > 0 && warm.hits > 0);
+    assert_eq!((warm.directory_reads, warm.misses, warm.decoded), (0, 0, 0));
     assert_eq!(
         serde_json::json!(reader.lookup_until(&keys[0], &fields, || false)?),
         expected[0]

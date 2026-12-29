@@ -40,7 +40,7 @@ type StringProjection struct {
 // Missing and denied rows both have Found=false. Non-text values fail the batch.
 // Requires a native build with the lookup_strings action.
 func (c *CollectionReader) LookupStrings(ctx context.Context, keys []Key, field string) ([]StringProjection, uint64, error) {
-	return lookupColumn(c, ctx, keys, field, "lookup_strings", decodeStrings)
+	return lookupColumn(c, ctx, keys, field, "lookup_strings", decodeStrings, nil)
 }
 
 // ByteProjection owns its payload independently of the reader and other results.
@@ -53,10 +53,24 @@ type ByteProjection struct {
 // LookupBytes projects one opaque field in key order, including duplicates.
 // Missing and denied rows both have Found=false. Non-byte values fail the batch.
 func (c *CollectionReader) LookupBytes(ctx context.Context, keys []Key, field string) ([]ByteProjection, uint64, error) {
-	return lookupColumn(c, ctx, keys, field, "lookup_bytes", decodeBytes)
+	return lookupColumn(c, ctx, keys, field, "lookup_bytes", decodeBytes, nil)
 }
 
-func lookupColumn[T any](c *CollectionReader, ctx context.Context, keys []Key, field, action string, parse func([]byte, int) ([]T, uint64, error)) ([]T, uint64, error) {
+// LookupBytesWithTimings adds gate, transport and paged counters to one binary
+// batch projection. It requires a native build with lookup_bytes_diagnostics.
+// Full readers return timings and generation without page counters.
+func (c *CollectionReader) LookupBytesWithTimings(ctx context.Context, keys []Key, field string) ([]ByteProjection, ReaderDiagnostics, error) {
+	var d ReaderDiagnostics
+	values, generation, err := lookupColumn(c, ctx, keys, field, "lookup_bytes_diagnostics", decodeBytes, &d)
+	if err != nil {
+		return nil, ReaderDiagnostics{}, err
+	}
+	d.Generation = generation
+	d.Residency = c.residency
+	return values, d, nil
+}
+
+func lookupColumn[T any](c *CollectionReader, ctx context.Context, keys []Key, field, action string, parse func([]byte, int) ([]T, uint64, error), d *ReaderDiagnostics) ([]T, uint64, error) {
 	req, err := batchRequest(keys, []string{field})
 	if err != nil || field == "" {
 		return nil, 0, ErrInvalid
@@ -65,10 +79,20 @@ func lookupColumn[T any](c *CollectionReader, ctx context.Context, keys []Key, f
 	var gen uint64
 	decode := native.ResponseDecoder(func(data []byte) error {
 		var err error
+		if d != nil {
+			pages, frame, e := native.ProjectionCounters(data)
+			if e != nil {
+				return e
+			}
+			if c.residency != ResidencyFull {
+				d.Paged = (*PagedDiagnostics)(&pages)
+			}
+			data = frame
+		}
 		values, gen, err = parse(data, len(keys))
 		return err
 	})
-	if err = c.callQuery(ctx, action, false, nil, req, decode); err != nil {
+	if err = c.callQueryTimed(ctx, action, false, nil, req, decode, d); err != nil {
 		return nil, 0, err
 	}
 	return values, gen, nil

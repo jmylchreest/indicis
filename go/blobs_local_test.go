@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -55,7 +56,34 @@ func TestOpaquePayload(t *testing.T) {
 			t.Fatal(mode, err)
 		}
 		defer r.Close()
+		measured, d, err := r.LookupBytesWithTimings(ctx, keys, "payload")
+		if err != nil || d.Generation != generation || d.Residency != mode || d.CallNS < d.CopyNS {
+			t.Fatal(mode, d, err)
+		}
+		if mode == ResidencyFull {
+			if d.Paged != nil {
+				t.Fatal(d.Paged)
+			}
+		} else if d.Paged == nil || d.Paged.Misses == 0 || d.Paged.Decoded == 0 || d.Paged.DirectoryReads == 0 || d.Paged.RowsExamined == 0 {
+			t.Fatal(mode, d.Paged)
+		}
 		values, g, err := r.LookupBytes(ctx, keys, "payload")
+		if !reflect.DeepEqual(values, measured) {
+			t.Fatal("timed projection changed the ordered batch")
+		}
+		if mode == ResidencyBudgeted {
+			_, warm, e := r.LookupBytesWithTimings(ctx, keys, "payload")
+			if e != nil || warm.Paged == nil || warm.Paged.Misses != 0 || warm.Paged.Decoded != 0 || warm.Paged.Hits == 0 || warm.Paged.DirectoryHits == 0 || warm.Paged.PrimaryBytes+warm.Paged.AuxiliaryBytes > opts.Budget {
+				t.Fatal(warm.Paged, e)
+			}
+		}
+		measured[0].Value[0] ^= 1
+		if !bytes.Equal(measured[5].Value, want) {
+			t.Fatal("timed duplicate projections alias")
+		}
+		if v, report, e := r.LookupBytesWithTimings(ctx, keys, "private"); e == nil || v != nil || report != (ReaderDiagnostics{}) {
+			t.Fatal("denied projection exposed output", e)
+		}
 		if err != nil || g != generation || len(values) != 6 || !values[0].Found || !values[0].Present || values[0].Null || !bytes.Equal(values[0].Value, want) || !values[1].Found || values[1].Present || !values[2].Present || values[2].Null || len(values[2].Value) != 0 || !values[3].Null || values[4].Found || !bytes.Equal(values[5].Value, want) {
 			t.Fatal(mode, err, g, values)
 		}
