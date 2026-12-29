@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.0-rc.8
+
+### Compatibility
+
+- RC8 carries forward the RC7 storage and search changes. The on-disk formats and public APIs are unchanged from RC7.
+- The [static search guide](docs/static.md#give-titles-or-headings-more-weight) explains how to prioritise titles in v2 and v3 collections while keeping result cards intact.
+
 ## 0.3.0-rc.7
 
 ### Added
