@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0-rc.5
+
 ### Fixed
 
 - Opening a full group of 256 disjoint history segments now reuses the existing indexes. This avoids rebuilding cached history before the first query.
