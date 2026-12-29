@@ -443,6 +443,7 @@ impl Segments {
     /// Open independent layers in publication order, checking each key once.
     /// Keys include tombstones. For overlapping updates use [`Self::append`].
     /// The temporary set borrows identifiers and is discarded before returning.
+    /// Up to 256 disjoint layers are reused as supplied. Larger groups are repacked.
     /// # Errors
     /// Returns [`Error::Invalid`] for a repeated namespace and ID across layers,
     /// or [`Error::Limit`] for a failed key reservation.
@@ -478,7 +479,8 @@ impl Segments {
             epoch: Arc::new(AtomicU64::new(generation)),
             generation,
         };
-        if view.layers.len() >= MAX_LAYERS {
+        // Opening a full group needs no spare slot. An append makes room before writing.
+        if view.layers.len() > MAX_LAYERS {
             view.layers = view.repack()?;
         }
         Ok(view)

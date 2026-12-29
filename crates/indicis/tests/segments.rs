@@ -633,6 +633,60 @@ fn disjoint_layers_match_append_and_accept_later_updates() {
 }
 
 #[test]
+fn disjoint_open_preserves_full_groups_until_an_update() -> Result<(), Error> {
+    use std::sync::Arc;
+
+    for n in [255, 256, 257] {
+        let frames = (0..n)
+            .map(|i| Segment::build([Record::new("ns", i.to_string(), "old")], []).map(Arc::new))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut view = Segments::from_disjoint_shared(frames.iter().cloned())?;
+        assert_eq!(view.generation(), n as u64);
+        assert_eq!(view.count()?, n);
+        if n <= 256 {
+            assert!(
+                frames.iter().all(|frame| Arc::strong_count(frame) > 1),
+                "opening {n} disjoint layers rebuilt the input"
+            );
+        } else {
+            assert!(
+                view.single().is_some(),
+                "overflow should repack these small frames"
+            );
+        }
+        let snapshot = view.clone();
+        let delta = Arc::new(Segment::build(
+            [Record::new("ns", "0", "updated")],
+            [Key {
+                namespace: "ns".into(),
+                id: "1".into(),
+            }],
+        )?);
+        if n <= 256 {
+            assert!(matches!(
+                view.append_projected(delta.clone()),
+                Err(Error::Limit)
+            ));
+            assert!(snapshot.current(n as u64));
+        }
+        view.append_shared(delta)?;
+        assert!(matches!(snapshot.count(), Err(Error::Cancelled)));
+        assert_eq!(view.generation(), n as u64 + 1);
+        assert_eq!(view.count()?, n - 1);
+        let mut q = Request::literal("old");
+        q.order = Order::Recent;
+        q.limit = n;
+        q.distinct = false;
+        let hits = view.recent(&q, |_, _| true, || false)?;
+        assert_eq!(hits.len(), n - 2);
+        assert!(hits.iter().all(|k| k.id != "0" && k.id != "1"));
+        view.compact()?;
+        assert_eq!(keys(view.recent(&q, |_, _| true, || false)?), keys(hits));
+    }
+    Ok(())
+}
+
+#[test]
 fn disjoint_checks_tombstones_namespaces_and_limit() {
     let layer = |ns| Segment::build([Record::new(ns, "1", "abc")], []).expect("build");
     let deleted = || {
