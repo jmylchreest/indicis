@@ -34,8 +34,21 @@ pub fn run(request: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     if request.len() > MAX_BYTES {
         return Err(Error::Limit);
     }
-    let batch: Batch = serde_json::from_slice(request).map_err(|_| Error::Invalid)?;
-    encode(&batch.execute()?)
+    encode(&decode_batch(request)?.execute()?)
+}
+#[doc(hidden)]
+pub fn decode_batch(request: &[u8]) -> Result<Batch, Error> {
+    #[cfg(feature = "durable")]
+    {
+        let (section, metadata) = crate::Record::split_frame(request)?;
+        let mut batch: Batch = serde_json::from_slice(metadata).map_err(|_| Error::Invalid)?;
+        if !section.is_empty() {
+            crate::Record::attach_blobs(section, &mut batch.records)?;
+        }
+        Ok(batch)
+    }
+    #[cfg(not(feature = "durable"))]
+    serde_json::from_slice(request).map_err(|_| Error::Invalid)
 }
 fn encode(results: &[crate::Results]) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut output = Buffer::default();
@@ -49,6 +62,7 @@ fn encode(results: &[crate::Results]) -> Result<Zeroizing<Vec<u8>>, Error> {
     Ok(output.0)
 }
 
+#[cfg(feature = "durable")]
 impl crate::Resident {
     /// Run a JSON array of requests on this snapshot.
     /// # Errors

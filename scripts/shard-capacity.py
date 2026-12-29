@@ -48,6 +48,8 @@ def run(pattern):
         result = json.loads(subprocess.check_output(
             [binary, "db", "query-paged", root, "67108864"], input=query))
         elapsed = (time.monotonic()-start)*1000
+        if "total" not in result:
+            raise RuntimeError(f"broad query failed at {rows} rows with 64 MiB workspace: {result}")
         assert result["total"] == rows and result["generation"] == edits+1
         assert int(json.loads(subprocess.check_output(
             [binary, "db", "query-paged", root, "67108864"],

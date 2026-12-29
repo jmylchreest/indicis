@@ -621,3 +621,208 @@ fn smaller_stream_leaves_preserve_rank_and_edits() {
     let mut db = open();
     assert_eq!(db.search(&q, |_, _| true).expect("search").total, 1199);
 }
+
+#[test]
+fn range_refresh_keeps_verified_directory_and_posting_pages() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    let mut db = Database::import(
+        FileStore::open(path)?,
+        Weights::default(),
+        Options::default(),
+        records(),
+    )?;
+    db.publish_postings_checked(1)?;
+    drop(db);
+    indicis::commit_ranges(path, 2, Changes::default(), || false)?;
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new(16 << 20));
+    let open = || {
+        CollectionReader::open(
+            FileStore::open_readonly(path)?,
+            OpenOptions {
+                residency: Residency::Budgeted,
+                budget: 8 << 20,
+                shared: Some(pool.clone()),
+                ..OpenOptions::default()
+            },
+            |_, _| true,
+        )
+    };
+    let mut warm = open()?;
+    let q = Request::literal("needle");
+    warm.search(&q)?;
+    indicis::commit_ranges(
+        path,
+        3,
+        Changes {
+            records: vec![Record::new("ns", "0001", "changed")],
+            delete: vec![],
+        },
+        || false,
+    )?;
+    assert_eq!(warm.refresh()?, 4);
+    let (hits, d) = warm.search_with_diagnostics(&q)?;
+    let (cold, dc) = open()?.search_with_diagnostics(&q)?;
+    assert_eq!(result(hits), result(cold));
+    let d = d.paged.expect("paged");
+    let dc = dc.paged.expect("paged");
+    eprintln!(
+        "warm reads {} hits {} postings {}, cold reads {} postings {}",
+        d.directory_reads, d.directory_hits, d.posting_hits, dc.directory_reads, dc.posting_reads
+    );
+    assert!(d.directory_reads < dc.directory_reads && d.posting_hits > 0);
+    warm.trim();
+    let (_, d) = warm.search_with_diagnostics(&q)?;
+    let d = d.paged.expect("paged");
+    assert_eq!(d.posting_hits, 0);
+    assert_eq!(d.directory_reads, dc.directory_reads);
+    Ok(())
+}
+
+struct RouteCounter(FileStore, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Storage for RouteCounter {
+    fn list(&self) -> Result<Vec<String>, Error> {
+        self.0.list()
+    }
+    fn get(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+        if name.starts_with("range-") {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.get(name)
+    }
+    fn create(&mut self, _: &str, _: &[u8]) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+    fn remove(&mut self, _: &str) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+}
+
+#[test]
+fn selective_routing_reuses_only_verified_paths_within_auxiliary_limits() -> Result<(), Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let path = dir.path();
+    indicis::import_stream_with_leaf_rows(
+        path,
+        Weights::default(),
+        records().into_iter().map(Ok),
+        tmp.path(),
+        16,
+        || false,
+    )?;
+    let spec = indicis::SecondaryFields {
+        keyword: "text".into(),
+        numeric: String::new(),
+    };
+    let file = tmp.path().join("text");
+    let digest = indicis::build_secondary(path, &file, 1, &spec, || false)?;
+    let reads = Arc::new(AtomicUsize::default());
+    let mut reader = CollectionReader::open(
+        RouteCounter(FileStore::open_readonly(path)?, reads.clone()),
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 4 << 20,
+            ..OpenOptions::default()
+        },
+        |_, _| true,
+    )?;
+    reader.attach_secondary(&file, spec, &digest, || false)?;
+    let mut q = Request::literal("needle");
+    q.filter = indicis::Filter::Eq("text".into(), "needle 1".into());
+    let expected = oracle(&q);
+    assert_eq!(result(reader.search(&q)?), expected);
+    let first = reads.swap(0, Ordering::Relaxed);
+    assert!(first > 0);
+    assert_eq!(result(reader.search(&q)?), expected);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    reader.limit_pages(4 << 20, 0)?;
+    for _ in 0..2 {
+        assert_eq!(result(reader.search(&q)?), expected);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), first);
+    }
+    Ok(())
+}
+
+#[test]
+fn point_and_batch_lookups_share_budgeted_routes() -> Result<(), Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dir = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::import_stream_with_leaf_rows(
+        dir.path(),
+        Weights::default(),
+        records().into_iter().map(Ok),
+        tmp.path(),
+        16,
+        || false,
+    )?;
+    let reads = Arc::new(AtomicUsize::default());
+    let mut reader = CollectionReader::open(
+        RouteCounter(FileStore::open_readonly(dir.path())?, reads.clone()),
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 4 << 20,
+            ..OpenOptions::default()
+        },
+        |_, id| id != "0007",
+    )?;
+    let key = |id: &str| Key {
+        namespace: "ns".into(),
+        id: id.into(),
+    };
+    let keys = [
+        key("0001"),
+        key("0007"),
+        key("missing"),
+        key("0001"),
+        key("1123"),
+    ];
+    let fields = [];
+    reads.store(0, Ordering::Relaxed);
+    let expected = serde_json::json!([{}, null, null, {}, {}]);
+    let batch = |reader: &mut CollectionReader<RouteCounter>| -> Result<_, Error> {
+        Ok(serde_json::json!(reader.lookup_many_until(
+            &keys,
+            &fields,
+            || false
+        )?))
+    };
+    let (values, initial) = reader.lookup_many_with_diagnostics_until(&keys, &fields, || false)?;
+    assert_eq!(serde_json::json!(values), expected);
+    let initial = initial.expect("paged");
+    let cold = reads.swap(0, Ordering::Relaxed);
+    assert!(cold > 0);
+    assert!(initial.directory_reads > 0 && initial.misses > 0 && initial.decoded > 0);
+    assert!(initial.rows_examined > 0);
+    assert_eq!(initial.blocks_visited as u64, initial.misses + initial.hits);
+    assert!(matches!(
+        reader.lookup_many_with_diagnostics_until(&keys, &fields, || true),
+        Err(Error::Cancelled)
+    ));
+    let (values, warm) = reader.lookup_many_with_diagnostics_until(&keys, &fields, || false)?;
+    assert_eq!(serde_json::json!(values), expected);
+    let warm = warm.expect("paged");
+    assert!(warm.directory_hits > 0 && warm.hits > 0);
+    assert_eq!((warm.directory_reads, warm.misses, warm.decoded), (0, 0, 0));
+    assert_eq!(
+        serde_json::json!(reader.lookup_until(&keys[0], &fields, || false)?),
+        expected[0]
+    );
+    assert_eq!(batch(&mut reader)?, expected);
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 0, "cold reads {cold}");
+    reader.limit_pages(4 << 20, 0)?;
+    for _ in 0..2 {
+        assert_eq!(batch(&mut reader)?, expected);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), cold);
+    }
+    Ok(())
+}

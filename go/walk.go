@@ -22,7 +22,10 @@ func WalkRecords(ctx context.Context, path string, expected uint64, visit func(R
 		Generation, Count uint64
 		Failure           string
 	}
-	req := dbRequest{Action: "walk_records", Path: path, Expected: expected}
+	req := struct {
+		dbRequest
+		Frames bool `json:"frames"`
+	}{dbRequest{Action: "walk_records", Path: path, Expected: expected}, true}
 	req.Op = "database_v1"
 	var count uint64
 	var stopped error
@@ -31,9 +34,8 @@ func WalkRecords(ctx context.Context, path string, expected uint64, visit func(R
 			if stopped = ctx.Err(); stopped != nil {
 				return true
 			}
-			row, rest, ok := bytes.Cut(data, []byte{'\n'})
-			var r Record
-			if !ok || json.Unmarshal(row, &r) != nil || r.ID == "" || r.Namespace == "" {
+			r, rest, ok := walkRecord(data)
+			if !ok {
 				stopped = ErrInvalid
 				return true
 			}
@@ -65,4 +67,43 @@ func WalkRecords(ctx context.Context, path string, expected uint64, visit func(R
 		}
 	}
 	return 0, ErrInvalid
+}
+
+// Consume the length-delimited prefix before looking for a newline in metadata.
+func walkRecord(data []byte) (Record, []byte, bool) {
+	var r Record
+	var entries wireFrame
+	if tail, ok := bytes.CutPrefix(data, []byte("IBLB0001")); ok {
+		f := wireFrame(tail)
+		entries = f.part()
+		if len(entries) == 0 {
+			return r, nil, false
+		}
+		data = f
+	}
+	row, rest, ok := bytes.Cut(data, []byte{'\n'})
+	if !ok || json.Unmarshal(row, &r) != nil || r.ID == "" || r.Namespace == "" {
+		return r, nil, false
+	}
+	if len(entries) > 0 {
+		if len(r.Blobs) > 0 {
+			return r, nil, false
+		}
+		r.Blobs = make(Blobs)
+		prev := ""
+		for len(entries) > 0 {
+			i, ok := entries.size()
+			name := entries.part()
+			v := entries.part()
+			if !ok || i != 0 || v == nil || !utf8.Valid(name) || string(name) <= prev {
+				return r, nil, false
+			}
+			prev = string(name)
+			r.Blobs[prev] = bytes.Clone(v)
+		}
+		if _, err := r.Blobs.Size(); err != nil {
+			return r, nil, false
+		}
+	}
+	return r, rest, true
 }

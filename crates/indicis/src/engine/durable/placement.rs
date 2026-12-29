@@ -132,3 +132,129 @@ pub fn search_placed(
         failures: reads.failures.load(Relaxed),
     })
 }
+
+impl Placement {
+    /// Stage a verified replica and make it the first choice for the specified
+    /// leaves. Old locations remain available to readers during cutover.
+    /// Persist the updated placement in the host catalogue before retirement.
+    /// # Errors
+    /// Invalid pins and failed transfers leave this placement unchanged.
+    pub fn promote_replica(
+        &mut self,
+        source: &std::path::Path,
+        destination: &std::path::Path,
+        plan: &super::ReplicaTransfer,
+        cancel: impl Fn() -> bool,
+    ) -> Result<super::SnapshotReport, Error> {
+        if plan.digest != self.digest
+            || plan
+                .partitions
+                .iter()
+                .any(|id| !self.partitions.contains_key(id))
+        {
+            return Err(Error::Invalid);
+        }
+        let report = super::stage_replica(source, destination, plan, &cancel)?;
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
+        let promote = |paths: &mut Vec<PathBuf>| {
+            paths.retain(|p| p != destination);
+            paths.insert(0, destination.to_path_buf());
+        };
+        promote(&mut self.roots);
+        for id in &plan.partitions {
+            if let Some(paths) = self.partitions.get_mut(id) {
+                promote(paths);
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Pin a plaintext snapshot to its authenticated commit digest and retry
+/// missing or damaged objects across immutable stores.
+///
+/// Open the result with
+/// [`crate::CollectionReader::open_snapshot`]. Sources can include independent
+/// range readers over the same pack. Transport timeouts belong to the host.
+///
+/// # Errors
+/// Rejects empty replica lists, invalid pins and unavailable root objects.
+pub fn snapshot_replicas<S: Storage>(
+    sources: Vec<S>,
+    generation: u64,
+    digest: &str,
+) -> Result<impl Storage + use<S>, Error> {
+    if generation == 0
+        || sources.is_empty()
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(Error::Invalid);
+    }
+    let replicas = Pinned {
+        sources,
+        commit: super::generation(generation),
+        digest: digest.to_owned(),
+        preferred: std::sync::atomic::AtomicUsize::new(0),
+    };
+    super::decode_root(&replicas.get(&replicas.commit)?, generation)?;
+    Ok(replicas)
+}
+
+struct Pinned<S> {
+    sources: Vec<S>,
+    commit: String,
+    digest: String,
+    preferred: std::sync::atomic::AtomicUsize,
+}
+
+impl<S: Storage> Storage for Pinned<S> {
+    fn list(&self) -> Result<Vec<String>, Error> {
+        Err(Error::Unavailable)
+    }
+    fn create(&mut self, _: &str, _: &[u8]) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+    fn remove(&mut self, _: &str) -> Result<(), Error> {
+        Err(Error::Unavailable)
+    }
+    fn clear_cache(&self) {
+        for source in &self.sources {
+            source.clear_cache();
+        }
+    }
+    fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let expected = if name == self.commit {
+            &self.digest
+        } else {
+            let (prefix, hash) = name.split_once('-').ok_or(Error::Invalid)?;
+            if prefix == "commit" || hash.len() != 64 {
+                return Err(Error::Invalid);
+            }
+            hash
+        };
+        let first = self.preferred.load(Relaxed);
+        let mut failure = Error::Unavailable;
+        for offset in 0..self.sources.len() {
+            let i = (first + offset) % self.sources.len();
+            match self.sources[i].get(name) {
+                Ok(data)
+                    if crate::digest_path("", &Sha256::digest(data.as_slice()), "") == expected =>
+                {
+                    if offset != 0 {
+                        self.preferred.store(i, Relaxed);
+                    }
+                    return Ok(data);
+                }
+                Ok(_) | Err(Error::Invalid) => failure = Error::Invalid,
+                Err(Error::Unavailable) => (),
+                Err(other) => return Err(other),
+            }
+        }
+        Err(failure)
+    }
+}

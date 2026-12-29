@@ -9,13 +9,65 @@ import (
 	"testing"
 )
 
+func titleWeight(weight float64) Engine {
+	return Engine{Type: Fields, Fields: []Field{
+		{Name: "title", Source: "title", Weight: weight},
+		{Name: "body", Source: "body", Weight: 1},
+	}}
+}
+
+func TestTitleWeightPreservesCards(t *testing.T) {
+	docs := []Doc{{ID: "a", Title: "Guide", Body: "deploy"}, {ID: "b", Title: "Deploy", Body: "guide"}}
+	spec := Collection{
+		Engines: map[string]Engine{"flat": titleWeight(1), "boost": titleWeight(4)},
+		Plans:   map[string]Plan{"default": {Engines: []string{"flat"}}, "boost": {Engines: []string{"boost"}}},
+	}
+	for _, version := range []string{"v2", "v3"} {
+		t.Run(version, func(t *testing.T) {
+			files := mapWriter{}
+			var err error
+			if version == "v2" {
+				_, err = BuildCollection(docs, files, BuildOptions{}, spec)
+			} else {
+				_, err = BuildCompact(docs, files, BuildOptions{}, spec, CompactOptions{})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, err := OpenLazy(files.fsys())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			for _, tc := range []struct {
+				plan string
+				want []Doc
+			}{{"default", docs}, {"boost", []Doc{docs[1], docs[0]}}} {
+				hits, err := reader.Query("dep", 2, tc.plan)
+				if err != nil || len(hits) != 2 {
+					t.Fatalf("%s: %v, %v", tc.plan, hits, err)
+				}
+				if tc.plan == "default" && hits[0].Score != hits[1].Score {
+					t.Fatalf("expected equal field scores, got %+v", hits)
+				}
+				if tc.plan == "boost" && hits[0].Score <= hits[1].Score {
+					t.Fatalf("expected a higher title score, got %+v", hits)
+				}
+				for i, hit := range hits {
+					want := tc.want[i]
+					if hit.ID != want.ID || hit.Title != want.Title || hit.Text != want.Body {
+						t.Fatalf("%s: got %+v, want %+v", tc.plan, hit, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func compactSite(t *testing.T, threshold uint32) (mapWriter, Collection, []Doc) {
 	t.Helper()
 	docs := []Doc{{ID: "b", Title: "Search", Body: "Rust rust search"}, {ID: "a", Title: "Rust", Body: "Search"}, {ID: "😀", Body: "other"}}
-	fields := func(w float64) Engine {
-		return Engine{Type: "fields-v1", Fields: []Field{{Name: "title", Source: "title", Weight: w}, {Name: "body", Source: "body", Weight: 1}}}
-	}
-	spec := Collection{Engines: map[string]Engine{"plain": {Type: "bm25-v1"}, "boost": fields(4), "flat": fields(1), "tuned": {Type: "bm25-v1"}},
+	spec := Collection{Engines: map[string]Engine{"plain": {Type: "bm25-v1"}, "boost": titleWeight(4), "flat": titleWeight(1), "tuned": {Type: "bm25-v1"}},
 		Plans: map[string]Plan{"default": {Engines: []string{"plain"}}, "boost": {Engines: []string{"boost"}}, "flat": {Engines: []string{"flat"}}, "tuned": {Engines: []string{"tuned"}}, "mixed": {Engines: []string{"plain", "boost"}, Fusion: "rrf-v1"}}}
 	files := mapWriter{}
 	m, err := BuildCompact(docs, files, BuildOptions{Fuzzy: true}, spec, CompactOptions{InlineBytes: threshold, Scoring: map[string]Params{"tuned": {K1: 2, B: 0.3}}})

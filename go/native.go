@@ -27,7 +27,7 @@ func (c NativeClient) Search(ctx context.Context, records []Record, queries ...Q
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	input, err := encode(c.Weights, records, queries)
+	input, err := encodeBatch(c.Weights, records, queries, true)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +55,7 @@ func (c NativeClient) Open(ctx context.Context, records []Record) (*Resident, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	input, err := encode(c.Weights, records, nil)
+	input, err := encodeBatch(c.Weights, records, nil, true)
 	if err != nil {
 		return nil, err
 	}

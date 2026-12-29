@@ -7,7 +7,7 @@ cargo run --locked -p indicis --example search
 cargo test --locked --workspace --all-features
 ```
 
-For changes to the Rust engine or native ABI, [rebuild the embedded libraries](crates/native/README.md#updating-libraries) before testing Go. Run `(cd go && CGO_ENABLED=0 go test ./... && go test -race ./...)`. The Go module ships the five compressed libraries in `go/internal/native/lib`. Run `./scripts/package-purego --check` on the pinned Linux builder before tagging. CI compares all five archives and runs the Go suite on stable and the minimum Go version.
+For changes to the Rust engine or native ABI, [build matching libraries](crates/native/README.md#updating-libraries) before testing Go. On the pinned Linux builder run `scripts/package-candidate` from a clean checkout for a local [test distribution](docs/candidate.md). The script leaves the external native module pins and registry untouched.
 
 Edit browser sources in `js/src/`. Install Bun 1.4.5 and run `bun install --frozen-lockfile --ignore-scripts`, `bun run build` and `bun run test` at the repository root. Commit the generated JavaScript and matching Go and Rust copies. For changes to static search, also run the [Go and JavaScript checks](docs/static.md#verification). Explain architectural changes in the relevant guide. If you use Aide, run `./.aide/bin/aide decision context` first and record decisions locally. Keep private Aide data out of Git.
 

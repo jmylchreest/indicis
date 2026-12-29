@@ -22,6 +22,21 @@ type Changes struct {
 	Delete  []Key    `json:"delete,omitempty"`
 }
 
+func (r Record) validText() bool { return native.LoadRow(r).ValidText() }
+func (c Changes) validText() bool {
+	for _, r := range c.Records {
+		if !r.validText() {
+			return false
+		}
+	}
+	for _, k := range c.Delete {
+		if !k.validText() {
+			return false
+		}
+	}
+	return true
+}
+
 // DatabaseStats reports the snapshot and the last publication or refresh.
 // Revision belongs to the host. RequestBytes counts the last write or open request.
 type DatabaseStats struct {
@@ -45,6 +60,7 @@ type databaseState struct {
 }
 
 type dbRequest struct {
+	Options       *writerOptions    `json:"options,omitempty"`
 	Enabled       *bool             `json:"enabled,omitempty"`
 	Partition     *uint64           `json:"partition,omitempty"`
 	Buckets       int               `json:"buckets,omitempty"`
@@ -96,12 +112,15 @@ func (s *databaseState) close() {
 }
 
 func openIndex(ctx context.Context, req dbRequest) (*Database, error) {
+	if o := req.Options; o != nil && o.Compression != CodecRaw && o.Compression != CodecGzip && o.Compression != CodecLZ4 {
+		return nil, ErrInvalid
+	}
 	req.Op = "database_v1"
 	if req.Action != "host" && (req.Path == "" || !utf8.ValidString(req.Path)) {
 		return nil, ErrInvalid
 	}
 	var id native.DatabaseID
-	n, err := native.DatabaseCall(ctx, req, &id)
+	n, err := native.DatabaseCall(ctx, req.frame(), &id)
 	if err != nil {
 		return nil, err
 	}
@@ -161,8 +180,36 @@ func OpenWriter(ctx context.Context, path string) (*Database, error) {
 	return openIndex(ctx, dbRequest{Action: "open", Path: path, DeferResident: true})
 }
 
+// RankedCodec selects the representation of newly written ranked blocks.
+type RankedCodec string
+
+const (
+	CodecRaw  RankedCodec = "raw"
+	CodecLZ4  RankedCodec = "lz4"
+	CodecGzip RankedCodec = "gzip"
+)
+
+type writerOptions struct {
+	Compression RankedCodec `json:"compression"`
+}
+
+// CreateWriterWithCodec creates a deferred writer with an explicit write policy.
+// A missing codec returns ErrUnavailable before creating the store.
+func (c NativeClient) CreateWriterWithCodec(ctx context.Context, path string, codec RankedCodec) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "create_with_codec", Path: path, Weights: c.Weights, DeferResident: true, Options: &writerOptions{codec}})
+}
+
+// OpenWriterWithCodec overrides the next write policy for this handle. A successful
+// commit records the preference. Older blocks still require their original codecs.
+func OpenWriterWithCodec(ctx context.Context, path string, codec RankedCodec) (*Database, error) {
+	return openIndex(ctx, dbRequest{Action: "open_with_codec", Path: path, DeferResident: true, Options: &writerOptions{codec}})
+}
+
 // OpenHost builds a disposable view of pre-authorised records at a source revision.
 func (c NativeClient) OpenHost(ctx context.Context, revision uint64, rows []Record) (*Database, error) {
+	if !(Changes{Records: rows}).validText() {
+		return nil, ErrInvalid
+	}
 	return openIndex(ctx, dbRequest{Action: "host", Revision: revision, Records: rows, Weights: c.Weights})
 }
 
@@ -201,7 +248,7 @@ func (d *Database) run(ctx context.Context, req dbRequest) (Result, DatabaseStat
 	check := s.check(ctx)
 	var n int
 	var err error
-	call := func() { n, err = native.DatabaseCallUntil(check, req, &reply, nil) }
+	call := func() { n, err = native.DatabaseCallUntil(check, req.frame(), &reply, nil) }
 	if s.deferred && (req.Action == "commit" || req.Action == "publish_postings" || req.Action == "publish_weighted_pages" || req.Action == "publish_postings_batch" || req.Action == "publish_directory" || req.Action == "split_partition" || req.Action == "merge_partition" || req.Action == "partition_summaries") {
 		if err := check(); err != nil {
 			return Result{}, DatabaseStats{}, err
@@ -244,6 +291,9 @@ func (d *Database) Stats(ctx context.Context) (DatabaseStats, error) {
 // Commit atomically applies a durable batch against the expected generation.
 // Cancellation after native admission cannot abort publication.
 func (d *Database) Commit(ctx context.Context, expected uint64, changes Changes) (DatabaseStats, error) {
+	if !changes.validText() {
+		return DatabaseStats{}, ErrInvalid
+	}
 	return d.commit(ctx, expected, &changes)
 }
 
@@ -313,6 +363,9 @@ func (d *Database) Refresh(ctx context.Context) (DatabaseStats, error) {
 
 // Publish advances a host revision. Repeating the last identical transition is safe.
 func (d *Database) Publish(ctx context.Context, expected, revision uint64, changes Changes) (DatabaseStats, error) {
+	if !changes.validText() {
+		return DatabaseStats{}, ErrInvalid
+	}
 	_, s, err := d.run(ctx, dbRequest{Action: "publish", Expected: expected, Revision: revision, Changes: &changes})
 	return s, err
 }

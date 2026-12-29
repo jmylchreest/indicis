@@ -418,6 +418,21 @@ fn placed_search_verifies_replicas_and_preserves_pages() {
         roots: paths.clone(),
         partitions: (0..32).map(|id| (id, paths.clone())).collect(),
     };
+    assert!(
+        placement
+            .promote_replica(source.path(), b.path(), &plan, || false)
+            .is_err()
+    );
+    assert_eq!(placement.roots, paths);
+    plan.partitions = vec![0];
+    placement
+        .promote_replica(source.path(), b.path(), &plan, || false)
+        .expect("promote");
+    assert_eq!(placement.partitions[&0][0], b.path());
+    assert_eq!(placement.partitions[&1], paths);
+    placement
+        .promote_replica(source.path(), a.path(), &plan, || false)
+        .expect("restore");
     let mut q = Request::literal("needle");
     q.filter = indicis::Filter::Range("size".into(), 2, 23);
     q.limit = 20;

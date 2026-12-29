@@ -211,3 +211,172 @@ fn lookup_checks_scope_and_selected_path() {
         Err(Error::Invalid)
     ));
 }
+
+#[test]
+fn grouped_lookup_parity() {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let dir = tempfile::tempdir().expect("dir");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..200).map(|i| Ok(Record::new("n", i.to_string(), "demo")));
+    indicis::import_stream_with_leaf_rows(
+        dir.path(),
+        Weights::default(),
+        rows,
+        tmp.path(),
+        3,
+        || false,
+    )
+    .expect("import");
+    let keys = ["1", "2", "1", "missing", "17"].map(|id| Key {
+        namespace: "n".into(),
+        id: id.into(),
+    });
+    for residency in [
+        Residency::Lazy,
+        Residency::Budgeted,
+        Residency::Full,
+        Residency::Automatic,
+    ] {
+        let open = |workspace| {
+            CollectionReader::open(
+                FileStore::open_readonly(dir.path()).expect("store"),
+                OpenOptions {
+                    residency,
+                    budget: 1 << 20,
+                    workspace,
+                    ..OpenOptions::default()
+                },
+                |_, id| id != "2",
+            )
+            .expect("reader")
+        };
+        let mut reader = open(1 << 20);
+        let result = reader
+            .lookup_many_until(&keys, &[], || false)
+            .expect("batch");
+        assert_eq!(
+            result.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false, true, false, true]
+        );
+        assert!(matches!(
+            reader.lookup_many_until(&keys, &[], || true),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            open(32).lookup_many_until(&keys, &[], || false),
+            Err(Error::Limit)
+        ));
+    }
+}
+
+fn import_point_pages(root: &std::path::Path) -> Result<(), Error> {
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::configure_block_rows(root, 8)?;
+    let rows = (0..1024).map(|i| {
+        Ok(Record::new(
+            if i % 2 == 0 { "a" } else { "b" },
+            i.to_string(),
+            "demo",
+        ))
+    });
+    indicis::import_stream_with_leaf_rows(
+        root,
+        Weights::default(),
+        rows,
+        tmp.path(),
+        4096,
+        || false,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn warm_point_pages_preserve_exact_keys_and_release_their_charge() -> Result<(), Error> {
+    use indicis::{CollectionReader, OpenOptions, Residency};
+    let dir = tempfile::tempdir().expect("dir");
+    import_point_pages(dir.path())?;
+    let pool = std::sync::Arc::new(indicis::MemoryBudget::new(8 << 20));
+    let mut r = CollectionReader::open(
+        FileStore::open_readonly(dir.path())?,
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 4 << 20,
+            workspace: 1 << 20,
+            shared: Some(pool.clone()),
+            ..OpenOptions::default()
+        },
+        |_, id| id != "13",
+    )?;
+    let key = |namespace: &str, i: usize| Key {
+        namespace: namespace.into(),
+        id: i.to_string(),
+    };
+    let keys: Vec<_> = (0..1024)
+        .map(|i| key(if i % 2 == 0 { "a" } else { "b" }, i))
+        .collect();
+    let batch_hits = |r: &mut CollectionReader<FileStore>| -> Result<Vec<bool>, Error> {
+        Ok(r.lookup_many_until(&keys, &[], || false)?
+            .iter()
+            .map(Option::is_some)
+            .collect())
+    };
+    let expected = batch_hits(&mut r)?;
+    let batch = r.page_stats().expect("paged");
+    let shared = pool.usage().primary;
+    assert_eq!(batch.used as u64, batch.decoded);
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(r.lookup_until(k, &[], || false)?.is_some(), expected[i]);
+        assert_eq!(expected[i], i != 13);
+    }
+    let cold = r.page_stats().expect("paged");
+    assert_eq!(cold.misses, batch.misses);
+    assert!(
+        cold.used > batch.used,
+        "batch-warmed pages should gain hints"
+    );
+    assert_eq!(pool.usage().primary - shared, cold.used - batch.used);
+    assert_eq!(batch_hits(&mut r)?, expected);
+    for i in 0..1024 {
+        let a = key("a", i);
+        let b = key("b", i);
+        assert_eq!(r.lookup_until(&a, &[], || false)?.is_some(), i % 2 == 0);
+        assert_eq!(
+            r.lookup_until(&b, &[], || false)?.is_some(),
+            i % 2 == 1 && i != 13
+        );
+    }
+    let warm = r.page_stats().expect("paged");
+    assert_eq!(cold.misses, warm.misses);
+    assert_eq!(cold.used, warm.used);
+    assert!(warm.hits > cold.hits);
+    r.trim();
+    assert_eq!(r.page_stats().expect("paged").used, 0);
+    assert_eq!(pool.usage().primary, 0);
+    // A full cache must keep the records even if hints no longer fit.
+    r.limit_pages(batch.used, 0)?;
+    assert_eq!(batch_hits(&mut r)?, expected);
+    let full = r.page_stats().expect("paged");
+    assert_eq!(full.used, batch.used);
+    assert!(r.lookup_until(&key("a", 2), &[], || false)?.is_some());
+    let limited = r.page_stats().expect("paged");
+    assert_eq!(limited.used, full.used);
+    assert_eq!(limited.evictions, full.evictions);
+    r.limit_pages(batch.used / 4, 0)?;
+    let before = r.page_stats().expect("paged");
+    for (i, k) in keys.iter().take(128).enumerate() {
+        assert_eq!(r.lookup_until(k, &[], || false)?.is_some(), expected[i]);
+    }
+    let after = r.page_stats().expect("paged");
+    assert!(after.evictions > before.evictions);
+    assert!(after.used <= batch.used / 4);
+    assert_eq!(after.used, pool.usage().primary);
+    assert!(matches!(
+        r.lookup_many_until(&keys, &[], || true),
+        Err(Error::Cancelled)
+    ));
+    r.limit_pages(0, 0)?;
+    assert_eq!(pool.usage().primary, 0);
+    assert!(r.lookup_until(&key("a", 2), &[], || false)?.is_some());
+    assert_eq!(r.page_stats().expect("paged").used, 0);
+    Ok(())
+}

@@ -229,7 +229,7 @@ impl<S: Storage, F: Fn(&str, &str) -> bool> Work<'_, '_, S, F> {
                 continue;
             }
             let raw = read_block(store, block)?;
-            charge(&self.decoded, raw.len())?;
+            charge(&self.decoded, binary::materialised_size(&raw)?)?;
             out.stats.blocks += 1;
             let rows = decode(&raw, block)?;
             let mut scratch = Vec::with_capacity(1);

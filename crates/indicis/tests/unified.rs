@@ -143,11 +143,86 @@ fn decoded_allowance_covers_snapshot_and_reused_live_chunks() {
     )
     .expect("commit");
     assert_eq!(fixed.refresh().expect("fixed"), 1);
-    assert!(matches!(live.refresh(), Err(indicis::Error::Limit)));
+    for _ in 0..2 {
+        assert!(matches!(live.refresh(), Err(indicis::Error::Limit)));
+        assert_eq!(live.generation(), 1);
+        assert_eq!(
+            live.search(&Request::literal("one"))
+                .expect("prior view")
+                .total,
+            1
+        );
+    }
     assert_eq!(
         open(None, Residency::Full, 0)
             .expect("default")
             .generation(),
         2
     );
+
+    db.commit(
+        2,
+        Changes {
+            records: vec![Record::new("a", "2", "two")],
+            delete: vec![],
+        },
+    )
+    .expect("repair");
+    assert_eq!(live.refresh().expect("recover"), 3);
+    assert_eq!(
+        live.search(&Request::literal("two"))
+            .expect("latest view")
+            .total,
+        1
+    );
+}
+
+#[test]
+fn revoked_full_view_stays_closed_on_failed_refresh() -> Result<(), indicis::Error> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().expect("directory");
+    let mut db = Database::import(
+        FileStore::open(dir.path())?,
+        Weights::default(),
+        Options::default(),
+        vec![Record::new("n", "1", "one")],
+    )?;
+    let denied = Arc::new(AtomicBool::new(false));
+    let policy = Arc::clone(&denied);
+    let mut live = CollectionReader::open_with_decoded_limit(
+        FileStore::open_readonly(dir.path())?,
+        None,
+        OpenOptions {
+            residency: Residency::Full,
+            ..OpenOptions::default()
+        },
+        4096,
+        move |_, id| id != "1" || !policy.load(Ordering::Relaxed),
+    )?;
+    denied.store(true, Ordering::Relaxed);
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("n", "2", "x".repeat(8192))],
+            delete: vec![],
+        },
+    )?;
+    for _ in 0..2 {
+        assert_eq!(live.refresh(), Err(indicis::Error::Limit));
+        assert!(matches!(
+            live.search(&Request::literal("one")),
+            Err(indicis::Error::Cancelled)
+        ));
+    }
+    db.commit(
+        2,
+        Changes {
+            records: vec![Record::new("n", "2", "two")],
+            delete: vec![],
+        },
+    )?;
+    assert_eq!(live.refresh()?, 3);
+    assert_eq!(live.search(&Request::literal("one"))?.total, 0);
+    assert_eq!(live.search(&Request::literal("two"))?.total, 1);
+    Ok(())
 }

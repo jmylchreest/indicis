@@ -19,10 +19,40 @@ fi
 # Keep local source paths and the builder's dylib location out of distributed assets.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/indicis --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 case "$platform" in
-  darwin_*) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-install_name,@rpath/libindicis_native.dylib" ;;
+  darwin_*)
+    RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-install_name,@rpath/libindicis_native.dylib"
+    # Zig hashes debug records containing build paths into the Mach-O UUID
+    # before Rust strips them. Omit those records at link time.
+    if [ "${INDICIS_ZIG:-0}" = 1 ]; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-s"; fi ;;
   windows_*) export SOURCE_DATE_EPOCH=0 ;;
 esac
-set -- --release --locked --target-dir target --target "$target" -p indicis-native
+profile=${INDICIS_PROFILE:-release}
+case "$profile" in
+  release|compact) ;;
+  *) echo "INDICIS_PROFILE must be release or compact" >&2; exit 1 ;;
+esac
+set -- --profile "$profile" --locked --target-dir target --target "$target" -p indicis-native
+case "${INDICIS_ENGINES:-default}" in
+  default) ;;
+  scan) set -- "$@" --no-default-features ;;
+  *)
+    engines=$INDICIS_ENGINES
+    set -- "$@" --no-default-features
+    while :; do
+      engine=${engines%%,*}
+      case "$engine" in
+        trigram|terms|equality) set -- "$@" --features "$engine" ;;
+        *) echo "invalid INDICIS_ENGINES selection" >&2; exit 1 ;;
+      esac
+      [ "$engines" != "$engine" ] || break
+      engines=${engines#*,}
+    done ;;
+esac
+case "${INDICIS_DEVICE_HINTS:-0}" in
+  0) ;;
+  1) set -- "$@" --features device-hints ;;
+  *) echo "INDICIS_DEVICE_HINTS must be 0 or 1" >&2; exit 1 ;;
+esac
 case "${INDICIS_RANKED_CODECS:-0}" in
   0) ;;
   1) set -- "$@" --features ranked-codecs ;;
@@ -31,5 +61,5 @@ esac
 cargo build "$@"
 dest="${INDICIS_LIB_DIR:-go/internal/native/lib}/$platform.gz"
 mkdir -p "$(dirname "$dest")"
-gzip -nc9 "target/$target/release/$lib" > "$dest.new"
+gzip -nc9 "target/$target/$profile/$lib" > "$dest.new"
 mv "$dest.new" "$dest"

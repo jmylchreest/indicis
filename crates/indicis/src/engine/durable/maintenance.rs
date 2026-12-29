@@ -1,6 +1,6 @@
 //! Selective online maintenance under the existing exclusive file lease.
 use super::{
-    Arc, Cache, Changes, Database, Error, FileStore, Manifest, Resident, Storage, Zeroizing, binary,
+    Arc, Cache, Changes, Database, Error, FileStore, Manifest, Resident, Storage, Zeroizing,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,12 @@ struct Stage {
     left: u64,
 }
 impl Storage for Stage {
+    fn compact_columns(&self) -> Result<bool, Error> {
+        self.files.compact_columns()
+    }
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        self.files.block_row_limit()
+    }
     fn list(&self) -> Result<Vec<String>, Error> {
         self.files.list()
     }
@@ -110,12 +116,13 @@ impl Database<FileStore> {
     /// Fails on missing blocks or inaccessible storage.
     pub fn plan_compaction(&self, budget: CompactionBudget) -> Result<Compaction, Error> {
         let mut candidates = Vec::new();
+        let cap = self.store.block_row_limit()?;
         for (&slot, blocks) in &self.head.blocks {
             let rows = blocks.iter().map(|b| b.count).sum::<usize>();
             let packed = if rows >= 512 {
-                1 + (rows - 64).div_ceil(binary::ROWS)
+                1 + (rows - cap.min(64)).div_ceil(cap)
             } else {
-                1
+                rows.div_ceil(cap)
             };
             let extra = blocks.len().saturating_sub(packed);
             if !budget.force && extra == 0 {
@@ -191,6 +198,15 @@ impl Compaction {
         for slot in self.slots {
             let blocks = self.db.rewrite(slot, Changes::default())?;
             self.db.head.blocks.insert(slot, blocks);
+            if self
+                .db
+                .head
+                .directory
+                .get(&slot)
+                .is_some_and(|entry| entry.codec != Some(self.db.compression()))
+            {
+                self.db.head.directory.remove(&slot);
+            }
             // Compaction may reorder or merge blocks; invalidate bucket postings.
             self.db.head.postings.remove(&slot);
             self.stats.completed += 1;
@@ -232,6 +248,55 @@ impl<S: Storage> Database<S> {
 mod tests {
     use super::*;
     use crate::{Options, Record, Weights};
+    #[test]
+    fn detached_compaction_keeps_the_file_layout() -> Result<(), Error> {
+        check_file_layout(false)?;
+        check_file_layout(true)
+    }
+    fn check_file_layout(ranges: bool) -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("directory");
+        crate::configure_block_rows(dir.path(), 8)?;
+        crate::configure_compact_columns(dir.path(), true)?;
+        let rows = (0..)
+            .map(|i| i.to_string())
+            .filter(|id| super::super::bucket("n", id) == 0)
+            .take(24)
+            .map(|id| Record::new("n", id, "match"));
+        let mut db = if ranges {
+            let scratch = tempfile::tempdir().expect("scratch");
+            crate::import_stream(
+                dir.path(),
+                Weights::default(),
+                rows.map(Ok),
+                scratch.path(),
+                || false,
+            )?;
+            Database::open(FileStore::open(dir.path())?, Options::default())?
+        } else {
+            Database::import(
+                FileStore::open(dir.path())?,
+                Weights::default(),
+                Options::default(),
+                rows.collect(),
+            )?
+        };
+        assert_eq!(db.head.blocks[&0].len(), 3);
+        let mut budget = CompactionBudget {
+            buckets: 1,
+            bytes: 1 << 20,
+            force: false,
+        };
+        assert_eq!(db.plan_compaction(budget)?.stats().buckets, 0);
+        budget.force = true;
+        let job = db.plan_compaction(budget)?.prepare(|_| false)?;
+        assert_eq!(job.head.blocks[&0].len(), 3);
+        assert_eq!(job.stats().written_bytes, 0);
+        let generation = db.publish_compaction(job)?;
+        db.compact(generation)?;
+        assert_eq!(db.head.blocks[&0].len(), 3);
+        assert_eq!(db.verify()?, 24);
+        Ok(())
+    }
     #[test]
     fn compact_only_fragmented_bucket() {
         let dir = tempfile::tempdir().expect("directory");

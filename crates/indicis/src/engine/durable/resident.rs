@@ -50,7 +50,7 @@ struct Entry {
     time: i64,
 }
 struct Chunk {
-    source: Option<Block>,
+    source: Option<(u64, Block)>,
     bytes: usize,
     pool: Zeroizing<String>,
     rows: Vec<Entry>,
@@ -61,7 +61,7 @@ struct Chunk {
 impl Chunk {
     fn new(
         mut rows: Vec<Record>,
-        loaded: Option<(Block, Fragments)>,
+        loaded: Option<((u64, Block), Fragments)>,
         bytes: usize,
     ) -> Result<Self, Error> {
         if loaded.is_none() {
@@ -113,7 +113,8 @@ impl Chunk {
                 && r.tags.is_empty()
                 && r.metrics.is_empty()
                 && r.nulls.is_empty()
-                && r.vectors.is_empty())
+                && r.vectors.is_empty()
+                && r.blobs.is_empty())
             {
                 r.namespace = String::new();
                 r.id = String::new();
@@ -215,6 +216,53 @@ impl<S: Storage> Database<S> {
         };
         attached.configured(options)
     }
+    pub(super) fn refresh_full(
+        &mut self,
+        view: &mut Resident,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<u64, Error> {
+        let result = (|| {
+            let latest = super::versions(&self.store)?
+                .pop()
+                .ok_or(Error::Unavailable)?;
+            if latest == self.generation() && view.lease.as_ref().and_then(Weak::upgrade).is_some()
+            {
+                return Ok(latest);
+            }
+            let next = super::manifest(&self.store, latest)?;
+            let previous = std::mem::replace(&mut self.head, next);
+            let staged = self
+                .load_view(Some(view), view.decoded_limit, &allow)
+                .and_then(|(mut replacement, _)| {
+                    replacement.rebuild(view, &|| false)?;
+                    Ok(replacement)
+                });
+            match staged {
+                Ok(replacement) => {
+                    *view = replacement;
+                    self.clear_cache();
+                    Ok(latest)
+                }
+                Err(err) => {
+                    self.head = previous;
+                    Err(err)
+                }
+            }
+        })();
+        // A failed rebuild cannot extend access to revoked rows in the prior view.
+        if result.is_err()
+            && view.parts.iter().any(|part| {
+                let c = &part.chunk;
+                c.rows
+                    .iter()
+                    .any(|r| !allow(r.ns.get(&c.pool), r.id.get(&c.pool)))
+            })
+        {
+            view.lease = Some(Weak::new());
+        }
+        result
+    }
+
     /// Replace a view, rechecking authorisation and retaining unchanged complete chunks.
     /// Returns the number reused. A failed refresh leaves the view invalid.
     /// # Errors
@@ -249,11 +297,16 @@ impl<S: Storage> Database<S> {
                 v.owner.ptr_eq(&Arc::downgrade(&self.owner)) && v.weights == self.head.weights
             })
             .flat_map(|v| v.parts.iter())
-            .filter_map(|p| Some((p.chunk.source.as_ref()?.name.as_str(), &p.chunk)))
+            .filter_map(|p| {
+                let (slot, block) = p.chunk.source.as_ref()?;
+                Some(((*slot, block.name.as_str()), &p.chunk))
+            })
             .collect();
         for (key, blocks) in &self.head.blocks {
             for b in blocks {
-                if let Some(c) = old.get(b.name.as_str()) {
+                // An unchanged block can move on split or merge. Only reuse
+                // the validation performed under the same routing prefix.
+                if let Some(c) = old.get(&(*key, b.name.as_str())) {
                     if c.rows.len() != b.count {
                         return Err(Error::Invalid);
                     }
@@ -275,12 +328,13 @@ impl<S: Storage> Database<S> {
                     continue;
                 }
                 let data = read_block(&self.store, b)?;
-                remaining = remaining.checked_sub(data.len()).ok_or(Error::Limit)?;
+                let bytes = super::binary::materialised_size(&data)?;
+                remaining = remaining.checked_sub(bytes).ok_or(Error::Limit)?;
                 let (mut records, loaded) = if b.binary {
                     let page = Page::open(&data, b.count)?;
                     (
                         page.materialise()?,
-                        page.ordered.then(|| (b.clone(), page.fragments)),
+                        page.ordered.then(|| ((*key, b.clone()), page.fragments)),
                     )
                 } else {
                     (
@@ -300,7 +354,7 @@ impl<S: Storage> Database<S> {
                 records.retain(|r| allow(&r.namespace, &r.id));
                 let loaded = loaded.filter(|_| records.len() == b.count);
                 if !records.is_empty() {
-                    chunks.push(Arc::new(Chunk::new(records, loaded, data.len())?));
+                    chunks.push(Arc::new(Chunk::new(records, loaded, bytes)?));
                 }
             }
         }
@@ -803,7 +857,7 @@ impl Resident {
             let c = &part.chunk;
             if c.source
                 .as_ref()
-                .is_some_and(|b| !b.possible(q, &self.weights))
+                .is_some_and(|(_, b)| !b.possible(q, &self.weights))
             {
                 continue;
             }
@@ -869,4 +923,88 @@ impl Database<super::FileStore> {
             _store: self.store.share()?,
         })
     }
+}
+
+impl Resident {
+    pub(super) fn lookup_batch(
+        &self,
+        head: &super::Manifest,
+        batch: &mut super::unified::Lookup<'_>,
+        positions: Vec<usize>,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        self.weights.check_query(batch.q)?;
+        if self.lease.as_ref().is_some_and(|w| w.strong_count() == 0) {
+            return Err(Error::Expired);
+        }
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let slots: HashSet<_> = positions
+            .iter()
+            .map(|&i| head.route(&batch.keys[i].namespace, &batch.keys[i].id))
+            .collect();
+        let targets = super::unified::wanted(batch.keys, positions);
+        for part in self.parts.iter() {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            let chunk = &part.chunk;
+            // Database loading validates every record in a chunk against one route.
+            let first = chunk.row(0);
+            if !slots.contains(&head.route(first.namespace, first.id)) {
+                continue;
+            }
+            for (i, row) in chunk.rows.iter().enumerate() {
+                if let Some(indices) =
+                    targets.get(&(row.ns.get(&chunk.pool), row.id.get(&chunk.pool)))
+                {
+                    batch.project(&chunk.record(i), indices)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "equality"))]
+#[test]
+fn resident_byte_fields_are_charged_and_indexed_by_presence() -> Result<(), Error> {
+    let mut a = Record::new("ns", "a", "needle");
+    let mut b = Record::new("ns", "b", "needle");
+    let c = Record::new("ns", "c", "needle");
+    a.blobs.insert("payload".into(), vec![255; 32768]);
+    b.blobs.insert("payload".into(), Vec::new());
+    let resident = Resident::from_batch(Batch {
+        version: 1,
+        weights: Weights::default(),
+        records: vec![a, b, c],
+        queries: vec![],
+    })?
+    .configured(ResidentOptions {
+        engines: vec![Engine::Equality],
+        budget: 65536,
+        ..ResidentOptions::default()
+    })?;
+    assert!(resident.memory().base >= 32768);
+    let selection = Selection {
+        engines: vec![Engine::Equality],
+        ..Selection::default()
+    };
+    for (filter, expected) in [
+        (Filter::Exists("payload".into()), 2),
+        (Filter::Missing("payload".into()), 1),
+    ] {
+        let mut q = Request::literal("needle");
+        q.filter = filter;
+        let mut stats = Diagnostics::default();
+        assert_eq!(
+            resident
+                .search_with(&q, &selection, Some(&mut stats))?
+                .total,
+            expected
+        );
+        assert_eq!(stats.filter_rows, expected);
+    }
+    Ok(())
 }

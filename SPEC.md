@@ -135,6 +135,10 @@ Read the following in order. Repetition by N has no count prefix. Map entries us
 | 8 | `list(row:u32 data:blob)` for rows with tags, metrics or nulls. Data is JSON `[tags,metrics,nulls]` using empty maps and array for absent collections |
 | 9 | For each row, `list(name:str values:list(f32))` of vectors |
 
+For a page containing stored byte fields, replace the magic with `IRB6` and append one column list after the vectors, `list(name:str entries:list(row:u32 value:blob))`. Both the column list and each entries list are nonempty. Apply the same key ordering and sparse row rules as for string fields. A zero-length value is present. Nulls remain in row metadata. Attribute names must be unique across types within each row, 1 to 256 UTF-8 bytes, excluding `text` and `time`. Each row allows up to 256 attribute names and 1 MiB of combined opaque bytes. With the default write policy, pages without these columns keep the IRB5 encoding. A generation can contain both page types.
+
+Journal batches and import records with opaque values have a common binary prefix. Read ASCII `IBLB0001`, a little-endian u32 byte count and exactly that many bytes of entries. Each entry is `row:u32 name:str value:blob` in strictly increasing order by zero-based row and UTF-8 name. There must be at least one entry. The remaining bytes are the existing JSON metadata without inline blobs. Reject duplicate, truncated, out-of-range or conflicting fields. Check the enclosing journal digest over the complete framed data. Payload-free batches retain their previous encoding. Upgrade all readers, recovery tools and writers before using these formats.
+
 Rows follow chronological order. All accelerators use only primary text. Word splitting uses the Unicode White_Space property, case sensitive, without normalisation. Use byte offsets and allow byte windows within multibyte characters.
 
 **Page postings.** For N ≤ 64 write count zero. Otherwise compute the same 14-bit trigram hash as grams. For each key set bit floor(row/64) in a u64 mask. Keep nonzero masks with at most half of ceil(N/64) bits set, ordered by increasing key, taking the first floor(N/4). An omitted key gives no information.
@@ -149,6 +153,65 @@ Rows follow chronological order. All accelerators use only primary text. Word sp
 **Term dictionary.** For each distinct word in increasing UTF-8 order write u32 byte offset within the first row containing that word at its first occurrence, u16 number of matching rows and that many u16 row deltas. Use ascending unique row indices. Start previous at zero once per blob. Carry it across word boundaries and perform addition or subtraction modulo 65,536. Reconstruct the word at the offset in the first decoded row. The blob ends after the last list.
 
 Legacy IRB4 omits step 2 of fragment selection. IRB3 omits the fragment blob entirely. IRB2 also omits the dictionary blob and the final vector column. Its sparse JSON tuples are `[tags,metrics,nulls,vectors]`, including rows with only vectors. IRB2 and IRB3 do not guarantee chronological order.
+
+#### IRB7 adaptive string columns
+
+IRB7 is an opt-in alternative to IRB5 and IRB6. It preserves every string
+byte and every row. The surrounding block codec is independent. The
+snapshot requirement is `irb7`. Readers must recognise the magic before
+interpreting any of the following data.
+
+Begin with ASCII `IRB7`, u32 N and u32 E. N is the descriptor row count
+in 1 to 4,096. E is the exact expanded string charge, limited to 64 MiB.
+For each row add 12 plus the UTF-8 byte lengths of namespace, ID and primary
+text. For each present string field add 8 plus the byte lengths of its
+name and value. Check this allowance **before** copying values and require
+zero left after the string fields. The original decoded page size bound
+also applies. Charge the larger of E and decoded page length for full
+materialisation under a decoded input budget.
+
+A `var` is a minimally encoded unsigned 32-bit base-128 integer, low
+seven bits first, bit 7 set on every byte except the last. A short string
+is a `var` byte length followed by exactly that many UTF-8 bytes.
+Read three value streams of N values each in namespace, ID, primary text
+order. Each stream starts with a one-byte tag.
+
+| Tag | Payload for K values |
+| --- | --- |
+| 0 | K short strings |
+| 1 | One `var` byte width, then K UTF-8 values of exactly that width |
+| 2 | One short string shared by all K occurrences |
+| 3 | Runs of positive `var` occurrence count followed by a short string, stopping at exactly K values |
+| 4 | A `var` dictionary count D in 1 to K, D short strings, K zero-based `var` ordinals strictly below D |
+
+Reject invalid tags, overflows, truncated data and invalid UTF-8. A shared
+value can occur in non-adjacent rows. Time data begins after the complete
+third stream. Read the N timestamps, page postings, fragment bitmap and
+term dictionary as in IRB5. Term offsets refer to the reconstructed row's
+primary text. Readers can borrow all values directly from the decoded page.
+
+Replace step 6 by a u32 field count and strictly increasing columns.
+Each column starts with `name:str` and u32 K in 1 to N. If K equals N,
+every row is present. Otherwise read a one-byte presence tag.
+
+| Tag | Presence payload |
+| --- | --- |
+| 0 | K `var` row deltas. The first is an absolute zero-based row. Later deltas are positive. Every row is below N. |
+| 1 | ceil(N/8) bytes, row i in bit i modulo 8 of byte floor(i/8), exactly K set bits, unused high bits zero |
+
+Read one K-value stream in ascending present-row order. Missing, null
+and present-empty are distinct. Numbers, extras and vectors retain the
+IRB5 layout. Finish with the IRB6 sparse byte-column list, including a
+zero count when absent. Apply the IRB6 per-row limits and uniqueness
+checks. Reject trailing bytes.
+
+The reference writer uses IRB5 or IRB6 for fewer than eight rows. Otherwise
+it compares plain, fixed-width, constant, run and first-occurrence dictionary
+sizes before outer compression. It measures dictionary entries and all
+ordinal widths, and keeps the simpler encoding on ties. IDs in a single
+namespace are unique and skip the dictionary search. The
+[interoperability vector](spec/check.py) builds an independent page with
+mixed encodings, fixed-width IDs and sparse present-empty strings.
 
 ### 3.3 Optional catalogue
 
@@ -177,11 +240,37 @@ Identifiers 0–11 use the encodings in §3.1. Reserve 12–2147483647 for futur
 
 The block name hashes the bytes **before** applying IPK1. Verify it after removing the envelope. With encrypted storage the write order is ranked page, native codec, IPK1, ISE1. Use the keyed block identifier from §3.4 on the native codec output. Authenticate ISE1 before reading IPK1. A test-only codec with ID 0x80000001 that reverses its input encodes ASCII `abc` as `49504b310100008003000000636261`. The Rust [provider tests](crates/indicis/tests/extensions.rs) exercise this example.
 
+### 3.6 Experimental immutable pack and field file profiles
+
+`IPACK001` stores the exact object payloads followed by a strictly increasing table sorted by the 32-byte SHA-256 of each UTF-8 object name. Each 80-byte entry contains that name digest, an absolute u64 offset, a u64 stored length and the 32-byte SHA-256 of the payload. Integers are little-endian. The final 16 bytes are the little-endian u64 table offset followed by ASCII `IPACK001`. Require a nonempty table of whole entries and each selected payload wholly before it, at most 64 MiB. Verify selected payloads. Authenticate the file externally.
+
+`ISEC001` is an external digest domain. The file itself is a sequence of unique 28-byte postings sorted by numeric tuple (u64 keyword, i64 measurement, u64 leaf, u32 leaf-local row ordinal). All fields are little-endian. Ordinals start at zero in directory order. The keyword is the first eight SHA-256 bytes of eight zero bytes followed by the UTF-8 value, interpreted as little-endian. Use zero for an omitted dimension. Multiple values produce all combinations. Check original values and authorisation before returning results. The trusted digest is SHA-256 of ASCII `ISEC001`, the raw SHA-256 of the resolved checksummed commit, compact UTF-8 JSON in the form `{"keyword":"text","numeric":"line"}` and all posting bytes, concatenated in that order. Use JSON string escaping as emitted by serde_json with no ASCII conversion of Unicode.
+
+### 3.7 Experimental plaintext edit log
+
+`pending-edits-v1` is a 32-byte SHA-256 checksum of the remaining bytes followed by the UTF-8 JSON pair `[base,changes]`. The base is the resolved checksummed commit's SHA-256 as an array of 32 byte values. Changes contain replacement records and deleted keys. Last replacement wins, then deletions take precedence. Each coalescing operation applies the next batch over that state and replaces the entire log. The file is limited to 64 MiB including the checksum. A prepared `pending-ranges-v1` is the exact checksummed successor manifest. Recovery finishes a prepared successor before removing the edit log and then the pending manifest. Only the published commit is visible to readers.
+
+### 3.8 Experimental segmented log
+
+An alternative encoding of the same writer fence starts with ASCII `IWAL0001`. Bytes 8 through 39 hold SHA-256 of bytes 40 through EOF. Bytes 40 through 71 hold the raw SHA-256 of the resolved checksummed base commit. Bytes 72 through 79 give the sum of payload lengths as little-endian u64. The remainder is a nonempty ordered list of 32-byte SHA-256 digests. Each names an immutable compact UTF-8 JSON Changes object stored as `wal-` followed by the lowercase hexadecimal digest. Repeated entries count repeatedly. The descriptor and each payload are independently limited to 64 MiB.
+
+Sync each payload before publishing the descriptor. Verify the base, lengths and checksums and apply each batch in order with the precedence in section 3.7. Once a prepared successor is durable, resume from the prepared manifest. After durable commit, retire referenced segments, then the descriptor, then the prepared manifest. Ordinary writers must reject either pending marker. An interrupted append may leave unreachable segments.
+
+### 3.9 Experimental retrieval profiles
+
+For `ISEC001`, two empty field names denote a primary locator. The keyword becomes the first eight SHA-256 bytes of little-endian u64 namespace byte length followed by namespace and ID in UTF-8. Measurement is zero. Verify exact identity and permissions. For a per-root file substitute the UTF-8 immutable top-level range object name for the commit bytes in section 3.6. Its filename is `field-` followed by the lowercase hexadecimal binding digest computed without posting bytes. Its adjacent `.sha` file contains the full hexadecimal digest including postings. Both live in a trusted directory. Only a complete set for the current roots may narrow results.
+
+An ordered file contains consecutive pairs of compact UTF-8 JSON values. Each key is `[label,number,namespace,id]` sorted by UTF-8 label bytes, signed i64 number and UTF-8 identity components. Each value is the allowed projection object. The payload is followed by one triple of little-endian u64 offsets per pair giving key start, value start and exclusive end. A little-endian u64 table start and ASCII `ICOV0001` end the file. The trusted SHA-256 input concatenates that ASCII identifier, the raw SHA-256 of the resolved checksummed commit, compact UTF-8 JSON `{"label":"text","number":"line","select":[]}` with the actual field names and sorted selected fields, then the complete file. Keys missing either scalar are omitted. Continuations belong to one query and authorisation scope.
+
+Local `range-layout-v1` is a little-endian u32 from 1 through 4096. It controls future writes and is unnecessary for reading or sharing an existing generation.
+
 ## 4. Diagnostic snapshot
 
 The CLI build command emits a single gzip member containing a JSON object with version 1, optional weights, records array and absent or empty queries. Last upsert wins per identity. Both compressed and decoded sizes are limited to 64 MiB. This file is independent of both directory formats.
 
 ## 5. Interoperability vectors
+
+For the experimental profiles, run `cargo build --locked -p indicis --example storage_vectors` and `python3 spec/storage.py target/debug/examples/storage_vectors`. The Python reader independently checks the emitted offsets, digests, signed posting, identity routing and coalesced log.
 
 Run `cargo build --locked -p indicis-cli` then `python3 spec/check.py target/debug/indicis` with the standard features. The [independent Python example](spec/check.py) constructs frames, checks decoded bytes, rewrites test objects and requires rejection of damaged checksums. It uses synthetic data and disposable directories. Never rewrite published immutable objects in place.
 

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Produce a local test distribution without changing published module pins.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test -z "$(git status --porcelain)" || { echo 'Commit changes before packaging' >&2; exit 1; }
+version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="indicis"))')
+revision=$(git rev-parse HEAD)
+name=indicis-$version
+out="$PWD/target/candidates/$revision"
+mkdir -p "$out"
+stage=$(mktemp -d "$out/build.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+dest="$stage/$name"
+mkdir "$dest"
+export RUSTUP_TOOLCHAIN=1.97.1
+unset INDICIS_PROFILE INDICIS_ENGINES INDICIS_DEVICE_HINTS INDICIS_RANKED_CODECS
+export INDICIS_LIB_DIR="$stage/native"
+INDICIS_RANKED_MODULES=1 scripts/package-purego
+cargo package --locked -p indicis --target-dir target
+cp "target/package/$name.crate" "$dest/"
+git archive "$revision" -- go embed/go js crates/indicis/tests LICENSE NOTICE CHANGELOG.md \
+    docs/embedded.md docs/go-platforms.md docs/benchmarks/go-ranked-codecs.md \
+    docs/index-only.md docs/ranked-columns-bench.md docs/range-reuse.md \
+    docs/reader-timings.md docs/static.md docs/static-v3.md docs/composition.md | tar -x -C "$dest"
+cp docs/candidate.md "$dest/README.md"
+# Pinning the modules is a separate commit from building their libraries.
+engine=$(python3 - "v$version" <<'PYTHON'
+import json, sys
+from pathlib import Path
+manifest = json.loads(Path("native-release.json").read_bytes())
+if manifest["version"] == sys.argv[1]:
+    print(manifest["engineRevision"])
+PYTHON
+)
+if [[ -n "$engine" ]]; then
+    python3 scripts/verify-native.py "$INDICIS_LIB_DIR"
+    cp native-release.json "$INDICIS_LIB_DIR/"
+else
+    engine=$revision
+    python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$revision" --prepare --ranked
+fi
+python3 scripts/stage-native.py "$INDICIS_LIB_DIR" "v$version" "$engine" --install "$dest"
+cp "$INDICIS_LIB_DIR/native-release.json" "$dest/"
+printf '%s\n' "$revision" >"$dest/REVISION"
+# Keep links to shipped files offline. Pin other references to the source tree.
+python3 - "$dest" "$revision" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+root = Path(sys.argv[1])
+for doc in root.rglob("*.md"):
+    def link(match):
+        path, fragment = match.groups()
+        target = (doc.parent / path).resolve()
+        if target.exists() and target.is_relative_to(root):
+            return match[0]
+        relative = target.relative_to(root)
+        return f"](https://github.com/jmylchreest/indicis/blob/{sys.argv[2]}/{relative}{fragment or ''})"
+    doc.write_text(re.sub(r"\]\(([^)# :]+)(#[^)]*)?\)", link, doc.read_text()))
+PYTHON
+cd "$dest"
+printf 'go 1.22\n\nuse ./go\nuse ./embed/go\n' >go.work
+for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+    dir="lib/$platform"
+    module="github.com/jmylchreest/indicis-go/$dir"
+    printf 'replace %s => ./%s\n' "$module" "$dir" >>go.work
+done
+if [[ -d ranked ]]; then
+    sed 's|=> ./lib/|=> ./ranked/|' go.work >go-ranked.work
+else
+    # Earlier manifests attest only the minimal builds.
+    mkdir -p ranked/linux_amd64
+    cp lib/linux_amd64/{lib.go,go.mod} ranked/linux_amd64/
+    cp "$INDICIS_LIB_DIR/ranked/linux_amd64.gz" ranked/linux_amd64/lib.gz
+    sed 's|=> ./lib/linux_amd64|=> ./ranked/linux_amd64|' go.work >go-ranked.work
+fi
+find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+cd "$stage"
+tar -czf "$name.tar.gz" "$name"
+mv "$name.tar.gz" "$out/"
+cd "$out"
+sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+echo "$out/$name.tar.gz"

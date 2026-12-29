@@ -126,7 +126,7 @@ pub struct PostingSegment {
     payload: Zeroizing<Vec<u8>>,
 }
 
-fn write_varint(buf: &mut Vec<u8>, mut v: u32) {
+pub(super) fn write_varint(buf: &mut Vec<u8>, mut v: u32) {
     while v >= 0x80 {
         #[allow(clippy::cast_possible_truncation)]
         buf.push((v as u8) | 0x80);
@@ -136,7 +136,7 @@ fn write_varint(buf: &mut Vec<u8>, mut v: u32) {
     buf.push(v as u8);
 }
 
-fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
+pub(super) fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
     let mut val = 0_u32;
     let mut shift = 0_u32;
     loop {

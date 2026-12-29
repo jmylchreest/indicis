@@ -2,7 +2,7 @@
 mod paged;
 use super::{
     Database, Error, Map, Request, Results, Storage,
-    binary::{Page, Row},
+    binary::{Columns, Page, Row},
 };
 use crate::{Filter, Hit, Order};
 pub use paged::*;
@@ -306,7 +306,7 @@ impl<S: Storage> Database<S> {
     }
 }
 type Buffer = (super::Bytes, usize);
-fn literal_score(text: &str, terms: &[&str], w: &super::Weights) -> f64 {
+pub(super) fn literal_score(text: &str, terms: &[&str], w: &super::Weights) -> f64 {
     terms
         .iter()
         .map(|t| {
@@ -327,7 +327,7 @@ impl Ranked<'_> {
         budget: &mut usize,
     ) -> Result<Hit, Error> {
         let mut record = page
-            .attributes(Some(self.position.1))?
+            .attributes(Some(self.position.1), Columns::Projection(q))?
             .pop()
             .ok_or(Error::Invalid)?;
         if q.select.contains("text") {
@@ -378,7 +378,7 @@ fn attributes(page: &Page<'_>, q: &Request) -> Result<Option<Vec<super::Record>>
     if matches!(q.filter, Filter::AnyRecord) && q.facets.is_empty() && q.aggregate.is_none() {
         Ok(None)
     } else {
-        page.attributes(None).map(Some)
+        page.candidates(q, None, None).map(Some)
     }
 }
 #[allow(clippy::cast_precision_loss)] // Match the scan score. Ties use exact timestamps.

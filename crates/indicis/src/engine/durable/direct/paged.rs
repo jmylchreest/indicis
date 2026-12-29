@@ -1,19 +1,20 @@
 //! Read a committed generation without constructing a resident view.
+use super::super::binary::{Columns, RowIndex};
 use super::super::postings::{PostingSegment, weighted};
-use super::super::{Block, Bytes, Options, read_block};
+use super::super::{Block, Bytes, Options, ranges, read_block};
 use super::{
     Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
 };
+use crate::engine::dictionary::Dictionary;
 use crate::engine::runs::Ranking;
 use crate::{MemoryBudget, engine::analytics::Accumulator, memory::Charge};
 use serde::Serialize;
 use std::{
-    borrow::Borrow,
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
     sync::Arc,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 enum CachedPosting {
     Primary(PostingSegment),
@@ -35,6 +36,16 @@ struct RetainedPosting {
 /// precede access checks and must not be exposed to untrusted search clients.
 #[derive(Default, Debug, Serialize)]
 pub struct PagedDiagnostics {
+    /// A generation-bound field index restricted this search.
+    pub secondary: bool,
+    /// A cover served the search directly or supplied candidates via a locator.
+    pub covering: bool,
+    /// Directory objects fetched during execution.
+    pub directory_reads: u64,
+    /// Reused directory nodes and leaves.
+    pub directory_hits: u64,
+    /// Rows passed to verification before authorisation.
+    pub rows_examined: u64,
     /// Why no posting lookup was attempted, if any.
     pub fallback: Option<&'static str>,
     /// Number of posting segments published on the pinned generation.
@@ -106,47 +117,356 @@ pub struct PageStats {
     pub bypasses: u64,
 }
 
-struct Cached {
+// A negative hint only. Collisions still take the exact matching path.
+fn key_tag(ns: &str, id: &str) -> u16 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut state = DefaultHasher::new();
+    (ns, id).hash(&mut state);
+    let [a, b, ..] = state.finish().to_le_bytes();
+    u16::from_le_bytes([a, b])
+}
+
+// Keep source ordinals for ranking, late projection and cache compatibility.
+// A subset is never a valid answer to a full-page request.
+#[derive(Clone)]
+struct Loaded {
+    source_count: usize,
     bytes: Bytes,
+    positions: Option<Arc<[usize]>>,
+}
+
+impl Loaded {
+    fn size(&self) -> usize {
+        self.bytes.len() + self.positions.as_deref().map_or(0, std::mem::size_of_val)
+    }
+    fn covers(&self, requested: Option<&[usize]>) -> bool {
+        self.positions.as_ref().is_none_or(|ids| {
+            requested.is_some_and(|rows| rows.iter().all(|i| ids.binary_search(i).is_ok()))
+        })
+    }
+    fn local(&self, original: usize) -> Result<usize, Error> {
+        self.positions.as_ref().map_or(Ok(original), |ids| {
+            ids.binary_search(&original).map_err(|_| Error::Invalid)
+        })
+    }
+    fn locals(&self, ids: &[usize]) -> Result<Vec<usize>, Error> {
+        ids.iter().map(|&i| self.local(i)).collect()
+    }
+    fn open(&self, count: usize) -> Result<Page<'_>, Error> {
+        Page::open(
+            &self.bytes,
+            self.positions.as_ref().map_or(count, |ids| ids.len()),
+        )
+    }
+}
+
+struct KeyHints {
+    index: RowIndex,
+    tags: Zeroizing<Box<[u16]>>,
+    _charge: Option<Charge>,
+}
+
+impl KeyHints {
+    const fn size_for(rows: usize) -> usize {
+        size_of::<Self>() + rows * size_of::<u16>() + RowIndex::extra(rows)
+    }
+}
+
+struct Cached {
+    data: Loaded,
+    hints: Option<Box<KeyHints>>,
     _charge: Option<Charge>,
     stamp: u64,
+    promote: bool,
+}
+
+impl Cached {
+    fn size(&self) -> usize {
+        self.data.size()
+            + self
+                .hints
+                .as_ref()
+                .map_or(0, |h| KeyHints::size_for(h.tags.len()))
+    }
 }
 
 struct Pages {
+    dirs: Map<String, (CachedDir, Option<Charge>)>,
     options: PageOptions,
     stats: PageStats,
     blocks: Map<String, Cached>,
     order: Map<u64, String>,
     dir_bytes: usize,
+    primary_limit: usize,
+    auxiliary_limit: usize,
+    directory_reads: u64,
+    directory_hits: u64,
+    rows_examined: u64,
 }
 
 impl Pages {
     fn evict(&mut self) -> Result<(), Error> {
         let (_, key) = self.order.pop_first().ok_or(Error::Invalid)?;
         let page = self.blocks.remove(&key).ok_or(Error::Invalid)?;
-        self.stats.used -= page.bytes.len();
+        self.stats.used -= page.size();
         self.stats.evictions += 1;
         Ok(())
     }
-    fn load(&mut self, store: &impl Storage, block: &Block) -> Result<Bytes, Error> {
+    // Never evict records for optional offsets. A replaced subset of the
+    // same source block has a different ordinal space and backing buffer.
+    fn remember_offsets(
+        &mut self,
+        block: &Block,
+        bytes: &Bytes,
+        page: &Page<'_>,
+    ) -> Result<(), Error> {
+        if let Some(cached) = self.blocks.get_mut(&block.name)
+            && cached.hints.is_none()
+            && Arc::ptr_eq(&cached.data.bytes, bytes)
+        {
+            let size = KeyHints::size_for(page.rows.len());
+            let budget = self
+                .primary_limit
+                .min(self.options.cache.saturating_sub(self.dir_bytes));
+            if size <= budget.saturating_sub(self.stats.used) {
+                let charge = self
+                    .options
+                    .shared
+                    .as_ref()
+                    .and_then(|pool| pool.claim_primary(size));
+                if self.options.shared.is_none() || charge.is_some() {
+                    let tags = page
+                        .rows
+                        .iter()
+                        .map(|row| key_tag(row.ns, row.id))
+                        .collect();
+                    cached.hints = Some(Box::new(KeyHints {
+                        index: page.index(bytes)?,
+                        tags: Zeroizing::new(tags),
+                        _charge: charge,
+                    }));
+                    self.stats.used += size;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn weighted_rows(
+        &mut self,
+        block: &Block,
+        data: &Loaded,
+        positions: Option<&[usize]>,
+        q: &Request,
+        weights: &super::super::Weights,
+        complete: bool,
+    ) -> Result<Vec<crate::Record>, Error> {
+        if let Some(ids) = positions
+            && let Some(hints) = self
+                .blocks
+                .get(&block.name)
+                .filter(|p| Arc::ptr_eq(&p.data.bytes, &data.bytes))
+                .and_then(|p| p.hints.as_ref())
+        {
+            let columns = if complete {
+                Columns::All
+            } else {
+                Columns::Candidates(q, Some(weights))
+            };
+            return hints
+                .index
+                .selected(&data.bytes, ids.iter().copied(), None, columns);
+        }
+        let page = data.open(block.count)?;
+        if positions.is_some() {
+            self.remember_offsets(block, &data.bytes, &page)?;
+        }
+        if !complete {
+            page.candidates(q, positions, Some(weights))
+        } else if let Some(ids) = positions {
+            page.materialise_selected(ids, Columns::All)
+        } else {
+            page.materialise()
+        }
+    }
+    fn select_rows(
+        &mut self,
+        block: &Block,
+        bytes: &Bytes,
+        point: Option<(&str, &str)>,
+        targets: &Map<(&str, &str), Vec<usize>>,
+        q: &Request,
+    ) -> Result<Vec<crate::Record>, Error> {
+        let cached = self
+            .blocks
+            .get_mut(&block.name)
+            .filter(|p| p.data.positions.is_none() && Arc::ptr_eq(&p.data.bytes, bytes));
+        if let Some(target) = point
+            && let Some(hints) = cached.as_ref().and_then(|p| p.hints.as_ref())
+        {
+            let tag = key_tag(target.0, target.1);
+            if !hints.tags.contains(&tag) {
+                return Ok(Vec::new());
+            }
+            return hints.index.selected(
+                bytes,
+                hints
+                    .tags
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &t)| (t == tag).then_some(i))
+                    .inspect(|_| self.rows_examined = self.rows_examined.saturating_add(1)),
+                Some(target),
+                Columns::Projection(q),
+            );
+        }
+        let page = Page::open(bytes, block.count)?;
+        self.rows_examined = self.rows_examined.saturating_add(block.count as u64);
+        if point.is_some() {
+            self.remember_offsets(block, bytes, &page)?;
+        }
+        let selected: Vec<_> = page
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| targets.contains_key(&(row.ns, row.id)).then_some(i))
+            .collect();
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        page.materialise_selected(&selected, Columns::Projection(q))
+    }
+    fn load_rows(
+        &mut self,
+        store: &impl Storage,
+        block: &Block,
+        rows: Option<&[usize]>,
+    ) -> Result<Loaded, Error> {
+        self.load_grouped(store, block, rows, None)
+    }
+    fn load_grouped(
+        &mut self,
+        store: &impl Storage,
+        block: &Block,
+        rows: Option<&[usize]>,
+        encoded: Option<Zeroizing<Vec<u8>>>,
+    ) -> Result<Loaded, Error> {
         let stamp = self.stats.hits + self.stats.misses;
-        if let Some(page) = self.blocks.get_mut(&block.name) {
+        if let Some(page) = self.blocks.get_mut(&block.name)
+            && page.data.covers(rows)
+        {
+            if page.data.source_count != block.count {
+                return Err(Error::Invalid);
+            }
             self.stats.hits += 1;
             self.order.remove(&page.stamp);
             page.stamp = stamp;
+            page.promote = false;
             self.order.insert(stamp, block.name.clone());
-            return Ok(page.bytes.clone());
+            return Ok(page.data.clone());
         }
         self.stats.misses += 1;
-        let bytes = Arc::new(read_block(store, block)?);
-        // Reject malformed pages before evicting valid entries or charging the pool.
-        let _ = Page::open(&bytes, block.count)?;
-        let size = bytes.len();
-        self.stats.decoded = self.stats.decoded.saturating_add(size as u64);
-        let budget = self.options.cache.saturating_sub(self.dir_bytes);
+        let bytes = Arc::new(if let Some(encoded) = encoded {
+            super::super::decode_block(store, block, encoded)?
+        } else {
+            read_block(store, block)?
+        });
+        let page = Page::open(&bytes, block.count)?;
+        self.stats.decoded = self.stats.decoded.saturating_add(bytes.len() as u64);
+        let mut data = Loaded {
+            source_count: block.count,
+            bytes: bytes.clone(),
+            positions: None,
+        };
+        // A loop over widely scattered matches can evict its own working set.
+        // Keep complete records independent of query, projection and permissions.
+        // A handful of selected rows can exceed one eighth of a small
+        // subpage. Still require a measured twofold byte saving below.
+        let sparse_limit = block.count / if bytes.len() < 64 << 10 { 4 } else { 8 };
+        if self.options.cache != 0
+            && self.primary_limit != 0
+            && let Some(ids) = rows
+            && !ids.is_empty()
+            && ids.len() <= sparse_limit
+            && ids.is_sorted_by(|a, b| a < b)
+        {
+            // Different filters often touch different ordinals in the same
+            // block. Rebuild their union from the verified source on a miss.
+            let mut combined = Vec::new();
+            if let Some(previous) = self.blocks.get(&block.name)
+                && previous.data.source_count == block.count
+                && let Some(old) = &previous.data.positions
+            {
+                combined.extend_from_slice(old);
+                combined.extend_from_slice(ids);
+                combined.sort_unstable();
+                combined.dedup();
+            }
+            // Allow two individually sparse selections to straddle the
+            // original cutoff without repeatedly discarding each other.
+            let ids = if combined.is_empty()
+                || combined.len() > (2 * sparse_limit).min(block.count / 4)
+            {
+                ids
+            } else {
+                &combined
+            };
+            let records = page.materialise_selected(ids, Columns::All)?;
+            let refs = records.iter().collect::<Vec<_>>();
+            if let Ok(mut small) = super::super::binary::encode(&refs)
+                && small.len() + std::mem::size_of_val(ids) < bytes.len() / 2
+            {
+                small.shrink_to_fit();
+                data = Loaded {
+                    source_count: block.count,
+                    bytes: Arc::new(small),
+                    positions: Some(ids.into()),
+                };
+            }
+        }
+        self.retain(block, data, stamp)
+    }
+    fn retain(&mut self, block: &Block, data: Loaded, stamp: u64) -> Result<Loaded, Error> {
+        let size = data.size();
+        // A stream of directories can otherwise displace every sparse row.
+        // Reclaim only what the new selection needs, keeping at least half
+        // the reader budget available to metadata under contention.
+        if data.positions.is_some() && size <= self.primary_limit {
+            let old = self.blocks.get(&block.name).map_or(0, Cached::size);
+            let demand = (self.stats.used - old)
+                .saturating_add(size)
+                .min(self.primary_limit)
+                .min(self.options.cache / 2);
+            while self.dir_bytes > self.options.cache - demand {
+                let Some((key, (dir, _))) = self.dirs.pop_first() else {
+                    break;
+                };
+                self.dir_bytes -= dir.charge(&key);
+            }
+        }
+        let budget = self
+            .options
+            .cache
+            .saturating_sub(self.dir_bytes)
+            .min(self.primary_limit);
         if size > budget {
             self.stats.bypasses += 1;
-            return Ok(bytes);
+            return Ok(data);
+        }
+        // Give a compact selection one chance to survive a broad scan.
+        // Two full-page demands without a subset hit promote it normally.
+        if data.positions.is_none()
+            && let Some(old) = self.blocks.get_mut(&block.name)
+            && old.data.positions.is_some()
+            && !old.promote
+        {
+            old.promote = true;
+            self.stats.bypasses += 1;
+            return Ok(data);
+        }
+        if let Some(old) = self.blocks.remove(&block.name) {
+            self.order.remove(&old.stamp);
+            self.stats.used -= old.size();
+            self.stats.evictions += 1;
         }
         let charge = if let Some(pool) = self.options.shared.clone() {
             let mut acquired = None;
@@ -163,7 +483,7 @@ impl Pages {
             }
             let Some(charge) = acquired else {
                 self.stats.bypasses += 1;
-                return Ok(bytes);
+                return Ok(data);
             };
             while self.stats.used > budget - size {
                 self.evict()?;
@@ -180,24 +500,64 @@ impl Pages {
         self.blocks.insert(
             block.name.clone(),
             Cached {
-                bytes: bytes.clone(),
+                data: data.clone(),
+                hints: None,
                 _charge: charge,
                 stamp,
+                promote: false,
             },
         );
-        Ok(bytes)
+        Ok(data)
     }
 }
 
 enum CachedDir {
+    Route {
+        id: u64,
+        summaries: bool,
+        node: Box<ranges::Node>,
+    },
     Leaf(Vec<Block>),
+    Selected(Vec<(usize, Block)>),
     Node(Vec<super::super::directory::DirChild>),
 }
 
 impl CachedDir {
+    fn charge(&self, key: &str) -> usize {
+        self.est_bytes()
+            .saturating_add(if matches!(self, Self::Route { .. }) {
+                key.len()
+            } else {
+                0
+            })
+    }
     fn est_bytes(&self) -> usize {
         match self {
+            Self::Route { node, .. } => {
+                size_of::<ranges::Node>()
+                    + size_of::<Self>()
+                    + match node.as_ref() {
+                        ranges::Node::Branch(pair) => {
+                            pair.iter().flatten().map(String::capacity).sum::<usize>()
+                        }
+                        ranges::Node::Leaf {
+                            directory,
+                            summary,
+                            posting,
+                        } => {
+                            directory.name.capacity()
+                                + summary
+                                    .as_ref()
+                                    .map_or(0, |v| v.capacity() * size_of::<u64>())
+                                + posting.as_ref().map_or(0, |p| p.name.capacity())
+                        }
+                    }
+            }
             Self::Leaf(blocks) => dir_size(blocks),
+            Self::Selected(blocks) => blocks
+                .iter()
+                .map(|(_, b)| size_of::<usize>() + dir_size(std::slice::from_ref(b)))
+                .sum(),
             Self::Node(children) => children
                 .iter()
                 .map(|c| {
@@ -221,51 +581,192 @@ fn dir_size(blocks: &[Block]) -> usize {
         .sum()
 }
 
-fn cache_dir(pages: &mut Pages, dirs: &mut Map<String, CachedDir>, key: &str, value: CachedDir) {
-    let est = value.est_bytes();
+fn cache_dir(pages: &mut Pages, key: &str, value: CachedDir) {
+    let est = value.charge(key);
     let used = pages.stats.used.saturating_add(pages.dir_bytes);
-    if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
+    if pages.options.cache > 0
+        && pages.dir_bytes.saturating_add(est) <= pages.auxiliary_limit
+        && used.saturating_add(est) <= pages.options.cache
+    {
+        let charge = if let Some(pool) = &pages.options.shared {
+            let Some(charge) = pool.claim_primary(est) else {
+                return;
+            };
+            Some(charge)
+        } else {
+            None
+        };
         pages.dir_bytes += est;
-        dirs.insert(key.to_owned(), value);
+        pages.dirs.insert(key.to_owned(), (value, charge));
     }
+}
+
+fn load_route(
+    db: &Database<impl Storage>,
+    pages: &mut Pages,
+    id: u64,
+    name: &str,
+    selective: bool,
+) -> Result<ranges::Node, Error> {
+    let summaries = db.head.summaries.is_some();
+    if let Some((
+        CachedDir::Route {
+            id: stored,
+            summaries: expected,
+            node,
+        },
+        _,
+    )) = pages.dirs.get(name)
+    {
+        if id != *stored {
+            return Err(Error::Invalid);
+        }
+        if summaries == *expected {
+            return Ok(node.as_ref().clone());
+        }
+        // A branch can be shared by manifests with different summary policies.
+        return ranges::read_node(&db.head, &db.store, id, name);
+    }
+    let node = ranges::read_node(&db.head, &db.store, id, name)?;
+    if selective && pages.options.cache != 0 && pages.auxiliary_limit != 0 {
+        cache_dir(
+            pages,
+            name,
+            CachedDir::Route {
+                id,
+                summaries,
+                node: Box::new(node.clone()),
+            },
+        );
+    }
+    Ok(node)
 }
 
 fn load_dir(
     store: &impl Storage,
     pages: &mut Pages,
-    dirs: &mut Map<String, CachedDir>,
     entry: &super::super::directory::DirEntry,
 ) -> Result<Vec<Block>, Error> {
-    if let Some(CachedDir::Leaf(cached)) = dirs.get(&entry.name) {
+    if let Some((CachedDir::Leaf(cached), _)) = pages.dirs.get(&entry.name) {
+        pages.directory_hits = pages.directory_hits.saturating_add(1);
         return Ok(cached.clone());
     }
+    pages.directory_reads = pages.directory_reads.saturating_add(1);
     let loaded = super::super::directory::read(store, entry)?;
-    cache_dir(pages, dirs, &entry.name, CachedDir::Leaf(loaded.clone()));
+    if !pages.dirs.contains_key(&entry.name) {
+        cache_dir(pages, &entry.name, CachedDir::Leaf(loaded.clone()));
+    }
     Ok(loaded)
+}
+
+// Offsets are relative to the immutable directory, even if a later
+// generation reaches it with a different leaf offset.
+fn offsets(blocks: Vec<Block>) -> impl Iterator<Item = (usize, Block)> {
+    let mut start = 0;
+    blocks.into_iter().map(move |block| {
+        let pos = start;
+        start += block.count;
+        (pos, block)
+    })
+}
+
+fn ranked_directory<S: Storage>(
+    store: &S,
+    pages: &mut Pages,
+    entry: &super::super::directory::DirEntry,
+    base: u32,
+    selected: Option<&[u32]>,
+) -> Result<impl Iterator<Item = (usize, Block)> + use<S>, Error> {
+    let (all, subset) = if let Some(docs) = selected
+        && entry.count > 1
+        && pages.options.cache > 0
+        && pages.auxiliary_limit > 0
+        && !matches!(pages.dirs.get(&entry.name), Some((CachedDir::Leaf(_), _)))
+    {
+        (
+            Vec::new(),
+            selected_blocks(store, pages, entry, base, docs)?,
+        )
+    } else {
+        (load_dir(store, pages, entry)?, Vec::new())
+    };
+    Ok(offsets(all).chain(subset))
+}
+
+fn selected_blocks(
+    store: &impl Storage,
+    pages: &mut Pages,
+    entry: &super::super::directory::DirEntry,
+    base: u32,
+    docs: &[u32],
+) -> Result<Vec<(usize, Block)>, Error> {
+    let base = base as usize;
+    let lo = docs.partition_point(|&d| (d as usize) < base);
+    let hi = docs.partition_point(|&d| (d as usize) < base.saturating_add(entry.rows));
+    let docs = &docs[lo..hi];
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cached = match pages.dirs.get(&entry.name) {
+        Some((CachedDir::Selected(blocks), _)) => blocks.as_slice(),
+        _ => &[],
+    };
+    if docs.iter().all(|&d| {
+        let pos = d as usize - base;
+        let i = cached.partition_point(|(start, _)| *start <= pos);
+        i > 0 && pos - cached[i - 1].0 < cached[i - 1].1.count
+    }) {
+        pages.directory_hits += 1;
+        return Ok(cached
+            .iter()
+            .filter(|(start, b)| contains_doc(Some(docs), base.saturating_add(*start), b.count))
+            .cloned()
+            .collect());
+    }
+    pages.directory_reads += 1;
+    let loaded = super::super::directory::read(store, entry)?;
+    // Retain previously selected descriptors as well so alternating filters
+    // can reuse the same directory. Every descriptor keeps its exact bloom.
+    let blocks: Vec<_> = offsets(loaded)
+        .filter(|(start, b)| {
+            contains_doc(Some(docs), base.saturating_add(*start), b.count)
+                || cached
+                    .binary_search_by_key(start, |(offset, _)| *offset)
+                    .is_ok()
+        })
+        .collect();
+    if let Some((old, _)) = pages.dirs.remove(&entry.name) {
+        pages.dir_bytes -= old.charge(&entry.name);
+    }
+    cache_dir(pages, &entry.name, CachedDir::Selected(blocks.clone()));
+    Ok(blocks)
 }
 
 fn load_dir_node(
     store: &impl Storage,
     pages: &mut Pages,
-    dirs: &mut Map<String, CachedDir>,
     entry: &super::super::directory::DirEntry,
 ) -> Result<Vec<super::super::directory::DirChild>, Error> {
-    if let Some(CachedDir::Node(cached)) = dirs.get(&entry.name) {
+    if let Some((CachedDir::Node(cached), _)) = pages.dirs.get(&entry.name) {
+        pages.directory_hits = pages.directory_hits.saturating_add(1);
         return Ok(cached.clone());
     }
+    pages.directory_reads = pages.directory_reads.saturating_add(1);
     let loaded = super::super::directory::read_node(store, entry)?;
-    cache_dir(pages, dirs, &entry.name, CachedDir::Node(loaded.clone()));
+    cache_dir(pages, &entry.name, CachedDir::Node(loaded.clone()));
     Ok(loaded)
 }
 
 /// Read-only, exclusive lease on a durable generation. Authorise each search.
 /// Global ranking plans may spill to anonymous temporary files.
 pub struct PagedReader<S: Storage> {
-    db: Database<S>,
+    pub(in crate::engine::durable) cover: Option<Arc<super::super::CoverReader>>,
+    secondary: Vec<super::super::secondary::Attached>,
+    pub(in crate::engine::durable) db: Database<S>,
     pages: Pages,
-    dirs: Map<String, CachedDir>,
     posting_cache: Map<String, RetainedPosting>,
     spill: Option<Arc<crate::OffloadPool>>,
+    pub(in crate::engine::durable) frequency_scratch: Option<std::path::PathBuf>,
     lease: Option<super::super::backend::ReaderLease>,
 }
 
@@ -285,16 +786,24 @@ impl<S: Storage> PagedReader<S> {
     pub(in crate::engine::durable) fn from_database(db: Database<S>, options: PageOptions) -> Self {
         Self {
             db,
+            cover: None,
+            secondary: Vec::new(),
             pages: Pages {
                 options,
                 stats: PageStats::default(),
                 blocks: Map::new(),
                 order: Map::new(),
+                dirs: Map::new(),
                 dir_bytes: 0,
+                primary_limit: usize::MAX,
+                auxiliary_limit: usize::MAX,
+                directory_reads: 0,
+                directory_hits: 0,
+                rows_examined: 0,
             },
-            dirs: Map::new(),
             posting_cache: Map::new(),
             spill: None,
+            frequency_scratch: None,
             lease: None,
         }
     }
@@ -335,6 +844,15 @@ impl<S: Storage> PagedReader<S> {
         let Some(latest) = self.db.reload_root(self.lease.as_mut())? else {
             return Ok(self.db.generation());
         };
+        self.cover = None;
+        // Never use a partial field index after publication.
+        self.secondary
+            .retain_mut(|old| old.refresh(&self.db.head).is_ok());
+        // V4 descriptors live in range leaves. The caches are keyed by
+        // immutable names and remain bounded even if a leaf becomes stale.
+        if self.db.head.version == 4 {
+            return Ok(latest);
+        }
         if self.db.head.version >= 2 {
             let has_tree = self.db.head.directory.values().any(|d| d.tree);
             if !has_tree {
@@ -345,12 +863,18 @@ impl<S: Storage> PagedReader<S> {
                     .values()
                     .map(|d| d.name.as_str())
                     .collect();
-                self.dirs
+                self.pages
+                    .dirs
                     .retain(|name, _| live_dirs.contains(name.as_str()));
-                self.pages.dir_bytes = self.dirs.values().map(CachedDir::est_bytes).sum();
+                self.pages.dir_bytes = self
+                    .pages
+                    .dirs
+                    .iter()
+                    .map(|(key, (dir, _))| dir.charge(key))
+                    .sum();
             }
         } else {
-            self.dirs.clear();
+            self.pages.dirs.clear();
             self.pages.dir_bytes = 0;
             let live_blocks: std::collections::BTreeSet<&str> = self
                 .db
@@ -369,7 +893,7 @@ impl<S: Storage> PagedReader<S> {
             for key in stale {
                 if let Some(page) = self.pages.blocks.remove(&key) {
                     self.pages.order.remove(&page.stamp);
-                    self.pages.stats.used -= page.bytes.len();
+                    self.pages.stats.used -= page.size();
                     self.pages.stats.evictions += 1;
                 }
             }
@@ -384,9 +908,10 @@ impl<S: Storage> PagedReader<S> {
         self.posting_cache
             .retain(|name, _| live_posts.contains(name.as_str()));
         self.pages.dir_bytes = self
+            .pages
             .dirs
-            .values()
-            .map(CachedDir::est_bytes)
+            .iter()
+            .map(|(key, (dir, _))| dir.charge(key))
             .sum::<usize>()
             .saturating_add(
                 self.posting_cache
@@ -396,6 +921,11 @@ impl<S: Storage> PagedReader<S> {
             );
         Ok(latest)
     }
+    pub(in crate::engine::durable) fn limit_pages(&mut self, primary: usize, auxiliary: usize) {
+        self.trim();
+        self.pages.primary_limit = primary;
+        self.pages.auxiliary_limit = auxiliary;
+    }
     /// Current page charges and cumulative reads.
     #[must_use]
     pub const fn stats(&self) -> PageStats {
@@ -404,7 +934,7 @@ impl<S: Storage> PagedReader<S> {
     /// Drop retained pages without closing the lease.
     pub fn trim(&mut self) {
         self.db.store.clear_cache();
-        self.dirs.clear();
+        self.pages.dirs.clear();
         self.posting_cache.clear();
         let pages = &mut self.pages;
         pages.dir_bytes = 0;
@@ -425,6 +955,31 @@ impl<S: Storage> PagedReader<S> {
         self.execute(q, allow, cancel, None)
     }
 
+    // Each reader is borrowed exclusively throughout the operation. Snapshot
+    // scalar counters only, without walking cache entries or fetching pages.
+    pub(in crate::engine::durable) fn start_diagnostics(&self) -> PagedDiagnostics {
+        PagedDiagnostics {
+            directory_reads: self.pages.directory_reads,
+            directory_hits: self.pages.directory_hits,
+            rows_examined: self.pages.rows_examined,
+            hits: self.stats().hits,
+            misses: self.stats().misses,
+            decoded: self.stats().decoded,
+            ..PagedDiagnostics::default()
+        }
+    }
+    pub(in crate::engine::durable) const fn finish_diagnostics(&self, d: &mut PagedDiagnostics) {
+        let after = self.stats();
+        d.directory_reads = self.pages.directory_reads.saturating_sub(d.directory_reads);
+        d.directory_hits = self.pages.directory_hits.saturating_sub(d.directory_hits);
+        d.rows_examined = self.pages.rows_examined.saturating_sub(d.rows_examined);
+        d.hits = after.hits.saturating_sub(d.hits);
+        d.misses = after.misses.saturating_sub(d.misses);
+        d.decoded = after.decoded.saturating_sub(d.decoded);
+        d.auxiliary_bytes = self.pages.dir_bytes;
+        d.primary_bytes = after.used;
+    }
+
     /// Return results and counters from a single execution on the pinned generation.
     /// # Errors
     /// Propagates the same failures as [`Self::search_until`].
@@ -434,19 +989,11 @@ impl<S: Storage> PagedReader<S> {
         allow: impl Fn(&str, &str) -> bool,
         cancel: impl Fn() -> bool,
     ) -> Result<(Results, PagedDiagnostics), Error> {
-        let before = self.stats();
-        let mut d = PagedDiagnostics {
-            published: self.db.head.postings.len(),
-            fallback: Some("empty_namespaces"),
-            ..Default::default()
-        };
+        let mut d = self.start_diagnostics();
+        d.published = self.db.head.postings.len();
+        d.fallback = Some("empty_namespaces");
         let result = self.execute(q, allow, cancel, Some(&mut d))?;
-        let after = self.stats();
-        d.hits = after.hits.saturating_sub(before.hits);
-        d.misses = after.misses.saturating_sub(before.misses);
-        d.decoded = after.decoded.saturating_sub(before.decoded);
-        d.auxiliary_bytes = self.pages.dir_bytes;
-        d.primary_bytes = after.used;
+        self.finish_diagnostics(&mut d);
         let total: usize = if self.db.head.version == 4 {
             if d.published == 0 && d.fallback.is_none() {
                 d.fallback = Some("unpublished");
@@ -485,9 +1032,36 @@ impl<S: Storage> PagedReader<S> {
             return Ok(empty_results(q, self.db.generation()));
         }
         let terms: Vec<_> = q.text.split_whitespace().collect();
+        if is_direct
+            && let Some(cover) = self.cover.as_deref()
+            && let Some((mut result, examined)) =
+                cover.ranked_text(q, w, &terms, self.pages.options.workspace, &allow, &cancel)?
+        {
+            self.pages.rows_examined = self.pages.rows_examined.saturating_add(examined);
+            if let Some(d) = diagnostics {
+                d.covering = true;
+                d.candidates = usize::try_from(examined).unwrap_or(usize::MAX);
+                d.used = 1;
+            }
+            result.generation = self.db.generation();
+            return Ok(result);
+        }
         let mut acc = Accumulator::with_spill(q, self.spill.clone());
         let scratch = std::env::temp_dir();
         let workspace = self.pages.options.workspace;
+        let selection = super::super::secondary::select(
+            &self.secondary,
+            self.cover.as_deref(),
+            &q.filter,
+            workspace / 4,
+            &cancel,
+        )?;
+        if let Some(d) = &mut diagnostics {
+            d.secondary = selection.is_some();
+            d.covering = selection.as_ref().is_some_and(|s| s.covering);
+        }
+        let workspace = workspace - selection.as_ref().map_or(0, |s| s.bytes);
+        let frequency_dir = self.frequency_scratch.clone();
         let mut matches = Matches::new(q, workspace);
         if !is_direct && !self.general_supported(q) {
             matches.runs = Some(Ranking::new(
@@ -497,6 +1071,14 @@ impl<S: Storage> PagedReader<S> {
                 w,
                 q.offset,
             ));
+        }
+        if let Some(dir) = frequency_dir.as_deref()
+            && matches.runs.is_none()
+            && !q.distinct
+        {
+            let bytes = (workspace / 2).clamp(1, 8 << 20);
+            matches.left = matches.left.checked_sub(bytes).ok_or(Error::Limit)?;
+            matches.frequencies = Some(crate::external::Sort::bounded(dir, bytes));
         }
         let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
         let use_postings = (is_direct
@@ -541,8 +1123,11 @@ impl<S: Storage> PagedReader<S> {
         if self.db.head.version >= 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
             // IPST v1 posting segments first and pruning subtrees via trigram blooms.
-            for leaf in super::super::ranges::leaves(&self.db.head, &self.db.store, &cancel) {
-                let leaf = leaf?;
+            let mut walk =
+                ranges::LeafWalk::new(&self.db.head, None, selection.as_ref().map(|s| &s.paths));
+            while let Some(leaf) = walk.next(&cancel, |id, name| {
+                load_route(&self.db, &mut self.pages, id, name, selection.is_some())
+            })? {
                 let root = leaf.directory;
                 if !root.all_binary {
                     return Err(Error::Unavailable);
@@ -564,7 +1149,9 @@ impl<S: Storage> PagedReader<S> {
                 {
                     continue;
                 }
-                let candidates = if use_postings {
+                let candidates = if let Some(selected) = &selection {
+                    Some(selected.docs.get(&leaf.id).ok_or(Error::Invalid)?.clone())
+                } else if use_postings {
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
@@ -596,8 +1183,7 @@ impl<S: Storage> PagedReader<S> {
                                 .saturating_add(u32::try_from(entry.rows).unwrap_or(u32::MAX));
                             continue;
                         }
-                        let children =
-                            load_dir_node(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
+                        let children = load_dir_node(&self.db.store, &mut self.pages, &entry)?;
                         for child in children.into_iter().rev() {
                             if candidates.is_some() || child.possible(q, w) {
                                 stack.push(child.entry);
@@ -605,18 +1191,25 @@ impl<S: Storage> PagedReader<S> {
                         }
                         continue;
                     }
-                    let blocks = load_dir(&self.db.store, &mut self.pages, &mut self.dirs, &entry)?;
-                    for block in blocks {
-                        let end = doc_offset
-                            .saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
-                        let start = doc_offset;
+                    let base = doc_offset;
+                    let blocks = ranked_directory(
+                        &self.db.store,
+                        &mut self.pages,
+                        &entry,
+                        base,
+                        selection.as_ref().and(candidates.as_deref()),
+                    )?;
+                    doc_offset = base.saturating_add(u32::try_from(entry.rows).unwrap_or(u32::MAX));
+                    for (offset, block) in blocks {
+                        let start = base.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
+                        let end =
+                            start.saturating_add(u32::try_from(block.count).unwrap_or(u32::MAX));
                         let hit_candidate = candidates.as_ref().is_none_or(|docs| {
-                            while cand_idx < docs.len() && docs[cand_idx] < doc_offset {
+                            while cand_idx < docs.len() && docs[cand_idx] < start {
                                 cand_idx += 1;
                             }
                             cand_idx < docs.len() && docs[cand_idx] < end
                         });
-                        doc_offset = end;
                         if !hit_candidate || !block.possible(q, w) {
                             continue;
                         }
@@ -704,7 +1297,7 @@ impl<S: Storage> PagedReader<S> {
             return runs.finish(q, w, self.db.generation(), q.offset, &plan, &cancel);
         }
         let total = matches.total;
-        let unique = matches.counts.len();
+        let unique = matches.complete_frequencies(&cancel)?;
         let hits = matches.finish(q, w, &plan, &mut self.pages, &self.db.store, &cancel)?;
         if cancel() {
             return Err(Error::Cancelled);
@@ -765,7 +1358,10 @@ fn bucket_candidates(
         });
         let est = loaded.approx_bytes();
         let used = pages.stats.used.saturating_add(pages.dir_bytes);
-        if pages.options.cache > 0 && used.saturating_add(est) <= pages.options.cache {
+        if pages.options.cache > 0
+            && pages.dir_bytes.saturating_add(est) <= pages.auxiliary_limit
+            && used.saturating_add(est) <= pages.options.cache
+        {
             let charge = pages
                 .options
                 .shared
@@ -833,7 +1429,7 @@ fn visit_one(
 ) -> Result<(), Error> {
     if is_direct {
         visit_block(
-            pages, store, block, q, w, terms, allow, cancel, acc, matches,
+            pages, store, block, candidates, q, w, terms, allow, cancel, acc, matches,
         )
     } else {
         visit_general_block(
@@ -860,7 +1456,8 @@ fn visit_general_block(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let bytes = pages.load(store, &block)?;
+    let positions = sparse_rows(candidates, block.count);
+    let data = pages.load_rows(store, &block, positions.as_deref())?;
     // IRB stores text and sparse strings verbatim. A required literal absent
     // from the whole decoded buffer cannot occur in any searchable field.
     // Matches in metadata or across boundaries still need exact verification.
@@ -874,27 +1471,27 @@ fn visit_general_block(
             .is_some_and(|fields| fields.values().any(|f| f.analyser.is_some()))
         && let Some(term) = terms.iter().max_by_key(|t| t.len())
         && term.len() >= 3
-        && memchr::memmem::find(&bytes, term.as_bytes()).is_none()
+        && data.positions.is_none()
+        && memchr::memmem::find(&data.bytes, term.as_bytes()).is_none()
     {
         return Ok(());
     }
-    let page = Page::open(&bytes, block.count)?;
-    let positions = candidates.and_then(|(start, docs)| {
-        let n = docs.partition_point(|&doc| ((doc - start) as usize) < block.count);
-        // Dense pages are cheaper to materialise linearly.
-        (n <= block.count / 2).then(|| {
-            docs[..n]
-                .iter()
-                .map(|&doc| (doc - start) as usize)
-                .collect::<Vec<_>>()
-        })
-    });
-    let records = if let Some(ids) = &positions {
-        page.materialise_selected(ids)?
-    } else {
-        page.materialise()?
-    };
+    // Candidate evaluation uses local offsets. Winners retain source ordinals
+    // even if a later query replaces the cached subset before projection.
+    let local = positions
+        .as_deref()
+        .map(|ids| data.locals(ids))
+        .transpose()?;
+    let records = pages.weighted_rows(
+        &block,
+        &data,
+        local.as_deref(),
+        q,
+        w,
+        matches.runs.is_some(),
+    )?;
     let block = Arc::new(block);
+    pages.rows_examined = pages.rows_examined.saturating_add(records.len() as u64);
     let recent = q.order == Order::Recent;
     for (i, r) in records.iter().enumerate() {
         if i % 64 == 0 && cancel() {
@@ -966,6 +1563,7 @@ fn visit_block(
     pages: &mut Pages,
     store: &impl Storage,
     block: Block,
+    candidates: Option<(u32, &[u32])>,
     q: &Request,
     w: &super::super::Weights,
     terms: &[&str],
@@ -977,8 +1575,10 @@ fn visit_block(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let bytes = pages.load(store, &block)?;
-    let page = Page::open(&bytes, block.count)?;
+    let sparse = sparse_rows(candidates, block.count)
+        .filter(|_| !matches!(q.filter, crate::Filter::AnyRecord) && q.vector.is_none());
+    let data = pages.load_rows(store, &block, sparse.as_deref())?;
+    let page = data.open(block.count)?;
     let block = Arc::new(block);
     let eligible = |row: Row<'_>| {
         q.namespaces.as_ref().is_none_or(|ns| ns.contains(row.ns)) && allow(row.ns, row.id)
@@ -990,6 +1590,33 @@ fn visit_block(
     if mask == 0 {
         return Ok(());
     }
+    if let Some(ids) = sparse {
+        let local = data.locals(&ids)?;
+        pages.rows_examined = pages.rows_examined.saturating_add(ids.len() as u64);
+        for ((record, i), index) in page
+            .candidates(q, Some(&local), None)?
+            .iter()
+            .zip(ids)
+            .zip(local)
+        {
+            let row = page.rows[index];
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
+            if eligible(row)
+                && q.filter.accepts_text(record, row.text)
+                && terms.iter().all(|term| row.text.contains(term))
+            {
+                acc.add_charged(record, q, &mut matches.left)?;
+                matches.push(
+                    ranked(row, terms, w, q.order == Order::Recent, (0, i)),
+                    &block,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    pages.rows_examined = pages.rows_examined.saturating_add(block.count as u64);
     let (bits, exact) = page.fragments.restrict(terms, block.count);
     let attrs = attributes(&page, q)?;
     for (i, row) in page.rows.into_iter().enumerate() {
@@ -1067,20 +1694,6 @@ fn empty_results(q: &Request, generation: u64) -> Results {
     }
 }
 
-// Keep exact text equality across blocks without keeping any block alive.
-#[derive(Hash, Eq, PartialEq)]
-struct Text(String);
-impl Borrow<str> for Text {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-impl Drop for Text {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
 struct Winner {
     block: Arc<Block>,
     index: usize,
@@ -1132,8 +1745,10 @@ impl Eq for Winner {}
 
 struct Matches<'a> {
     runs: Option<Ranking<'a>>,
+    winner_texts: Vec<Zeroizing<String>>,
+    frequencies: Option<crate::external::Sort<'a, (String, Option<usize>)>>,
     total: usize,
-    ids: HashMap<Text, usize>,
+    ids: Dictionary,
     counts: Vec<usize>,
     distinct: Option<HashMap<usize, Winner>>,
     top: BinaryHeap<Winner>,
@@ -1145,7 +1760,9 @@ impl Matches<'_> {
         Self {
             total: 0,
             runs: None,
-            ids: HashMap::new(),
+            winner_texts: Vec::new(),
+            frequencies: None,
+            ids: Dictionary::default(),
             counts: Vec::new(),
             distinct: q.distinct.then(HashMap::new),
             top: BinaryHeap::new(),
@@ -1169,20 +1786,20 @@ impl Matches<'_> {
     ) -> Result<(), Error> {
         self.total = self.total.checked_add(1).ok_or(Error::Limit)?;
         let row = item.row;
-        let group = if let Some(&id) = self.ids.get(row.text) {
-            id
+        let group = if let Some(sort) = &mut self.frequencies {
+            if row.text.len() > self.left {
+                return Err(Error::Limit);
+            }
+            sort.push((row.text.to_owned(), None), row.text.len())?;
+            0
         } else {
-            // Include the frequency slot and an allowance for the table entry.
-            self.left = self
-                .left
-                .checked_sub(96 + row.text.len())
-                .ok_or(Error::Limit)?;
-            let i = self.counts.len();
-            self.ids.insert(Text(row.text.to_owned()), i);
-            self.counts.push(0);
-            i
+            let group = self.ids.intern_charged(row.text, &mut self.left)? as usize;
+            if group == self.counts.len() {
+                self.counts.push(0);
+            }
+            self.counts[group] += 1;
+            group
         };
-        self.counts[group] += 1;
         if self.k == 0 {
             return Ok(());
         }
@@ -1199,6 +1816,26 @@ impl Matches<'_> {
             }
             self.left += previous.bytes();
         }
+        // Reuse the evicted winner's slot. Ordinary searches keep the
+        // original winner size and do not pay for scratch-only text.
+        let group = if self.frequencies.is_some() {
+            let slot = if let Some(previous) = old {
+                self.left += self.winner_texts[previous.group].len();
+                previous.group
+            } else {
+                self.left = self
+                    .left
+                    .checked_sub(size_of::<String>())
+                    .ok_or(Error::Limit)?;
+                self.winner_texts.push(Zeroizing::new(String::new()));
+                self.winner_texts.len() - 1
+            };
+            self.left = self.left.checked_sub(row.text.len()).ok_or(Error::Limit)?;
+            self.winner_texts[slot] = Zeroizing::new(row.text.to_owned());
+            slot
+        } else {
+            group
+        };
         self.left = self
             .left
             .checked_sub(size_of::<Winner>() + row.ns.len() + row.id.len())
@@ -1222,6 +1859,44 @@ impl Matches<'_> {
             super::retain(&mut self.top, winner, self.k);
         }
         Ok(())
+    }
+    // Data sorts before winner markers for equal text. Only winners need
+    // their individual frequencies retained after the final merge.
+    fn complete_frequencies(&mut self, cancel: &impl Fn() -> bool) -> Result<usize, Error> {
+        let Some(mut sort) = self.frequencies.take() else {
+            return Ok(self.counts.len());
+        };
+        self.counts.resize(self.winner_texts.len(), 0);
+        for (index, text) in std::mem::take(&mut self.winner_texts)
+            .into_iter()
+            .enumerate()
+        {
+            self.left += text.len() + size_of::<String>() - size_of::<usize>();
+            sort.push((text.to_string(), Some(index)), text.len())?;
+        }
+        let mut unique = 0;
+        let mut previous = None;
+        let mut count = 0;
+        for (i, item) in sort.ordered()?.enumerate() {
+            if i % 1024 == 0 && cancel() {
+                return Err(Error::Cancelled);
+            }
+            let (text, marker) = item?;
+            if previous.as_ref() != Some(&text) {
+                unique += 1;
+                previous = Some(text);
+                count = 0;
+            }
+            if let Some(index) = marker {
+                if count == 0 {
+                    return Err(Error::Invalid);
+                }
+                *self.counts.get_mut(index).ok_or(Error::Invalid)? = count;
+            } else {
+                count += 1;
+            }
+        }
+        Ok(unique)
     }
     fn finish(
         mut self,
@@ -1281,10 +1956,15 @@ impl Matches<'_> {
             if cancel() {
                 return Err(Error::Cancelled);
             }
-            let raw = pages.load(store, block)?;
-            let page = Page::open(&raw, block.count)?;
+            let mut ids = positions
+                .iter()
+                .map(|&pos| winners[pos].index)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let data = pages.load_rows(store, block, Some(&ids))?;
+            let page = data.open(block.count)?;
             let records = if q.highlight {
-                Some(page.materialise()?)
+                Some(page.candidates(q, None, Some(w))?)
             } else {
                 None
             };
@@ -1295,7 +1975,9 @@ impl Matches<'_> {
                 let winner = &winners[pos];
                 let frequency = self.counts[winner.group];
                 let mut rank = winner.rank();
-                rank.row = page.rows[winner.index];
+                let index = data.local(winner.index)?;
+                rank.position.1 = index;
+                rank.row = page.rows[index];
                 let mut hit = if q.select.is_empty() {
                     rank.hit(q, &[], frequency, &mut budget)?
                 } else {
@@ -1308,8 +1990,7 @@ impl Matches<'_> {
                     hit.lexical = None;
                 }
                 if let Some(records) = &records
-                    && let Some(evidence) =
-                        plan.evaluate(q, (&records[winner.index]).into(), w, true)
+                    && let Some(evidence) = plan.evaluate(q, (&records[index]).into(), w, true)
                 {
                     let span_bytes: usize = evidence
                         .spans
@@ -1327,59 +2008,159 @@ impl Matches<'_> {
 }
 
 impl<S: Storage> PagedReader<S> {
-    pub(in crate::engine::durable) fn lookup_key(
+    pub(in crate::engine::durable) fn lookup_batch(
         &mut self,
-        key: &crate::Key,
-        q: &Request,
+        batch: &mut super::super::unified::Lookup<'_>,
+        positions: Vec<usize>,
         cancel: &impl Fn() -> bool,
-    ) -> Result<Option<Map<String, crate::Value>>, Error> {
-        use super::super::{directory, ranges};
+    ) -> Result<(), Error> {
+        use super::super::{ranges, unified::wanted};
         let root = &self.db.head;
-        root.weights.check_query(q)?;
+        root.weights.check_query(batch.q)?;
         let store = &self.db.store;
-        let Some(dir) = ranges::locate_key(root, store, key, cancel)? else {
-            return Ok(None);
-        };
-        let mut stack = vec![dir];
-        let mut result = None;
-        let mut budget = 16 << 20;
-        while let Some(node) = stack.pop() {
-            if cancel() {
-                return Err(Error::Cancelled);
-            }
-            if node.tree {
-                stack.extend(
-                    directory::read_node(store, &node)?
-                        .into_iter()
-                        .map(|child| child.entry),
-                );
-                continue;
-            }
-            for block in directory::read(store, &node)? {
+        let keys = batch.keys;
+        let mut walk = ranges::LookupWalk::new(root, keys, positions)?;
+        while let Some((dir, group)) = walk.next(cancel, |id, name| {
+            load_route(&self.db, &mut self.pages, id, name, true)
+        })? {
+            let targets = wanted(keys, group);
+            let leaf_rows = dir.rows;
+            let point = if targets.len() == 1 {
+                targets.keys().next().copied()
+            } else {
+                None
+            };
+            let candidates = self
+                .secondary
+                .iter()
+                .find(|i| i.fields.primary())
+                .map(|i| i.positions(targets.keys().copied(), cancel))
+                .transpose()?;
+            let mut offset = 0usize;
+            let mut stack = vec![dir];
+            while let Some(node) = stack.pop() {
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
-                block.validate()?;
-                if !block.binary {
-                    return Err(Error::Invalid);
+                if !contains_doc(candidates.as_deref(), offset, node.rows) {
+                    offset = offset.checked_add(node.rows).ok_or(Error::Limit)?;
+                    continue;
                 }
-                let bytes = self.pages.load(store, &block)?;
-                let page = Page::open(&bytes, block.count)?;
-                for (pos, row) in page.rows.iter().enumerate() {
-                    if (row.ns, row.id) == (key.namespace.as_str(), key.id.as_str()) {
-                        if result.is_some() {
-                            return Err(Error::Invalid);
-                        }
-                        let record = page
-                            .materialise_selected(&[pos])?
-                            .pop()
-                            .ok_or(Error::Invalid)?;
+                if node.tree {
+                    stack.extend(
+                        load_dir_node(store, &mut self.pages, &node)?
+                            .into_iter()
+                            .rev()
+                            .map(|c| c.entry),
+                    );
+                    continue;
+                }
+                let blocks = load_dir(store, &mut self.pages, &node)?;
+                let mut queued = Vec::new().into_iter();
+                for (i, block) in blocks.iter().enumerate() {
+                    if cancel() {
+                        return Err(Error::Cancelled);
+                    }
+                    let possible = contains_doc(candidates.as_deref(), offset, block.count);
+                    offset = offset.checked_add(block.count).ok_or(Error::Limit)?;
+                    if !possible {
+                        continue;
+                    }
+                    block.validate()?;
+                    if !block.binary {
+                        return Err(Error::Invalid);
+                    }
+                    if queued.len() == 0
+                        && candidates.is_none()
+                        && i + 1 < blocks.len()
+                        && !self.pages.blocks.contains_key(&block.name)
+                    {
+                        let names: Vec<_> = blocks[i..]
+                            .iter()
+                            .take(32)
+                            .take_while(|b| !self.pages.blocks.contains_key(&b.name))
+                            .map(|b| b.name.as_str())
+                            .collect();
+                        queued = store.adjacent(&names, *batch.budget)?.into_iter();
+                    }
+                    let bytes = self
+                        .pages
+                        .load_grouped(store, block, None, queued.next())?
+                        .bytes;
+                    // A successful lookup cannot skip the only block in its leaf.
+                    for record in self.pages.select_rows(
+                        block,
+                        &bytes,
+                        point.filter(|_| block.count < leaf_rows),
+                        &targets,
+                        batch.q,
+                    )? {
                         root.weights.check_record(&record)?;
-                        result = Some(record.project(q, &mut budget)?);
+                        let indices = targets
+                            .get(&(record.namespace.as_str(), record.id.as_str()))
+                            .ok_or(Error::Invalid)?;
+                        batch.project(&record, indices)?;
                     }
                 }
             }
         }
-        Ok(result)
+        Ok(())
     }
+}
+
+impl<S: Storage> PagedReader<S> {
+    pub(in crate::engine::durable) fn attach_shards(
+        &mut self,
+        dir: &std::path::Path,
+        fields: crate::SecondaryFields,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let index = super::super::secondary::attach(&self.db.head, dir, fields, &cancel)?;
+        self.secondary.retain(|old| old.fields != index.fields);
+        self.secondary.push(index);
+        Ok(())
+    }
+    pub(in crate::engine::durable) fn attach_secondary(
+        &mut self,
+        path: &std::path::Path,
+        fields: crate::SecondaryFields,
+        digest: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        if self.db.head.version != 4 {
+            return Err(Error::Unavailable);
+        }
+        let index = super::super::secondary::Secondary::open(
+            &self.db.store,
+            self.generation(),
+            path,
+            fields,
+            digest,
+            cancel,
+        )?;
+        self.secondary.retain(|old| old.fields != index.fields);
+        self.secondary
+            .push(super::super::secondary::Attached::single(index));
+        Ok(())
+    }
+}
+
+fn sparse_rows(candidates: Option<(u32, &[u32])>, count: usize) -> Option<Vec<usize>> {
+    candidates.and_then(|(start, docs)| {
+        let n = docs.partition_point(|&doc| ((doc - start) as usize) < count);
+        // Dense pages are cheaper to materialise linearly.
+        (n <= count / 2).then(|| {
+            docs[..n]
+                .iter()
+                .map(|&doc| (doc - start) as usize)
+                .collect::<Vec<_>>()
+        })
+    })
+}
+
+fn contains_doc(docs: Option<&[u32]>, start: usize, rows: usize) -> bool {
+    docs.is_none_or(|ids| {
+        ids.get(ids.partition_point(|&id| (id as usize) < start))
+            .is_some_and(|&id| (id as usize) < start.saturating_add(rows))
+    })
 }

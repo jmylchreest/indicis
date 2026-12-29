@@ -1,0 +1,12 @@
+#!/bin/sh
+# Linux only. Never fill the host filesystem, even when unshare or mount fails.
+set -eu
+cd "$(dirname "$0")/.."
+cargo build --locked -p indicis --example storage_pressure
+root=$(mktemp -d "${TMPDIR:?set TMPDIR to private scratch}/pressure.XXXXXXXX")
+trap 'rmdir "$root"' EXIT
+unshare --user --map-root-user --mount --propagation private sh -eu -c '
+    mount -t tmpfs -o size=2M tmpfs "$1"
+    export TMPDIR="$1" INDICIS_PRESSURE=isolated
+    exec "${CARGO_TARGET_DIR:-target}/debug/examples/storage_pressure"
+' sh "$root"

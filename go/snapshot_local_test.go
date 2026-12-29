@@ -3,6 +3,7 @@
 package indicis
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -42,6 +43,25 @@ func TestOpenSnapshot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(path, "leases")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("unexpected lease directory", err)
+	}
+	pack := filepath.Join(t.TempDir(), "data.pack")
+	if _, err := PackSnapshot(ctx, path, pack, 2); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, e := SearchPacked(ctx, bytes.NewReader(data), int64(len(data)), 2, Query{Text: "original"}, 0); e != nil || got.Total != 1 {
+		t.Fatal(got, e)
+	}
+	r, err := OpenSnapshot(ctx, pack, 2, OpenOptions{Residency: ResidencyLazy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if hits, _, err := r.Search(ctx, Query{Text: "original"}); err != nil || hits.Total != 1 {
+		t.Fatal(hits, err)
 	}
 	if _, err := OpenSnapshot(ctx, path, 0, OpenOptions{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
@@ -146,7 +166,7 @@ func TestPrivateOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := CreateOverlay(ctx, src, dst, 2, verified.RootDigest)
-	if err != nil || report.RootDigest != verified.RootDigest || report.CopiedObjects != 1 {
+	if err != nil || report.RootDigest != verified.RootDigest || report.CopiedObjects <= 1 {
 		t.Fatal(report, err)
 	}
 	if _, err = CreateOverlay(ctx, src, dst, 2, verified.RootDigest); !errors.Is(err, ErrSnapshotConflict) {

@@ -32,6 +32,12 @@ impl<S: Storage> Encrypted<S> {
     }
 }
 impl<S: Storage> Storage for Encrypted<S> {
+    fn compact_columns(&self) -> Result<bool, Error> {
+        self.inner.compact_columns()
+    }
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        self.inner.block_row_limit()
+    }
     fn clear_cache(&self) {
         self.inner.clear_cache();
     }
@@ -79,5 +85,11 @@ impl<S: Storage> Storage for Encrypted<S> {
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
         self.inner.remove(name)
+    }
+    fn leased_generations(&self) -> Result<Vec<u64>, Error> {
+        self.inner.leased_generations()
+    }
+    fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
+        self.inner.retire(generations, objects)
     }
 }

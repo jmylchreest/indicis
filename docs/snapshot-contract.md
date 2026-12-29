@@ -144,7 +144,7 @@ Emit all other Unicode directly without normalisation.
 | `commit-` | `manifest-1`, `manifest-2`, `manifest-3`, `manifest-4` |
 | `range-` | [`range-1`](range-commits.md#version-4-format) |
 | `dir-` | `idir-1` leaf or `idrn-1` node |
-| `block-` | `json-1`, `irb2`, `irb3`, `irb4`, `irb5` or `catalogue-1` |
+| `block-` | `json-1`, `irb2`, `irb3`, `irb4`, `irb5`, `irb6`, `irb7` or `catalogue-1` |
 | `post-` | `ipst-1`, `ipst-2`, `imfp-1`, `imfp-2`, [`imfp-3`](weighted-pages.md) |
 | `plist-` | `plist-1` |
 

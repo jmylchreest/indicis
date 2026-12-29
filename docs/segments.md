@@ -6,6 +6,8 @@ Use `Segment` for a batch of already authorised records and `Segments` for a new
 
 Use `Segments::from_disjoint(blocks)?` for segments whose `(namespace, id)` pairs never overlap. Supply blocks in publication order. A temporary hash set checks keys once, including tombstones. It borrows the strings and uses memory proportional to the number of keys. Repeated command text and equal timestamps are fine. A duplicate key across layers fails with `Error::Invalid`.
 
+Opening up to 256 disjoint segments reuses their existing indexes. Larger groups are repacked on open. A later append can still trigger repacking to make room for the new layer.
+
 For updates, deletions or overlapping journals use `append` in order. You can also append to a disjoint view after opening it. To compare both paths, run `cargo run --release -p indicis --example disjoint`. The timer excludes segment construction.
 
 ## Rebuild a timeline from an encrypted journal

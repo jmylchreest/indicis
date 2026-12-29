@@ -78,9 +78,7 @@ fn build(path: &Path, batch: &Batch) -> Result<(), Error> {
     {
         return Err(Error::Limit);
     }
-    staging
-        .persist_noclobber(path)
-        .map_err(|_| Error::Unavailable)?;
+    indicis::install::new_file(staging, path).map_err(|_| Error::Unavailable)?;
     Ok(())
 }
 fn index(batch: Batch) -> Result<Index, Error> {
@@ -178,6 +176,9 @@ fn execute() -> Result<(), Error> {
         return Ok(());
     };
     let mode = operation.to_str().ok_or(Error::Invalid)?;
+    if mode == "capabilities" {
+        return emit(&indicis::build_capabilities());
+    }
     if matches!(mode, "--version" | "-V") {
         println!("indicis {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -309,6 +310,7 @@ Use already authorised, screened records. No automatic secrets scan.
   check DIR         Validate the active generation and report counts
   vacuum DIR        Publish a compacted base, retaining prior generations
   run               Search a batch of records and queries
+  capabilities      List compiled modules
   build FILE        Write a new version 1 snapshot from a batch
   inspect FILE      Print version, input count and live count
   verify FILE       Check decoding and record validity

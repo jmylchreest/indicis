@@ -13,8 +13,8 @@ superseded rows. The last occurrence of each namespace and ID wins.
 For durable imports, create an empty private directory first. Rust takes
 an iterator of fallible records, scratch path and cancellation predicate.
 Go pulls one record per callback. Return `io.EOF` only after clean input.
-A producer error aborts staging. Blocking producers and individual merges
-can delay cancellation. Go requires a matching native library with the
+A producer error aborts staging. Cancellation is checked during staging, spills and merges.
+A blocking producer, individual record or filesystem operation can still delay it. Go requires a matching native library with the
 [stream action](../crates/native/README.md#resident-frames).
 
 ```go
@@ -70,7 +70,20 @@ resident paths still require room for the complete snapshot.
 
 Upgrade readers, native libraries and maintenance tools before switching
 writers. Keep the previous store and publish into a new directory.
-Sort runs use an estimated 8 MiB buffer and binary merges. The durable
+Both stream paths stage an estimated 8 MiB of keys and encoded records
+at a time, plus space for the record crossing the threshold. Each private
+frame stores a binary routing key, sequence and lengths, followed by the
+namespace, ID and a single JSON payload. The merge compares keys and
+forwards bytes. Only the last occurrence of a key is parsed into a record.
+
+A merge reads at most 16 inputs, each with a 64 KiB read buffer.
+Up to 16 anonymous files remain open per level of the sort. Allow file
+descriptor headroom for the writer and other active readers. The final
+merge streams into the destination. Plan for up to twice the encoded
+run size during an intermediate merge, plus the published store. Scratch
+stays plaintext regardless of the compression settings for the destination.
+
+The durable
 writer sorts by low hash bits, splitting dense ranges at 4,096 rows or
 an estimated 4 MiB. Large single records remain subject to format limits.
 Generation one becomes visible only when the commit is published. A
@@ -80,7 +93,49 @@ To roll back, switch to the retained directory and replay later changes.
 Retain pinned generations until readers finish. Use [range commits](range-commits.md)
 for subsequent edits.
 
-## Reproduce the capacity probes
+## Measure stream import writes
+
+Set `TMPDIR` to a private disk-backed directory. The release probe
+generates ID-sorted records with a JSON keyword field, writes independently
+compressed groups of up to 128 rows with a 4,096-row leaf target, reopens
+the store and checks every field of every record. It rejects duplicates
+and missing keys. The timer excludes the verification pass.
+
+```sh
+INDICIS_PROBE_ROWS=1000000 cargo test --locked --release -p indicis --lib stream_import_capacity -- --ignored --nocapture
+```
+
+The probe reports initial and intermediate logical run bytes, peak live
+scratch bytes and retained size separately. Divide merged rows by input
+rows for the average number of intermediate rewrites. Linux process
+write counters include filesystem effects. Peak RSS is the process
+high-water mark at publication. These figures do not measure SSD wear.
+
+### One million records on Linux
+
+A local release comparison against `6a20baa` used the fixture above
+with extra run-length instrumentation and identical 128-row blocks.
+Both stores retained 71,173,460 bytes. All records matched on reopen.
+
+| Measurement | Previous sorter | Framed sorter |
+| --- | ---: | ---: |
+| Initial run count | 57 | 75 |
+| Intermediate merges | 55 | 4 |
+| Intermediate rows written | 4,980,299 | 857,664 |
+| Initial scratch MB | 511.2 | 412.9 |
+| Intermediate scratch MB | 2,545.8 | 354.1 |
+| Peak live scratch MB | 732.2 | 448.2 |
+| Process write GB | 4.50 | 2.33 |
+| Peak RSS at publication, KiB | 16,084 | 12,624 |
+| Import seconds | 80.22 | 33.82 |
+
+The table uses decimal MB and GB. The new buffer charges allocation
+capacity, which produced more initial runs. The 75% reduction in scratch
+bytes held across repetitions. Wall times varied substantially with host
+load. Separate runs measured 37.36 seconds before and 60.06 seconds after
+the change. Measure on dedicated storage before predicting throughput.
+
+## Reproduce the earlier capacity probes
 
 Build the release CLI and run
 `python3 scripts/import-capacity.py target/release/indicis` on Linux.
@@ -88,7 +143,8 @@ The fixture uses one hot text and distinct IDs. Primary text alone
 exceeds 512 MiB before compression. The probe samples process high-water
 RSS, anonymous scratch files and logical writes. It checks the exact
 total on a fresh process and a repeated query with zero page retention.
-The OS file cache stays enabled. Builds ran concurrently on this host.
+The OS file cache stays enabled. The numbers below predate the framed
+merge and include concurrent builds on this host.
 
 | Live keys | Import seconds | Peak RSS KiB | Peak scratch GB | First / repeat seconds |
 | ---: | ---: | ---: | ---: | ---: |

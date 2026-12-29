@@ -152,7 +152,7 @@ impl Derived {
                 self.charge(cost, left)?;
             }
         }
-        for key in r.vectors.keys() {
+        for key in r.vectors.keys().chain(r.blobs.keys()) {
             if !enabled(key) {
                 continue;
             }

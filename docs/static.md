@@ -41,7 +41,7 @@ Supply a fresh output directory. The default manifest is `manifest.json`. Use `-
 From your Go module with Go 1.22 or newer, install the reader and builder.
 
 ```sh
-go get github.com/jmylchreest/indicis/go/search@v0.0.10
+go get github.com/jmylchreest/indicis/go/search@v0.3.0
 ```
 
 See the [runnable example](../go/search/example_test.go) to build an index in memory. See the [embedded runtime requirements](embedded.md#embedded-rust-with-cgo-disabled). Use a trusted local publication. Open it once per generation and reuse the index.
@@ -61,6 +61,20 @@ if err != nil {
 Use `errors.Is(err, search.ErrLimit)` to detect a resource limit. Built-in analysis accepts queries up to 4096 bytes, 64 tokens and 128 Unicode scalars per token. The original `Index.Search` returns nil on failure. For standalone tokenisation, `search.AnalyseChecked` reports binding errors and `search.Analyse` panics on them.
 
 Use `search.Open` for the default manifest or `search.NewIndex(docs, search.BuildOptions{Fuzzy:true})` for in-memory construction. Treat documents and returned metadata maps as immutable. Both constructors retain an immutable Rust snapshot and encoded files for re-emission. Custom analysers must be concurrency-safe and are for in-memory queries only. Select a built-in profile with `BuildOptions.AnalyserID` for v1 publication. The Go reader and writer cap individual objects at 16 MiB before and after compression. Eager opening allows 256 MiB of decoded shards, cards, passage directories and text windows. It reads every referenced passage so `Emit` can republish to an empty destination after the original filesystem is gone. Use valid UTF-8 document IDs. Close readers and indexes when finished. Rust publication budgets also apply. A body larger than 1 MiB can still supply ranking terms when Go skips its oversized passages.
+
+### Give titles or headings more weight
+
+Use a [weighted fields collection](composition.md#publish-a-collection)
+when a title match should outrank an otherwise equal body match.
+For example, give the title weight 4 and the body weight 1. Indicis
+scores the fields separately and keeps the original title and body
+on the result card. Supply headings as a custom field only if they
+are public.
+
+Use `search.BuildCollection` for v2 or [`search.BuildCompact`](static-v3.md)
+for v3. Readers must support the chosen collection format. A v1 index
+uses one set of term frequencies and lengths for the combined title and
+body. Repeating a title changes those lengths and produces different scores.
 
 ## Loading shards
 

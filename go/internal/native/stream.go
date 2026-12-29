@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Stream pulls complete IRJ1 frames. Empty path requests a resident handle.
+// Stream pulls complete IRJ1 or length-delimited IRS1 frames. Empty path requests a resident handle.
 func Stream(ctx context.Context, weights map[string]any, path, scratch string, leafRows int, next func() (LoadRow, error)) (*Resident, LoadStats, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, LoadStats{}, 0, err
@@ -30,6 +30,7 @@ func Stream(ctx context.Context, weights map[string]any, path, scratch string, l
 	h := &host{ctx: ctx, sensitive: true}
 	var seq uint32
 	var pending []byte
+	var hasBlobs bool
 	defer func() { clear(pending) }()
 	done := false
 	h.Get = func(key string) ([]byte, error) {
@@ -40,6 +41,7 @@ func Stream(ctx context.Context, weights map[string]any, path, scratch string, l
 		copy(frame, "IRJ1")
 		binary.LittleEndian.PutUint32(frame[4:], seq)
 		frame = append(frame, '[')
+		framed := false
 		for !done && len(frame) < 1<<20 {
 			if err := ctx.Err(); err != nil {
 				clear(frame)
@@ -55,30 +57,48 @@ func Stream(ctx context.Context, weights map[string]any, path, scratch string, l
 					clear(frame)
 					return nil, err
 				}
+				hasBlobs = len(row.Blobs) > 0
 				pending, err = appendRow(nil, row, false)
 				if err != nil {
 					clear(frame)
 					return nil, err
 				}
 			}
-			if len(pending) > maxFrame-14 {
+			if len(frame) == 13 && hasBlobs {
+				framed = true
+				copy(frame, "IRS1")
+				frame = frame[:12]
+			}
+			if hasBlobs && !framed {
+				break
+			}
+			if len(pending) > maxFrame-14 || framed && len(pending) > maxFrame-16 {
 				clear(frame)
 				return nil, ErrLimit
 			}
-			if len(frame) > 13 {
-				if len(frame)+len(pending)+2 > maxFrame {
+			if framed {
+				if len(frame)+len(pending)+4 > maxFrame {
 					break
 				}
-				frame = append(frame, ',')
+				frame = appendField(frame, pending)
+			} else {
+				if len(frame) > 13 {
+					if len(frame)+len(pending)+2 > maxFrame {
+						break
+					}
+					frame = append(frame, ',')
+				}
+				frame = append(frame, pending...)
 			}
-			frame = append(frame, pending...)
 			clear(pending)
 			pending = nil
 		}
 		if len(frame) == 13 {
 			return []byte("commit"), nil
 		}
-		frame = append(frame, ']')
+		if !framed {
+			frame = append(frame, ']')
+		}
 		binary.LittleEndian.PutUint32(frame[8:], uint32(len(frame)-12))
 		seq++
 		return frame, nil

@@ -12,6 +12,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  portable-linux:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      INDICIS_PORTABLE_FIXTURE: ${{ github.workspace }}/target/portable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
+        with:
+          toolchain: stable
+      - run: cargo test --locked -p indicis --test checkpoint_packing portable_publish -- --ignored --exact
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-store
+          path: target/portable
+          if-no-files-found: error
+          retention-days: 1
+  portable-windows:
+    needs: portable-linux
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      INDICIS_PORTABLE_FIXTURE: ${{ github.workspace }}/target/portable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
+        with:
+          toolchain: stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portable-store
+          path: target/portable
+      - run: cargo test --locked -p indicis --test checkpoint_packing portable_resume -- --ignored --exact
   docs:
     runs-on: ubuntu-latest
     permissions:
@@ -103,6 +142,8 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154
       - run: cargo test --workspace
+      - name: Isolate checkpoint interruption from other writer leases
+        run: cargo test --locked -p indicis --all-features --lib interrupted_checkpoint_and_collection -- --ignored
       - name: Verify the standalone library package
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
@@ -117,8 +158,9 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
           cargo test --locked --workspace --no-default-features
+          cargo test --locked -p indicis --no-default-features --features durable --lib --test checkpoint_packing
           for codec in lz4 gzip zstd; do
-            cargo test --locked -p indicis --no-default-features --features "$codec" --test durable index_codec_tracks_successful_generations
+            cargo test --locked -p indicis --no-default-features --features "standard,$codec" --test durable index_codec_tracks_successful_generations
           done
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --all-features --doc
@@ -137,6 +179,8 @@ jobs:
           cargo build --locked -p indicis-cli
           export INDICIS_BIN="$GITHUB_WORKSPACE/target/debug/indicis"
           python3 spec/check.py "$INDICIS_BIN"
+          cargo build --locked -p indicis --example storage_vectors
+          python3 spec/storage.py target/debug/examples/storage_vectors
           bun install --frozen-lockfile --ignore-scripts
           bun run test
           bun examples/composition/reader.mjs
@@ -168,6 +212,11 @@ jobs:
           CGO_ENABLED=0 go test -tags indicis_local -count=1 ./...
           CGO_ENABLED=0 go vet ./...
           go test -tags indicis_local -race -count=1 ./...
+          if [ "$RUNNER_OS" = Linux ]; then
+            INDICIS_RANKED_CODECS=1 ../scripts/build-purego
+            cp "$INDICIS_LIB_DIR/$platform.gz" "$moddir/lib.gz"
+            CGO_ENABLED=0 INDICIS_REQUIRE_RANKED=1 go test -tags indicis_local -count=1 -run '^TestWriterCodec$' .
+          fi
       - name: Benchmark Rust and Go search
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: |
@@ -176,34 +225,11 @@ jobs:
           CGO_ENABLED=0 go test -run '^$' -bench . -benchmem -benchtime=250ms -count=1 -p 1 ./...
   verify-go-libraries:
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-20
-        with:
-          toolchain: 1.97.1
-          targets: aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnullvm
-      - name: Rebuild and compare all packaged libraries
-        run: |
-          export TMPDIR="$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$TMPDIR/zig.tar.xz"
-          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $TMPDIR/zig.tar.xz" | sha256sum -c -
-          mkdir -p "$TMPDIR/zig"
-          tar -xf "$TMPDIR/zig.tar.xz" -C "$TMPDIR/zig" --strip-components=1
-          export PATH="$TMPDIR/zig:/usr/lib/llvm-18/bin:$PATH"
-          INDICIS_REBUILD_DIR="$RUNNER_TEMP/rebuilt" ./scripts/package-purego --check
-      - name: Retain mismatched libraries for comparison
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rebuilt-go-libraries
-          path: ${{ runner.temp }}/rebuilt/*.gz
-          retention-days: 1
-          if-no-files-found: ignore
+    uses: ./.github/workflows/verify-native.yml
+    with:
+      commit: ${{ github.sha }}
   packaged-go:
     permissions:
       contents: read
@@ -295,3 +321,22 @@ jobs:
           files: lcov.info
           use_oidc: true
           fail_ci_if_error: true
+  modules:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          for modules in "" static segments durable trigram equality terms standard; do
+            cargo run --locked --release -p indicis --no-default-features --features "$modules" --example core_search
+            exe=target/release/examples/core_search
+            if test -f "$exe.exe"; then exe="$exe.exe"; fi
+            wc -c "$exe"
+          done

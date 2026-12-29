@@ -1,7 +1,8 @@
 //! Explicit ingestion batches. Dropping a writer discards buffered edits.
 use super::{Changes, Database, Error, Key, Record, Storage};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Bounds on pending operations and their summed JSON payload sizes.
+/// Bounds on pending operations and their summed encoded payload sizes.
 #[derive(Clone, Copy)]
 pub struct BulkOptions {
     /// Maximum operations per commit.
@@ -25,6 +26,7 @@ pub struct BulkWriter<'a, S: Storage> {
     db: &'a mut Database<S>,
     options: BulkOptions,
     pending: Changes,
+    deleted: BTreeMap<String, BTreeSet<String>>,
     bytes: usize,
     failed: Option<Error>,
 }
@@ -42,6 +44,7 @@ impl<S: Storage> Database<S> {
             db: self,
             options,
             pending: Changes::default(),
+            deleted: BTreeMap::new(),
             bytes: 0,
             failed: None,
         })
@@ -53,15 +56,15 @@ impl<S: Storage> BulkWriter<'_, S> {
     pub const fn generation(&self) -> u64 {
         self.db.generation()
     }
-    fn reserve(&mut self, size: usize, insert: bool) -> Result<(), Error> {
+    fn reserve(&mut self, size: usize, conflict: bool) -> Result<(), Error> {
         if let Some(err) = self.failed {
             return Err(err);
         }
         if size > self.options.bytes {
             return Err(Error::Limit);
         }
-        // Changes processes deletes last. Split before any later upsert.
-        if (insert && !self.pending.delete.is_empty()) || size > self.options.bytes - self.bytes {
+        // Changes processes deletes last. Split only for a later upsert of the same key.
+        if conflict || size > self.options.bytes - self.bytes {
             self.flush()?;
         }
         self.bytes += size;
@@ -79,12 +82,17 @@ impl<S: Storage> BulkWriter<'_, S> {
     /// # Errors
     /// Rejects oversized items and propagates commit failures.
     pub fn upsert(&mut self, record: Record) -> Result<(), Error> {
+        if !record.blobs.is_empty() {
+            record.validate_arrays()?;
+        }
         self.reserve(
-            serde_json::to_vec(&record)
-                .map_err(|_| Error::Invalid)?
-                .len()
-                + 1,
-            true,
+            record
+                .frame_size(self.options.bytes)?
+                .checked_add(1)
+                .ok_or(Error::Limit)?,
+            self.deleted
+                .get(&record.namespace)
+                .is_some_and(|ids| ids.contains(&record.id)),
         )?;
         self.pending.records.push(record);
         self.check_limit()
@@ -97,6 +105,10 @@ impl<S: Storage> BulkWriter<'_, S> {
             serde_json::to_vec(&key).map_err(|_| Error::Invalid)?.len() + 1,
             false,
         )?;
+        self.deleted
+            .entry(key.namespace.clone())
+            .or_default()
+            .insert(key.id.clone());
         self.pending.delete.push(key);
         self.check_limit()
     }
@@ -111,6 +123,7 @@ impl<S: Storage> BulkWriter<'_, S> {
             return Ok(self.generation());
         }
         self.bytes = 0;
+        self.deleted.clear();
         let result = self
             .db
             .commit(self.generation(), std::mem::take(&mut self.pending));
@@ -168,5 +181,74 @@ mod tests {
             })
             .expect("test fixture");
         assert_eq!(w.upsert(Record::new("a", "4", "large")), Err(Error::Limit));
+    }
+
+    #[test]
+    fn disjoint_deletes_share_a_batch_until_conflict_or_limit() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut db = Database::create(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options::default(),
+        )?;
+        let key = || Key {
+            namespace: "a".into(),
+            id: "x".into(),
+        };
+        let row = Record::new("b", "x", "kept");
+        {
+            let mut w = db.bulk_writer(BulkOptions::default())?;
+            for i in 0..1000 {
+                w.delete(Key {
+                    namespace: "a".into(),
+                    id: i.to_string(),
+                })?;
+                w.upsert(Record::new("b", i.to_string(), "kept"))?;
+            }
+            assert_eq!(w.flush()?, 2);
+            w.delete(key())?;
+            w.delete(key())?;
+            w.upsert(row.clone())?;
+            assert_eq!(w.generation(), 2);
+            w.upsert(Record::new("a", "x", "kept"))?;
+            assert_eq!(w.generation(), 3);
+            assert_eq!(w.flush()?, 4);
+        }
+        assert_eq!(db.verify()?, 1002);
+        let bytes = serde_json::to_vec(&key()).expect("key").len()
+            + serde_json::to_vec(&row).expect("row").len()
+            + 2;
+        {
+            let mut w = db.bulk_writer(BulkOptions {
+                bytes,
+                ..BulkOptions::default()
+            })?;
+            w.delete(key())?;
+            w.upsert(row)?;
+            assert_eq!(w.generation(), 5);
+            assert!(w.deleted.is_empty());
+        }
+        assert_eq!(db.verify()?, 1001);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_admission_counts_raw_blob_bytes() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut db = Database::create(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options::default(),
+        )?;
+        let mut row = Record::new("ns", "id", "item");
+        row.blobs.insert("data".into(), vec![255; 8192]);
+        let bytes = row.encode_frame()?.len() + 1;
+        assert!(bytes < 8500);
+        let mut w = db.bulk_writer(BulkOptions { records: 2, bytes })?;
+        w.upsert(row.clone())?;
+        assert_eq!(w.generation(), 2);
+        row.blobs.get_mut("data").expect("field").push(1);
+        assert_eq!(w.upsert(row), Err(Error::Limit));
+        Ok(())
     }
 }

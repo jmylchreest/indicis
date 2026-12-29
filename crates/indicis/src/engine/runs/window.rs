@@ -85,7 +85,7 @@ impl<'a> Window<'a> {
         if let Some(k) = &q.stats {
             self.values.add(r.measurements(k))?;
         }
-        let mut entry = Entry::new(c);
+        let mut entry = Entry::new(c, q, w);
         entry.order(q, w, 1, 0., false);
         top.push_top(entry, self.end, Entry::heap)
     }

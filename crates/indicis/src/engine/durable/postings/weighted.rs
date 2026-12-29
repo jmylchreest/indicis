@@ -428,7 +428,10 @@ mod tests {
 
     #[test]
     fn only_needed_pages_are_read_and_verified() {
-        for compression in [0, 1] {
+        for compression in [0, 1, codec::LZ4, codec::ZSTD]
+            .into_iter()
+            .filter(|&c| codec::check(c).is_ok())
+        {
             let dir = tempfile::tempdir().expect("dir");
             let mut store = FileStore::open(dir.path()).expect("store");
             let docs = u32::try_from(PAGE + 8).expect("size");

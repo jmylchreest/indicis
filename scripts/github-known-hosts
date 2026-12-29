@@ -1,0 +1,7 @@
+#!/bin/sh
+# Reviewed against https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+set -eu
+key='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+fingerprint=$(printf '%s\n' "$key" | ssh-keygen -l -E sha256 -f - | awk '{print $2}')
+test "$fingerprint" = 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU'
+printf '%s\n' "$key"

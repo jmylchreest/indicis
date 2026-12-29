@@ -1,0 +1,5 @@
+[
+  {"namespace":"n","id":"0","text":"needle","fields":{"team":"green"},"numbers":{"size":0}},
+  {"namespace":"n","id":"1","text":"needle longer","fields":{"team":"green"},"numbers":{"size":1}},
+  {"namespace":"n","id":"2","text":"needle much longer","fields":{"team":"green"},"numbers":{"size":2}}
+]

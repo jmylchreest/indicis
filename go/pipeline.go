@@ -36,8 +36,7 @@ func (d *Database) PipelinedBulkWriter(ctx context.Context, expected uint64, opt
 // Discard drops only unsubmitted edits and waits for any in-flight commit.
 // An earlier publication error is returned even when the buffer is empty.
 func (w *BulkWriter) Discard() error {
-	w.pending = bulkChanges{}
-	w.bytes = 0
+	w.resetPending()
 	return w.wait()
 }
 
@@ -73,8 +72,7 @@ func (w *BulkWriter) submit(ctx context.Context) error {
 		return err
 	}
 	pending, db, generation := w.pending, w.db, w.generation
-	w.pending = bulkChanges{}
-	w.bytes = 0
+	w.resetPending()
 	done := make(chan bulkResult, 1)
 	p.done = done
 	go func() {

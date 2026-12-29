@@ -142,7 +142,7 @@ fn publish(root: &Path, mut manifest: Manifest, segments: &[Segment]) -> Result<
     head.as_file().sync_all().map_err(unavailable)?;
     sync_directory(root)?;
     // Exactly one writer can claim a given successor. A losing writer leaves an unreferenced object.
-    head.persist_noclobber(root.join(format!("manifest-{}", manifest.generation)))
+    indicis::install::new_file(head, root.join(format!("manifest-{}", manifest.generation)))
         .map_err(unavailable)?;
     sync_directory(root)?;
     emit(&manifest.generation)

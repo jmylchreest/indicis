@@ -6,10 +6,29 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+mod objects;
+use objects::catalog;
+pub use objects::{
+    PackCompaction, PackCompactionStep, cluster_keys, compact_packs, compact_packs_step,
+    replicate_pack,
+};
 
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
 pub trait Storage {
+    /// Opt in to adaptive IRB7 strings for new blocks. Upgrade readers first.
+    /// # Errors
+    /// Propagates unavailable or malformed local write policies.
+    fn compact_columns(&self) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Maximum rows per independently compressed block for bucket writes.
+    /// Existing blocks keep their layout until rewritten.
+    /// # Errors
+    /// Rejects unavailable or malformed local packing policies.
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        Ok(super::binary::ROWS)
+    }
     /// Discard any retained objects before verification. Uncached stores need no action.
     fn clear_cache(&self) {}
     /// Stable content identifier. Confidential backends should key it.
@@ -34,6 +53,13 @@ pub trait Storage {
     /// # Errors
     /// Fail on missing objects or I/O errors.
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error>;
+    /// Optionally return a contiguous prefix of encoded objects in request order.
+    /// The caller checks every identity. Empty means use individual reads.
+    /// # Errors
+    /// Rejects damaged extents or failed I/O.
+    fn adjacent(&self, _names: &[&str], _budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        Ok(Vec::new())
+    }
     /// Create and sync an immutable object. Never overwrite an existing name.
     /// # Errors
     /// Fail on conflict or uncertain durability.
@@ -43,6 +69,20 @@ pub trait Storage {
     /// # Errors
     /// Fail on I/O errors.
     fn remove(&mut self, name: &str) -> Result<(), Error>;
+    /// Retire old generations before reclaiming their unreachable objects.
+    /// Overrides must durably retire every listed manifest before removing
+    /// any objects. No ordering is required among unreachable objects.
+    /// # Errors
+    /// Stop on the first failure. A partial collection requires a fresh listing.
+    fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
+        for &n in generations {
+            self.remove(&super::generation(n))?;
+        }
+        for name in objects {
+            self.remove(name)?;
+        }
+        Ok(())
+    }
     /// Return generation numbers pinned by live external reader leases.
     /// # Errors
     /// Fail if lease tracking state cannot be inspected.
@@ -82,6 +122,9 @@ impl ReaderLease {
     /// # Errors
     /// Fail on I/O errors.
     pub fn update(&self, generation: u64) -> Result<(), Error> {
+        if generation == 0 {
+            return Err(Error::Invalid);
+        }
         // A collector must see a complete old or new number, never a
         // truncated prefix that pins an unrelated generation.
         let dir = self.gen_path.parent().ok_or(Error::Invalid)?;
@@ -103,10 +146,18 @@ impl Drop for ReaderLease {
 
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
+    compact_columns: std::sync::OnceLock<bool>,
+    block_rows: std::sync::OnceLock<usize>,
+    catalog: Arc<std::sync::Mutex<()>>,
+    pub(super) monitor: Option<Arc<super::ranges::Monitor>>,
+    pub(super) pack: Option<Arc<super::pack::Pack>>,
     pub(super) root: PathBuf,
     pub(super) base: Option<Arc<Base>>,
     lease: Option<File>,
+    pub(super) remaining: Option<u64>,
     read_only: bool,
+    staging_objects: bool,
+    pending: Option<Box<objects::Batch>>,
 }
 
 fn io<T>(_: T) -> Error {
@@ -114,15 +165,42 @@ fn io<T>(_: T) -> Error {
 }
 
 impl FileStore {
+    // Changing the local layout requires the exclusive writer lease. A single
+    // successful read per handle suffices even for highly subdivided leaves.
+    fn layout_setting<T: Copy>(
+        &self,
+        cached: &std::sync::OnceLock<T>,
+        read: impl FnOnce(&Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if let Some(&value) = cached.get() {
+            return Ok(value);
+        }
+        let value = read(self)?;
+        let _ = cached.set(value);
+        Ok(value)
+    }
+    pub(super) fn clock(&self) -> Option<(Arc<super::ranges::Monitor>, std::time::Instant)> {
+        self.monitor
+            .as_ref()
+            .map(|m| (m.clone(), std::time::Instant::now()))
+    }
     pub(super) fn share(&self) -> Result<Self, Error> {
         let lease = match &self.lease {
             Some(f) => Some(f.try_clone().map_err(io)?),
             None => None,
         };
         Ok(Self {
+            compact_columns: self.compact_columns.clone(),
+            block_rows: self.block_rows.clone(),
+            catalog: self.catalog.clone(),
             root: self.root.clone(),
+            pack: self.pack.clone(),
             base: self.base.clone(),
             lease,
+            remaining: None,
+            monitor: self.monitor.clone(),
+            staging_objects: false,
+            pending: None,
             read_only: self.read_only,
         })
     }
@@ -136,9 +214,25 @@ impl FileStore {
         self.path(name)
     }
     pub(super) fn size(&self, name: &str) -> Result<u64, Error> {
-        let m = fs::symlink_metadata(self.read_path(name)?).map_err(io)?;
+        let path = self.read_path(name)?;
+        let packed_size = || Ok(u64::from(self.extent(name)?.ok_or(Error::Unavailable)?.len));
+        let m = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return packed_size(),
+            Err(e) => return Err(io(e)),
+        };
         if !m.is_file() {
             return Err(Error::Invalid);
+        }
+        if objects::eligible(name) && m.len() >= 8 {
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return packed_size(),
+                Err(e) => return Err(io(e)),
+            };
+            if objects::packed(&mut file)? {
+                return Ok(objects::member(file, name)?.len() as u64);
+            }
         }
         Ok(m.len())
     }
@@ -146,7 +240,14 @@ impl FileStore {
     /// # Errors
     /// Fails when a lease is held or the directory is unavailable.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
-        let root = root.as_ref().canonicalize().map_err(io)?;
+        let store = Self::lock_for_recovery(root.as_ref())?;
+        if store.contains(super::ranges::PENDING)? || store.contains(super::ranges::LOG)? {
+            return Err(Error::Cancelled);
+        }
+        Ok(store)
+    }
+    pub(super) fn lock_for_recovery(root: &Path) -> Result<Self, Error> {
+        let root = root.canonicalize().map_err(io)?;
         let lease = File::options()
             .create(true)
             .truncate(false)
@@ -157,8 +258,16 @@ impl FileStore {
         lease.try_lock().map_err(|_| Error::Cancelled)?;
         Ok(Self {
             base: Base::load(&root)?,
+            compact_columns: std::sync::OnceLock::new(),
+            block_rows: std::sync::OnceLock::new(),
+            catalog: Arc::default(),
+            pack: None,
             root,
             lease: Some(lease),
+            remaining: None,
+            monitor: None,
+            staging_objects: false,
+            pending: None,
             read_only: false,
         })
     }
@@ -180,11 +289,19 @@ impl FileStore {
             ..Self::plain(root)
         })
     }
-    pub(super) const fn plain(root: PathBuf) -> Self {
+    pub(super) fn plain(root: PathBuf) -> Self {
         Self {
             base: None,
+            compact_columns: std::sync::OnceLock::new(),
+            block_rows: std::sync::OnceLock::new(),
+            catalog: Arc::default(),
+            pack: None,
             root,
             lease: None,
+            remaining: None,
+            monitor: None,
+            staging_objects: false,
+            pending: None,
             read_only: true,
         }
     }
@@ -193,6 +310,9 @@ impl FileStore {
     /// # Errors
     /// Fail if the `leases/` directory cannot be created or locked.
     pub fn acquire_lease(&self, generation: u64) -> Result<ReaderLease, Error> {
+        if generation == 0 {
+            return Err(Error::Invalid);
+        }
         let dir = self.root.join("leases");
         fs::create_dir_all(&dir).map_err(io)?;
         // Publish the lock only after acquiring it. A concurrent scan
@@ -206,7 +326,7 @@ impl FileStore {
             .ok_or(Error::Invalid)?;
         let lock_path = dir.join(format!("lease-{id}.lock"));
         let gen_path = dir.join(format!("lease-{id}.gen"));
-        let lock = file.persist_noclobber(&lock_path).map_err(io)?;
+        let lock = crate::install::new_file(file, &lock_path).map_err(io)?;
         let lease = ReaderLease {
             _lock: lock,
             lock_path,
@@ -216,10 +336,13 @@ impl FileStore {
         Ok(lease)
     }
     pub(super) fn contains(&self, name: &str) -> Result<bool, Error> {
+        if self.pending.as_ref().is_some_and(|b| b.get(name).is_some()) {
+            return Ok(true);
+        }
         match fs::symlink_metadata(self.path(name)?) {
             Ok(m) if m.is_file() => Ok(true),
             Ok(_) => Err(Error::Invalid),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(self.extent(name)?.is_some()),
             Err(e) => Err(io(e)),
         }
     }
@@ -235,15 +358,162 @@ impl FileStore {
         }
         Ok(self.root.join(name))
     }
+    // Only the private range writer can enter this state. Each file is
+    // synced before installation. Group the names under one directory
+    // barrier before a root or recovery descriptor can reference them.
+    pub(super) fn begin_objects(&mut self) {
+        if self.monitor.as_ref().is_some_and(|m| m.packed()) {
+            self.begin_packed();
+        }
+        self.staging_objects = true;
+    }
+    pub(super) fn begin_packed(&mut self) {
+        self.pending = Some(Box::default());
+        self.staging_objects = true;
+    }
+    pub(super) fn finish_objects(&mut self, changed: bool) -> Result<(), Error> {
+        let synced = self.flush_objects()?;
+        // A retry may reuse every object left by an interrupted writer.
+        // Compare roots, not the number of newly created files.
+        if changed && !synced {
+            self.sync_directory("objects")?;
+        }
+        self.staging_objects = false;
+        Ok(())
+    }
+    fn retire_with(
+        &self,
+        generations: &[u64],
+        objects: &[String],
+        mut barrier: impl FnMut() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if generations.is_empty() && objects.is_empty() {
+            return Ok(());
+        }
+        for &n in generations {
+            self.unlink(&super::generation(n))?;
+        }
+        // A retry can see a previous manifest unlink whose directory sync
+        // failed. Establish the barrier even if this listing has no old roots.
+        barrier()?;
+        #[cfg(test)]
+        tests::interrupt("retire");
+        for batch in objects.chunks(256) {
+            self.unlink_batch(batch)?;
+            barrier()?;
+        }
+        Ok(())
+    }
+    fn unlink_batch(&self, names: &[String]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
+        let mut changes = catalog::Changes::new();
+        let packed = self.root.join("locator-").try_exists().map_err(io)?;
+        for name in names {
+            // Interrupted migration can leave both representations in place.
+            if packed && self.extent(name)?.is_some() {
+                changes.insert(catalog::key(name)?, None);
+                if !self.path(name)?.try_exists().map_err(io)? {
+                    continue;
+                }
+            }
+            self.unlink(name)?;
+        }
+        catalog::apply(self, changes)
+    }
+    fn unlink(&self, name: &str) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::Unavailable);
+        }
+        // Temporary journal names have a mixed-case random suffix. Keep
+        // ordinary object lookup restricted to canonical lower-case names.
+        let path = if super::ranges::journal_object(name) {
+            self.root.join(name)
+        } else {
+            self.path(name)?
+        };
+        fs::remove_file(path).map_err(io)
+    }
+    pub(super) fn sync_file(
+        &self,
+        file: &File,
+        kind: &'static str,
+    ) -> Result<std::time::Duration, Error> {
+        let start = self.monitor.as_ref().map(|_| std::time::Instant::now());
+        file.sync_all().map_err(io)?;
+        if let (Some(m), Some(at)) = (&self.monitor, start) {
+            let elapsed = at.elapsed();
+            m.synced(elapsed, kind, false);
+            return Ok(elapsed);
+        }
+        Ok(std::time::Duration::ZERO)
+    }
     pub(super) fn sync(&self) -> Result<(), Error> {
+        self.sync_directory("other")
+    }
+    pub(super) fn sync_directory(&self, kind: &'static str) -> Result<(), Error> {
         #[cfg(unix)]
-        File::open(&self.root)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io)?;
+        {
+            let dir = File::open(&self.root).map_err(io)?;
+            let start = self.monitor.as_ref().map(|_| std::time::Instant::now());
+            dir.sync_all().map_err(io)?;
+            if let (Some(m), Some(at)) = (&self.monitor, start) {
+                m.synced(at.elapsed(), kind, true);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = kind;
         Ok(())
     }
 }
 impl Storage for FileStore {
+    fn compact_columns(&self) -> Result<bool, Error> {
+        self.layout_setting(&self.compact_columns, super::ranges::compact_columns)
+    }
+    fn block_row_limit(&self) -> Result<usize, Error> {
+        self.layout_setting(&self.block_rows, super::ranges::rows)
+    }
+    fn adjacent(&self, names: &[&str], budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        if names.len() < 2 || self.pack.is_some() || self.base.is_some() {
+            return Ok(Vec::new());
+        }
+        let Some(first) = self.extent(names[0])? else {
+            return Ok(Vec::new());
+        };
+        let mut len = first.len;
+        let mut sizes = vec![len as usize];
+        for &name in names.iter().skip(1).take(31) {
+            let Some(e) = self.extent(name)? else { break };
+            if e.id != first.id
+                || e.start != first.start + len
+                || (len + e.len) as usize > budget / 2
+            {
+                break;
+            }
+            sizes.push(e.len as usize);
+            len += e.len;
+        }
+        if sizes.len() == 1 {
+            return Ok(Vec::new());
+        }
+        let file = match File::open(self.root.join(first.file())) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(e)),
+        };
+        let mut buf = Zeroizing::new(vec![0; len as usize]);
+        super::pack::read(&file, u64::from(first.start), &mut buf)?;
+        let mut start = 0;
+        Ok(sizes
+            .into_iter()
+            .map(|n| {
+                let out = Zeroizing::new(buf[start..start + n].to_vec());
+                start += n;
+                out
+            })
+            .collect())
+    }
     fn latest_generation(&self) -> Result<u64, Error> {
         match super::ranges::latest(self, &|| false)? {
             0 => Err(Error::Unavailable),
@@ -251,20 +521,52 @@ impl Storage for FileStore {
         }
     }
     fn list(&self) -> Result<Vec<String>, Error> {
-        fs::read_dir(&self.root)
+        let mut out: Vec<String> = fs::read_dir(&self.root)
             .map_err(io)?
             .map(|entry| entry.map_err(io)?.file_name().into_string().map_err(io))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        let physical = out.len();
+        catalog::list(self, &mut out)?;
+        if physical != out.len() {
+            out.sort_unstable();
+            out.dedup();
+        }
+        Ok(out)
     }
     fn get(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if let Some(pack) = &self.pack {
+            return pack.get(name);
+        }
+        if let Some(data) = self.pending.as_ref().and_then(|b| b.get(name)) {
+            return Ok(data.clone());
+        }
         let path = self.read_path(name)?;
-        if !fs::symlink_metadata(&path).map_err(io)?.is_file() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && objects::eligible(name) => {
+                return self.read_member(name);
+            }
+            Err(e) => return Err(io(e)),
+        };
+        if !meta.is_file() {
             return Err(Error::Invalid);
         }
         let mut data = Zeroizing::new(Vec::new());
-        File::open(path)
-            .map_err(io)?
-            .take(LIMIT + 1)
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && objects::eligible(name) => {
+                return self.read_member(name);
+            }
+            Err(e) => return Err(io(e)),
+        };
+        if objects::eligible(name) && meta.len() >= 8 {
+            data.resize(8, 0);
+            file.read_exact(&mut data).map_err(io)?;
+            if data.as_slice() == objects::MAGIC {
+                return objects::member(file, name);
+            }
+        }
+        file.take(LIMIT + 1 - data.len() as u64)
             .read_to_end(&mut data)
             .map_err(io)?;
         if data.len() as u64 > LIMIT {
@@ -280,6 +582,9 @@ impl Storage for FileStore {
     fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
         if self.read_only {
             return Err(Error::Unavailable);
+        }
+        if self.staging_objects && !super::overlay::shared(name) {
+            return Err(Error::Invalid);
         }
         let encoded;
         let bytes = if let Some(base) = &self.base {
@@ -301,28 +606,60 @@ impl Storage for FileStore {
         };
         let path = self.path(name)?;
         // Immutable objects often survive a sparse rewrite. The caller verifies
-        // existing content. Keep persist_noclobber for races after this check.
-        if path.try_exists().map_err(io)? {
+        // existing content. Keep no-replace publication for races after this check.
+        if self.contains(name)? {
             return Err(Error::AlreadyExists);
         }
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or(Error::Limit)?;
+        }
+        if self.pending.is_some() && objects::eligible(name) && bytes.len() <= objects::MAX_BYTES {
+            return self.buffer_object(name, bytes);
+        }
+        let installing = self.staging_objects.then(|| self.clock()).flatten();
         let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(io)?;
         file.write_all(bytes).map_err(io)?;
-        file.as_file().sync_all().map_err(io)?;
-        file.persist_noclobber(path).map_err(|e| {
-            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+        let kind = if self.staging_objects {
+            "objects"
+        } else if name.starts_with("commit-") {
+            "publish"
+        } else if name.starts_with("wal-") {
+            "segment"
+        } else {
+            "create"
+        };
+        let duration = self.sync_file(file.as_file(), kind)?;
+        crate::install::new_file(file, path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
                 Error::AlreadyExists
             } else {
                 io(e)
             }
         })?;
-        self.sync()
+        #[cfg(test)]
+        tests::interrupt(if self.staging_objects { "object" } else { name });
+        if let Some((m, start)) = installing {
+            m.installed(start, duration, bytes.len(), 1);
+        }
+        if self.staging_objects {
+            Ok(())
+        } else {
+            self.sync_directory(kind)
+        }
     }
     fn remove(&mut self, name: &str) -> Result<(), Error> {
+        self.unlink_batch(&[name.to_owned()])?;
+        self.sync_directory("remove")
+    }
+    fn retire(&mut self, generations: &[u64], objects: &[String]) -> Result<(), Error> {
         if self.read_only {
             return Err(Error::Unavailable);
         }
-        fs::remove_file(self.path(name)?).map_err(io)?;
-        self.sync()
+        self.retire_with(generations, objects, || self.sync())?;
+        // An interrupted first checkpoint may leave a pack before any locator exists.
+        catalog::sweep(self)
     }
     fn leased_generations(&self) -> Result<Vec<u64>, Error> {
         let dir = self.root.join("leases");
@@ -378,6 +715,182 @@ impl Storage for FileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const POINT: &str = "INDICIS_TEST_INTERRUPT";
+    const ROOT: &str = "INDICIS_TEST_INTERRUPT_ROOT";
+
+    pub(super) fn interrupt(point: &str) {
+        if std::env::var(POINT).as_deref() == Ok(point) && std::env::var_os(ROOT).is_some() {
+            // Bypass destructors, including temporary-file and lease cleanup.
+            std::process::exit(81);
+        }
+    }
+
+    fn checkpoint_for_interrupt(path: &Path, change: crate::Changes) -> Result<(), Error> {
+        use crate::{CheckpointLayout, GroupOptions, GroupPolicy, GroupWriter};
+        let writer = GroupWriter::open_with_layout(
+            path,
+            1,
+            GroupOptions {
+                requests: 1,
+                bytes: 8192,
+                delay: std::time::Duration::ZERO,
+                policy: GroupPolicy::Checkpointed {
+                    batches: 4,
+                    bytes: 8192,
+                    interval: std::time::Duration::from_secs(60),
+                },
+            },
+            false,
+            CheckpointLayout {
+                parallel: false,
+                packed: true,
+            },
+        )?;
+        writer.commit(change)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "run in isolation because fork can temporarily inherit unrelated writer leases"]
+    fn interrupted_checkpoint_and_collection() -> Result<(), Error> {
+        use crate::{
+            Changes, Database, Options, Record, WalBudget, Weights, append_ranges, import_stream,
+            recover_ranges,
+        };
+        let change = || Changes {
+            records: vec![Record::new("n", "1", "new")],
+            delete: vec![],
+        };
+        let packed = |point: &str| matches!(point, "bundle" | "locator");
+        if let Some(path) = std::env::var_os(ROOT) {
+            if packed(&std::env::var(POINT).expect("point")) {
+                checkpoint_for_interrupt(Path::new(&path), change())?;
+                panic!("missed packed interruption");
+            }
+            recover_ranges(&path, || false)?;
+            let mut db = Database::open(FileStore::open(path)?, Options::default())?;
+            db.collect(2, 1, true)?;
+            panic!("missed interruption");
+        }
+        for point in [
+            "object",
+            "bundle",
+            "locator",
+            super::super::ranges::PENDING,
+            "commit-2",
+            "retire",
+        ] {
+            let dir = tempfile::tempdir().expect("store");
+            let tmp = tempfile::tempdir().expect("scratch");
+            let path = dir.path();
+            import_stream(
+                path,
+                Weights::default(),
+                [Ok(Record::new("n", "1", "old"))],
+                tmp.path(),
+                || false,
+            )?;
+            if !packed(point) {
+                append_ranges(
+                    path,
+                    1,
+                    &change(),
+                    WalBudget {
+                        bytes: 8192,
+                        batches: 2,
+                    },
+                    || false,
+                )?;
+            }
+            let status = std::process::Command::new(std::env::current_exe().expect("test"))
+                .args([
+                    "--ignored",
+                    "--exact",
+                    concat!(module_path!(), "::interrupted_checkpoint_and_collection")
+                        .split_once("::")
+                        .expect("module")
+                        .1,
+                ])
+                .env(POINT, point)
+                .env(ROOT, path)
+                .status()
+                .expect("child");
+            assert_eq!(status.code(), Some(81), "{point}");
+            assert_eq!(recover_ranges(path, || false)?, 2);
+            assert_eq!(recover_ranges(path, || false)?, 2);
+            let mut db = Database::open(FileStore::open(path)?, Options::default())?;
+            db.collect(2, 1, true)?;
+            assert_eq!(db.collect(2, 1, false)?, 0);
+            if point == "bundle" {
+                assert!(!db.store.list()?.iter().any(|n| n.starts_with("bundle-")));
+            }
+            assert_eq!(
+                db.walk_records(
+                    2,
+                    || false,
+                    |row| {
+                        assert_eq!(row.text, "new");
+                        Ok(())
+                    }
+                )?,
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_sync_failure_preserves_data_until_retry() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("store");
+        let mut store = FileStore::open(dir.path())?;
+        let root = super::super::generation(1);
+        store.create(&root, b"old")?;
+        let objects: Vec<_> = (0..257).map(|n| format!("block-{n}")).collect();
+        for name in &objects {
+            fs::write(dir.path().join(name), b"payload").expect("object");
+        }
+        assert_eq!(
+            store.retire_with(&[1], &objects, || Err(Error::Unavailable)),
+            Err(Error::Unavailable)
+        );
+        assert!(!dir.path().join(root).exists());
+        let mut remaining = Vec::new();
+        store.retire_with(&[], &objects, || {
+            remaining.push(
+                objects
+                    .iter()
+                    .filter(|name| dir.path().join(name).exists())
+                    .count(),
+            );
+            store.sync()
+        })?;
+        assert_eq!(remaining, [257, 1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_objects_cannot_publish_before_directory_barrier() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut store = FileStore::open(dir.path()).expect("writer");
+        store.begin_objects();
+        store.create("block-test", b"payload").expect("object");
+        for name in ["commit-1", super::super::ranges::PENDING] {
+            assert_eq!(store.create(name, b"early"), Err(Error::Invalid));
+            assert!(!dir.path().join(name).exists());
+        }
+        #[cfg(unix)]
+        {
+            let path = store.root.clone();
+            store.root = path.join("missing");
+            assert_eq!(store.finish_objects(true), Err(Error::Unavailable));
+            store.root = path;
+            assert_eq!(store.create("commit-1", b"early"), Err(Error::Invalid));
+        }
+        store.finish_objects(true).expect("sync");
+        store.create("commit-1", b"published").expect("publish");
+    }
 
     #[test]
     fn uncertain_lease_state_blocks_reclamation() {

@@ -2,15 +2,188 @@
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 
-- Lazy and budgeted readers can [project a record by key](docs/embedded.md#read-a-record-by-key) from a pinned v4 binary snapshot in Rust and Go.
+- [Stream ranked imports](docs/stream-import.md) and [publish static v4 indexes](docs/static-pages.md) with external sorting. Ranked generations can exceed four million rows. Static readers in Rust, Go and the browser fetch matching pages on demand.
+- [Search across partitions](docs/embedded.md#search-across-partitions) with global ranking and stable pagination. [Place partitions and replicas](docs/placement.md) across file stores and retry verified copies during search.
+- [Field indexes](docs/embedded.md#generation-bound-field-indexes), ordered covers and batched key lookups let paged readers narrow matches and return selected fields without loading every record. Rust and Go can store and retrieve opaque bytes directly.
+- [Range commits](docs/range-commits.md) rewrite affected ranges and reuse unchanged blocks. [Group writers](docs/embedded.md#group-commit) can acknowledge journal sync or wait for publication. Checkpoint packs reduce file syncs and support bounded, resumable compaction.
+- [Move a committed generation](docs/embedded.md#moving-a-committed-generation) between hosts and verify its contents. Local publication, packs and overlays no longer require hard links.
+
+### Migration from 0.2.0
+
+- Existing stores remain readable. Upgrade readers, writers and recovery tools before enabling new layouts, posting formats, codecs or [compact columns](docs/embedded.md#compact-ranked-strings), writing opaque bytes or crossing [four million rows](docs/capacity.md). Existing Base64 strings stay text until the application decodes and rewrites them.
+- Rust builds with `default-features = false` can enable `standard` to keep all modules without ranked codecs. Update exhaustive matches for `Value::Bytes` and `Kind::Bytes` and account for `Record.blobs` and `ResourceUsage.collections` in struct literals and patterns.
+- Use a matching [Go native library](docs/go-platforms.md). Switch unkeyed literals for `OpenOptions`, `Record` and `ResourceUsage` to keyed fields.
+- `Automatic` ranked readers now stay paged even on v1 stores. Choose `Full` explicitly for resident acceleration. [Static query limits](docs/static.md#query-input-and-errors) apply across Rust, Go and the browser. Browser callers should handle `RangeError` for excessive input or fuzzy expansion.
+
+## 0.3.0-rc.8
+
+### Compatibility
+
+- RC8 carries forward the RC7 storage and search changes. The on-disk formats and public APIs are unchanged from RC7.
+- The [static search guide](docs/static.md#give-titles-or-headings-more-weight) explains how to prioritise titles in v2 and v3 collections while keeping result cards intact.
+
+## 0.3.0-rc.7
+
+### Added
+
+- Go `SearchWithTimings` and `LookupBytesWithTimings` separate [reader wait and execution times](docs/reader-timings.md) and return the pinned generation and counters from the same call. Rust readers expose per-batch projection diagnostics. [#239](https://github.com/jmylchreest/indicis/issues/239)
+- Rust `configure_compact_columns` and Go `ConfigureCompactColumns` enable [block-local IRB7 string compression](docs/embedded.md#compact-ranked-strings). Upgrade readers and recovery tools before opting in. Existing stores retain their write format by default. [#234](https://github.com/jmylchreest/indicis/issues/234) and [#235](https://github.com/jmylchreest/indicis/issues/235)
+- Go applications can select raw, LZ4 or gzip writes with a compatible native build. [Release tooling](docs/go-platforms.md#choose-ranked-codecs-in-a-go-application) now stages optional ranked-codec modules alongside the minimal modules. [#236](https://github.com/jmylchreest/indicis/issues/236)
+- [Index-only field investigation](docs/index-only.md) documents the values needed to reproduce exact hits, scores and spans. Projection permissions continue to control retrieval. [#237](https://github.com/jmylchreest/indicis/issues/237)
+
+### Fixed
+
+- Forced compaction converts directory codecs even when the primary blocks already use the requested codec. The object adapter preserves reader leases during collection.
+- Resident refresh rechecks immutable blocks when their bucket changes. Detached bucket compaction honours local row limits and column settings.
+
+### Changed
+
+- Incremental journalled v4 writers remember [fixed-row block boundaries](docs/range-reuse.md) during a lease so repeated scattered edits can skip decoding unchanged blocks. Rust and Go `GroupStats` expose visits, fetches, bytes and skips. [#238](https://github.com/jmylchreest/indicis/issues/238)
+- Reopened durable search writers cache key fingerprints for unchanged blocks within the existing budget. Later edits can skip a read when the block stays in the same bucket and none of its keys match the edits. [#232](https://github.com/jmylchreest/indicis/issues/232)
+
+### Migration
+
+- Use a matching RC7 native build for the new Go operations and counters. Update exhaustive Rust patterns and unkeyed Go literals for `GroupStats`. Upgrade all readers before enabling compact columns or a new write codec.
+
+## 0.3.0-rc.6
+
+### Added
+
+- Store opaque fields with Rust `Record.blobs` or Go `Record.Blobs`. A `bytes` policy enables explicit projection. Go `LookupBytes` returns owned byte slices in key order. Range imports and journals carry the payload as raw bytes.
+
+### Migration
+
+- Upgrade readers, writers and recovery tools before writing opaque fields. They require IRB6 pages and binary journal frames. Existing data stays readable. Existing Base64 strings retain their original type until the application decodes and rewrites them.
+- Update exhaustive Rust matches for `Value::Bytes` and `Kind::Bytes`. Use `Record::new` or defaults for new fields and update exhaustive Rust patterns and unkeyed Go literals for `Record`, `GroupStats` and `PackCompactionStep`.
+
+### Changed
+
+- The Go SDK and examples pin all five `v0.3.0-rc.6` native modules.
+- Checkpoint pack compaction batches locator updates and retirement syncs across packs. Bounded steps report locator bytes and file and directory sync counts in Rust and Go. Writer statistics also report locator bytes. [#231](https://github.com/jmylchreest/indicis/issues/231)
+
+## 0.3.0-rc.5
+
+### Changed
+
+- The Go SDK and examples pin all five `v0.3.0-rc.5` native modules.
+
+### Fixed
+
+- Opening a full group of 256 disjoint history segments now reuses the existing indexes. This avoids rebuilding cached history before the first query.
+
+## 0.3.0-rc.4
+
+### Added
+
+- [Portable generation sync and hot block placement](docs/embedded.md#moving-a-committed-generation) verify reachable objects and support staging complete packs on multiple hosts.
+- Go `LookupStrings` returns a single projected text field in key order with a binary response. New Go operations require a matching native build.
+
+### Changed
+
+- The Go SDK pins all five `v0.3.0-rc.4` native modules. Applications can use portable storage and `LookupStrings` without a workspace override.
+
+- Stream imports write length-delimited scratch records and merge up to 16 runs at once. Resident and durable imports retain last-write-wins semantics (#225).
+
+- Paged searches retain more sparse candidates across alternating queries. A single broad scan can no longer immediately replace a cached subset with a full page (#227).
+- Paged weighted searches reuse sparse candidates and verified row offsets within the reader budget. The block row cap now applies to new file-backed bucket writes as well as range writes.
+
+- Local publication, checkpoint packing, overlays and secondary shard installation no longer require hard links. New overlays copy their reachable base. Upgrade readers before enabling the portable layout. Existing stores remain readable.
+- Paged primary reads can group adjacent blocks and cache exact row offsets within the reader budget.
+
+- Budgeted v4 point and batch reads reuse verified routing pages within the existing auxiliary cache limit (#220).
+- Warm v4 point projections can skip unrelated cached binary pages using budgeted key hints. Pages warmed by batches can gain hints on the first point read if space remains. Positive candidates still require an exact match (#222).
+
+## 0.3.0-rc.3
+
+### Changed
+
+- Rust and Go [bulk writers](docs/bulk-writes.md) keep independent deletes and upserts in the same batch. An upsert following a pending delete of the same key still starts a new batch.
+
+- Version four checkpoints can reuse verified, unchanged record blocks during leaf rewrites. Rust and Go expose [routing hints and checkpoint counters](docs/embedded.md#grouping-independent-writes) for tuning mixed updates.
+
+- The Go SDK pins the five `v0.3.0-rc.3` native modules so applications can use the new storage features without a workspace override.
+
+- Native library publication now checks the staged Go modules on Linux and Windows and requires a matching dry run manifest before publishing all five platform tags atomically.
+
+### Fixed
+
+- Cross-compiled Darwin libraries omit machine-specific debug paths before the linker computes the build UUID.
+
+## 0.3.0-rc.2
+
+### Added
+
+- Paged readers can rank exact text matches from a [compact cover](docs/embedded.md#compact-ordered-covers) ordered by text and time. They check permissions before counting and decode projections only for the returned page.
+- Release qualification now exercises upgrades from v0.2.0, interrupted checkpoint publication and collection, and restricted queries with legacy libraries.
+
+### Fixed
+
+- The native library workflow accepts numbered release candidates. The testing bundle links omitted documentation to its source revision.
+
+## 0.3.0-rc.1
+
+### Added
+
+- Rust and Go can build [compact ordered covers](docs/embedded.md#compact-ordered-covers) with direct key access and shared labels. Existing writers keep their original format.
+
+- Go callers can [compare measured block and page layouts](docs/embedded.md#comparing-layouts) under a memory budget.
+
+- Go readers can [decode ordered scalar columns](docs/embedded.md#ordered-scalar-columns) without constructing a field map per hit.
+
+- Go partition, placed and ranked batch searches accept [per-key permissions](docs/embedded.md#per-key-permissions).
+
+- Rust and Go group writers report counts, cumulative times and the slowest individual file and directory syncs with their operation kinds.
+
+- Rust and Go callers can [limit pack compaction](docs/embedded.md#compacting-checkpoint-packs) by replacement count and resume between foreground writes.
+
+- Rust and Go writer statistics report time waiting to hand asynchronous checkpoint journals to the publisher.
+
+- Rust and Go checkpoint writers can [select the journal format adaptively](docs/embedded.md#adaptive-checkpoint-journals) and report inline groups and promotions. Segmented journalling remains the default.
+
+- Rust and Go writers can [coalesce small checkpoint journals](docs/embedded.md#inline-checkpoint-journals) before each durable receipt and report journal file and byte counts. [Pack compaction](docs/embedded.md#compacting-checkpoint-packs) can reclaim retired members after collection without changing generation identities.
+
+- Rust and Go checkpoint writers can [pack small immutable objects](docs/embedded.md#packed-checkpoint-objects) into shared files to reduce file syncs. This opt-in layout requires hard links and updated readers. Writer statistics distinguish physical files from logical objects.
+
+- Rust and Go [checkpoint writers](docs/embedded.md#checkpoint-limits) can build two independent ranges concurrently. Writer statistics now report routing, leaf reads, encoding, compression and immutable file sync costs.
+
+- Rust and Go group writers can [journal the next checkpoint during construction](docs/embedded.md#checkpoint-limits), distinguish queue pressure from oversized requests and report write timings and backlog.
+
+- Rust and Go group writers can [publish multiple durable groups together](docs/embedded.md#checkpoint-limits) with batch, byte and time limits. Producers can wait for queue capacity with a timeout.
+- Rust and Go journalled group writers can [verify changed range paths](docs/embedded.md#incremental-checkpoint-verification) after checking the full base once under the writer lease.
+- Rust and Go v4 writers can [group concurrent edits](docs/embedded.md#group-commit) with a bounded queue and wait for journal sync or publication. Optional pipelining lets the next group sync during verification of its predecessor.
+- Rust and Go can [size and cluster v4 pages](docs/embedded.md#byte-targets-and-online-repacking), refresh ordered covers from unchanged roots and share a workspace limit across readers. Full readers accept an explicit decoded input limit.
+- Ordered covering reads buffer offsets and data. Go requests framed field values and accepts older JSON replies.
+- Paged ranking can use a selective ordered cover with a key locator. Candidate decoding skips unrelated scalar and vector allocations before projecting winners.
+
+- Rust and Go collection readers can [sort frequencies in private scratch](docs/embedded.md#high-cardinality-paged-queries) for broad non-distinct paged queries.
+- Rust readers can [retry verified immutable reads across replicas](docs/embedded.md#immutable-replica-failover) and audit pinned snapshots without listing storage objects.
+- [Qualification probes](docs/benchmarks/modular-storage.md#persistence-qualification) exercise disk exhaustion, server loss, large sharded imports and exhaustive record checks.
+
+- Rust and Go now support [configurable compressed blocks, key locators, sharded field files and ordered covering indexes](docs/embedded.md#physical-layout-and-ordered-reads) for v4 stores. Existing packing remains the default.
+- [Segmented range logs](docs/embedded.md#segmented-logs) support durable batches between checkpoints. Rust can search a private pending view.
+- Rust adds bounded root repacking, heat-driven maintenance, verified replica promotion, shared query admission and packed snapshot read-ahead. Local Go builds can select a compact native profile.
+
+- Paged searches share the compact string dictionary with timeline indexing to track exact text frequencies in less workspace. Local Go library builds can select resident engines and device hints independently. The standalone Rust durable module omits flate2 unless gzip or another module needs it.
+- Rust and Go can [commit matching field indexes](docs/embedded.md#coordinated-field-file-publication), reuse unchanged postings and plan across several attached indexes. Place field outputs outside the store directory to avoid collisions with storage metadata.
+- [Grouped range edits](docs/embedded.md#deferred-range-publication) support durable coalescing and optional smaller leaves for hot updates. Rust adds a pending key view and recovery against a verified base.
+- Rust pack readers can preload the immutable object table within a separate [byte budget](docs/embedded.md#immutable-snapshot-packs).
+
+- Paged readers can [limit primary and auxiliary pages separately](docs/embedded.md#independent-retention-limits) and report directory activity and rows examined.
+- [Field indexes](docs/embedded.md#generation-bound-field-indexes) narrow exact keyword, numeric and composite filters on paged v4 generations.
+- [Deferred range publication](docs/embedded.md#deferred-range-publication) reserves a single durable successor for explicit verification and recovery in Rust and Go.
+- [Immutable packs](docs/embedded.md#immutable-snapshot-packs) combine a verified generation into a single file. Rust and Go also report advisory storage capabilities.
 - [Stream imports](docs/stream-import.md#tune-initial-leaf-size) can create smaller initial leaves to reduce bytes rewritten by scattered edits. Rust, Go and the CLI keep the existing default.
+- Lazy, budgeted and full readers can [project records by key in batches](docs/embedded.md#read-a-record-by-key) from a pinned v4 binary snapshot in Rust and Go.
+- [Native builds](crates/native/README.md#ranked-storage-codecs) can opt into LZ4 and gzip with the `ranked-codecs` feature. Standalone builds keep their current default.
 
 - [Static readers](docs/static.md#query-input-and-errors) enforce analysed query budgets across Rust, Go and the browser. Browser queries report excessive input and fuzzy expansion with `RangeError`.
 - [Ranked writers](docs/capacity.md#ranked-record-and-frame-boundaries) split oversized blocks before storage, check compressed frame sizes and build repeated fragment masks once per uniform group of 64 rows.
-- [Native builds](crates/native/README.md#ranked-storage-codecs) can opt into LZ4 and gzip with the `ranked-codecs` feature. Standalone builds keep their current default.
 
+- Rust callers can select search-only, static, segment and durable builds. Rust and native builds can choose resident trigram, equality and term engines independently. Rust, Go and the CLI report compiled modules. Codec-free Rust consumers can enable `standard` to retain all modules.
 - Database administrators can [walk live records](docs/embedded.md#walk-live-records-for-offline-migration) in Rust and Go without collecting all decoded rows in memory.
 
 - [History batches](docs/segments.md) can rotate before a frame fills. Appends repack layers automatically. Recent and ranked searches can combine more than 256 partitions, and recent searches can page past 10,000 hits.
@@ -39,6 +212,16 @@
 
 ### Changed
 
+- Budgeted ranked readers can [retain sparse records](docs/embedded.md#sparse-ranked-reads) from small and large pages, reclaim directory space for selected records and reuse verified routing nodes and selected block descriptors across filtered searches.
+
+- Segmented checkpoints [share a directory sync](docs/benchmarks/modular-storage.md#individual-sync-latency) when retiring journal segments and their descriptor after publication.
+
+- File collection [batches directory syncs](docs/embedded.md#collecting-retired-files) for unreachable objects after retiring manifests.
+
+- Range commits [share a directory sync](docs/benchmarks/modular-storage.md#write-latency-under-storage-contention) across immutable objects before publication. File syncs and the final publication sync remain in place.
+
+- External sorting reuses encoded records between runs and streams the final merge. Truncated runs fail verification.
+
 - Ranked imports [reuse common text prefixes](docs/benchmarks/skew.md#shared-prefix-optimisation) when indexing records with varying suffixes. Existing indexes and readers remain compatible.
 
 - Durable ranked generations can exceed four million rows. Upgrade all readers and maintenance tools before crossing that boundary. See [capacity and resource limits](docs/capacity.md).
@@ -48,6 +231,16 @@
 - Durable writes skip disjoint immutable blocks. Collection verifies retained generations one bucket at a time to reduce peak memory.
 - Paged searches skip record allocation when a required literal is absent from the decoded page.
 - Large weighted posting lists now use independently verified pages so selective queries can skip unrelated data. Upgrade readers before publishing IMFP v2.
+
+### Fixed
+
+- Gate crate publication on verified native archives and packaged runtime tests for the release commit. Pin the GitHub SSH host key for native module publication.
+
+- Preserve authorised full snapshots across failed refreshes and reuse immutable v4 directory and posting caches. Reject zero-generation leases and malformed UTF-8 in Go edits before admission.
+
+- Encrypted stores now honour external reader leases during collection.
+
+- Generation collection now reclaims unreferenced segmented journal payloads and interrupted descriptor staging files after recovery.
 
 ## [0.2.0] - 2026-12-25
 

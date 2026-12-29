@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/jmylchreest/indicis/go/internal/native"
 )
 
 // Client uses embedded Rust by default. Set Binary to a trusted absolute CLI path to run a subprocess.
@@ -27,6 +29,7 @@ type Record struct {
 	Time      int64                `json:"time,omitempty"`
 	Fields    map[string]string    `json:"fields,omitempty"`
 	Numbers   map[string]int64     `json:"numbers,omitempty"`
+	Blobs     Blobs                `json:"blobs,omitempty"`
 	Vectors   map[string][]float32 `json:"vectors,omitempty"`
 }
 
@@ -153,6 +156,10 @@ func wireQueries(queries []Query) []Query {
 }
 
 func encode(weights map[string]any, records []Record, queries []Query) ([]byte, error) {
+	return encodeBatch(weights, records, queries, false)
+}
+
+func encodeBatch(weights map[string]any, records []Record, queries []Query, framed bool) ([]byte, error) {
 	if len(queries) > 128 {
 		return nil, ErrLimit
 	}
@@ -161,6 +168,15 @@ func encode(weights map[string]any, records []Record, queries []Query) ([]byte, 
 	}
 	if queries == nil {
 		queries = []Query{}
+	}
+	var rows []native.BlobRow
+	for i := range records {
+		if len(records[i].Blobs) > 0 && !records[i].validText() {
+			return nil, ErrInvalid
+		}
+	}
+	if framed {
+		records, rows = detachBlobs(records)
 	}
 	request := struct {
 		Queries []Query         `json:"queries"`
@@ -171,7 +187,10 @@ func encode(weights map[string]any, records []Record, queries []Query) ([]byte, 
 	if weights != nil {
 		request.Weights = &weights
 	}
-	payload, err := json.Marshal(request)
+	payload, err := native.MarshalRequest(native.Frame{Metadata: request, Rows: rows, Limit: 64 << 20})
+	if errors.Is(err, ErrLimit) {
+		return nil, ErrLimit
+	}
 	if err != nil {
 		return nil, ErrInvalid
 	}

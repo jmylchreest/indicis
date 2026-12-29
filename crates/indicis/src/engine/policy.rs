@@ -147,6 +147,10 @@ impl Weights {
                     .metrics
                     .keys()
                     .all(|k| fields.get(k).is_some_and(|f| f.kind == Kind::Integers))
+                || !r
+                    .blobs
+                    .keys()
+                    .all(|k| fields.get(k).is_some_and(|f| f.kind == Kind::Bytes))
                 || !r.vectors.iter().all(|(name, v)| {
                     fields
                         .get(name)

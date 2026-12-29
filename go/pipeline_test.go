@@ -161,7 +161,7 @@ func TestCancelledAdmissionDoesNotReachFlush(t *testing.T) {
 	size := w.bytes
 	call, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := w.appendItem(call, cancelDuringEncoding{cancel}, true); !errors.Is(err, context.Canceled) || w.bytes != size {
+	if err := w.appendItem(call, cancelDuringEncoding{cancel}, Key{"n", "rejected"}, true); !errors.Is(err, context.Canceled) || w.bytes != size {
 		t.Fatal(err, w.bytes, size)
 	}
 	if err := w.Flush(ctx); err != nil {
@@ -170,5 +170,26 @@ func TestCancelledAdmissionDoesNotReachFlush(t *testing.T) {
 	got, _, err := db.Search(ctx, Query{Text: "value"})
 	if err != nil || got.Total != 1 {
 		t.Fatal(err, got.Total)
+	}
+}
+
+func TestCancelledBulkDeleteLeavesNoBoundary(t *testing.T) {
+	ctx := context.Background()
+	w, err := (*Database)(nil).PipelinedBulkWriter(ctx, 1, BulkOptions{Records: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Delete(ctx, Key{"n", "first"}); err != nil {
+		t.Fatal(err)
+	}
+	call, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rejected := Key{"n", "rejected"}
+	err = w.appendItem(call, cancelDuringEncoding{cancel}, rejected, false)
+	if !errors.Is(err, context.Canceled) || len(w.deleted) != 1 || len(w.pending.Delete) != 1 {
+		t.Fatal(err, w.deleted)
+	}
+	if _, ok := w.deleted[rejected]; ok {
+		t.Fatal("retained rejected key")
 	}
 }

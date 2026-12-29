@@ -7,10 +7,16 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use zeroize::Zeroizing;
 mod backend;
+pub use backend::{
+    PackCompaction, PackCompactionStep, cluster_keys, compact_packs, compact_packs_step,
+    replicate_pack,
+};
 pub(super) mod binary;
 mod bulk;
 pub use bulk::*;
 mod catalogue;
+mod cover;
+pub use cover::*;
 mod codec;
 #[cfg(feature = "providers")]
 mod ranked_codec;
@@ -29,10 +35,26 @@ pub use partition::*;
 pub mod postings;
 mod ranges;
 mod resident;
-pub use ranges::commit_ranges;
-pub use ranges::{import_stream, import_stream_with_leaf_rows};
+pub use ranges::{
+    CheckpointLayout, GroupOptions, GroupPolicy, GroupStats, GroupTicket, GroupWriter,
+    PendingEdits, WalBudget, WalReceipt, append_ranges, commit_indexed, commit_ranges,
+    commit_ranges_with_leaf_rows, extend_ranges, journal_ranges, log_ranges, pending_edits,
+    recover_changed_ranges, recover_ranges, search_pending_ranges,
+};
+pub use ranges::{
+    HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
+    configure_compact_columns, configure_pages, import_stream, import_stream_with_leaf_rows,
+    range_root, repack_range,
+};
 mod routing;
 pub use routing::*;
+mod pack;
+pub use pack::{
+    StorageHints, pack_snapshot, snapshot_from_ranges, snapshot_from_ranges_with_budget,
+    snapshot_with_read_ahead, storage_hints,
+};
+mod secondary;
+pub use secondary::{IndexOutput, SecondaryFields, build_secondary, build_shards, commit_sharded};
 mod snapshot;
 pub use snapshot::*;
 mod unified;
@@ -236,12 +258,15 @@ fn bucket(ns: &str, id: &str) -> u64 {
 fn object(data: &[u8]) -> String {
     crate::digest_path("block-", &Sha256::digest(data), "")
 }
-fn valid_block(name: &str) -> bool {
-    name.strip_prefix("block-").is_some_and(|v| {
-        v.len() == 64
-            && v.bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+fn content_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     })
+}
+fn valid_block(name: &str) -> bool {
+    content_name(name, "block-")
 }
 fn generation(n: u64) -> String {
     format!("commit-{n}")
@@ -318,6 +343,31 @@ fn parse_root(bytes: &[u8]) -> Result<Manifest, Error> {
     Index::new(m.weights.clone())?;
     Ok(m)
 }
+/// Verify and visit every primary record of a pinned plaintext generation,
+/// including immutable sources that cannot list objects.
+///
+/// Only use with a trusted snapshot and an unrestricted visitor. As with
+/// [`Database::walk_records`], directory metadata is hydrated and an error can
+/// follow earlier callbacks. Publish derived output only after success.
+///
+/// # Errors
+/// Rejects invalid data, cancellation and storage errors.
+pub fn walk_snapshot<S: Storage>(
+    store: S,
+    expected: u64,
+    cancel: impl Fn() -> bool,
+    visit: impl FnMut(&Record) -> Result<(), Error>,
+) -> Result<usize, Error> {
+    if expected == 0 {
+        return Err(Error::Invalid);
+    }
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let head = paged_root(&store, expected)?;
+    Database::from_manifest(store, head, Options::default()).walk_records(expected, cancel, visit)
+}
+
 fn manifest(store: &impl Storage, n: u64) -> Result<Manifest, Error> {
     hydrate(store, manifest_root(store, n)?)
 }
@@ -371,6 +421,7 @@ fn publish_paged(
         }
         if let Some(old) = previous
             && let Some(entry) = old.directory.get(&slot)
+            && m.directory.get(&slot) == Some(entry)
             && old.blocks.get(&slot) == Some(blocks)
         {
             root.directory.insert(slot, entry.clone());
@@ -407,7 +458,13 @@ fn encode_root(m: &Manifest) -> Result<Zeroizing<Vec<u8>>, Error> {
 }
 
 fn read_block(store: &impl Storage, block: &Block) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let data = store.get(&block.name)?;
+    decode_block(store, block, store.get(&block.name)?)
+}
+fn decode_block(
+    store: &impl Storage,
+    block: &Block,
+    data: Zeroizing<Vec<u8>>,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     codec::check_size(data.len())?;
     if store.block_id(&data) != block.name {
         return Err(Error::Invalid);
@@ -533,18 +590,6 @@ impl<S: Storage> Database<S> {
             }
             *lease = pin;
         }
-        self.head = next;
-        self.clear_cache();
-        Ok(Some(latest))
-    }
-    /// Reload the latest manifest, hydrating `IDIR` pages for version 2 to 4 roots.
-    /// Returns `Ok(None)` when already at the latest generation.
-    pub(super) fn reload(&mut self) -> Result<Option<u64>, Error> {
-        let latest = versions(&self.store)?.pop().ok_or(Error::Unavailable)?;
-        if latest == self.generation() {
-            return Ok(None);
-        }
-        let next = manifest(&self.store, latest)?;
         self.head = next;
         self.clear_cache();
         Ok(Some(latest))
@@ -724,7 +769,9 @@ impl<S: Storage> Database<S> {
                 visited = visited.checked_add(b.count).ok_or(Error::Limit)?;
                 let raw = self.cache.get(&self.store, b, self.options.cache_blocks)?;
                 if !queries.is_empty() {
-                    bytes_left = bytes_left.checked_sub(raw.len()).ok_or(Error::Limit)?;
+                    bytes_left = bytes_left
+                        .checked_sub(binary::materialised_size(&raw)?)
+                        .ok_or(Error::Limit)?;
                 }
                 let rows = decode(&raw, b)?;
                 if b.latest
@@ -920,13 +967,19 @@ impl<S: Storage> Database<S> {
     }
     // Estimated row sizes omit dictionary growth, JSON escaping and codec
     // overhead. Retry only sizing errors before any backend operation.
-    fn pack_chunk(&mut self, chunks: &mut Vec<Block>, rows: &[&Record]) -> Result<(), Error> {
-        match Self::encode_chunk(rows, self.compression()) {
-            Ok(data) => chunks.push(self.put_chunk(rows, &data)?),
+    fn pack_chunk(
+        &mut self,
+        slot: u64,
+        chunks: &mut Vec<Block>,
+        rows: &[&Record],
+        monitor: Option<&ranges::Monitor>,
+    ) -> Result<(), Error> {
+        match self.encode_chunk(rows, monitor) {
+            Ok(data) => chunks.push(self.put_chunk(slot, rows, &data)?),
             Err(Error::Limit) if rows.len() > 1 => {
                 let (a, b) = rows.split_at(rows.len() / 2);
-                self.pack_chunk(chunks, a)?;
-                self.pack_chunk(chunks, b)?;
+                self.pack_chunk(slot, chunks, a, monitor)?;
+                self.pack_chunk(slot, chunks, b, monitor)?;
             }
             Err(error) => return Err(error),
         }
@@ -934,13 +987,30 @@ impl<S: Storage> Database<S> {
     }
     #[cfg(test)]
     fn write_chunk(&mut self, rows: &[&Record]) -> Result<Block, Error> {
-        self.put_chunk(rows, &Self::encode_chunk(rows, self.compression())?)
+        let first = rows.first().ok_or(Error::Invalid)?;
+        let slot = self.head.route(&first.namespace, &first.id);
+        self.put_chunk(slot, rows, &self.encode_chunk(rows, None)?)
     }
-    fn encode_chunk(rows: &[&Record], level: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let raw = binary::encode(rows)?;
-        codec::encode(raw, level)
+    fn encode_chunk(
+        &self,
+        rows: &[&Record],
+        monitor: Option<&ranges::Monitor>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let level = self.compression();
+        let compact = self.store.compact_columns()?;
+        let Some(m) = monitor else {
+            return codec::encode(binary::encode_columns(rows, compact)?, level);
+        };
+        let start = std::time::Instant::now();
+        let raw = binary::encode_columns(rows, compact)?;
+        m.add(start, |s| &mut s.encode_ns);
+        m.count(raw.len() as u64, |s| &mut s.leaf_encoded_bytes);
+        let start = std::time::Instant::now();
+        let result = codec::encode(raw, level);
+        m.add(start, |s| &mut s.codec_ns);
+        result
     }
-    fn put_chunk(&mut self, rows: &[&Record], data: &[u8]) -> Result<Block, Error> {
+    fn put_chunk(&mut self, slot: u64, rows: &[&Record], data: &[u8]) -> Result<Block, Error> {
         let level = self.compression();
         let name = self.store.block_id(data);
         if let Err(err) = self.store.create(&name, data)
@@ -948,7 +1018,7 @@ impl<S: Storage> Database<S> {
         {
             return Err(err);
         }
-        self.write_keys.remember(&name, rows);
+        self.write_keys.remember(&name, slot, rows);
         Ok(Block {
             latest: rows.first().map(|r| r.time),
             name,
@@ -984,10 +1054,13 @@ impl<S: Storage> Database<S> {
             .iter()
             .map(|(ns, id)| self.write_keys.digest(ns, id))
             .collect();
+        // Keep newly learned keys private until the whole bucket passes the
+        // routing and duplicate checks, including a retry after a failed read.
+        let mut learned = Vec::new();
+        let mut learned_rows = 0;
         for (i, b) in blocks.iter().enumerate() {
-            // Keep tail packing and compaction unchanged. Only skip immutable
-            // blocks written by this handle whose keys provably miss every edit.
-            if !compact && i + 1 < blocks.len() && self.write_keys.disjoint(&b.name, &probes) {
+            let reusable = !compact && i + 1 < blocks.len();
+            if reusable && self.write_keys.disjoint(&b.name, slot, &probes) {
                 chunks.push(b.clone());
                 continue;
             }
@@ -1007,6 +1080,19 @@ impl<S: Storage> Database<S> {
                 // only cause an extra exact read on retry, never a false skip.
                 self.write_keys.forget(&b.name);
             } else {
+                if reusable
+                    && !self.write_keys.blocks.contains_key(&b.name)
+                    && self
+                        .write_keys
+                        .fits(learned.len() + 1, learned_rows + keys.len())
+                {
+                    let hashes: Box<[_]> = keys
+                        .iter()
+                        .map(|(ns, id)| self.write_keys.digest(ns, id))
+                        .collect();
+                    learned_rows += hashes.len();
+                    learned.push((b.name.clone(), BlockKeys { slot, hashes }));
+                }
                 chunks.push(b.clone());
             }
             for (r, key) in rows.into_iter().zip(keys) {
@@ -1018,6 +1104,8 @@ impl<S: Storage> Database<S> {
                 }
             }
         }
+        self.write_keys.count += learned_rows;
+        self.write_keys.blocks.extend(learned);
         drop(pending);
         for r in changes.records {
             live.insert((r.namespace.clone(), r.id.clone()), Some(Arc::new(r)));
@@ -1028,15 +1116,46 @@ impl<S: Storage> Database<S> {
         // The newest page is an independent authenticated object. Older pages
         // stay large to preserve compression and bound directory growth.
         let sorted: Vec<_> = live.values().flatten().map(AsRef::as_ref).collect();
-        self.pack_rows(&mut chunks, sorted, compact || blocks.is_empty())?;
+        self.pack_rows(
+            slot,
+            &mut chunks,
+            sorted,
+            compact || blocks.is_empty(),
+            None,
+            &mut ranges::Reuse::default(),
+        )?;
         Ok(chunks)
     }
     fn pack_rows(
         &mut self,
+        slot: u64,
         chunks: &mut Vec<Block>,
         mut sorted: Vec<&Record>,
         compact: bool,
+        monitor: Option<&ranges::Monitor>,
+        reuse: &mut ranges::Reuse,
     ) -> Result<(), Error> {
+        if sorted.is_empty() {
+            return Ok(());
+        }
+        // A v4 head can also be rewritten by a bucket writer or compactor
+        // without passing through the range writer's pre-grouping.
+        let cap = self.store.block_row_limit()?;
+        if !(1..=binary::ROWS).contains(&cap) {
+            return Err(Error::Invalid);
+        }
+        let mut pack = |part: &[&Record]| {
+            if let Some((block, decoded)) = reuse.take(part) {
+                if let Some(m) = monitor {
+                    m.count(1, |s| &mut s.reused_blocks);
+                    m.count(decoded, |s| &mut s.leaf_reused_decoded_bytes);
+                }
+                chunks.push(block);
+                Ok(())
+            } else {
+                self.pack_chunk(slot, chunks, part, monitor)
+            }
+        };
         sorted.sort_unstable_by(|a, b| {
             b.time
                 .cmp(&a.time)
@@ -1044,17 +1163,17 @@ impl<S: Storage> Database<S> {
                 .then_with(|| a.id.cmp(&b.id))
         });
         let mut capacity = if sorted.len() >= 512 && (compact || sorted.len() >= binary::ROWS) {
-            64
+            64.min(cap)
         } else {
-            binary::ROWS
+            cap
         };
         let mut part = Vec::new();
         let mut size = 2;
         for row in sorted {
             let length = binary::estimated_size(row);
             if !part.is_empty() && (size + length >= CHUNK || part.len() >= capacity) {
-                self.pack_chunk(chunks, &part)?;
-                capacity = binary::ROWS;
+                pack(&part)?;
+                capacity = cap;
                 part.clear();
                 size = 2;
             }
@@ -1062,7 +1181,7 @@ impl<S: Storage> Database<S> {
             size += length;
         }
         if !part.is_empty() {
-            self.pack_chunk(chunks, &part)?;
+            pack(&part)?;
         }
         Ok(())
     }
@@ -1156,6 +1275,10 @@ impl<S: Storage> Database<S> {
         for (slot, blocks) in &mut next.blocks {
             *blocks = self.rewrite(*slot, Changes::default())?;
         }
+        // Even identical primary blocks can sit under a directory that
+        // requires a codec the target reader cannot load.
+        next.directory
+            .retain(|_, entry| entry.codec == next.compression);
         next.postings.clear();
         self.summarise(&mut next)?;
         self.advance(next)
@@ -1230,12 +1353,17 @@ impl<S: Storage> Database<S> {
             }
             live.extend(m.blocks.into_values().flatten().map(|b| b.name));
         }
-        let unused: Vec<_> = self
-            .store
-            .list()?
+        let objects = self.store.list()?;
+        // A staged segment can outlive a failed descriptor publication. Never
+        // reclaim journal objects while either recovery fence is present.
+        let retired = !objects
+            .iter()
+            .any(|name| matches!(name.as_str(), ranges::LOG | ranges::PENDING));
+        let unused: Vec<_> = objects
             .into_iter()
             .filter(|name| {
-                (valid_block(name)
+                ((retired && ranges::journal_object(name))
+                    || valid_block(name)
                     || ranges::valid(name)
                     || directory::valid_dir(name)
                     || postings::valid_posting(name)
@@ -1244,12 +1372,7 @@ impl<S: Storage> Database<S> {
             })
             .collect();
         if apply {
-            for &n in &old {
-                self.store.remove(&generation(n))?;
-            }
-            for name in &unused {
-                self.store.remove(name)?;
-            }
+            self.store.retire(&old, &unused)?;
             self.clear_cache();
         }
         Ok(old.len() + unused.len())
@@ -1422,8 +1545,12 @@ pub struct StoragePlan {
 #[derive(Default)]
 struct WriteKeys {
     seed: std::collections::hash_map::RandomState,
-    blocks: Map<String, Box<[u64]>>,
+    blocks: Map<String, BlockKeys>,
     count: usize,
+}
+struct BlockKeys {
+    slot: u64,
+    hashes: Box<[u64]>,
 }
 impl WriteKeys {
     fn digest(&self, ns: &str, id: &str) -> u64 {
@@ -1432,26 +1559,37 @@ impl WriteKeys {
     }
     fn forget(&mut self, name: &str) {
         if let Some(keys) = self.blocks.remove(name) {
-            self.count -= keys.len();
+            self.count -= keys.hashes.len();
         }
     }
-    fn remember(&mut self, name: &str, rows: &[&Record]) {
+    fn fits(&self, blocks: usize, rows: usize) -> bool {
+        self.blocks.len() + blocks <= 32768 && self.count + rows <= 4_000_000
+    }
+    fn remember(&mut self, name: &str, slot: u64, rows: &[&Record]) {
         self.forget(name);
-        if self.blocks.len() >= 32768 || self.count + rows.len() > 4_000_000 {
+        if !self.fits(1, rows.len()) {
             // Cache misses always fall back to reading the block.
             return;
         }
-        let keys = rows
+        let hashes = rows
             .iter()
             .map(|r| self.digest(&r.namespace, &r.id))
             .collect();
-        self.blocks.insert(name.to_owned(), keys);
+        self.blocks
+            .insert(name.to_owned(), BlockKeys { slot, hashes });
         self.count += rows.len();
     }
-    fn disjoint(&self, name: &str, probes: &std::collections::HashSet<u64>) -> bool {
-        self.blocks
-            .get(name)
-            .is_some_and(|keys| keys.iter().all(|h| !probes.contains(h)))
+    fn disjoint(&mut self, name: &str, slot: u64, probes: &std::collections::HashSet<u64>) -> bool {
+        let Some(keys) = self.blocks.get(name) else {
+            return false;
+        };
+        // A split or merge can move an intact block. Validate the new route
+        // before reusing its fingerprints, just as for a misplaced reference.
+        if keys.slot != slot {
+            self.forget(name);
+            return false;
+        }
+        keys.hashes.iter().all(|h| !probes.contains(h))
     }
 }
 
@@ -1514,7 +1652,7 @@ mod legacy {
             .collect();
         for n in [binary::ROWS - 1, binary::ROWS, binary::ROWS + 1] {
             let mut blocks = Vec::new();
-            db.pack_chunk(&mut blocks, &rows[..n].iter().collect::<Vec<_>>())
+            db.pack_chunk(0, &mut blocks, &rows[..n].iter().collect::<Vec<_>>(), None)
                 .expect("pack");
             assert_eq!(blocks.len(), n.div_ceil(binary::ROWS));
             let mut count = 0;
@@ -1534,13 +1672,13 @@ mod legacy {
         let mut cache = WriteKeys::default();
         let r = Record::new("a", "1", "test");
         let probes = std::collections::HashSet::from([cache.digest("a", "1")]);
-        assert!(!cache.disjoint("missing", &probes));
-        cache.remember("block", &[&r]);
-        assert!(!cache.disjoint("block", &probes));
-        assert!(cache.disjoint(
-            "block",
-            &std::collections::HashSet::from([cache.digest("b", "1")])
-        ));
+        assert!(!cache.disjoint("missing", 0, &probes));
+        cache.remember("block", 0, &[&r]);
+        assert!(!cache.disjoint("block", 0, &probes));
+        let miss = std::collections::HashSet::from([cache.digest("b", "1")]);
+        assert!(cache.disjoint("block", 0, &miss));
+        assert!(!cache.disjoint("block", 1, &miss));
+        assert_eq!(cache.count, 0);
     }
     #[test]
     fn repeated_tail_replacement_tracks_live_keys() {
@@ -1598,6 +1736,141 @@ mod legacy {
         assert!(db.head.blocks[&0].iter().any(|b| b.name == last));
         assert_eq!(db.verify().expect("verify"), binary::ROWS + 9);
     }
+    #[test]
+    fn resident_refresh_rechecks_moved_columns() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("directory");
+        configure_compact_columns(dir.path(), true)?;
+        let rows = (0..)
+            .map(|i| i.to_string())
+            .filter(|id| bucket("n", id) == 0)
+            .take(12)
+            .map(|id| Record::new("n", id, "cached text"))
+            .collect();
+        let mut db = Database::import(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options::default(),
+            rows,
+        )?;
+        let mut view = db.resident(|_, _| true)?;
+        assert_eq!(db.refresh(&mut view, |_, _| true)?, 1);
+        let mut next = db.head.clone();
+        let moved = next.blocks.remove(&0).expect("bucket");
+        next.blocks.insert(1, moved);
+        db.advance(next)?;
+        assert!(matches!(db.resident(|_, _| true), Err(Error::Invalid)));
+        assert_eq!(db.refresh(&mut view, |_, _| true), Err(Error::Invalid));
+        Ok(())
+    }
+
+    #[test]
+    fn resident_charges_expanded_columns_before_copying() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("directory");
+        configure_compact_columns(dir.path(), true)?;
+        let rows = (0..)
+            .map(|i| i.to_string())
+            .filter(|id| bucket("n", id) == 0)
+            .take(24)
+            .map(|id| {
+                let mut row = Record::new("n", id, "repeated");
+                row.fields.insert("label".to_owned(), "x".repeat(8192));
+                row
+            })
+            .collect();
+        let db = Database::import(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options {
+                compression: 0,
+                ..Options::default()
+            },
+            rows,
+        )?;
+        let block = &db.head.blocks[&0][0];
+        let data = read_block(&db.store, block)?;
+        let limit = binary::materialised_size(&data)?;
+        assert!(limit > data.len());
+        assert!(matches!(
+            db.resident_budgeted(ResidentOptions::default(), None, limit - 1, |_, _| true),
+            Err(Error::Limit)
+        ));
+        db.resident_budgeted(ResidentOptions::default(), None, limit, |_, _| true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reopened_writer_checks_the_route_of_shared_blocks() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("directory");
+        let open = || FileStore::open(dir.path());
+        let mut db = Database::create(open()?, Weights::default(), Options::default())?;
+        let ids = |slot| {
+            (0..)
+                .map(|i| i.to_string())
+                .filter(move |id| bucket("n", id) == slot)
+        };
+        let mut left = ids(0);
+        let mut right = ids(1);
+        let mut block = |id: String| db.write_chunk(&[&Record::new("n", id, "item")]);
+        let shared = block(left.next().expect("shared"))?;
+        let left_tail = block(left.next().expect("left tail"))?;
+        let right_tail = block(right.next().expect("right tail"))?;
+        // Only the first reference is correctly routed. Both references precede a
+        // valid tail so that a warmed writer could otherwise skip the second.
+        let mut head = db.head.clone();
+        head.blocks.insert(0, vec![shared.clone(), left_tail]);
+        head.blocks.insert(1, vec![shared, right_tail]);
+        db.advance(head)?;
+        drop(db);
+
+        let mut db = Database::open(open()?, Options::default())?;
+        let miss = |id| Changes {
+            records: vec![],
+            delete: vec![Key {
+                namespace: "n".into(),
+                id,
+            }],
+        };
+        db.commit(2, miss(left.next().expect("disjoint left key")))?;
+        for id in right.take(2) {
+            assert_eq!(db.commit(3, miss(id)), Err(Error::Invalid));
+            assert_eq!(db.generation(), 3);
+        }
+        assert_eq!(db.snapshots()?, [1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_bucket_cannot_teach_writer_to_skip_duplicates() -> Result<(), Error> {
+        let tmp = tempfile::tempdir().expect("directory");
+        let keys: Vec<_> = (0..)
+            .map(|i| i.to_string())
+            .filter(|id| bucket("a", id) == 0)
+            .take(2)
+            .collect();
+        let open = || FileStore::open(tmp.path());
+        drop(Database::import(
+            open()?,
+            Weights::default(),
+            Options::default(),
+            vec![Record::new("a", &keys[0], "item")],
+        )?);
+        let mut db = Database::open(open()?, Options::default())?;
+        let first = db.head.blocks[&0][0].clone();
+        db.head.blocks.insert(0, vec![first; 3]);
+        for _ in 0..2 {
+            let edits = Changes {
+                records: vec![],
+                delete: vec![Key {
+                    namespace: "a".into(),
+                    id: keys[1].clone(),
+                }],
+            };
+            assert_eq!(db.commit(1, edits), Err(Error::Invalid));
+            assert!(db.write_keys.blocks.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn verification_rejects_duplicates_and_misplaced_records() {
         let tmp = tempfile::tempdir().expect("directory");

@@ -266,27 +266,57 @@ func TestHistoryClosure(t *testing.T) {
 	}
 }
 
-func TestAppendProjection(t *testing.T) {
-	build := func(rows []Record, deletes []Key) Segment {
-		b, err := BuildSegment(rows, deletes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(b.Close)
-		return b
+func buildTestSegment(t *testing.T, rows []Record, deletes []Key) Segment {
+	t.Helper()
+	b, err := BuildSegment(rows, deletes)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(b.Close)
+	return b
+}
+
+func TestAppendAfterFullDisjointOpen(t *testing.T) {
+	frames := make([]Segment, 256)
+	for i := range frames {
+		frames[i] = buildTestSegment(t, []Record{{Namespace: "ns", ID: strconv.Itoa(i), Text: "original"}}, nil)
+	}
+	view, err := FromDisjoint(frames...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	before := view.Generation()
+	delta := buildTestSegment(t, []Record{{Namespace: "ns", ID: "255", Text: "updated"}}, []Key{{"ns", "0"}})
+	if err := view.Append(delta); err != nil {
+		t.Fatal(err)
+	}
+	if view.Generation() != before+1 || view.Count() != 255 {
+		t.Fatal(view.Generation(), view.Count())
+	}
+	var hits []Key
+	err = view.Candidates(context.Background(), Prefix("updated"), func(Key) bool { return true }, func(k Key) bool {
+		hits = append(hits, k)
+		return true
+	})
+	if err != nil || !slices.Equal(hits, []Key{{"ns", "255"}}) {
+		t.Fatal(hits, err)
+	}
+}
+
+func TestAppendProjection(t *testing.T) {
 	var rows []Record
 	for i := 0; i < 130; i++ {
 		rows = append(rows, Record{Namespace: "a", ID: strconv.Itoa(i), Text: "base"})
 	}
-	v, err := FromDisjoint(build([]Record{{Namespace: "b", ID: "0", Text: "other"}}, nil), build(rows, nil))
+	v, err := FromDisjoint(buildTestSegment(t, []Record{{Namespace: "b", ID: "0", Text: "other"}}, nil), buildTestSegment(t, rows, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	original := v.table
 	for i := 0; i < 4; i++ {
-		if err := v.Append(build([]Record{{Namespace: "a", ID: "99", Text: "replacement"}}, []Key{{"a", "12"}})); err != nil {
+		if err := v.Append(buildTestSegment(t, []Record{{Namespace: "a", ID: "99", Text: "replacement"}}, []Key{{"a", "12"}})); err != nil {
 			t.Fatal(err)
 		}
 		if i == 0 {

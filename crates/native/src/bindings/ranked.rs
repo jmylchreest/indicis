@@ -8,6 +8,7 @@ use std::time::Instant;
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(super) enum Action {
     Capabilities,
+    BuildCapabilities,
     Compose {
         collections: Vec<indicis::composition::Collection>,
         limit: usize,
@@ -69,6 +70,7 @@ pub(super) struct Pool {
     id: u64,
     limit: Option<usize>,
     limits: Option<indicis::ResourceLimits>,
+    admission: Option<(indicis::ResourceLimits, usize)>,
 }
 impl Pool {
     pub(super) fn resolve(self) -> Result<Arc<indicis::MemoryBudget>, Error> {
@@ -80,9 +82,12 @@ impl Pool {
         // in-progress requests own the allocation, never this lookup table.
         static POOLS: Mutex<BTreeMap<u64, Weak<indicis::MemoryBudget>>> =
             Mutex::new(BTreeMap::new());
-        let budget = match (self.limit, self.limits) {
-            (Some(limit), None) => indicis::MemoryBudget::new(limit),
-            (None, Some(limits)) => indicis::MemoryBudget::with_limits(limits),
+        let budget = match (self.limit, self.limits, self.admission) {
+            (Some(limit), None, None) => indicis::MemoryBudget::new(limit),
+            (None, Some(limits), None) => indicis::MemoryBudget::with_limits(limits),
+            (None, None, Some((limits, bytes))) => {
+                indicis::MemoryBudget::with_limits(limits).with_workspace_limit(bytes)
+            }
             _ => return Err(Error::Invalid),
         };
         let mut pools = POOLS.lock().map_err(|_| Error::Unavailable)?;
@@ -109,6 +114,7 @@ fn snapshot(id: u64) -> Result<Arc<Resident>, Error> {
 pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
     match action {
         Action::Capabilities => host.reply(&indicis::capabilities()),
+        Action::BuildCapabilities => host.reply(&indicis::build_capabilities()),
         Action::Compose { collections, limit } => {
             host.reply(&indicis::composition::compose(&collections, limit)?)
         }
@@ -377,11 +383,22 @@ fn decode(
     if input.len() > 16 << 20 {
         return Err(Error::Limit);
     }
-    if take(&mut input, 4)? != if binary { b"IRB1" } else { b"IRJ1" }
+    let magic = take(&mut input, 4)?;
+    let framed = !binary && magic == b"IRS1";
+    if (!framed && magic != if binary { b"IRB1" } else { b"IRJ1" })
         || number(&mut input)? != seq
         || number(&mut input)? as usize != input.len()
         || input.is_empty()
     {
+        return Err(Error::Invalid);
+    }
+    if framed {
+        for _ in 0..left {
+            rows.push(Record::decode_frame(field(&mut input)?)?);
+            if input.is_empty() {
+                return Ok(());
+            }
+        }
         return Err(Error::Invalid);
     }
     if !binary {
@@ -409,7 +426,7 @@ fn decode(
         let mut row = if extra.is_empty() {
             Record::default()
         } else {
-            serde_json::from_slice(extra).map_err(|_| Error::Invalid)?
+            Record::decode_frame(extra)?
         };
         row.namespace = namespace;
         row.id = id;

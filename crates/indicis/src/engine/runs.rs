@@ -125,10 +125,37 @@ const fn sortable(bits: u64) -> u64 {
 }
 
 impl Entry {
-    fn new(c: &Candidate<'_>) -> Self {
+    fn new(c: &Candidate<'_>, q: &Request, w: &Weights) -> Self {
+        let attrs = c.r.attrs;
+        // Preferences are evaluated after sorting. They can test whether an
+        // unselected field exists, but they never inspect opaque bytes.
+        let presence = w.ranking(q).is_some_and(|ctx| !ctx.preferences.is_empty());
+        let blobs = attrs
+            .blobs
+            .iter()
+            .filter_map(|(key, data)| {
+                if q.select.contains(key) {
+                    Some((key.clone(), data.clone()))
+                } else {
+                    presence.then(|| (key.clone(), Vec::new()))
+                }
+            })
+            .collect();
         Self {
             key: Key::Identity,
-            record: c.r.attrs.clone(),
+            record: Record {
+                namespace: c.r.namespace.to_owned(),
+                id: c.r.id.to_owned(),
+                text: c.r.text.to_owned(),
+                time: c.r.time,
+                fields: attrs.fields.clone(),
+                numbers: attrs.numbers.clone(),
+                tags: attrs.tags.clone(),
+                metrics: attrs.metrics.clone(),
+                nulls: attrs.nulls.clone(),
+                vectors: attrs.vectors.clone(),
+                blobs,
+            },
             parts: [c.lexical.map(f64::to_bits), c.similarity.map(f64::to_bits)],
             proximity: c.proximity.to_bits(),
             score: 0,
@@ -149,7 +176,7 @@ impl Entry {
         }
     }
     fn heap(&self) -> usize {
-        super::durable::binary::estimated_size(&self.record)
+        super::estimated_size(&self.record)
     }
     fn send(self, to: &mut Sort<'_, Self>) -> Result<(), Error> {
         let size = self.heap();
@@ -200,7 +227,7 @@ impl<'a> Ranking<'a> {
         if let Some(window) = &mut self.window {
             return window.push(c, q, w, &mut self.rows);
         }
-        Entry::new(c).send(&mut self.rows)
+        Entry::new(c, q, w).send(&mut self.rows)
     }
     fn pass(
         &mut self,
@@ -397,4 +424,67 @@ fn component_key(value: Option<u64>) -> Key {
     Key::Component(Reverse(sortable(
         value.unwrap_or(f64::NEG_INFINITY.to_bits()),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Context, Filter, Preference};
+
+    #[test]
+    fn forced_runs_keep_only_projected_bytes_and_presence_for_preferences() -> Result<(), Error> {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let w: Weights = serde_json::from_str(
+            r#"{"policy":{
+            "text":{"kind":"text"},
+            "hidden":{"kind":"bytes","filter":true},
+            "visible":{"kind":"bytes","project":true}
+        }}"#,
+        )
+        .expect("weights");
+        let mut row = Record::new("n", "z", "needle");
+        row.blobs.insert("hidden".into(), vec![255; 65536]);
+        row.blobs.insert("visible".into(), vec![0, 255]);
+        let mut second = Record::new("n", "a", "needle");
+        second.blobs.insert("visible".into(), Vec::new());
+        for project in [false, true] {
+            for context in [false, true] {
+                let mut q = Request::literal("needle");
+                if project {
+                    q.select.insert("visible".into());
+                }
+                if context {
+                    q.context = Some(Context {
+                        preferences: vec![Preference {
+                            filter: Filter::Exists("hidden".into()),
+                            weight: 3.,
+                        }],
+                        ..Context::default()
+                    });
+                }
+                let plan = q.plan_for(&w)?;
+                let mut rows = Vec::new();
+                Candidate::append(&mut rows, &row, &q, &w, &plan)?;
+                Candidate::append(&mut rows, &second, &q, &w, &plan)?;
+                let entry = Entry::new(&rows[0], &q, &w);
+                assert_eq!(entry.record.blobs.contains_key("hidden"), context);
+                assert_eq!(
+                    entry.record.blobs.values().map(Vec::len).sum::<usize>(),
+                    if project { 2 } else { 0 }
+                );
+                let mut sort = Ranking::new(scratch.path(), 1, &q, &w, 0);
+                assert_eq!(sort.window.is_some(), !context);
+                for c in &rows {
+                    sort.push(c, &q, &w)?;
+                }
+                let spilled = sort.finish(&q, &w, 1, 0, &plan, &|| false)?;
+                let oracle = super::super::finish(rows, &q, &w, 1, 0, &plan)?;
+                assert_eq!(
+                    serde_json::to_value(spilled).expect("spill"),
+                    serde_json::to_value(oracle).expect("oracle")
+                );
+            }
+        }
+        Ok(())
+    }
 }

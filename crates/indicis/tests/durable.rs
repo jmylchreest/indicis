@@ -405,6 +405,54 @@ fn codec_migration() {
     assert_eq!(db.verify().expect("verify"), 2);
 }
 
+#[cfg(feature = "lz4")]
+#[test]
+fn raw_conversion_rewrites_compressed_directories_over_unchanged_blocks() -> Result<(), Error> {
+    for staged in [false, true] {
+        let tmp = tempfile::tempdir().expect("store");
+        let path = tmp.path();
+        let raw = Options {
+            compression: 0,
+            ..Options::default()
+        };
+        let compressed = Options {
+            compression: Options::LZ4,
+            ..raw
+        };
+        let needs_lz4 = |n| {
+            indicis::describe_snapshot(path, n, "codecs", None, || false)
+                .map(|s| s.required.iter().any(|v| v == "lz4"))
+        };
+        drop(Database::import(
+            FileStore::open(path)?,
+            Weights::default(),
+            raw,
+            vec![Record::new("n", "a", "text")],
+        )?);
+        let mut db = Database::open(FileStore::open(path)?, compressed)?;
+        assert_eq!(db.publish_directory(1)?, 2);
+        drop(db);
+        assert!(needs_lz4(2)?);
+        let mut db = Database::open(FileStore::open(path)?, raw)?;
+        let generation = if staged {
+            let budget = indicis::CompactionBudget {
+                buckets: 32,
+                bytes: 1 << 20,
+                force: true,
+            };
+            let job = db.plan_compaction(budget)?.prepare(|_| false)?;
+            db.publish_compaction(job)?
+        } else {
+            db.compact(2)?
+        };
+        assert_eq!(db.verify()?, 1);
+        drop(db);
+        assert!(!needs_lz4(generation)?);
+        assert!(needs_lz4(2)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn index_codec_tracks_successful_generations() {
     let tmp = tempfile::tempdir().expect("dir");
@@ -666,4 +714,175 @@ fn snapshot_conflicts_and_corruption_prevent_publication() {
         Err(Error::Invalid)
     ));
     assert!(!fresh.path().join(root).exists());
+}
+
+#[cfg(feature = "encrypted")]
+#[test]
+fn encrypted_collection_keeps_external_reader_generations() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let store = indicis::Encrypted::new(FileStore::open(dir.path())?, &[1; 32])?;
+    let mut db = Database::import(
+        store,
+        Weights::default(),
+        Options::default(),
+        vec![Record::new("n", "1", "prior")],
+    )?;
+    let pin = FileStore::open_readonly(dir.path())?.acquire_lease(1)?;
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("n", "1", "next")],
+            delete: vec![],
+        },
+    )?;
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [1, 2]);
+    drop(pin);
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [2]);
+    Ok(())
+}
+
+#[test]
+fn zero_lease_is_rejected_without_mutation() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let mut db = Database::create(
+        FileStore::open(dir.path())?,
+        Weights::default(),
+        Options::default(),
+    )?;
+    let reader = FileStore::open_readonly(dir.path())?;
+    assert!(matches!(reader.acquire_lease(0), Err(Error::Invalid)));
+    assert!(!dir.path().join("leases").exists());
+    assert_eq!(reader.leased_generations()?, Vec::<u64>::new());
+    assert_eq!(db.collect(1, 1, true)?, 0);
+    let pin = reader.acquire_lease(1)?;
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("n", "1", "new")],
+            delete: vec![],
+        },
+    )?;
+    assert_eq!(pin.update(0), Err(Error::Invalid));
+    assert_eq!(reader.leased_generations()?, [1]);
+    for apply in [false, true] {
+        assert_eq!(db.collect(2, 1, apply)?, 0);
+    }
+    assert_eq!(db.snapshots()?, [1, 2]);
+    drop(pin);
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [2]);
+    Ok(())
+}
+
+#[test]
+fn reopened_writer_learns_unchanged_blocks() -> Result<(), Error> {
+    use std::cell::Cell;
+    struct Count<'a>(FileStore, &'a Cell<usize>);
+    impl Storage for Count<'_> {
+        fn block_row_limit(&self) -> Result<usize, Error> {
+            Ok(2)
+        }
+        fn list(&self) -> Result<Vec<String>, Error> {
+            self.0.list()
+        }
+        fn get(&self, name: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+            if name.starts_with("block-") {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0.get(name)
+        }
+        fn create(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+            self.0.create(name, bytes)
+        }
+        fn remove(&mut self, name: &str) -> Result<(), Error> {
+            self.0.remove(name)
+        }
+    }
+    let dir = tempfile::tempdir().expect("directory");
+    let reads = Cell::new(0);
+    let store = || -> Result<_, Error> { Ok(Count(FileStore::open(dir.path())?, &reads)) };
+    let mut db = Database::create(store()?, Weights::default(), Options::default())?;
+    let keys: Vec<_> = (0..)
+        .map(|i| Key {
+            namespace: "n".into(),
+            id: format!("{i:06}"),
+        })
+        .filter(|key| db.locate(key).partition == 0)
+        .take(8)
+        .collect();
+    let row = |i: usize| Record::new("n", &keys[i].id, "original");
+    db.commit(
+        1,
+        Changes {
+            records: (0..7).map(row).collect(),
+            delete: vec![],
+        },
+    )?;
+    drop(db);
+    let mut db = Database::open(store()?, Options::default())?;
+    reads.set(0);
+    let miss = || Changes {
+        records: vec![],
+        delete: vec![Key {
+            namespace: "n".into(),
+            id: keys[7].id.clone(),
+        }],
+    };
+    db.commit(2, miss())?;
+    assert_eq!(reads.replace(0), 4);
+    db.commit(3, miss())?;
+    assert_eq!(reads.replace(0), 1, "only the packing tail needs a read");
+    db.commit(
+        4,
+        Changes {
+            records: vec![Record::new("n", &keys[0].id, "replacement")],
+            delete: vec![Key {
+                namespace: "n".into(),
+                id: keys[2].id.clone(),
+            }],
+        },
+    )?;
+    assert_eq!(reads.get(), 3, "load both matches and the tail");
+    drop(db);
+    let mut db = Database::open(store()?, Options::default())?;
+    assert_eq!(db.verify()?, 6);
+    let (_, rows) = db.export()?;
+    assert!(
+        rows.iter()
+            .any(|r| r.id == keys[0].id && r.text == "replacement")
+    );
+    assert!(!rows.iter().any(|r| r.id == keys[2].id));
+    Ok(())
+}
+
+#[cfg(feature = "providers")]
+#[test]
+fn object_adapter_collection_keeps_pinned_generations() -> Result<(), Error> {
+    let tmp = tempfile::tempdir().expect("store");
+    let path = tmp.path();
+    let store = indicis::providers::Objects::new(FileStore::open(path)?);
+    let mut db = Database::import(
+        store,
+        Weights::default(),
+        Options::default(),
+        vec![Record::new("n", "a", "old")],
+    )?;
+    let lease = FileStore::open_readonly(path)?.acquire_lease(1)?;
+    db.commit(
+        1,
+        Changes {
+            records: vec![Record::new("n", "a", "new")],
+            delete: vec![],
+        },
+    )?;
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [1, 2]);
+    indicis::verify_snapshot(path, 1, || false)?;
+    drop(lease);
+    db.collect(2, 1, true)?;
+    assert_eq!(db.snapshots()?, [2]);
+    assert_eq!(db.verify()?, 1);
+    Ok(())
 }

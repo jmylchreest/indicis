@@ -90,3 +90,75 @@ func TestBulkWireSnapshot(t *testing.T) {
 		t.Fatal("incorrect byte accounting")
 	}
 }
+
+func TestBulkMixedKeys(t *testing.T) {
+	ctx := context.Background()
+	for _, pipeline := range []bool{false, true} {
+		db, err := (NativeClient{}).CreateDatabase(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		open := func(g uint64, o BulkOptions) *BulkWriter {
+			var w *BulkWriter
+			if pipeline {
+				w, err = db.PipelinedBulkWriter(ctx, g, o)
+			} else {
+				w, err = db.BulkWriter(g, o)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			return w
+		}
+		check := func(e error) {
+			t.Helper()
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
+		w := open(1, BulkOptions{})
+		a := Key{"a", "x"}
+		b := Record{Namespace: "b", ID: "x", Text: "kept"}
+		for i := 0; i < 8; i++ {
+			check(w.Delete(ctx, a))
+			check(w.Upsert(ctx, b))
+		}
+		if len(w.pending.Delete) != 8 || len(w.deleted) != 1 {
+			t.Fatal("premature flush or duplicate keys")
+		}
+		check(w.Upsert(ctx, Record{Namespace: "a", ID: "x", Text: "kept"}))
+		check(w.Flush(ctx))
+		if w.Generation() != 3 || len(w.deleted) != 0 {
+			t.Fatal(w.Generation())
+		}
+		res, _, e := db.Search(ctx, Query{Text: "kept", Limit: 2})
+		check(e)
+		if res.Total != 2 {
+			t.Fatal(res)
+		}
+		x, _ := json.Marshal(a)
+		y, _ := json.Marshal(b)
+		w = open(3, BulkOptions{Bytes: len(x) + len(y) + 2})
+		check(w.Delete(ctx, a))
+		check(w.Upsert(ctx, b))
+		if w.bytes != 0 || len(w.deleted) != 0 {
+			t.Fatal("exact byte limit")
+		}
+		check(w.Flush(ctx))
+		if w.Generation() != 4 {
+			t.Fatal(w.Generation())
+		}
+		check(w.Delete(ctx, a))
+		check(w.Discard())
+		if len(w.deleted) != 0 {
+			t.Fatal("discard retained keys")
+		}
+		w = open(1, BulkOptions{})
+		check(w.Delete(ctx, a))
+		check(w.Upsert(ctx, b))
+		if e = w.Flush(ctx); e != ErrStaleGeneration || w.Delete(ctx, a) != e {
+			t.Fatal(e)
+		}
+	}
+}

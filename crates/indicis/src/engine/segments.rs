@@ -15,26 +15,7 @@ mod rotate;
 
 const DELETED: u32 = u32::MAX;
 const MAX_ROWS: usize = 4_000_000;
-fn slot(i: usize) -> Result<u32, Error> {
-    u32::try_from(i).map_err(|_| Error::Limit)
-}
-
-#[derive(Clone, Copy)]
-struct Id {
-    start: u32,
-    end: u32,
-}
-impl Id {
-    fn add(pool: &mut String, value: &str) -> Result<Self, Error> {
-        let start = slot(pool.len())?;
-        let end = slot(pool.len().checked_add(value.len()).ok_or(Error::Limit)?)?;
-        pool.push_str(value);
-        Ok(Self { start, end })
-    }
-    fn get(self, pool: &str) -> &str {
-        &pool[self.start as usize..self.end as usize]
-    }
-}
+use super::dictionary::{Dictionary, Id, Strings, slot};
 struct Row {
     rank: u32,
     time: i64,
@@ -48,65 +29,6 @@ impl Drop for Row {
         self.time.zeroize();
     }
 }
-#[derive(Default)]
-struct Strings {
-    // Never grow a filled block. This avoids leaving old copies behind after reallocations.
-    blocks: Vec<Zeroizing<String>>,
-    entries: Vec<(u32, Id)>,
-}
-impl Strings {
-    fn add(&mut self, value: &str) -> Result<u32, Error> {
-        if self
-            .blocks
-            .last()
-            .is_none_or(|b| b.capacity() - b.len() < value.len())
-        {
-            self.blocks.push(Zeroizing::new(String::with_capacity(
-                value.len().max(65536),
-            )));
-        }
-        let ordinal = slot(self.entries.len())?;
-        let block = slot(self.blocks.len() - 1)?;
-        let id = Id::add(&mut self.blocks[block as usize], value)?;
-        self.entries.push((block, id));
-        Ok(ordinal)
-    }
-    fn get(&self, id: u32) -> &str {
-        let (block, range) = self.entries[id as usize];
-        range.get(&self.blocks[block as usize])
-    }
-    const fn len(&self) -> usize {
-        self.entries.len()
-    }
-    fn iter(&self) -> impl Iterator<Item = &str> {
-        self.entries
-            .iter()
-            .map(|(block, range)| range.get(&self.blocks[*block as usize]))
-    }
-}
-#[derive(Default)]
-struct Dictionary {
-    values: Strings,
-    hash: std::hash::RandomState,
-    table: hashbrown::HashTable<u32>,
-}
-impl Dictionary {
-    fn intern(&mut self, value: &str) -> Result<u32, Error> {
-        use std::hash::BuildHasher;
-        let hash = self.hash.hash_one(value);
-        if let Some(&id) = self.table.find(hash, |&id| self.values.get(id) == value) {
-            return Ok(id);
-        }
-        let id = self.values.add(value)?;
-        self.table
-            .insert_unique(hash, id, |&i| self.hash.hash_one(self.values.get(i)));
-        Ok(id)
-    }
-    fn finish(self) -> Strings {
-        self.values
-    }
-}
-
 #[derive(Default)]
 struct Posting {
     prefix: u32,
@@ -196,6 +118,7 @@ impl Segment {
             let time = r.time;
             let extra = if r.tags.is_empty()
                 && r.metrics.is_empty()
+                && r.blobs.is_empty()
                 && r.nulls.is_empty()
                 && r.fields.is_empty()
                 && r.numbers.is_empty()
@@ -472,6 +395,7 @@ impl Layer {
                     record.fields.clone_from(&extra.fields);
                     record.tags.clone_from(&extra.tags);
                     record.metrics.clone_from(&extra.metrics);
+                    record.blobs.clone_from(&extra.blobs);
                     record.nulls.clone_from(&extra.nulls);
                     record.numbers.clone_from(&extra.numbers);
                     record.vectors.clone_from(&extra.vectors);
@@ -521,6 +445,7 @@ impl Segments {
     /// Open independent layers in publication order, checking each key once.
     /// Keys include tombstones. For overlapping updates use [`Self::append`].
     /// The temporary set borrows identifiers and is discarded before returning.
+    /// Up to 256 disjoint layers are reused as supplied. Larger groups are repacked.
     /// # Errors
     /// Returns [`Error::Invalid`] for a repeated namespace and ID across layers,
     /// or [`Error::Limit`] for a failed key reservation.
@@ -556,7 +481,8 @@ impl Segments {
             epoch: Arc::new(AtomicU64::new(generation)),
             generation,
         };
-        if view.layers.len() >= MAX_LAYERS {
+        // Opening a full group needs no spare slot. An append makes room before writing.
+        if view.layers.len() > MAX_LAYERS {
             view.layers = view.repack()?;
         }
         Ok(view)

@@ -154,3 +154,6 @@ func (c NativeClient) ImportStreamWithLeafRows(ctx context.Context, path, scratc
 	_, _, generation, err := native.Stream(ctx, c.Weights, path, scratch, leafRows, func() (native.LoadRow, error) { r, e := next(); return native.LoadRow(r), e })
 	return generation, err
 }
+
+// BuildCapabilities reports modules compiled into the loaded native library.
+func BuildCapabilities() ([]string, error) { return native.BuildCapabilities() }

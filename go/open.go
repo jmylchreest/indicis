@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jmylchreest/indicis/go/internal/native"
@@ -176,11 +177,24 @@ func (c *CollectionReader) call(ctx context.Context, action string, trim bool, o
 }
 
 func (c *CollectionReader) callQuery(ctx context.Context, action string, trim bool, q *Query, lookup *lookupRequest, out any) error {
+	return c.callQueryTimed(ctx, action, trim, q, lookup, out, nil)
+}
+
+func (c *CollectionReader) callQueryTimed(ctx context.Context, action string, trim bool, q *Query, lookup *lookupRequest, out any, d *ReaderDiagnostics) error {
+	var start time.Time
+	if d != nil {
+		start = time.Now()
+	}
 	s, err := c.acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { <-c.gate }()
+	var timing *native.Timing
+	if d != nil {
+		d.GateNS = time.Since(start).Nanoseconds()
+		timing = &d.Timing
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.id == 0 {
@@ -198,7 +212,7 @@ func (c *CollectionReader) callQuery(ctx context.Context, action string, trim bo
 		Query  *Query            `json:"query,omitempty"`
 		*lookupRequest
 	}{"database_v1", action, s.id, trim, q, lookup}
-	_, err = native.DatabaseCallUntil(check, req, out, nil)
+	_, err = native.DatabaseCallTimedUntil(check, req, out, nil, timing)
 	if !trim {
 		if stopped := check(); stopped != nil {
 			return stopped
@@ -266,17 +280,7 @@ func (c *CollectionReader) Trim(ctx context.Context) error {
 
 // PagedDiagnostics reports query-local counters. Candidates precede access
 // checks. Only expose this information to trusted operators.
-type PagedDiagnostics struct {
-	BlocksSkipped                                       uint64 `json:"blocks_skipped"`
-	PostingHits                                         uint64 `json:"posting_hits"`
-	PostingReads                                        uint64 `json:"posting_reads"`
-	Fallback                                            string
-	Published, Used, Unrestricted, Rejected, Candidates uint64
-	BlocksVisited                                       uint64 `json:"blocks_visited"`
-	Hits, Misses, Decoded                               uint64
-	AuxiliaryBytes                                      uint64 `json:"auxiliary_bytes"`
-	PrimaryBytes                                        uint64 `json:"primary_bytes"`
-}
+type PagedDiagnostics native.PagedDiagnostics
 
 // SearchDiagnostics reports the effective mode and one set of execution counters.
 type SearchDiagnostics struct {
@@ -288,24 +292,70 @@ type SearchDiagnostics struct {
 // SearchWithDiagnostics returns results and counters from the same execution.
 // Requires a native library with read_diagnostics support.
 func (c *CollectionReader) SearchWithDiagnostics(ctx context.Context, q Query) (Result, SearchDiagnostics, error) {
-	var reply struct {
-		Result      Result
-		Diagnostics SearchDiagnostics
+	reply, err := c.searchReport(ctx, q, nil)
+	return reply.Response.Result, reply.Diagnostics, err
+}
+
+// ReaderDiagnostics reports timings in nanoseconds and counters from a single
+// successful operation. Only share them with trusted operators. GateNS covers
+// acquisition of this reader. CallNS includes native work and CopyNS. MarshalNS
+// and UnmarshalNS measure Go request encoding and response decoding separately.
+type ReaderDiagnostics struct {
+	Generation uint64
+	GateNS     int64
+	native.Timing
+	SearchDiagnostics
+}
+
+// SearchWithTimings adds reader and transport timings to SearchWithDiagnostics.
+// The generation and counters come from the same search, including empty results.
+func (c *CollectionReader) SearchWithTimings(ctx context.Context, q Query) (Result, ReaderDiagnostics, error) {
+	var d ReaderDiagnostics
+	reply, err := c.searchReport(ctx, q, &d)
+	if err != nil {
+		return Result{}, ReaderDiagnostics{}, err
 	}
+	d.Generation = reply.Response.Generation
+	d.SearchDiagnostics = reply.Diagnostics
+	return reply.Response.Result, d, nil
+}
+
+type searchReport struct {
+	Response struct {
+		Result
+		Generation uint64
+	} `json:"result"`
+	Diagnostics SearchDiagnostics
+}
+
+func (c *CollectionReader) searchReport(ctx context.Context, q Query, d *ReaderDiagnostics) (searchReport, error) {
+	var reply searchReport
 	q = q.wire()
-	if err := c.callQuery(ctx, "read_diagnostics", false, &q, nil, &reply); err != nil {
-		return Result{}, SearchDiagnostics{}, err
+	if err := c.callQueryTimed(ctx, "read_diagnostics", false, &q, nil, &reply, d); err != nil {
+		return searchReport{}, err
 	}
-	return reply.Result, reply.Diagnostics, nil
+	if d != nil && reply.Response.Generation == 0 {
+		return searchReport{}, ErrInvalid
+	}
+	return reply, nil
 }
 
 type lookupRequest struct {
-	Key    Key      `json:"key"`
-	Fields []string `json:"fields"`
+	Frames bool         `json:"frames,omitempty"`
+	Cover  *CoverFields `json:"cover,omitempty"`
+	*CoverQuery
+	Primary   uint64           `json:"primary"`
+	Auxiliary uint64           `json:"auxiliary"`
+	Path      string           `json:"path,omitempty"`
+	Spec      *SecondaryFields `json:"spec,omitempty"`
+	Digest    string           `json:"digest,omitempty"`
+	Key       *Key             `json:"key,omitempty"`
+	Keys      *[]Key           `json:"keys,omitempty"`
+	Fields    []string         `json:"fields"`
 }
 
 // Lookup projects a key on this reader's pinned v4 binary generation.
-// Use lazy or budgeted residency on a pre-authorised collection.
+// Use a pre-authorised collection.
 // A nil map with a nil error means absent. An empty selection tests
 // existence. The generation belongs to the same read as the values.
 func (c *CollectionReader) Lookup(ctx context.Context, key Key, fields []string) (map[string]json.RawMessage, uint64, error) {
@@ -324,11 +374,63 @@ func (c *CollectionReader) Lookup(ctx context.Context, key Key, fields []string)
 		Generation uint64
 		Values     map[string]json.RawMessage
 	}
-	if err := c.callQuery(ctx, "lookup", false, nil, &lookupRequest{key, fields}, &out); err != nil {
+	if err := c.callQuery(ctx, "lookup", false, nil, &lookupRequest{Key: &key, Fields: fields}, &out); err != nil {
 		return nil, 0, err
 	}
 	if out.Generation == 0 {
 		return nil, 0, ErrInvalid
 	}
 	return out.Values, out.Generation, nil
+}
+
+// LookupMany projects keys in order on one generation. Missing keys return nil entries.
+func (c *CollectionReader) LookupMany(ctx context.Context, keys []Key, fields []string) ([]map[string]json.RawMessage, uint64, error) {
+	req, err := batchRequest(keys, fields)
+	if err != nil {
+		return nil, 0, err
+	}
+	var out struct {
+		Generation uint64
+		Values     []map[string]json.RawMessage
+	}
+	if err := c.callQuery(ctx, "lookup_many", false, nil, req, &out); err != nil {
+		return nil, 0, err
+	}
+	if out.Generation == 0 || len(out.Values) != len(keys) {
+		return nil, 0, ErrInvalid
+	}
+	return out.Values, out.Generation, nil
+}
+
+// LimitPages trims cached pages and applies independent byte ceilings below
+// the open-time aggregate limit. Zero disables retention for that class.
+func (c *CollectionReader) LimitPages(ctx context.Context, primary, auxiliary uint64) error {
+	var ok bool
+	if err := c.callQuery(ctx, "limit_pages", false, nil, &lookupRequest{Primary: primary, Auxiliary: auxiliary}, &ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func batchRequest(keys []Key, fields []string) (*lookupRequest, error) {
+	for _, key := range keys {
+		if !utf8.ValidString(key.Namespace) || !utf8.ValidString(key.ID) {
+			return nil, ErrInvalid
+		}
+	}
+	for _, field := range fields {
+		if !utf8.ValidString(field) {
+			return nil, ErrInvalid
+		}
+	}
+	if fields == nil {
+		fields = []string{}
+	}
+	if keys == nil {
+		keys = []Key{}
+	}
+	return &lookupRequest{Keys: &keys, Fields: fields}, nil
 }

@@ -1,16 +1,18 @@
-//! Binary carry merge. At most one anonymous scratch file survives per
-//! level, and each merge needs only its two current records.
+//! Generic JSON sorts use two-way carry merges. Stream imports use
+//! length-delimited records with a bounded multiway merge.
+#[cfg(feature = "durable")]
+pub mod frames;
 use crate::Error;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
-    io::{BufReader, BufWriter, Seek, Write},
+    io::{BufRead, BufReader, BufWriter, Seek, Write},
     path::Path,
 };
 
 pub struct Sort<'a, T> {
     dir: &'a Path,
-    levels: Vec<Option<File>>,
+    levels: Vec<Option<Spill>>,
     buffer: Vec<T>,
     bytes: usize,
     limit: usize,
@@ -19,10 +21,67 @@ pub struct Sort<'a, T> {
 fn io(_: std::io::Error) -> Error {
     Error::Unavailable
 }
-fn rows<T: DeserializeOwned>(file: File) -> impl Iterator<Item = Result<T, Error>> {
-    serde_json::Deserializer::from_reader(BufReader::with_capacity(65536, file))
-        .into_iter::<T>()
-        .map(|r| r.map_err(|_| Error::Unavailable))
+// Runs use compact JSON with one physical newline per value. Keep the
+// encoded head so intermediate merges need only compare and copy it.
+struct Spill {
+    file: File,
+    count: usize,
+}
+struct Run {
+    remaining: usize,
+    source: BufReader<File>,
+    line: Vec<u8>,
+}
+impl Run {
+    fn new(Spill { file, count }: Spill) -> Self {
+        Self {
+            remaining: count,
+            source: BufReader::with_capacity(65536, file),
+            line: Vec::new(),
+        }
+    }
+    fn next<T: DeserializeOwned>(&mut self) -> Result<Option<T>, Error> {
+        self.line.clear();
+        if self.source.read_until(b'\n', &mut self.line).map_err(io)? == 0 {
+            return if self.remaining == 0 {
+                Ok(None)
+            } else {
+                Err(Error::Unavailable)
+            };
+        }
+        self.remaining = self.remaining.checked_sub(1).ok_or(Error::Unavailable)?;
+        if self.line.last() != Some(&b'\n') {
+            return Err(Error::Unavailable);
+        }
+        serde_json::from_slice(&self.line)
+            .map(Some)
+            .map_err(|_| Error::Unavailable)
+    }
+}
+fn rows<T: DeserializeOwned>(file: Spill) -> impl Iterator<Item = Result<T, Error>> {
+    let mut run = Run::new(file);
+    let mut failed = false;
+    std::iter::from_fn(move || {
+        if failed {
+            return None;
+        }
+        let item = run.next();
+        failed = item.is_err();
+        item.transpose()
+    })
+}
+
+fn writer(dir: &Path) -> Result<BufWriter<File>, Error> {
+    Ok(BufWriter::with_capacity(
+        65536,
+        tempfile::tempfile_in(dir).map_err(io)?,
+    ))
+}
+fn rewind(mut output: BufWriter<File>, count: usize) -> Result<Spill, Error> {
+    output.flush().map_err(io)?;
+    let mut file = output.into_inner().map_err(|_| Error::Unavailable)?;
+    file.rewind().map_err(io)?;
+    Ok(Spill { file, count })
 }
 
 impl<'a, T: Serialize + DeserializeOwned + Ord> Sort<'a, T> {
@@ -82,30 +141,38 @@ impl<'a, T: Serialize + DeserializeOwned + Ord> Sort<'a, T> {
         }
         Ok(())
     }
-    fn file(&self, items: impl Iterator<Item = Result<T, Error>>) -> Result<File, Error> {
-        let mut out = BufWriter::with_capacity(65536, tempfile::tempfile_in(self.dir).map_err(io)?);
+    fn file(&self, items: Vec<T>) -> Result<Spill, Error> {
+        let count = items.len();
+        let mut out = writer(self.dir)?;
         for item in items {
-            serde_json::to_writer(&mut out, &item?).map_err(|_| Error::Unavailable)?;
+            serde_json::to_writer(&mut out, &item).map_err(|_| Error::Unavailable)?;
             out.write_all(b"\n").map_err(io)?;
         }
-        out.flush().map_err(io)?;
-        let mut file = out.into_inner().map_err(|_| Error::Unavailable)?;
-        file.rewind().map_err(io)?;
-        Ok(file)
+        rewind(out, count)
     }
-    fn merge(&self, a: File, b: File) -> Result<File, Error> {
-        let mut left = rows::<T>(a).peekable();
-        let mut right = rows::<T>(b).peekable();
-        self.file(std::iter::from_fn(|| match (left.peek(), right.peek()) {
-            (Some(Ok(x)), Some(Ok(y))) if x <= y => left.next(),
-            (_, Some(_)) => right.next(),
-            _ => left.next(),
-        }))
+    fn merge(&self, a: Spill, b: Spill) -> Result<Spill, Error> {
+        let count = a.count.checked_add(b.count).ok_or(Error::Limit)?;
+        let mut out = writer(self.dir)?;
+        let mut left = Run::new(a);
+        let mut right = Run::new(b);
+        let mut left_head = left.next::<T>()?;
+        let mut right_head = right.next::<T>()?;
+        loop {
+            let (head, run) = match (&left_head, &right_head) {
+                (None, None) => break,
+                (Some(l), Some(r)) if l <= r => (&mut left_head, &mut left),
+                (_, Some(_)) => (&mut right_head, &mut right),
+                _ => (&mut left_head, &mut left),
+            };
+            out.write_all(&run.line).map_err(io)?;
+            *head = run.next()?;
+        }
+        rewind(out, count)
     }
     fn flush(&mut self) -> Result<(), Error> {
         self.buffer.sort_unstable();
         let items = std::mem::take(&mut self.buffer);
-        let mut file = self.file(items.into_iter().map(Ok))?;
+        let mut file = self.file(items)?;
         self.bytes = 0;
         let mut i = 0;
         while i < self.levels.len() {
@@ -127,10 +194,68 @@ impl<'a, T: Serialize + DeserializeOwned + Ord> Sort<'a, T> {
             self.flush()?;
         }
         let mut files = std::mem::take(&mut self.levels).into_iter().flatten();
+        // Stream the largest run into the consumer. Materialising this last
+        // merge doubles peak scratch for a full import.
+        let largest = files.next_back();
         let mut out = files.next();
         for file in files {
             out = Some(self.merge(out.ok_or(Error::Invalid)?, file)?);
         }
-        Ok(out.into_iter().flat_map(rows::<T>))
+        let mut left = out.into_iter().flat_map(rows::<T>).peekable();
+        let mut right = largest.into_iter().flat_map(rows::<T>).peekable();
+        Ok(std::iter::from_fn(move || {
+            match (left.peek(), right.peek()) {
+                (Some(Ok(x)), Some(Ok(y))) if x <= y => left.next(),
+                (Some(Err(_)), _) => left.next(),
+                (_, Some(_)) => right.next(),
+                _ => left.next(),
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spill_preserves_large_escaped_strings_and_duplicates() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let mut expected = vec![
+            "x\ny".repeat(32768),
+            "\r".into(),
+            "\\n".into(),
+            String::new(),
+            "é".into(),
+        ];
+        expected.extend((0..62).map(|n| format!("{}", n % 13)));
+        for n in [0, 1, 2, 3, 4, 5, 31, 32, 33, 67] {
+            let mut sort = Sort::bounded(dir.path(), 1);
+            for s in &expected[..n] {
+                sort.push(s.clone(), s.len()).expect("push");
+            }
+            let mut oracle = expected[..n].to_vec();
+            oracle.sort();
+            let result = sort
+                .finish()
+                .expect("merge")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read");
+            assert_eq!(result, oracle);
+        }
+    }
+    #[test]
+    fn truncated_run_fails_even_if_last_number_parses() {
+        let mut file = tempfile::tempfile().expect("run");
+        file.write_all(b"12\n3").expect("write");
+        file.rewind().expect("seek");
+        let mut input = rows::<u32>(Spill { file, count: 2 });
+        assert_eq!(input.next(), Some(Ok(12)));
+        assert_eq!(input.next(), Some(Err(Error::Unavailable)));
+        assert_eq!(input.next(), None);
+        let file = tempfile::tempfile().expect("empty");
+        assert_eq!(
+            rows::<u32>(Spill { file, count: 1 }).next(),
+            Some(Err(Error::Unavailable))
+        );
     }
 }

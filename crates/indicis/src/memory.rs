@@ -39,6 +39,8 @@ pub struct ResourceUsage {
     pub static_cache: usize,
     /// Resident acceleration and builds in progress.
     pub derived: usize,
+    /// Active collection reader workspace reservations.
+    pub collections: usize,
     /// Decoded input reservations for active static queries.
     pub decoded: usize,
     /// Result reservations for active static queries.
@@ -48,6 +50,7 @@ pub struct ResourceUsage {
 /// Host-owned limit for optional data. No implicit eviction or worker thread.
 #[derive(Debug)]
 pub struct MemoryBudget {
+    workspace: Option<usize>,
     limits: ResourceLimits,
     usage: Mutex<ResourceUsage>,
 }
@@ -66,15 +69,44 @@ impl MemoryBudget {
     #[must_use]
     pub const fn with_limits(limits: ResourceLimits) -> Self {
         Self {
+            workspace: None,
             limits,
             usage: Mutex::new(ResourceUsage {
                 primary: 0,
                 static_cache: 0,
                 derived: 0,
+                collections: 0,
                 decoded: 0,
                 results: 0,
             }),
         }
+    }
+    /// Share query admission across collection readers and configured static queries.
+    /// Reservations cover logical allowances, excluding host copies and allocator overhead.
+    #[must_use]
+    pub const fn with_workspace_limit(mut self, bytes: usize) -> Self {
+        self.workspace = Some(bytes);
+        self
+    }
+    #[cfg(feature = "durable")]
+    pub(crate) fn reserve_collection(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Result<Option<Charge>, Error> {
+        let Some(limit) = self.workspace else {
+            return Ok(None);
+        };
+        let mut u = self.lock();
+        if bytes > limit - u.collections - u.decoded - u.results {
+            return Err(Error::Limit);
+        }
+        u.collections += bytes;
+        drop(u);
+        Ok(Some(Charge {
+            pool: self.clone(),
+            bytes,
+            kind: Kind::Collection,
+        }))
     }
     fn lock(&self) -> MutexGuard<'_, ResourceUsage> {
         self.usage
@@ -155,7 +187,11 @@ impl MemoryBudget {
         };
         limits.decoded = limits.decoded.min(64 << 20);
         let mut usage = self.lock();
-        let available = limits.workspace - usage.decoded - usage.results;
+        let available = limits
+            .workspace
+            .min(self.workspace.unwrap_or(usize::MAX) - usage.collections)
+            - usage.decoded
+            - usage.results;
         if limits.decoded == 0
             || limits.results == 0
             || limits.decoded > available
@@ -186,6 +222,8 @@ impl Drop for QueryCharge {
 }
 
 enum Kind {
+    #[cfg(feature = "durable")]
+    Collection,
     Primary,
     Static,
     Derived,
@@ -199,6 +237,8 @@ impl Charge {
     pub(crate) fn shrink(&mut self, bytes: usize) {
         let mut usage = self.pool.lock();
         let counter = match self.kind {
+            #[cfg(feature = "durable")]
+            Kind::Collection => &mut usage.collections,
             Kind::Primary => &mut usage.primary,
             Kind::Static => &mut usage.static_cache,
             Kind::Derived => &mut usage.derived,
