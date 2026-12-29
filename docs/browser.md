@@ -182,7 +182,7 @@ Use matching versions for both Go modules. For a local checkout see the
 [example module replacements](../examples/static/go/go.mod).
 
 ```sh
-go get github.com/jmylchreest/indicis/go@v0.0.10 github.com/jmylchreest/indicis/embed/go@v0.0.10
+go get github.com/jmylchreest/indicis/go@v0.3.0 github.com/jmylchreest/indicis/embed/go@v0.3.0
 ```
 
 For a BM25 site using `simple-1`, add these imports and pass the manifest

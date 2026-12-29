@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- [Stream ranked imports](docs/stream-import.md) and [publish static v4 indexes](docs/static-pages.md) with external sorting. Ranked generations can exceed four million rows. Static readers in Rust, Go and the browser fetch matching pages on demand.
+- [Search across partitions](docs/embedded.md#search-across-partitions) with global ranking and stable pagination. [Place partitions and replicas](docs/placement.md) across file stores and retry verified copies during search.
+- [Field indexes](docs/embedded.md#generation-bound-field-indexes), ordered covers and batched key lookups let paged readers narrow matches and return selected fields without loading every record. Rust and Go can store and retrieve opaque bytes directly.
+- [Range commits](docs/range-commits.md) rewrite affected ranges and reuse unchanged blocks. [Group writers](docs/embedded.md#group-commit) can acknowledge journal sync or wait for publication. Checkpoint packs reduce file syncs and support bounded, resumable compaction.
+- [Move a committed generation](docs/embedded.md#moving-a-committed-generation) between hosts and verify its contents. Local publication, packs and overlays no longer require hard links.
+
+### Migration from 0.2.0
+
+- Existing stores remain readable. Upgrade readers, writers and recovery tools before enabling new layouts, posting formats, codecs or [compact columns](docs/embedded.md#compact-ranked-strings), writing opaque bytes or crossing [four million rows](docs/capacity.md). Existing Base64 strings stay text until the application decodes and rewrites them.
+- Rust builds with `default-features = false` can enable `standard` to keep all modules without ranked codecs. Update exhaustive matches for `Value::Bytes` and `Kind::Bytes` and account for `Record.blobs` and `ResourceUsage.collections` in struct literals and patterns.
+- Use a matching [Go native library](docs/go-platforms.md). Switch unkeyed literals for `OpenOptions`, `Record` and `ResourceUsage` to keyed fields.
+- `Automatic` ranked readers now stay paged even on v1 stores. Choose `Full` explicitly for resident acceleration. [Static query limits](docs/static.md#query-input-and-errors) apply across Rust, Go and the browser. Browser callers should handle `RangeError` for excessive input or fuzzy expansion.
+
 ## 0.3.0-rc.8
 
 ### Compatibility

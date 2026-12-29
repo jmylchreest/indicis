@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "indicis"
-version = "0.3.0-rc.8"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "crc32fast",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "indicis-cli"
-version = "0.3.0-rc.8"
+version = "0.3.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -403,14 +403,14 @@ dependencies = [
 
 [[package]]
 name = "indicis-js"
-version = "0.3.0-rc.8"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "indicis-native"
-version = "0.3.0-rc.8"
+version = "0.3.0"
 dependencies = [
  "indicis",
  "serde",
@@ -656,7 +656,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "static-example"
-version = "0.3.0-rc.8"
+version = "0.3.0"
 dependencies = [
  "cap-std",
  "indicis",
