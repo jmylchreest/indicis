@@ -43,7 +43,8 @@ pub use ranges::{
 };
 pub use ranges::{
     HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
-    configure_pages, import_stream, import_stream_with_leaf_rows, range_root, repack_range,
+    configure_compact_columns, configure_pages, import_stream, import_stream_with_leaf_rows,
+    range_root, repack_range,
 };
 mod routing;
 pub use routing::*;
@@ -767,7 +768,9 @@ impl<S: Storage> Database<S> {
                 visited = visited.checked_add(b.count).ok_or(Error::Limit)?;
                 let raw = self.cache.get(&self.store, b, self.options.cache_blocks)?;
                 if !queries.is_empty() {
-                    bytes_left = bytes_left.checked_sub(raw.len()).ok_or(Error::Limit)?;
+                    bytes_left = bytes_left
+                        .checked_sub(binary::materialised_size(&raw)?)
+                        .ok_or(Error::Limit)?;
                 }
                 let rows = decode(&raw, b)?;
                 if b.latest
@@ -970,7 +973,7 @@ impl<S: Storage> Database<S> {
         rows: &[&Record],
         monitor: Option<&ranges::Monitor>,
     ) -> Result<(), Error> {
-        match Self::encode_chunk(rows, self.compression(), monitor) {
+        match self.encode_chunk(rows, monitor) {
             Ok(data) => chunks.push(self.put_chunk(slot, rows, &data)?),
             Err(Error::Limit) if rows.len() > 1 => {
                 let (a, b) = rows.split_at(rows.len() / 2);
@@ -985,22 +988,20 @@ impl<S: Storage> Database<S> {
     fn write_chunk(&mut self, rows: &[&Record]) -> Result<Block, Error> {
         let first = rows.first().ok_or(Error::Invalid)?;
         let slot = self.head.route(&first.namespace, &first.id);
-        self.put_chunk(
-            slot,
-            rows,
-            &Self::encode_chunk(rows, self.compression(), None)?,
-        )
+        self.put_chunk(slot, rows, &self.encode_chunk(rows, None)?)
     }
     fn encode_chunk(
+        &self,
         rows: &[&Record],
-        level: u32,
         monitor: Option<&ranges::Monitor>,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let level = self.compression();
+        let compact = self.store.compact_columns()?;
         let Some(m) = monitor else {
-            return codec::encode(binary::encode(rows)?, level);
+            return codec::encode(binary::encode_columns(rows, compact)?, level);
         };
         let start = std::time::Instant::now();
-        let raw = binary::encode(rows)?;
+        let raw = binary::encode_columns(rows, compact)?;
         m.add(start, |s| &mut s.encode_ns);
         m.count(raw.len() as u64, |s| &mut s.leaf_encoded_bytes);
         let start = std::time::Instant::now();
@@ -1729,6 +1730,68 @@ mod legacy {
         assert!(db.head.blocks[&0].iter().any(|b| b.name == last));
         assert_eq!(db.verify().expect("verify"), binary::ROWS + 9);
     }
+    #[test]
+    fn resident_refresh_rechecks_moved_columns() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("directory");
+        configure_compact_columns(dir.path(), true)?;
+        let rows = (0..)
+            .map(|i| i.to_string())
+            .filter(|id| bucket("n", id) == 0)
+            .take(12)
+            .map(|id| Record::new("n", id, "cached text"))
+            .collect();
+        let mut db = Database::import(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options::default(),
+            rows,
+        )?;
+        let mut view = db.resident(|_, _| true)?;
+        assert_eq!(db.refresh(&mut view, |_, _| true)?, 1);
+        let mut next = db.head.clone();
+        let moved = next.blocks.remove(&0).expect("bucket");
+        next.blocks.insert(1, moved);
+        db.advance(next)?;
+        assert!(matches!(db.resident(|_, _| true), Err(Error::Invalid)));
+        assert_eq!(db.refresh(&mut view, |_, _| true), Err(Error::Invalid));
+        Ok(())
+    }
+
+    #[test]
+    fn resident_charges_expanded_columns_before_copying() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("directory");
+        configure_compact_columns(dir.path(), true)?;
+        let rows = (0..)
+            .map(|i| i.to_string())
+            .filter(|id| bucket("n", id) == 0)
+            .take(24)
+            .map(|id| {
+                let mut row = Record::new("n", id, "repeated");
+                row.fields.insert("label".to_owned(), "x".repeat(8192));
+                row
+            })
+            .collect();
+        let db = Database::import(
+            FileStore::open(dir.path())?,
+            Weights::default(),
+            Options {
+                compression: 0,
+                ..Options::default()
+            },
+            rows,
+        )?;
+        let block = &db.head.blocks[&0][0];
+        let data = read_block(&db.store, block)?;
+        let limit = binary::materialised_size(&data)?;
+        assert!(limit > data.len());
+        assert!(matches!(
+            db.resident_budgeted(ResidentOptions::default(), None, limit - 1, |_, _| true),
+            Err(Error::Limit)
+        ));
+        db.resident_budgeted(ResidentOptions::default(), None, limit, |_, _| true)?;
+        Ok(())
+    }
+
     #[test]
     fn reopened_writer_checks_the_route_of_shared_blocks() -> Result<(), Error> {
         let dir = tempfile::tempdir().expect("directory");

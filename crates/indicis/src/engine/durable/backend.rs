@@ -16,6 +16,12 @@ pub use objects::{
 /// Exclusive storage lease. Names are flat ASCII object IDs. Implementations
 /// must provide consistent listings and durable atomic create-if-absent.
 pub trait Storage {
+    /// Opt in to adaptive IRB7 strings for new blocks. Upgrade readers first.
+    /// # Errors
+    /// Propagates unavailable or malformed local write policies.
+    fn compact_columns(&self) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// Maximum rows per independently compressed block for bucket writes.
     /// Existing blocks keep their layout until rewritten.
     /// # Errors
@@ -140,6 +146,7 @@ impl Drop for ReaderLease {
 
 /// File-backed exclusive writer lease (or lock-free read-only handle) on a trusted private directory.
 pub struct FileStore {
+    compact_columns: std::sync::OnceLock<bool>,
     catalog: Arc<std::sync::Mutex<()>>,
     pub(super) monitor: Option<Arc<super::ranges::Monitor>>,
     pub(super) pack: Option<Arc<super::pack::Pack>>,
@@ -168,6 +175,7 @@ impl FileStore {
             None => None,
         };
         Ok(Self {
+            compact_columns: self.compact_columns.clone(),
             catalog: self.catalog.clone(),
             root: self.root.clone(),
             pack: self.pack.clone(),
@@ -234,6 +242,7 @@ impl FileStore {
         lease.try_lock().map_err(|_| Error::Cancelled)?;
         Ok(Self {
             base: Base::load(&root)?,
+            compact_columns: std::sync::OnceLock::new(),
             catalog: Arc::default(),
             pack: None,
             root,
@@ -266,6 +275,7 @@ impl FileStore {
     pub(super) fn plain(root: PathBuf) -> Self {
         Self {
             base: None,
+            compact_columns: std::sync::OnceLock::new(),
             catalog: Arc::default(),
             pack: None,
             root,
@@ -440,6 +450,16 @@ impl FileStore {
     }
 }
 impl Storage for FileStore {
+    fn compact_columns(&self) -> Result<bool, Error> {
+        // A layout change requires the exclusive writer lease. Load this
+        // preference at most once per handle, never on a read-only open.
+        if let Some(&enabled) = self.compact_columns.get() {
+            return Ok(enabled);
+        }
+        let enabled = super::ranges::compact_columns(self)?;
+        let _ = self.compact_columns.set(enabled);
+        Ok(enabled)
+    }
     fn block_row_limit(&self) -> Result<usize, Error> {
         super::ranges::rows(self)
     }

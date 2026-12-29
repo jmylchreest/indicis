@@ -154,6 +154,10 @@ pub(super) enum Action {
         path: String,
         pages: indicis::PageLayout,
     },
+    ConfigureCompactColumns {
+        path: String,
+        enabled: bool,
+    },
     ConfigureBlockRows {
         path: String,
         rows: usize,
@@ -1003,6 +1007,10 @@ fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
             indicis::configure_pages(path, &pages)?;
             host.reply(&true)
         }
+        Action::ConfigureCompactColumns { path, enabled } => {
+            indicis::configure_compact_columns(path, enabled)?;
+            host.reply(&true)
+        }
         Action::ConfigureBlockRows { path, rows } => {
             indicis::configure_block_rows(path, rows)?;
             host.reply(&true)
@@ -1240,6 +1248,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::CompactPacksStep { .. }
         | Action::CompactPacks { .. }
         | Action::ConfigurePages { .. }
+        | Action::ConfigureCompactColumns { .. }
         | Action::ConfigureBlockRows { .. }
         | Action::BuildCompactCover { .. }
         | Action::BuildCover { .. }

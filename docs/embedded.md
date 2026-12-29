@@ -363,7 +363,7 @@ Literal fragments can skip blocks using a trigram bitmap. Syntax and analysed se
 
 ### Binary blocks
 
-Blocks without opaque values use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace, ID and primary content, little-endian timestamps, sparse keyword and numeric columns and a JSON extension for arrays and nulls. Vectors use little-endian f32 values. Each block holds an inverted list per case-sensitive whitespace term, referring to its byte offset in the first matching row and delta-coded row IDs. Full verification reconstructs the dictionary. Size and row count determine boundaries with a 4,096-row ceiling. For larger blocks the writer records selected sparse trigram posting masks over 64-row pages. Absent postings never exclude a page. The reader checks the actual fragments before accepting a result. IRB4 adds [frequent fragment bitmaps and time ordering](benchmarks/fresh.md). IRB4, IRB3, IRB2 and JSON blocks remain readable. Run `db compact DIR HEAD` to upgrade the live generation. Older executables cannot read the new manifests.
+By default, blocks without opaque values use [IRB5](pages.md) with length-prefixed UTF-8 columns for namespace, ID and primary content, little-endian timestamps, sparse keyword and numeric columns and a JSON extension for arrays and nulls. Vectors use little-endian f32 values. Each block holds an inverted list per case-sensitive whitespace term, referring to its byte offset in the first matching row and delta-coded row IDs. Full verification reconstructs the dictionary. Size and row count determine boundaries with a 4,096-row ceiling. For larger blocks the writer records selected sparse trigram posting masks over 64-row pages. Absent postings never exclude a page. The reader checks the actual fragments before accepting a result. IRB4 adds [frequent fragment bitmaps and time ordering](benchmarks/fresh.md). IRB4, IRB3, IRB2 and JSON blocks remain readable. Run `db compact DIR HEAD` to upgrade the live generation. Older executables cannot read the new manifests.
 
 For vector-only relevance searches with no extra output, grouping, analytics, filters, distinct or context scoring, `db explain` can report `direct`. This path uses a bounded heap and checks authorisation before scoring. The same flag applies to literal primary-text searches ordered by relevance or time without context, syntax, highlighting, vector scoring or legacy stats and grouping. This path filters and accumulates facets and nested metrics per block, retains a bounded heap for the requested prefix and fetches projections for winners. Time bounds can skip ranking older blocks after the heap fills. Scoped searches compute exact totals and duplicate frequencies over eligible matches. Unrestricted recent searches can use generation summaries via Rust `search_all`, CLI `query` and `shell`. The path retains candidate block buffers and per-text counts. Distinct requests also keep a best candidate per text. Multi-field scoring, batches, historical reads and mixed legacy stores use the general path.
 
@@ -374,6 +374,48 @@ Direct queries limit candidate payloads to 512 MiB. Durable generations have no 
 Enable the Rust crate feature `encrypted` and pass `Encrypted::new(FileStore::open(dir)?, &master)?` to `Database::create` or `Database::open`. Use a fresh private collection and a separate random 32-byte master per store. An application supplies and clears the master. To migrate, import authorised records into a new encrypted store and verify it before applying a separate retirement policy. Wrapping a plaintext store in place does not migrate it.
 
 The ISE1 adapter uses HKDF-SHA256 with separate labels for AES-256-GCM objects and HMAC-SHA256 block IDs. Each write uses a fresh 96-bit OS-random nonce and authenticates the immutable name. Corruption, substitution and wrong keys fail closed. An application must manage key lifetimes, rotation, access and trusted generation floors. A backend can still omit or replay an entire generation. Names reveal generation numbers and repeated blocks. Lengths, timing, access patterns and cached plaintext remain observable. This adapter has synthetic test coverage and has not received independent security review.
+
+## Compact ranked strings
+
+The default writer keeps the existing layout. With compact columns enabled,
+each new block of at least eight records uses [IRB7](../SPEC.md#irb7-adaptive-string-columns).
+The encoder compares representations independently for each string column.
+A repeated path can use a dictionary while a fixed-width ID column stores
+its original bytes contiguously. Dense fields omit row numbers. Sparse
+fields keep exact presence information. A one-record update never needs
+a dictionary in another block.
+
+Upgrade readers and recovery tools on every serving node first. Check
+for `irb7` in Rust `snapshot_capabilities()` or Go `SnapshotCapabilities`.
+Select the local write policy before opening the exclusive writer.
+
+```rust
+indicis::configure_compact_columns(&path, true)?;
+```
+
+```go
+if err := indicis.ConfigureCompactColumns(ctx, path, true); err != nil {
+    return err
+}
+```
+
+The local setting survives reopen in `string-columns-v1`, a single byte
+of 0 or 1. Custom Rust storage can implement `Storage::compact_columns`.
+This policy follows the destination writer, so configure it separately
+on a replica promoted to write service. It applies to new file-backed
+bucket and range blocks and is independent of [outer compression](go-platforms.md).
+
+Old blocks can remain in a mixed generation. Turning the switch off only
+affects future writes. Keep a pre-upgrade generation for rollback. Before
+moving to older readers, rebuild into a compatible destination or restore
+a compatible snapshot and verify its complete requirements. A repack may
+reuse unchanged blocks. Full materialisation charges each page for at
+least its expanded string volume, so allow for that when sizing a reader.
+
+See the [paired storage measurements](ranked-columns-bench.md) for the
+costs of reading, building, editing and compacting these columns. The
+[retention investigation](index-only.md) explains why turning off projection
+still retains the original bytes.
 
 ## Query and API contract
 

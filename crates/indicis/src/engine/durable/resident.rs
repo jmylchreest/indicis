@@ -50,7 +50,7 @@ struct Entry {
     time: i64,
 }
 struct Chunk {
-    source: Option<Block>,
+    source: Option<(u64, Block)>,
     bytes: usize,
     pool: Zeroizing<String>,
     rows: Vec<Entry>,
@@ -61,7 +61,7 @@ struct Chunk {
 impl Chunk {
     fn new(
         mut rows: Vec<Record>,
-        loaded: Option<(Block, Fragments)>,
+        loaded: Option<((u64, Block), Fragments)>,
         bytes: usize,
     ) -> Result<Self, Error> {
         if loaded.is_none() {
@@ -297,11 +297,16 @@ impl<S: Storage> Database<S> {
                 v.owner.ptr_eq(&Arc::downgrade(&self.owner)) && v.weights == self.head.weights
             })
             .flat_map(|v| v.parts.iter())
-            .filter_map(|p| Some((p.chunk.source.as_ref()?.name.as_str(), &p.chunk)))
+            .filter_map(|p| {
+                let (slot, block) = p.chunk.source.as_ref()?;
+                Some(((*slot, block.name.as_str()), &p.chunk))
+            })
             .collect();
         for (key, blocks) in &self.head.blocks {
             for b in blocks {
-                if let Some(c) = old.get(b.name.as_str()) {
+                // An unchanged block can move on split or merge. Only reuse
+                // the validation performed under the same routing prefix.
+                if let Some(c) = old.get(&(*key, b.name.as_str())) {
                     if c.rows.len() != b.count {
                         return Err(Error::Invalid);
                     }
@@ -323,12 +328,13 @@ impl<S: Storage> Database<S> {
                     continue;
                 }
                 let data = read_block(&self.store, b)?;
-                remaining = remaining.checked_sub(data.len()).ok_or(Error::Limit)?;
+                let bytes = super::binary::materialised_size(&data)?;
+                remaining = remaining.checked_sub(bytes).ok_or(Error::Limit)?;
                 let (mut records, loaded) = if b.binary {
                     let page = Page::open(&data, b.count)?;
                     (
                         page.materialise()?,
-                        page.ordered.then(|| (b.clone(), page.fragments)),
+                        page.ordered.then(|| ((*key, b.clone()), page.fragments)),
                     )
                 } else {
                     (
@@ -348,7 +354,7 @@ impl<S: Storage> Database<S> {
                 records.retain(|r| allow(&r.namespace, &r.id));
                 let loaded = loaded.filter(|_| records.len() == b.count);
                 if !records.is_empty() {
-                    chunks.push(Arc::new(Chunk::new(records, loaded, data.len())?));
+                    chunks.push(Arc::new(Chunk::new(records, loaded, bytes)?));
                 }
             }
         }
@@ -851,7 +857,7 @@ impl Resident {
             let c = &part.chunk;
             if c.source
                 .as_ref()
-                .is_some_and(|b| !b.possible(q, &self.weights))
+                .is_some_and(|(_, b)| !b.possible(q, &self.weights))
             {
                 continue;
             }

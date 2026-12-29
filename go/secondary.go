@@ -110,6 +110,20 @@ func ConfigurePages(ctx context.Context, path string, pages PageLayout) error {
 	return err
 }
 
+// ConfigureCompactColumns enables adaptive IRB7 string columns for subsequent
+// writes. Upgrade readers first. Disabling leaves existing blocks untouched.
+func ConfigureCompactColumns(ctx context.Context, path string, enabled bool) error {
+	if path == "" || !utf8.ValidString(path) {
+		return ErrInvalid
+	}
+	var ok bool
+	_, err := native.DatabaseCall(ctx, map[string]any{"op": "database_v1", "action": "configure_compact_columns", "path": path, "enabled": enabled}, &ok)
+	if err == nil && !ok {
+		return ErrInvalid
+	}
+	return err
+}
+
 // ConfigureBlockRows sets the compressed block row cap for future file-backed bucket and range writes.
 func ConfigureBlockRows(ctx context.Context, path string, rows int) error {
 	if path == "" || !utf8.ValidString(path) || rows < 1 || rows > 4096 {

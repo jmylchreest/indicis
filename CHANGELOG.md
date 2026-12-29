@@ -4,7 +4,12 @@
 
 ### Added
 
+- Rust `configure_compact_columns` and Go `ConfigureCompactColumns` enable [block-local IRB7 string compression](docs/embedded.md#compact-ranked-strings). Upgrade readers and recovery tools before opting in. Existing stores retain their write format by default. [#234](https://github.com/jmylchreest/indicis/issues/234) and [#235](https://github.com/jmylchreest/indicis/issues/235)
 - [Index-only field investigation](docs/index-only.md) documents the values needed to reproduce exact hits, scores and spans. Projection permissions continue to control retrieval. [#237](https://github.com/jmylchreest/indicis/issues/237)
+
+### Fixed
+
+- Resident refresh rechecks immutable blocks when their bucket changes. Detached bucket compaction honours local row limits and column settings.
 
 ### Changed
 

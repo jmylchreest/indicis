@@ -135,7 +135,7 @@ Read the following in order. Repetition by N has no count prefix. Map entries us
 | 8 | `list(row:u32 data:blob)` for rows with tags, metrics or nulls. Data is JSON `[tags,metrics,nulls]` using empty maps and array for absent collections |
 | 9 | For each row, `list(name:str values:list(f32))` of vectors |
 
-For a page containing stored byte fields, replace the magic with `IRB6` and append one column list after the vectors, `list(name:str entries:list(row:u32 value:blob))`. Both the column list and each entries list are nonempty. Apply the same key ordering and sparse row rules as for string fields. A zero-length value is present. Nulls remain in row metadata. Attribute names must be unique across types within each row, 1 to 256 UTF-8 bytes, excluding `text` and `time`. Each row allows up to 256 attribute names and 1 MiB of combined opaque bytes. Pages without these columns keep the IRB5 encoding. A generation can contain both page types.
+For a page containing stored byte fields, replace the magic with `IRB6` and append one column list after the vectors, `list(name:str entries:list(row:u32 value:blob))`. Both the column list and each entries list are nonempty. Apply the same key ordering and sparse row rules as for string fields. A zero-length value is present. Nulls remain in row metadata. Attribute names must be unique across types within each row, 1 to 256 UTF-8 bytes, excluding `text` and `time`. Each row allows up to 256 attribute names and 1 MiB of combined opaque bytes. With the default write policy, pages without these columns keep the IRB5 encoding. A generation can contain both page types.
 
 Journal batches and import records with opaque values have a common binary prefix. Read ASCII `IBLB0001`, a little-endian u32 byte count and exactly that many bytes of entries. Each entry is `row:u32 name:str value:blob` in strictly increasing order by zero-based row and UTF-8 name. There must be at least one entry. The remaining bytes are the existing JSON metadata without inline blobs. Reject duplicate, truncated, out-of-range or conflicting fields. Check the enclosing journal digest over the complete framed data. Payload-free batches retain their previous encoding. Upgrade all readers, recovery tools and writers before using these formats.
 
@@ -153,6 +153,65 @@ Rows follow chronological order. All accelerators use only primary text. Word sp
 **Term dictionary.** For each distinct word in increasing UTF-8 order write u32 byte offset within the first row containing that word at its first occurrence, u16 number of matching rows and that many u16 row deltas. Use ascending unique row indices. Start previous at zero once per blob. Carry it across word boundaries and perform addition or subtraction modulo 65,536. Reconstruct the word at the offset in the first decoded row. The blob ends after the last list.
 
 Legacy IRB4 omits step 2 of fragment selection. IRB3 omits the fragment blob entirely. IRB2 also omits the dictionary blob and the final vector column. Its sparse JSON tuples are `[tags,metrics,nulls,vectors]`, including rows with only vectors. IRB2 and IRB3 do not guarantee chronological order.
+
+#### IRB7 adaptive string columns
+
+IRB7 is an opt-in alternative to IRB5 and IRB6. It preserves every string
+byte and every row. The surrounding block codec is independent. The
+snapshot requirement is `irb7`. Readers must recognise the magic before
+interpreting any of the following data.
+
+Begin with ASCII `IRB7`, u32 N and u32 E. N is the descriptor row count
+in 1 to 4,096. E is the exact expanded string charge, limited to 64 MiB.
+For each row add 12 plus the UTF-8 byte lengths of namespace, ID and primary
+text. For each present string field add 8 plus the byte lengths of its
+name and value. Check this allowance **before** copying values and require
+zero left after the string fields. The original decoded page size bound
+also applies. Charge the larger of E and decoded page length for full
+materialisation under a decoded input budget.
+
+A `var` is a minimally encoded unsigned 32-bit base-128 integer, low
+seven bits first, bit 7 set on every byte except the last. A short string
+is a `var` byte length followed by exactly that many UTF-8 bytes.
+Read three value streams of N values each in namespace, ID, primary text
+order. Each stream starts with a one-byte tag.
+
+| Tag | Payload for K values |
+| --- | --- |
+| 0 | K short strings |
+| 1 | One `var` byte width, then K UTF-8 values of exactly that width |
+| 2 | One short string shared by all K occurrences |
+| 3 | Runs of positive `var` occurrence count followed by a short string, stopping at exactly K values |
+| 4 | A `var` dictionary count D in 1 to K, D short strings, K zero-based `var` ordinals strictly below D |
+
+Reject invalid tags, overflows, truncated data and invalid UTF-8. A shared
+value can occur in non-adjacent rows. Time data begins after the complete
+third stream. Read the N timestamps, page postings, fragment bitmap and
+term dictionary as in IRB5. Term offsets refer to the reconstructed row's
+primary text. Readers can borrow all values directly from the decoded page.
+
+Replace step 6 by a u32 field count and strictly increasing columns.
+Each column starts with `name:str` and u32 K in 1 to N. If K equals N,
+every row is present. Otherwise read a one-byte presence tag.
+
+| Tag | Presence payload |
+| --- | --- |
+| 0 | K `var` row deltas. The first is an absolute zero-based row. Later deltas are positive. Every row is below N. |
+| 1 | ceil(N/8) bytes, row i in bit i modulo 8 of byte floor(i/8), exactly K set bits, unused high bits zero |
+
+Read one K-value stream in ascending present-row order. Missing, null
+and present-empty are distinct. Numbers, extras and vectors retain the
+IRB5 layout. Finish with the IRB6 sparse byte-column list, including a
+zero count when absent. Apply the IRB6 per-row limits and uniqueness
+checks. Reject trailing bytes.
+
+The reference writer uses IRB5 or IRB6 for fewer than eight rows. Otherwise
+it compares plain, fixed-width, constant, run and first-occurrence dictionary
+sizes before outer compression. It measures dictionary entries and all
+ordinal widths, and keeps the simpler encoding on ties. IDs in a single
+namespace are unique and skip the dictionary search. The
+[interoperability vector](spec/check.py) builds an independent page with
+mixed encodings, fixed-width IDs and sparse present-empty strings.
 
 ### 3.3 Optional catalogue
 

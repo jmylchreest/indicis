@@ -151,6 +151,41 @@ def bitmaps(root):
     assert (root / block["name"]).read_bytes() == expected
 
 
+def compact(root):
+    # Independent IRB7 vector. Single bucket, constant namespace and text,
+    # fixed-width IDs, a dictionary, a sparse present-empty field and runs.
+    ids = []
+    for i in range(10000):
+        key_bytes = f"{i:08}".encode()
+        if hashlib.sha256(pack("<Q", 1) + b"a" + key_bytes).digest()[0] & 31 == 0:
+            ids.append(key_bytes)
+            if len(ids) == 8:
+                break
+    run("db", "create", root, value={"version": 1, "records": []})
+    (root / "string-columns-v1").write_bytes(b"\x01")
+    labels = [b"function", b"variable"]
+    records = []
+    for i, key_bytes in enumerate(ids):
+        fields = dict(kind=labels[i % 2].decode(), path="abc" if i < 4 else "def")
+        if i % 2 == 0:
+            fields["optional"] = ""
+        records.append(dict(row, id=key_bytes.decode(), time=8-i, text="", fields=fields))
+    run("db", "commit", root, "1", value={"records": records})
+    manifest = json.loads((root / "commit-2").read_bytes()[32:])
+    block, = manifest["blocks"]["0"]
+    expanded = 8 * (12 + 1 + 8 + 8 + 4 + 8 + 8 + 4 + 3) + 4 * (8 + 8)
+    expected = (b"IRB7" + u32(8) + u32(expanded) +
+                b"\x02\x01a\x01\x08" + b"".join(ids) + b"\x02\x00" +
+                b"".join(pack("<q", n) for n in range(8, 0, -1)) + u32(0) * 3 +
+                u32(3) + blob(b"kind") + u32(8) +
+                b"\x04\x02\x08function\x08variable" + b"\x00\x01" * 4 +
+                blob(b"optional") + u32(4) + b"\x01\x55\x02\x00" +
+                blob(b"path") + u32(8) + b"\x03\x04\x03abc\x04\x03def" +
+                u32(0) * (2 + 8 + 1))
+    assert (root / block["name"]).read_bytes() == expected
+    assert run("db", "verify", root)["live"] == 8
+
+
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Assertions must be enabled")
@@ -158,4 +193,5 @@ if __name__ == "__main__":
         timeline(Path(directory) / "timeline")
         ranked(Path(directory) / "ranked")
         bitmaps(Path(directory) / "bitmaps")
+        compact(Path(directory) / "compact")
     print("Timeline and ranked vectors passed")

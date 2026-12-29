@@ -17,6 +17,28 @@ pub(in crate::engine::durable) fn rows(store: &FileStore) -> Result<usize, Error
     Ok(n)
 }
 
+const COLUMNS: &str = "string-columns-v1";
+pub(in crate::engine::durable) fn compact_columns(store: &FileStore) -> Result<bool, Error> {
+    if !store.contains(COLUMNS)? {
+        return Ok(false);
+    }
+    match store.get(COLUMNS)?.as_slice() {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// Opt in to IRB7 for future file-backed bucket and range writes.
+///
+/// Upgrade all readers and recovery tools before enabling it. Disabling
+/// does not rewrite existing blocks or change the outer compression codec.
+/// # Errors
+/// Rejects busy stores or filesystem failures.
+pub fn configure_compact_columns(path: impl AsRef<Path>, enabled: bool) -> Result<(), Error> {
+    persist(path.as_ref(), COLUMNS, &[u8::from(enabled)])
+}
+
 const PAGES: &str = "range-pages-v1";
 /// Local packing hints. Routing and record identities stay independent of clustering.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]

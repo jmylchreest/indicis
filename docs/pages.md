@@ -1,6 +1,6 @@
 # One-shot retrieval with IRB5
 
-Upgrade readers before writers. The reader accepts IRB2 through IRB5 and legacy JSON. Use `db verify DIR` on a trusted copy, then `db compact DIR HEAD` to rewrite the live generation. Keep the required decoders installed while older generations remain accessible.
+Upgrade readers before writers. The reader accepts IRB2 through IRB7 and legacy JSON. See [compact columns](embedded.md#compact-ranked-strings) for the optional IRB7 writer. Use `db verify DIR` on a trusted copy, then `db compact DIR HEAD` to rewrite the live generation. Keep the required decoders installed while older generations remain accessible.
 
 ## Layout
 

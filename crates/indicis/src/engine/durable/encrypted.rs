@@ -32,6 +32,9 @@ impl<S: Storage> Encrypted<S> {
     }
 }
 impl<S: Storage> Storage for Encrypted<S> {
+    fn compact_columns(&self) -> Result<bool, Error> {
+        self.inner.compact_columns()
+    }
     fn clear_cache(&self) {
         self.inner.clear_cache();
     }

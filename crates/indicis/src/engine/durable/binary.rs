@@ -1,5 +1,6 @@
-//! IRB6 extends IRB5 with sparse opaque byte columns after the vector rows.
+//! IRB7 adds adaptive string columns to the IRB5/6 ranked page layout.
 //! Numeric and string columns borrow the decompressed buffer during search.
+mod compact;
 use super::fragments::Fragments;
 use super::{Error, Map, Record, Zeroizing, gram};
 use std::io::Read;
@@ -11,6 +12,7 @@ enum Format {
     Irb4,
     Irb5,
     Irb6,
+    Irb7,
 }
 pub(super) const ROWS: usize = 4096;
 const PAGE: usize = 64;
@@ -95,26 +97,7 @@ fn dictionary<'a>(rows: impl Iterator<Item = &'a str>) -> Result<Zeroizing<Vec<u
     }
     Ok(data)
 }
-pub(in crate::engine) use super::super::estimated_size;
-pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if rows.is_empty() || rows.len() > ROWS {
-        return Err(Error::Limit);
-    }
-    let mut buf = Zeroizing::new(b"IRB5".to_vec());
-    let out = &mut *buf;
-    put(out, rows.len())?;
-    for r in rows {
-        string(out, &r.namespace)?;
-    }
-    for r in rows {
-        string(out, &r.id)?;
-    }
-    for r in rows {
-        string(out, &r.text)?;
-    }
-    for r in rows {
-        out.extend(r.time.to_le_bytes());
-    }
+fn accelerators(out: &mut Vec<u8>, rows: &[&Record]) -> Result<(), Error> {
     let lists = postings(rows.iter().map(|r| r.text.as_str()), rows.len());
     put(out, lists.len())?;
     for (key, mask) in lists {
@@ -128,6 +111,40 @@ pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
     let dict = dictionary(rows.iter().map(|r| r.text.as_str()))?;
     put(out, dict.len())?;
     out.extend_from_slice(&dict);
+    Ok(())
+}
+pub(in crate::engine) use super::super::estimated_size;
+pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    encode_columns(rows, false)
+}
+pub(super) fn encode_columns(rows: &[&Record], compact: bool) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if rows.is_empty() || rows.len() > ROWS {
+        return Err(Error::Limit);
+    }
+    let mut buf = Zeroizing::new(b"IRB5".to_vec());
+    let out = &mut *buf;
+    put(out, rows.len())?;
+    let compact = compact && rows.len() >= 8;
+    let mut remaining = super::LIMIT;
+    if compact {
+        out[..4].copy_from_slice(b"IRB7");
+        put(out, 0)?;
+        compact::write_core(out, rows, &mut remaining)?;
+    } else {
+        for r in rows {
+            string(out, &r.namespace)?;
+        }
+        for r in rows {
+            string(out, &r.id)?;
+        }
+        for r in rows {
+            string(out, &r.text)?;
+        }
+    }
+    for r in rows {
+        out.extend(r.time.to_le_bytes());
+    }
+    accelerators(out, rows)?;
     let mut fields = Map::<&str, Vec<(usize, &[u8])>>::new();
     let mut blobs = Map::<&str, Vec<(usize, &[u8])>>::new();
     let mut numbers = Map::<&str, Vec<(usize, i64)>>::new();
@@ -146,7 +163,17 @@ pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
             extras.push((i, *r));
         }
     }
-    sparse_bytes(out, fields)?;
+    if compact {
+        put(out, fields.len())?;
+        for (key, values) in fields {
+            string(out, key)?;
+            compact::presence(out, &values, rows.len())?;
+            compact::charge(&mut remaining, (key.len() + 8) * values.len())?;
+            compact::write(out, &values, &mut remaining, false)?;
+        }
+    } else {
+        sparse_bytes(out, fields)?;
+    }
     put(out, numbers.len())?;
     for (k, col) in numbers {
         string(out, k)?;
@@ -175,12 +202,29 @@ pub(super) fn encode(rows: &[&Record]) -> Result<Zeroizing<Vec<u8>>, Error> {
             }
         }
     }
-    if !blobs.is_empty() {
-        out[..4].copy_from_slice(b"IRB6");
+    if compact || !blobs.is_empty() {
+        if !compact {
+            out[..4].copy_from_slice(b"IRB6");
+        }
         sparse_bytes(out, blobs)?;
+    }
+    if compact {
+        let expanded = u32::try_from(super::LIMIT - remaining).map_err(|_| Error::Limit)?;
+        out[8..12].copy_from_slice(&expanded.to_le_bytes());
     }
     Ok(buf)
 }
+// Materialising a dictionary can cost much more than retaining its wire page.
+// The decoder verifies the declared charge as each reference is resolved.
+pub(super) fn materialised_size(bytes: &[u8]) -> Result<usize, Error> {
+    let Some(rest) = bytes.strip_prefix(b"IRB7") else {
+        return Ok(bytes.len());
+    };
+    let mut input = Input(rest);
+    input.size()?;
+    Ok(bytes.len().max(input.expanded()?))
+}
+
 #[derive(Clone, Copy)]
 struct Input<'a>(&'a [u8]);
 impl<'a> Input<'a> {
@@ -201,6 +245,49 @@ impl<'a> Input<'a> {
     fn text(&mut self) -> Result<&'a str, Error> {
         std::str::from_utf8(self.blob()?).map_err(|_| Error::Invalid)
     }
+    fn expanded(&mut self) -> Result<usize, Error> {
+        let n = self.size()?;
+        super::codec::check_size(n)?;
+        Ok(n)
+    }
+    fn core(&mut self, format: Format, count: usize) -> Result<(Vec<Row<'a>>, Strings), Error> {
+        let mut rows = Vec::with_capacity(count);
+        let mut strings = Strings::default();
+        let row = |ns| Row {
+            ns,
+            id: "",
+            text: "",
+            time: 0,
+        };
+        if format == Format::Irb7 {
+            strings.remaining = self.expanded()? as u64;
+            compact::charge(&mut strings.remaining, 12 * count)?;
+            strings.widths[0] = self.values(count, &mut strings.remaining, |_, value| {
+                rows.push(row(value));
+                Ok(())
+            })?;
+            strings.widths[1] = self.values(count, &mut strings.remaining, |i, value| {
+                rows[i].id = value;
+                Ok(())
+            })?;
+            strings.widths[2] = self.values(count, &mut strings.remaining, |i, value| {
+                rows[i].text = value;
+                Ok(())
+            })?;
+        } else {
+            for _ in 0..count {
+                rows.push(row(self.text()?));
+            }
+            for r in &mut rows {
+                r.id = self.text()?;
+            }
+            for r in &mut rows {
+                r.text = self.text()?;
+            }
+        }
+
+        Ok((rows, strings))
+    }
     fn integer(&mut self) -> Result<i64, Error> {
         Ok(i64::from_le_bytes(self.fixed()?))
     }
@@ -218,6 +305,8 @@ pub(super) struct Page<'a> {
     pub fragments: Fragments,
     pub ordered: bool,
     format: Format,
+    strings: Strings,
+    times: usize,
     terms: Option<&'a [u8]>,
     tail: Input<'a>,
 }
@@ -245,12 +334,19 @@ impl Columns<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Strings {
+    widths: [Option<usize>; 3],
+    remaining: u64,
+}
+
 /// Offsets are valid only for the same complete, verified backing buffer.
 pub(super) struct RowIndex {
     columns: Zeroizing<Box<[[u32; 3]]>>,
     times: usize,
     tail: usize,
     format: Format,
+    strings: Strings,
 }
 impl RowIndex {
     pub const fn extra(count: usize) -> usize {
@@ -266,13 +362,21 @@ impl RowIndex {
         let mut positions = Vec::new();
         let mut out = Vec::new();
         let input = |offset: usize| bytes.get(offset..).map(Input).ok_or(Error::Invalid);
+        let value = |offset: u32, column: usize| {
+            let mut s = input(offset as usize)?;
+            if self.format == Format::Irb7 {
+                s.compact_text(self.strings.widths[column])
+            } else {
+                s.text()
+            }
+        };
         for i in candidates {
             let [ns, id, text] = *self.columns.get(i).ok_or(Error::Invalid)?;
-            let pair = (input(ns as usize)?.text()?, input(id as usize)?.text()?);
+            let pair = (value(ns, 0)?, value(id, 1)?);
             if target.is_some_and(|key| pair != key) {
                 continue;
             }
-            let mut row = Record::new(pair.0, pair.1, input(text as usize)?.text()?);
+            let mut row = Record::new(pair.0, pair.1, value(text, 2)?);
             row.time = input(self.times + i * 8)?.integer()?;
             positions.push(i);
             out.push(row);
@@ -282,6 +386,7 @@ impl RowIndex {
                 input(self.tail)?,
                 self.columns.len(),
                 self.format,
+                self.strings.remaining,
                 &mut out,
                 |i| positions.binary_search(&i).ok(),
                 columns,
@@ -299,6 +404,7 @@ impl<'a> Page<'a> {
             b"IRB4" => Format::Irb4,
             b"IRB5" => Format::Irb5,
             b"IRB6" => Format::Irb6,
+            b"IRB7" => Format::Irb7,
             _ => return Err(Error::Invalid),
         };
         let ordered = format >= Format::Irb4;
@@ -306,21 +412,9 @@ impl<'a> Page<'a> {
         if !(1..=ROWS).contains(&count) || input.size()? != count {
             return Err(Error::Invalid);
         }
-        let mut rows = Vec::with_capacity(count);
-        for _ in 0..count {
-            rows.push(Row {
-                ns: input.text()?,
-                id: "",
-                text: "",
-                time: 0,
-            });
-        }
-        for r in &mut rows {
-            r.id = input.text()?;
-        }
-        for r in &mut rows {
-            r.text = input.text()?;
-        }
+        let (mut rows, strings) = input.core(format, count)?;
+        // A dictionary's last logical row need not be its last stored value.
+        let times = bytes.len() - input.0.len();
         for r in &mut rows {
             r.time = input.integer()?;
             if r.id.is_empty()
@@ -356,6 +450,8 @@ impl<'a> Page<'a> {
         }
         Ok(Self {
             rows,
+            strings,
+            times,
             lists,
             ordered,
             format,
@@ -373,23 +469,30 @@ impl<'a> Page<'a> {
         })
     }
     pub fn index(&self, bytes: &[u8]) -> Result<RowIndex, Error> {
-        let start = |s: &str| {
+        let start = |s: &str, col: usize| {
+            let prefix = if self.format != Format::Irb7 {
+                4
+            } else if self.strings.widths[col].is_some() {
+                0
+            } else {
+                compact::size(s.len())
+            };
             u32::try_from(
                 s.as_ptr()
                     .addr()
-                    .checked_sub(bytes.as_ptr().addr() + 4)
+                    .checked_sub(bytes.as_ptr().addr() + prefix)
                     .ok_or(Error::Invalid)?,
             )
             .map_err(|_| Error::Limit)
         };
         let mut columns = Vec::with_capacity(self.rows.len());
         for r in &self.rows {
-            columns.push([start(r.ns)?, start(r.id)?, start(r.text)?]);
+            columns.push([start(r.ns, 0)?, start(r.id, 1)?, start(r.text, 2)?]);
         }
-        let last = self.rows.last().ok_or(Error::Invalid)?.text;
         Ok(RowIndex {
             columns: Zeroizing::new(columns.into_boxed_slice()),
-            times: start(last)? as usize + 4 + last.len(),
+            times: self.times,
+            strings: self.strings,
             tail: bytes.len() - self.tail.0.len(),
             format: self.format,
         })
@@ -560,6 +663,9 @@ impl<'a> Page<'a> {
             }
             return Ok(());
         }
+        if self.strings.remaining != 0 {
+            return Err(Error::Invalid);
+        }
         let mut scratch = Zeroizing::new(Vec::new());
         for i in 0..self.rows.len() {
             let n = s.size()?;
@@ -592,8 +698,9 @@ impl<'a> Page<'a> {
                 }
             }
         }
-        if self.format == Format::Irb6 {
+        if self.format >= Format::Irb6 {
             Self::read_blobs(
+                self.format,
                 self.rows.len(),
                 Columns::Vector(field),
                 &mut s,
@@ -607,6 +714,7 @@ impl<'a> Page<'a> {
         Ok(())
     }
     fn read_blobs(
+        format: Format,
         count: usize,
         columns: Columns<'_>,
         s: &mut Input<'_>,
@@ -614,6 +722,9 @@ impl<'a> Page<'a> {
         index: impl Fn(usize) -> Option<usize>,
     ) -> Result<(), Error> {
         let fields = s.size()?;
+        if format == Format::Irb7 && fields == 0 {
+            return Ok(());
+        }
         if !(1..=count * 256).contains(&fields) {
             return Err(Error::Invalid);
         }
@@ -736,18 +847,31 @@ impl<'a> Page<'a> {
         index: impl Fn(usize) -> Option<usize>,
         columns: Columns<'_>,
     ) -> Result<(), Error> {
-        Self::decode_columns(self.tail, self.rows.len(), self.format, out, index, columns)
+        Self::decode_columns(
+            self.tail,
+            self.rows.len(),
+            self.format,
+            self.strings.remaining,
+            out,
+            index,
+            columns,
+        )
     }
     fn decode_columns(
         mut s: Input<'_>,
         count: usize,
         format: Format,
+        remaining: u64,
         out: &mut [Record],
         index: impl Fn(usize) -> Option<usize>,
         columns: Columns<'_>,
     ) -> Result<(), Error> {
         let modern = format >= Format::Irb3;
         for numeric in [false, true] {
+            if format == Format::Irb7 && !numeric {
+                s.fields(count, remaining, out, &index, columns)?;
+                continue;
+            }
             for _ in 0..s.size()? {
                 let k = s.text()?;
                 if k.len() > 256 {
@@ -805,8 +929,8 @@ impl<'a> Page<'a> {
         if modern {
             Self::read_vectors(count, |k| columns.needed(k), &mut s, out, &index)?;
         }
-        if format == Format::Irb6 {
-            Self::read_blobs(count, columns, &mut s, out, index)?;
+        if format >= Format::Irb6 {
+            Self::read_blobs(format, count, columns, &mut s, out, index)?;
             for row in out {
                 row.validate_arrays()?;
             }
@@ -850,6 +974,112 @@ mod tests {
         assert_eq!(full[0].fields["payload"], r.fields["payload"]);
         assert_eq!(full[0].vectors, r.vectors);
     }
+    #[test]
+    fn adaptive_wire_round_trip_and_row_offsets() -> Result<(), Error> {
+        let mut rows = Vec::new();
+        for i in 0..257 {
+            let mut r = Record::new(
+                "ns",
+                format!("A{i:025}"),
+                if i % 2 == 0 {
+                    "café repeated"
+                } else {
+                    "other β"
+                },
+            );
+            r.time = 500 - i;
+            if i % 3 != 0 {
+                r.fields.insert(
+                    "optional".into(),
+                    if i % 2 == 0 {
+                        String::new()
+                    } else {
+                        "ok".into()
+                    },
+                );
+            }
+            if i == 256 {
+                r.blobs.insert("bin".into(), vec![0xff, 0]);
+                r.fields.insert("rare".into(), "last".into());
+            }
+            rows.push(r);
+        }
+        let refs = rows.iter().collect::<Vec<_>>();
+        let legacy = encode(&refs)?;
+        let data = encode_columns(&refs, true)?;
+        assert_eq!(&data[..4], b"IRB7");
+        assert!(data.len() < legacy.len());
+        let page = Page::open(&data, rows.len())?;
+        let expected = serde_json::to_value(&rows).expect("expected");
+        assert_eq!(
+            serde_json::to_value(page.records()?).expect("actual"),
+            expected
+        );
+        let index = page.index(&data)?;
+        for i in [0, 1, 127, 255, 256] {
+            let selected = index.selected(
+                &data,
+                std::iter::once(i),
+                Some(("ns", &rows[i].id)),
+                Columns::All,
+            )?;
+            assert_eq!(
+                serde_json::to_value(&selected[0]).expect("selected"),
+                expected[i]
+            );
+        }
+        let mut terms = Vec::new();
+        page.visit_terms(|s, i| {
+            terms.push((i, s.to_owned()));
+            Ok(())
+        })?;
+        assert!(terms.contains(&(256, "café".into())));
+        assert!(terms.contains(&(255, "β".into())));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_lengths_and_derived_offsets_are_checked() -> Result<(), Error> {
+        let rows: Vec<_> = (0..16)
+            .map(|i| {
+                let mut r = Record::new("a", format!("{i:03}"), "αβ");
+                if i % 2 == 0 {
+                    r.fields.insert("key".to_owned(), "some".repeat(100));
+                }
+                r
+            })
+            .collect();
+        let refs: Vec<_> = rows.iter().collect();
+        let mut bytes = encode_columns(&refs, true)?;
+        let page = Page::open(&bytes, rows.len())?;
+        assert!(materialised_size(&bytes)? > bytes.len());
+        let dict = page.terms.expect("dictionary");
+        let at = dict.as_ptr().addr() - bytes.as_ptr().addr();
+        for n in 0..bytes.len() {
+            assert!(
+                Page::open(&bytes[..n], rows.len())
+                    .and_then(|p| p.records())
+                    .is_err(),
+                "{n}"
+            );
+        }
+        let expanded = u32::try_from(materialised_size(&bytes)?).expect("size");
+        for n in [0, expanded - 1, expanded + 1, u32::MAX] {
+            bytes[8..12].copy_from_slice(&n.to_le_bytes());
+            assert!(
+                Page::open(&bytes, rows.len())
+                    .and_then(|p| p.records())
+                    .is_err()
+            );
+        }
+        bytes[8..12].copy_from_slice(&expanded.to_le_bytes());
+        bytes[at] = 1;
+        let broken = Page::open(&bytes, rows.len())?;
+        assert!(broken.visit_terms(|_, _| Ok(())).is_err());
+        assert!(broken.records().is_err());
+        Ok(())
+    }
+
     #[test]
     fn irb6_wire_vector_and_irb5_compatibility() -> Result<(), Error> {
         let mut row = Record::new("n", "a", "");

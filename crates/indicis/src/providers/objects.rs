@@ -87,6 +87,9 @@ impl<S: Storage, C: Cache, B: Codec> Objects<S, C, B> {
     }
 }
 impl<S: Storage, C: Cache, B: Codec> Storage for Objects<S, C, B> {
+    fn compact_columns(&self) -> Result<bool, Error> {
+        self.inner.compact_columns()
+    }
     fn clear_cache(&self) {
         self.cache.clear();
         self.inner.clear_cache();
