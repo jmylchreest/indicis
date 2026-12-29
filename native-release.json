@@ -1,14 +1,21 @@
 {
   "origin": "github.com/jmylchreest/indicis-go",
-  "version": "v0.3.0-rc.6",
-  "engineRevision": "b3458257d8db87ad49c5d3bbc6310ec172e2d3e8",
+  "version": "v0.3.0",
+  "engineRevision": "b5e69a5f50598b620c0f85c568cdcafa38bcdb12",
   "rust": "1.97.1",
   "zig": "0.17.1",
   "platforms": {
-    "darwin_amd64": "61de0da5e122a27d14fa5a97a561c15ef88b4ed505e97703fa3acc6a715e8559",
-    "darwin_arm64": "bfdc922b1bde7f4d0ab20bb409f8e2917cdfcad420e482c3853dd777bd2788b6",
-    "linux_amd64": "178b265e3b50af17bdbb5856fffb1fcd9393d2ab619616d7ca452c20b21ede2f",
-    "linux_arm64": "426282e474534d1b25b0bc0cd53683eb9d3925b98d478562562dc633b081630b",
-    "windows_amd64": "d06c5e38811615bde9639920391b4706eaf24c6a1e18faaf54cab0b1e40f8b25"
+    "darwin_amd64": "79eb94286139c1d293601f0e441b348a478bc924deeddcde0c408616a19d69fc",
+    "darwin_arm64": "d278f851aca74c671577df0b53c7a9f583bedbbddcf6b144fcc8b7e5fd5fc8b4",
+    "linux_amd64": "311bb2a909970be7e5acb887003e2de57ca1a960cd79fd1462edb6cb4e28d12e",
+    "linux_arm64": "39750b4d040d4e53da342402439fb5e3c8581d19edf064996509f8f5ef25b9da",
+    "windows_amd64": "574cec52c27eabe260f8c22efe082dafb5be00d7778bb1c125acc3193a66f998"
+  },
+  "ranked": {
+    "darwin_amd64": "da4e1824c1cb935fd20ae2a9a9eba8607a3fa5b0b57f3d2f91b2c3142c28c788",
+    "darwin_arm64": "202d334f94e98b61bb9598e4839f8d32e89570b76d794860f4af79a1f4a70ea4",
+    "linux_amd64": "6403da42b03e98f546a3c8056be534aba158264fbab45abd3f67b8f9de32f12f",
+    "linux_arm64": "23ea79fa1da96d182facf7cf75b5968a61b1156df87aa3e1139a41845754517c",
+    "windows_amd64": "973d361ab8732fd1d8c446b20c9b74200ccf92d019aa4ed1360168d36da94a62"
   }
 }
