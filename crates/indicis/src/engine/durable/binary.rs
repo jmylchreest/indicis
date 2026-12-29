@@ -245,6 +245,52 @@ impl<'a> Input<'a> {
     fn text(&mut self) -> Result<&'a str, Error> {
         std::str::from_utf8(self.blob()?).map_err(|_| Error::Invalid)
     }
+    // Check wire order before projection or map insertion can hide a duplicate.
+    // Legacy numeric and vector columns were accepted in arbitrary order.
+    fn attribute_name(
+        &mut self,
+        ordered: bool,
+        previous: &mut Option<&'a str>,
+    ) -> Result<&'a str, Error> {
+        let key = self.text()?;
+        if ordered {
+            if !(1..=256).contains(&key.len())
+                || matches!(key, "time" | "text")
+                || previous.replace(key).is_some_and(|p| p >= key)
+            {
+                return Err(Error::Invalid);
+            }
+        } else if key.len() > 256 {
+            return Err(Error::Limit);
+        }
+        Ok(key)
+    }
+    fn sparse_row(
+        &mut self,
+        count: usize,
+        ordered: bool,
+        previous: &mut Option<usize>,
+    ) -> Result<usize, Error> {
+        let i = self.size()?;
+        if i >= count || (ordered && previous.replace(i).is_some_and(|p| p >= i)) {
+            return Err(Error::Invalid);
+        }
+        Ok(i)
+    }
+    fn vector(
+        &mut self,
+        format: Format,
+        previous: &mut Option<&'a str>,
+    ) -> Result<(&'a str, &'a [u8]), Error> {
+        let key = self.attribute_name(format == Format::Irb7, previous)?;
+        let len = self.size()?;
+        if !(1..=16384).contains(&len) {
+            return Err(Error::Limit);
+        }
+        let (raw, rest) = self.0.split_at_checked(len * 4).ok_or(Error::Invalid)?;
+        self.0 = rest;
+        Ok((key, raw))
+    }
     fn expanded(&mut self) -> Result<usize, Error> {
         let n = self.size()?;
         super::codec::check_size(n)?;
@@ -673,14 +719,9 @@ impl<'a> Page<'a> {
                 return Err(Error::Limit);
             }
             let mut found = false;
+            let mut previous = None;
             for _ in 0..n {
-                let k = s.text()?;
-                let len = s.size()?;
-                if !(1..=16384).contains(&len) || k.len() > 256 {
-                    return Err(Error::Limit);
-                }
-                let (raw, rest) = s.0.split_at_checked(len * 4).ok_or(Error::Invalid)?;
-                s.0 = rest;
+                let (k, raw) = s.vector(self.format, &mut previous)?;
                 if k == field {
                     if found {
                         return Err(Error::Invalid);
@@ -731,16 +772,11 @@ impl<'a> Page<'a> {
         let mut sizes = vec![0usize; count];
         let mut last_key = None;
         for _ in 0..fields {
-            let key = s.text()?;
+            let key = s.attribute_name(true, &mut last_key)?;
             let entries = s.size()?;
-            if !(1..=256).contains(&key.len())
-                || matches!(key, "time" | "text")
-                || last_key.is_some_and(|previous| previous >= key)
-                || !(1..=count).contains(&entries)
-            {
+            if !(1..=count).contains(&entries) {
                 return Err(Error::Invalid);
             }
-            last_key = Some(key);
             let (keep, copy) = match columns {
                 Columns::All => (true, true),
                 Columns::Projection(q) => (true, q.select.contains(key)),
@@ -749,11 +785,7 @@ impl<'a> Page<'a> {
             };
             let mut previous = None;
             for _ in 0..entries {
-                let i = s.size()?;
-                if i >= count || previous.is_some_and(|n| n >= i) {
-                    return Err(Error::Invalid);
-                }
-                previous = Some(i);
+                let i = s.sparse_row(count, true, &mut previous)?;
                 let bytes = s.blob()?;
                 sizes[i] += bytes.len();
                 if sizes[i] > 1 << 20 {
@@ -777,6 +809,7 @@ impl<'a> Page<'a> {
         Ok(())
     }
     fn read_vectors(
+        format: Format,
         count: usize,
         needed: impl Fn(&str) -> bool,
         s: &mut Input<'_>,
@@ -788,14 +821,9 @@ impl<'a> Page<'a> {
             if n > 256 {
                 return Err(Error::Limit);
             }
+            let mut previous = None;
             for _ in 0..n {
-                let k = s.text()?;
-                let len = s.size()?;
-                if !(1..=16384).contains(&len) || k.len() > 256 {
-                    return Err(Error::Limit);
-                }
-                let (values, rest) = s.0.split_at_checked(len * 4).ok_or(Error::Invalid)?;
-                s.0 = rest;
+                let (k, values) = s.vector(format, &mut previous)?;
                 let Some(target) = index(i).filter(|_| needed(k)) else {
                     continue;
                 };
@@ -872,17 +900,14 @@ impl<'a> Page<'a> {
                 s.fields(count, remaining, out, &index, columns)?;
                 continue;
             }
+            let ordered = format == Format::Irb7;
+            let mut last_key = None;
             for _ in 0..s.size()? {
-                let k = s.text()?;
-                if k.len() > 256 {
-                    return Err(Error::Limit);
-                }
+                let k = s.attribute_name(ordered, &mut last_key)?;
                 let keep = columns.needed(k);
+                let mut previous = None;
                 for _ in 0..s.size()? {
-                    let i = s.size()?;
-                    if i >= count {
-                        return Err(Error::Invalid);
-                    }
+                    let i = s.sparse_row(count, ordered, &mut previous)?;
                     let Some(target) = index(i).filter(|_| keep) else {
                         if numeric {
                             s.integer()?;
@@ -905,14 +930,7 @@ impl<'a> Page<'a> {
         }
         let mut prev = None;
         for _ in 0..s.size()? {
-            let i = s.size()?;
-            if prev.is_some_and(|n| i <= n) {
-                return Err(Error::Invalid);
-            }
-            prev = Some(i);
-            if i >= count {
-                return Err(Error::Invalid);
-            }
+            let i = s.sparse_row(count, true, &mut prev)?;
             let Some(target) = index(i) else {
                 s.blob()?;
                 continue;
@@ -927,7 +945,7 @@ impl<'a> Page<'a> {
             }
         }
         if modern {
-            Self::read_vectors(count, |k| columns.needed(k), &mut s, out, &index)?;
+            Self::read_vectors(format, count, |k| columns.needed(k), &mut s, out, &index)?;
         }
         if format >= Format::Irb6 {
             Self::read_blobs(format, count, columns, &mut s, out, index)?;
@@ -1077,6 +1095,62 @@ mod tests {
         let broken = Page::open(&bytes, rows.len())?;
         assert!(broken.visit_terms(|_, _| Ok(())).is_err());
         assert!(broken.records().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn irb7_checks_wire_order_even_for_unselected_columns() -> Result<(), Error> {
+        let rows: Vec<_> = (0..8)
+            .map(|i| Record::new("n", i.to_string(), ""))
+            .collect();
+        let refs: Vec<_> = rows.iter().collect();
+        for compact in [false, true] {
+            let mut data = encode_columns(&refs, compact)?;
+            let prefix = data.len() - Page::open(&data, rows.len())?.tail.0.len();
+            let mut check = |numbers: &[(&str, &[usize])],
+                             vectors: &[&str],
+                             ordered: bool|
+             -> Result<(), Error> {
+                data.truncate(prefix);
+                put(&mut data, 0)?;
+                put(&mut data, numbers.len())?;
+                for &(key, entries) in numbers {
+                    string(&mut data, key)?;
+                    put(&mut data, entries.len())?;
+                    for &i in entries {
+                        put(&mut data, i)?;
+                        data.extend(1_i64.to_le_bytes());
+                    }
+                }
+                put(&mut data, 0)?;
+                for i in 0..rows.len() {
+                    let keys = if i == 0 { vectors } else { &[] };
+                    put(&mut data, keys.len())?;
+                    for key in keys {
+                        string(&mut data, key)?;
+                        put(&mut data, 1)?;
+                        data.extend(1_f32.to_le_bytes());
+                    }
+                }
+                if compact {
+                    put(&mut data, 0)?;
+                }
+                let page = Page::open(&data, rows.len())?;
+                let expected = if compact && !ordered {
+                    Err(Error::Invalid)
+                } else {
+                    Ok(())
+                };
+                assert_eq!(page.records().map(drop), expected);
+                assert_eq!(page.column("unused", |_, _| Ok(())), expected);
+                Ok(())
+            };
+            check(&[("a", &[0, 1]), ("b", &[1])], &["c", "d"], true)?;
+            check(&[("a", &[1, 0])], &[], false)?;
+            check(&[("b", &[0]), ("a", &[1])], &[], false)?;
+            check(&[("a", &[0]), ("a", &[1])], &[], false)?;
+            check(&[], &["d", "c"], false)?;
+        }
         Ok(())
     }
 

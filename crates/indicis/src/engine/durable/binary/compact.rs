@@ -201,14 +201,7 @@ impl<'a> Input<'a> {
             return Err(Error::Invalid);
         }
         for _ in 0..fields {
-            let k = self.text()?;
-            if !(1..=256).contains(&k.len())
-                || matches!(k, "time" | "text")
-                || previous.is_some_and(|p| p >= k)
-            {
-                return Err(Error::Invalid);
-            }
-            previous = Some(k);
+            let k = self.attribute_name(true, &mut previous)?;
             let n = self.size()?;
             self.presence(n, count, &mut positions)?;
             let keep = columns.needed(k);
