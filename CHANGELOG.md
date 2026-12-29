@@ -11,6 +11,8 @@
 
 ### Changed
 
+- The Go SDK pins all five `v0.3.0-rc.4` native modules. Applications can use portable storage and `LookupStrings` without a workspace override.
+
 - Stream imports write length-delimited scratch records and merge up to 16 runs at once. Resident and durable imports retain last-write-wins semantics (#225).
 
 - Paged searches retain more sparse candidates across alternating queries. A single broad scan can no longer immediately replace a cached subset with a full page (#227).

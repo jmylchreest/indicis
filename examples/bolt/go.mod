@@ -9,11 +9,11 @@ require (
 
 require (
 	github.com/ebitengine/purego v0.10.2 // indirect
-	github.com/jmylchreest/indicis-go/lib/darwin_amd64 v0.3.0-rc.3 // indirect
-	github.com/jmylchreest/indicis-go/lib/darwin_arm64 v0.3.0-rc.3 // indirect
-	github.com/jmylchreest/indicis-go/lib/linux_amd64 v0.3.0-rc.3 // indirect
-	github.com/jmylchreest/indicis-go/lib/linux_arm64 v0.3.0-rc.3 // indirect
-	github.com/jmylchreest/indicis-go/lib/windows_amd64 v0.3.0-rc.3 // indirect
+	github.com/jmylchreest/indicis-go/lib/darwin_amd64 v0.3.0-rc.4 // indirect
+	github.com/jmylchreest/indicis-go/lib/darwin_arm64 v0.3.0-rc.4 // indirect
+	github.com/jmylchreest/indicis-go/lib/linux_amd64 v0.3.0-rc.4 // indirect
+	github.com/jmylchreest/indicis-go/lib/linux_arm64 v0.3.0-rc.4 // indirect
+	github.com/jmylchreest/indicis-go/lib/windows_amd64 v0.3.0-rc.4 // indirect
 	golang.org/x/sys v0.45.0 // indirect
 )
 
