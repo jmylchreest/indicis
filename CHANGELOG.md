@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+## 0.3.0-rc.7
+
 ### Added
+
+- Go `SearchWithTimings` and `LookupBytesWithTimings` separate [reader wait and execution times](docs/reader-timings.md) and return the pinned generation and counters from the same call. Rust readers expose per-batch projection diagnostics. [#239](https://github.com/jmylchreest/indicis/issues/239)
 
 - Rust `configure_compact_columns` and Go `ConfigureCompactColumns` enable [block-local IRB7 string compression](docs/embedded.md#compact-ranked-strings). Upgrade readers and recovery tools before opting in. Existing stores retain their write format by default. [#234](https://github.com/jmylchreest/indicis/issues/234) and [#235](https://github.com/jmylchreest/indicis/issues/235)
 - Go applications can select raw, LZ4 or gzip writes with a compatible native build. [Release tooling](docs/go-platforms.md#choose-ranked-codecs-in-a-go-application) now stages optional ranked-codec modules alongside the minimal modules. [#236](https://github.com/jmylchreest/indicis/issues/236)
@@ -10,11 +14,17 @@
 
 ### Fixed
 
+- Forced compaction converts directory codecs even when the primary blocks already use the requested codec. The object adapter preserves reader leases during collection.
 - Resident refresh rechecks immutable blocks when their bucket changes. Detached bucket compaction honours local row limits and column settings.
 
 ### Changed
 
-- Reopened durable search writers cache key fingerprints for unchanged blocks within the existing budget. Later edits can skip a read when the block stays in the same bucket and none of its keys match the edits.
+- Incremental journalled v4 writers remember [fixed-row block boundaries](docs/range-reuse.md) during a lease so repeated scattered edits can skip decoding unchanged blocks. Rust and Go `GroupStats` expose visits, fetches, bytes and skips. [#238](https://github.com/jmylchreest/indicis/issues/238)
+- Reopened durable search writers cache key fingerprints for unchanged blocks within the existing budget. Later edits can skip a read when the block stays in the same bucket and none of its keys match the edits. [#232](https://github.com/jmylchreest/indicis/issues/232)
+
+### Migration
+
+- Use a matching RC7 native build for the new Go operations and counters. Update exhaustive Rust patterns and unkeyed Go literals for `GroupStats`. Upgrade all readers before enabling compact columns or a new write codec.
 
 ## 0.3.0-rc.6
 

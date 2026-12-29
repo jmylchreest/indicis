@@ -11,6 +11,8 @@ Start with [a search in memory](../README.md#try-it). The [architecture guide](d
 - [Ranked search](ranked.md) covers field permissions, highlighting, scoring and pagination.
 - [Index-only fields](index-only.md) explains when exact search needs original values.
 - [Embedded storage](embedded.md) covers commits, snapshots, encryption and Go bindings.
+- [Reader timings](reader-timings.md) separates time spent waiting for a reader from search and byte projection.
+- [Range reuse](range-reuse.md) measures checkpoint work for scattered and grouped edits.
 - [Snapshot and partition contracts](storage-contracts.md) describe the planned storage interfaces and migration rules.
 - [Residency architecture](residency-architecture.md) maps retrieval, storage, residency and mutability capabilities across SDKs.
 - [Providers](extraction.md#rust-providers) shows how to plug in application code.
