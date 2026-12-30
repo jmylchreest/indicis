@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.3.1] - 2026-12-30
+
+### Fixed
+
+- Paged weighted searches can reuse [existing postings](docs/weighted-pages.md#mixed-literal-and-analysed-fields) for literal text alongside fields such as `simple-1`. Selective identifiers and eligible typos avoid a full scan while preserving exact verification, ranking and pagination. No index rebuild is needed. [#246](https://github.com/jmylchreest/indicis/issues/246)
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

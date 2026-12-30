@@ -1346,7 +1346,7 @@ impl<S: Storage> Database<S> {
                             live.insert(name.to_owned());
                             self.store.get(name)
                         },
-                        |_| {},
+                        |_| true,
                     )?;
                 }
                 live.insert(entry.name);

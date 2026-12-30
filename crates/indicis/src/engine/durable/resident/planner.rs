@@ -795,41 +795,6 @@ impl Resident {
     }
 }
 
-// The verifier allows at most two scalar edits to a token prefix. At
-// least one of three disjoint triples therefore survives. A short spelling
-// makes its entire alternative optional. Never drop just that spelling.
-fn restrictions<'a>(plan: &'a Plan, q: &Request) -> Vec<Vec<Vec<&'a str>>> {
-    let mut groups = plan.restrictions();
-    if q.fuzzy {
-        for group in &mut groups {
-            for choices in group.iter_mut() {
-                let mut grams = Vec::new();
-                for word in choices.iter() {
-                    let mut chars = word.char_indices();
-                    let mut start = 0;
-                    for _ in 0..3 {
-                        let Some((offset, ch)) = chars.nth(2) else {
-                            grams.clear();
-                            break;
-                        };
-                        let end = offset + ch.len_utf8();
-                        grams.push(&word[start..end]);
-                        start = end;
-                    }
-                    if grams.is_empty() {
-                        break;
-                    }
-                }
-                grams.sort_unstable();
-                grams.dedup();
-                *choices = grams;
-            }
-            group.retain(|choices| !choices.is_empty());
-        }
-    }
-    groups
-}
-
 fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -851,7 +816,7 @@ impl Resident {
             chunks_reused: self.acceleration.reused,
             ..Diagnostics::default()
         };
-        let groups = restrictions(&plan, q);
+        let groups = plan.restrictions(q.fuzzy);
         let engines = self.resolve(q, selection, &plan, &groups, Some(&mut diagnostics))?;
         for (index, part) in self.parts.iter().enumerate() {
             ChunkPlan::new(
@@ -1105,7 +1070,7 @@ impl Resident {
         cancel: &impl Fn() -> bool,
     ) -> Result<Results, Error> {
         let groups = if self.acceleration.lexical() {
-            restrictions(plan, q)
+            plan.restrictions(q.fuzzy)
         } else {
             Vec::new()
         };

@@ -1080,45 +1080,14 @@ impl<S: Storage> PagedReader<S> {
             matches.left = matches.left.checked_sub(bytes).ok_or(Error::Limit)?;
             matches.frequencies = Some(crate::external::Sort::bounded(dir, bytes));
         }
-        let weighted = w.fields.len() != 1 || !w.fields.contains_key("text");
-        let use_postings = (is_direct
-            || (weighted
-                && terms.iter().any(|s| s.len() >= 3)
-                && w.policy
-                    .as_ref()
-                    .is_none_or(|p| p.values().all(|f| f.analyser.is_none()))))
-            && !q.subsequence
-            && !q.syntax
-            && q.vector.is_none()
-            && q.analyser.is_none()
-            && !terms.is_empty()
-            && (self.db.head.version == 4 || !self.db.head.postings.is_empty());
+        let posting = if selection.is_some() && self.db.head.version >= 2 {
+            Err("secondary")
+        } else {
+            let available = self.db.head.version == 4 || !self.db.head.postings.is_empty();
+            PostingQuery::plan(q, w, &plan, &terms, is_direct, available)
+        };
         if let Some(d) = &mut diagnostics {
-            d.fallback = if use_postings {
-                None
-            } else if q.subsequence {
-                Some("subsequence")
-            } else if q.syntax {
-                Some("syntax")
-            } else if q.vector.is_some() {
-                Some("vector")
-            } else if q.analyser.is_some() {
-                Some("analyser")
-            } else if terms.is_empty() {
-                Some("empty")
-            } else if weighted && !terms.iter().any(|s| s.len() >= 3) {
-                Some("short_terms")
-            } else if weighted
-                && w.policy
-                    .as_ref()
-                    .is_some_and(|p| p.values().any(|f| f.analyser.is_some()))
-            {
-                Some("field_analyser")
-            } else if !is_direct && !weighted {
-                Some("unsupported_fields")
-            } else {
-                Some("unpublished")
-            };
+            d.fallback = posting.as_ref().err().copied();
         }
         if self.db.head.version >= 2 {
             // Stream one bucket directory node/leaf at a time, consulting optional
@@ -1151,15 +1120,14 @@ impl<S: Storage> PagedReader<S> {
                 }
                 let candidates = if let Some(selected) = &selection {
                     Some(selected.docs.get(&leaf.id).ok_or(Error::Invalid)?.clone())
-                } else if use_postings {
+                } else if let Ok(query) = &posting {
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
                         &mut self.posting_cache,
                         leaf.posting.as_ref(),
                         diagnostics.as_deref_mut(),
-                        weighted,
-                        &terms,
+                        query,
                     )?
                 } else {
                     None
@@ -1236,15 +1204,14 @@ impl<S: Storage> PagedReader<S> {
             }
         } else {
             for (&slot, blocks) in &self.db.head.blocks {
-                let candidates = if use_postings {
+                let candidates = if let Ok(query) = &posting {
                     bucket_candidates(
                         &self.db.store,
                         &mut self.pages,
                         &mut self.posting_cache,
                         self.db.head.postings.get(&slot),
                         diagnostics.as_deref_mut(),
-                        weighted,
-                        &terms,
+                        query,
                     )?
                 } else {
                     None
@@ -1327,14 +1294,80 @@ impl<S: Storage> PagedReader<S> {
     }
 }
 
+enum PostingQuery<'a> {
+    Primary(&'a [&'a str]),
+    Weighted(&'a [&'a str]),
+    Folded(weighted::Folded),
+}
+
+impl<'a> PostingQuery<'a> {
+    fn plan(
+        q: &Request,
+        w: &crate::Weights,
+        plan: &crate::engine::query::Plan,
+        terms: &'a [&'a str],
+        direct: bool,
+        available: bool,
+    ) -> Result<Self, &'static str> {
+        if q.subsequence {
+            return Err("subsequence");
+        }
+        if q.syntax {
+            return Err("syntax");
+        }
+        if q.vector.is_some() {
+            return Err("vector");
+        }
+        if q.analyser.is_some() {
+            return Err("analyser");
+        }
+        if terms.is_empty() {
+            return Err("empty");
+        }
+        if w.fields.len() == 1 && w.fields.contains_key("text") {
+            if !direct {
+                return Err("unsupported_fields");
+            }
+        } else if !terms.iter().any(|s| s.len() >= 3) {
+            return Err("short_terms");
+        }
+        if !available {
+            return Err("unpublished");
+        }
+        if direct {
+            return Ok(Self::Primary(terms));
+        }
+        let mut analysed = false;
+        if let Some(policy) = &w.policy {
+            for (name, field) in policy {
+                if let Some(analyser) = field.analyser
+                    && w.fields.get(name).is_some_and(|weight| *weight > 0.)
+                {
+                    // NFC and expanding folds can change even an ASCII
+                    // prefix. Raw byte postings cannot certify coverage.
+                    if analyser.unicode17() {
+                        return Err("field_analyser");
+                    }
+                    analysed = true;
+                }
+            }
+        }
+        if analysed {
+            return weighted::Folded::new(plan, q.fuzzy)
+                .map(Self::Folded)
+                .ok_or("field_analyser");
+        }
+        Ok(Self::Weighted(terms))
+    }
+}
+
 fn bucket_candidates(
     store: &impl Storage,
     pages: &mut Pages,
     cache: &mut Map<String, RetainedPosting>,
     entry: Option<&super::super::postings::PostingEntry>,
     mut diagnostics: Option<&mut PagedDiagnostics>,
-    weighted: bool,
-    terms: &[&str],
+    query: &PostingQuery<'_>,
 ) -> Result<Option<Vec<u32>>, Error> {
     let Some(entry) = entry else {
         return Ok(None);
@@ -1348,13 +1381,13 @@ fn bucket_candidates(
         if let Some(d) = &mut diagnostics {
             d.posting_reads += 1;
         }
-        let loaded = Arc::new(if weighted {
+        let loaded = Arc::new(if matches!(query, PostingQuery::Primary(_)) {
+            CachedPosting::Primary(super::super::postings::read(store, entry)?)
+        } else {
             let Some(segment) = weighted::Segment::read(store, entry)? else {
                 return Ok(None);
             };
             CachedPosting::Weighted(segment)
-        } else {
-            CachedPosting::Primary(super::super::postings::read(store, entry)?)
         });
         let est = loaded.approx_bytes();
         let used = pages.stats.used.saturating_add(pages.dir_bytes);
@@ -1380,22 +1413,27 @@ fn bucket_candidates(
         }
         loaded
     };
-    let seg = match seg.as_ref() {
-        CachedPosting::Weighted(s) => {
-            let mut reads = 0;
-            let result = s.intersect(store, terms, pages.options.workspace, &mut reads)?;
-            if let Some(d) = diagnostics {
-                d.posting_reads += reads;
-            }
-            return Ok(result);
+    let mut reads = 0;
+    let result = match (seg.as_ref(), query) {
+        (CachedPosting::Weighted(s), PostingQuery::Weighted(terms)) => {
+            s.intersect(store, terms, pages.options.workspace, &mut reads)?
         }
-        CachedPosting::Primary(s) => s,
+        (CachedPosting::Weighted(s), PostingQuery::Folded(probes)) => {
+            s.folded_candidates(store, probes, pages.options.workspace, &mut reads)?
+        }
+        (CachedPosting::Primary(s), PostingQuery::Primary(terms)) => {
+            let mut stats = super::super::postings::PostingStats::default();
+            if let Some(docs) = s.intersect_trigram_and(terms, &mut stats)? {
+                return Ok(Some(docs));
+            }
+            return Ok(Some(s.intersect_substring_and(terms, &mut stats)?));
+        }
+        _ => return Ok(None),
     };
-    let mut stats = super::super::postings::PostingStats::default();
-    if let Some(docs) = seg.intersect_trigram_and(terms, &mut stats)? {
-        return Ok(Some(docs));
+    if let Some(d) = diagnostics {
+        d.posting_reads += reads;
     }
-    Ok(Some(seg.intersect_substring_and(terms, &mut stats)?))
+    Ok(result)
 }
 
 fn child_tree_maybe_matches(

@@ -170,9 +170,9 @@ impl Segment {
 
     pub(in crate::engine::durable) fn visit_runs(
         &self,
-        gram: Option<&[u8]>,
+        grams: Option<&[[u8; 3]]>,
         mut read: impl FnMut(&str) -> Result<Zeroizing<Vec<u8>>, Error>,
-        mut hit: impl FnMut(u32),
+        mut hit: impl FnMut(u32) -> bool,
     ) -> Result<(), Error> {
         if !self.runs() {
             return Ok(());
@@ -190,8 +190,14 @@ impl Segment {
                     return Err(Error::Invalid);
                 }
                 previous = base;
-                if gram.is_some_and(|g| g < lo || g > hi) {
-                    continue;
+                // Each page starts a fresh merge with the sorted alternatives.
+                // A single gram can span pages and a new run can restart at a lower key.
+                let mut wanted = grams.unwrap_or_default();
+                if grams.is_some() {
+                    wanted = &wanted[wanted.partition_point(|g| g.as_slice() < lo)..];
+                    if wanted.first().is_none_or(|g| g.as_slice() > hi) {
+                        continue;
+                    }
                 }
                 let page = self.page(&entry[10..], &mut read)?;
                 let (pairs, tail) = page.as_chunks::<PAIR>();
@@ -210,8 +216,14 @@ impl Segment {
                         return Err(Error::Invalid);
                     }
                     last = Some(pair);
-                    if gram == Some(&pair[..3]) {
-                        hit(doc);
+                    let key = &pair[..3];
+                    while let Some((first, rest)) = wanted.split_first()
+                        && first.as_slice() < key
+                    {
+                        wanted = rest;
+                    }
+                    if wanted.first().is_some_and(|g| g.as_slice() == key) && !hit(doc) {
+                        return Ok(());
                     }
                 }
             }
@@ -222,38 +234,58 @@ impl Segment {
     pub(super) fn candidates(
         &self,
         store: &impl Storage,
-        terms: &[&str],
+        grams: &[[u8; 3]],
         workspace: usize,
         reads: &mut usize,
     ) -> Result<Option<Vec<u32>>, Error> {
-        // One necessary gram bounds object reads. Exact verification checks
-        // all remaining grams, field boundaries and permissions.
-        let Some(gram) = terms.iter().find_map(|t| t.as_bytes().get(..3)) else {
+        if grams.is_empty() || !grams.is_sorted() {
             return Ok(None);
-        };
+        }
+        let union = grams.len() > 1;
         let cap = workspace / size_of::<u32>();
         let mut hits = Vec::new();
+        let mut sorted = 0;
         let mut overflow = false;
         self.visit_runs(
-            Some(gram),
+            Some(grams),
             |name| {
                 *reads += 1;
                 store.get(name)
             },
             |doc| {
-                if hits.last() != Some(&doc) {
-                    if hits.len() == cap || hits.last().is_some_and(|&prev| prev > doc) {
-                        overflow = true;
-                    } else {
-                        if hits.len() == hits.capacity() {
-                            hits.reserve_exact((cap - hits.len()).min(hits.len().max(32)));
-                        }
-                        hits.push(doc);
-                    }
+                if hits.last() == Some(&doc) {
+                    return true;
                 }
+                // One list is already in document order. Alternatives can
+                // repeat a row across lists, so reclaim duplicates in place
+                // before falling back and keep that prefix free of repeats.
+                if union && hits.len() == cap && sorted < cap {
+                    hits.sort_unstable();
+                    hits.dedup();
+                    sorted = hits.len();
+                }
+                if sorted != 0 && hits[..sorted].binary_search(&doc).is_ok() {
+                    return true;
+                }
+                if hits.len() == cap || (!union && hits.last().is_some_and(|&prev| prev > doc)) {
+                    overflow = true;
+                    return false;
+                }
+                if hits.len() == hits.capacity() {
+                    hits.reserve_exact((cap - hits.len()).min(hits.len().max(32)));
+                }
+                hits.push(doc);
+                true
             },
         )?;
-        Ok((!overflow).then_some(hits))
+        if overflow {
+            return Ok(None);
+        }
+        if union && sorted < hits.len() {
+            hits.sort_unstable();
+            hits.dedup();
+        }
+        Ok(Some(hits))
     }
 }
 
@@ -286,6 +318,55 @@ mod tests {
             segment.intersect(&store, &["\0\0\0"], RUN, &mut 0),
             Err(Error::Invalid)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn alternatives_share_pages_and_return_unique_ordinals() -> Result<(), Error> {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut store = FileStore::open(dir.path())?;
+        let weights = Weights::default();
+        let mut runs = Runs::new(0);
+        // AAA gives 1, 2 and aaa gives 0, 2 in the same page.
+        for (id, text) in ["aaa", "AAA", "AAAaaa"].into_iter().enumerate() {
+            runs.add(
+                &mut store,
+                &Record::new("n", id.to_string(), text),
+                &weights,
+            )?;
+        }
+        runs.flush(&mut store)?;
+        runs.add(&mut store, &Record::new("n", "3", "zzz"), &weights)?;
+        let entry = runs.publish(&mut store)?;
+        let segment = Segment::read(&store, &entry)?.expect("segment");
+        let grams = [*b"AAA", *b"aaa"];
+        let mut reads = 0;
+        assert_eq!(
+            segment.candidates(&store, &grams, 12, &mut reads)?,
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(reads, 2, "one directory and one matching data page");
+        let mut overflow_reads = 0;
+        assert_eq!(
+            segment.candidates(&store, &[*b"AAA", *b"aaa", *b"zzz"], 8, &mut overflow_reads)?,
+            None
+        );
+        assert_eq!(overflow_reads, 2, "stop reading once a scan is required");
+        assert_eq!(segment.candidates(&store, &[], 12, &mut 0)?, None);
+        assert_eq!(
+            segment.candidates(&store, &[*b"AAA", *b"aaa", *b"zzz"], 16, &mut 0)?,
+            Some(vec![0, 1, 2, 3])
+        );
+        let mut all = 0;
+        segment.visit_runs(
+            None,
+            |name| {
+                all += 1;
+                store.get(name)
+            },
+            |_| panic!("validation must not emit ordinals"),
+        )?;
+        assert_eq!(all, 3, "full validation must read both data pages");
         Ok(())
     }
 

@@ -379,7 +379,7 @@ impl<'a> Transfer<'a> {
                 segment.visit_runs(
                     None,
                     |name| self.object(name, Kind::Page, entry.compressed),
-                    |_| {},
+                    |_| true,
                 )?;
                 for name in segment.page_names() {
                     self.object(&name, Kind::Page, entry.compressed)?;
