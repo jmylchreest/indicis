@@ -42,18 +42,35 @@ func Publish(p Publication, put func(string, []byte) error) error {
 	return call(req, &host{Put: put}, nil)
 }
 
+type collectionPublication struct {
+	Publication Publication     `json:"publication"`
+	Collection  json.RawMessage `json:"collection"`
+	Compact     json.RawMessage `json:"compact,omitempty"`
+}
+
 // PublishCollection requires explicit native support. Older libraries reject this operation.
 func PublishCollection(p Publication, collection, compact json.RawMessage, put func(string, []byte) error) error {
 	req := struct {
-		Op          string          `json:"op"`
-		Publication Publication     `json:"publication"`
-		Collection  json.RawMessage `json:"collection"`
-		Compact     json.RawMessage `json:"compact,omitempty"`
-	}{"publish_collection", p, collection, compact}
+		Op string `json:"op"`
+		collectionPublication
+	}{"publish_collection", collectionPublication{p, collection, compact}}
 	if compact != nil {
 		req.Op = "publish_compact"
 	}
 	return call(req, &host{Put: put}, nil)
+}
+
+func QueryCompact[Card any](p Publication, collection, compact json.RawMessage, query string, limit int, plan string) ([]Hit[Card], error) {
+	req := struct {
+		Op     string                `json:"op"`
+		Source collectionPublication `json:"source"`
+		Query  string                `json:"query"`
+		Limit  int                   `json:"limit"`
+		Plan   string                `json:"plan"`
+	}{"query_compact", collectionPublication{p, collection, compact}, query, max(0, limit), plan}
+	var hits []Hit[Card]
+	err := call(req, nil, &hits)
+	return hits, err
 }
 
 type Reader struct {
@@ -210,10 +227,17 @@ func (r *Reader) StaticCache(trim bool) (StaticCacheStats, error) {
 }
 
 // PublishPaged pulls one JSON document at a time until the host returns null.
-func PublishPaged(p Publication, scratch string, get func(string) ([]byte, error), put func(string, []byte) error) error {
+func PublishPaged(p Publication, scratch string, collection, compact json.RawMessage, get func(string) ([]byte, error), put func(string, []byte) error) error {
+	op := "publish_paged"
+	if collection != nil {
+		// An older library must reject the request instead of silently building v4.
+		op = "publish_paged_collection"
+	}
 	return call(struct {
-		Op          string      `json:"op"`
-		Publication Publication `json:"publication"`
-		Scratch     string      `json:"scratch"`
-	}{"publish_paged", p, scratch}, &host{Get: get, Put: put}, nil)
+		Op          string          `json:"op"`
+		Publication Publication     `json:"publication"`
+		Scratch     string          `json:"scratch"`
+		Collection  json.RawMessage `json:"collection,omitempty"`
+		Compact     json.RawMessage `json:"compact,omitempty"`
+	}{op, p, scratch, collection, compact}, &host{Get: get, Put: put}, nil)
 }

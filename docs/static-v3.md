@@ -12,6 +12,7 @@ same query API for all supported formats. Older readers may reject v3.
 | Inline collection (v2) | `publish_collection` | `search.BuildCollection` |
 | Shared collection (v3) | `CompactOptions::default().publish` | `search.BuildCompact` |
 | [Paged single index (v4)](static-pages.md) | `publish_paged` | `search.BuildPaged` |
+| [Paged collection (v5)](static-pages.md#stream-a-collection) | `CompactOptions::default().publish_paged` | `search.BuildPagedCollection` |
 
 Go and Rust accept the same collection definition for v2 and v3. For example,
 given the [collection example](composition.md#publish-a-collection), Go can use
@@ -26,12 +27,64 @@ Run `bun run demo --compact` for the [working example](../examples/static).
 In the browser, `createReader({base:'/', plan:'combined'}).query('rust', 10)`
 selects a named plan. The v1 reader has just the default plan.
 
+## Combine field evidence
+
+A query for “deploy rollback” might match “Deploy” in the title and
+“Rollback” in a section heading. The default `search.Fields` engine uses
+the highest weighted score from a single field. Choose `search.BM25F`
+to credit both matches. In Go, change the type of an engine in the
+[collection example](composition.md#publish-a-collection).
+
+```go
+parts := collection.Engines["parts"]
+parts.Type = search.BM25F
+collection.Engines["parts"] = parts
+```
+
+In Rust use `CompactOptions::publish_with_bm25f` or
+`CompactOptions::publish_paged_with_bm25f`. Pass a `BTreeSet<String>` of
+field engine names before the sink. Other engines keep their existing
+ranking. A v2 publication only supports the original rankings. Update
+the browser and native readers before switching the manifest.
+
+Each distinct analysed query token contributes once. In each field take
+all prefix matches, or use the field's typo fallback when no prefix
+matches. Sum the frequencies of the accepted spellings, weighted by the
+field and divided by `1 - b + b * length / averageLength` for that field.
+Empty fields contribute zero. Let `F` be the sum across fields, `N` the
+document count and `df` the number of distinct documents matching this
+token across all fields before filtering. The contribution is
+
+```text
+ln((N + 1) / (df + 0.5)) * F * (k1 + 1) / (F + k1)
+```
+
+For example, a prefix matching both “site” and “sites” has one document
+frequency and one saturation step. Different query tokens can overlap.
+Sort by descending total score then ascending document ID. Measure relevance
+with your own queries before switching. [Colophon measurements](../benches/bm25f/README.md)
+compare a three-field plan with best-field and reciprocal rank fusion.
+
+## Run one query in Go
+
+```go
+hits, err := search.QueryCompact(docs, opts, collection, compact, "deploy rollback", 10, "default")
+```
+
+Use the same documents, build options, collection, compact options and
+plan you would publish. The matching native library builds an immutable
+snapshot in memory, runs the plan and releases it on success or error.
+The caller receives ordinary Go results and owns no reader handle or
+files. The compact build and query limits still apply. For repeated
+queries, publish once and reuse a reader. See the [time and heap
+comparison](../benches/compact-query/README.md).
+
 ## What the version covers
 
 The root integer `v` selects the schema. In v3 the analyzer is `simple`,
 `identifier`, `unicode` or `unicode-full` (the behaviour of simple-1, identifier-1,
 simple-2 and simple-2-full respectively). Engine type and ranking are `bm25` with `bm25`,
-or `fields` with `best-field`. Plans select engine names and use `rrf`,
+or `fields` with `best-field` or `bm25f`. Plans select engine names and use `rrf`,
 `weighted-rrf`, `sum` or `max` for multiple engines. Fusion weights and
 [scoring rules](composition.md) follow v2. Use the Rust enums or Go constants
 such as `search.Fields` and `search.RRF`. Names chosen by applications are

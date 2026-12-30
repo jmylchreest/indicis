@@ -69,7 +69,21 @@ export interface CompactManifest extends Features {
   equality?:Record<string,Record<string,string>>;
   engines:Record<string,EngineSpec>; plans:Record<string,Plan>;
 }
-export type Manifest = CompactManifest | Projection | (Features & {
+export type PageTree = {file: string; height: number} | null;
+export interface PagedProjection {
+  terms: PageTree; grams: PageTree;
+}
+export interface PagedManifest extends Features {
+  v: 4; analyzer: Analyser; docCount: number; avgdl: number;
+  bm25: Projection['bm25']; pages: PagedProjection & {documents: PageTree};
+}
+export interface PagedCollectionManifest extends Features {
+  v: 5; analyzer: CompactManifest['analyzer']; docCount: number;
+  documents: PageTree;
+  projections: (PagedProjection & {avgdl: number})[];
+  engines: Record<string,EngineSpec>; plans: Record<string,Plan>;
+}
+export type Manifest = CompactManifest | PagedManifest | PagedCollectionManifest | Projection | (Features & {
   equality?:Record<string,Record<string,string>>;
   v: 2; analyzer: Analyser; engines: Record<string,EngineSpec>; plans: Record<string,Plan>;
 });

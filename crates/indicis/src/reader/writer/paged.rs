@@ -1,9 +1,10 @@
-//! Streaming single-projection publisher. Sorting globally before splitting
+//! Streaming static publishers. Sorting globally before splitting
 //! makes the same corpus independent of input order and spill boundaries.
-use super::super::pages::{Pages, Root, Route, Row, Tree, fence};
+mod collection;
+use super::super::pages::{Pages, Projection, Root, Route, Row, Tree, fence};
 use super::{
-    Analyser, Document, Error, Map, Params, PublicationOptions, Set, Sink, Source, StaticSettings,
-    encode, fragment, gzip_object,
+    Analyser, Document, Error, Map, Params, PublicationOptions, SOURCE_BUDGET, Set, Sink, Source,
+    StaticSettings, encode, fragment, gzip_object,
 };
 use crate::external::Sort;
 use std::path::Path;
@@ -54,7 +55,7 @@ fn leaf(dir: &mut Directory, rows: &[Row], put: &mut Sink<'_>) -> Result<(), Err
     dir.add(0, (lo, hi, file), put)
 }
 fn tree(
-    sort: Sort<'_, Row>,
+    input: impl Iterator<Item = Result<Row, Error>>,
     put: &mut Sink<'_>,
     mut first: impl FnMut(&str) -> Result<(), Error>,
     unique: bool,
@@ -63,7 +64,7 @@ fn tree(
     let mut rows = Vec::new();
     let mut bytes = 0;
     let mut last = String::new();
-    for item in sort.finish()? {
+    for item in input {
         let row = item?;
         if last != row.0 {
             first(&row.0)?;
@@ -87,22 +88,143 @@ fn tree(
 }
 
 fn trigrams(sort: &mut Sort<'_, Row>, term: &str) -> Result<(), Error> {
-    let padded = std::iter::once('$')
-        .chain(term.chars())
-        .chain(['$'])
-        .collect::<Vec<_>>();
+    let mut chars = term.chars();
+    let mut left = '$';
+    let mut middle = chars.next().ok_or(Error::Invalid)?;
     let mut seen = Set::new();
-    for g in padded.windows(3) {
-        if seen.insert(g) {
-            sort.push((g.iter().collect(), term.into(), 0, 0), term.len() + 12)?;
+    // Every distinct trigram repeats the full term in the scratch run. Check
+    // the expansion before copying even one exceptionally long term.
+    let charge = term.len() + 12;
+    let max = SOURCE_BUDGET / charge;
+    for right in chars.chain(['$']) {
+        seen.insert([left, middle, right]);
+        if seen.len() > max {
+            return Err(Error::Limit);
         }
+        (left, middle) = (middle, right);
+    }
+    for g in seen {
+        sort.push((g.iter().collect(), term.into(), 0, 0), charge)?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Frequencies {
+    terms: Map<String, u32>,
+    length: u32,
+}
+
+impl Frequencies {
+    fn add(&mut self, analyser: Analyser, text: &str) -> Result<(), Error> {
+        let mut length = u64::from(self.length);
+        analyser.for_each_token(text, |mut token| {
+            length += 1;
+            if u32::try_from(length).is_ok() {
+                *self
+                    .terms
+                    .entry(std::mem::take(&mut token.term))
+                    .or_default() += 1;
+            }
+        });
+        self.length = u32::try_from(length).map_err(|_| Error::Limit)?;
+        Ok(())
+    }
+
+    // The ID is repeated once per distinct term, even when very long. Bound
+    // this amplification per document without limiting the collection size.
+    fn charge(&self, id: &str, remaining: &mut usize) -> Result<(), Error> {
+        for term in self.terms.keys() {
+            *remaining = remaining
+                .checked_sub(id.len() + term.len() + 16)
+                .ok_or(Error::Limit)?;
+        }
+        Ok(())
+    }
+}
+
+struct Documents<'a> {
+    ids: Sort<'a, Row>,
+    count: u32,
+}
+
+impl<'a> Documents<'a> {
+    const fn new(scratch: &'a Path) -> Self {
+        Self {
+            ids: Sort::new(scratch),
+            count: 0,
+        }
+    }
+    fn add(
+        &mut self,
+        doc: &Document,
+        analyser: Analyser,
+        passages: bool,
+        allow_large: bool,
+        put: &mut Sink<'_>,
+    ) -> Result<(), Error> {
+        if doc.id.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if (!allow_large && doc.title.len() + doc.body.len() > 1 << 20) || doc.id.len() > 1 << 20 {
+            return Err(Error::Limit);
+        }
+        self.count = self.count.checked_add(1).ok_or(Error::Limit)?;
+        let path = fragment(
+            doc,
+            analyser,
+            passages && doc.body.len() <= 1 << 20,
+            &mut Set::new(),
+            put,
+        )?;
+        self.ids
+            .push((doc.id.clone(), path, 0, 0), doc.id.len() + 96)
+    }
+
+    fn finish(self, put: &mut Sink<'_>) -> Result<Option<Tree>, Error> {
+        tree(self.ids.finish()?, put, |_| Ok(()), true)
+    }
+}
+
+fn projection(
+    postings: impl Iterator<Item = Result<Row, Error>>,
+    count: u32,
+    total: u64,
+    fuzzy: bool,
+    scratch: &Path,
+    put: &mut Sink<'_>,
+) -> Result<Projection, Error> {
+    let mut grams = Sort::new(scratch);
+    let terms = tree(
+        postings,
+        put,
+        |term| {
+            if fuzzy {
+                trigrams(&mut grams, term)
+            } else {
+                Ok(())
+            }
+        },
+        false,
+    )?;
+    let grams = tree(grams.finish()?, put, |_| Ok(()), false)?;
+    #[allow(clippy::cast_precision_loss)]
+    let avgdl = total as f64 / f64::from(count.max(1));
+    Ok(Projection {
+        avgdl,
+        terms,
+        grams,
+    })
 }
 
 /// Publish a v4 index from a fallible document stream. Supply a private
 /// scratch directory and an idempotent sink accepting repeated objects.
 /// Only the final manifest makes a generation visible.
+///
+/// Limit expansion to 64 MiB per document (ID and term bytes plus 16 per
+/// posting) and per term (term bytes plus 12 per distinct trigram when
+/// fuzzy is enabled).
+///
 /// # Errors
 /// Rejects incompatible settings, duplicate IDs, oversized records, failed
 /// scratch I/O, source failures and sink errors.
@@ -119,50 +241,38 @@ pub fn publish_paged(
     if !settings.tokens.is_empty() {
         return Err(Error::Invalid);
     }
-    let mut ids = Sort::new(scratch);
+    let mut docs_tree = Documents::new(scratch);
     let mut postings = Sort::new(scratch);
-    let mut count = 0u32;
     let mut total = 0u64;
     for item in docs {
         let doc = item?;
-        if doc.id.is_empty() {
-            return Err(Error::Invalid);
-        }
-        if doc.title.len() + doc.body.len() > 1 << 20 || doc.id.len() > 1 << 20 {
-            return Err(Error::Limit);
-        }
-        count = count.checked_add(1).ok_or(Error::Limit)?;
-        let path = fragment(&doc, analyser, passages, &mut Set::new(), &mut put)?;
-        ids.push((doc.id.clone(), path, 0, 0), doc.id.len() + 96)?;
-        let tokens = settings.terms(&doc, analyser);
-        let len = u32::try_from(tokens.len()).map_err(|_| Error::Limit)?;
+        docs_tree.add(&doc, analyser, passages, false, &mut put)?;
+        let mut freq = Frequencies::default();
+        freq.add(analyser, &doc.title)?;
+        freq.add(analyser, &doc.body)?;
+        let mut remaining = SOURCE_BUDGET;
+        freq.charge(&doc.id, &mut remaining)?;
+        let len = freq.length;
         total = total.checked_add(u64::from(len)).ok_or(Error::Limit)?;
-        let mut freq = Map::new();
-        for t in tokens {
-            *freq.entry(t).or_insert(0u32) += 1;
-        }
-        for (term, n) in freq {
+        for (term, n) in freq.terms {
             let size = term.len() + doc.id.len();
             postings.push((term, doc.id.clone(), n, len), size)?;
         }
     }
-    let documents = tree(ids, &mut put, |_| Ok(()), true)?;
-    let mut grams = Sort::new(scratch);
-    let terms = tree(
-        postings,
+    let count = docs_tree.count;
+    let documents = docs_tree.finish(&mut put)?;
+    let Projection {
+        avgdl,
+        terms,
+        grams,
+    } = projection(
+        postings.finish()?,
+        count,
+        total,
+        options.fuzzy,
+        scratch,
         &mut put,
-        |term| {
-            if options.fuzzy {
-                trigrams(&mut grams, term)
-            } else {
-                Ok(())
-            }
-        },
-        false,
     )?;
-    let grams = tree(grams, &mut put, |_| Ok(()), false)?;
-    #[allow(clippy::cast_precision_loss)]
-    let avgdl = total as f64 / f64::from(count.max(1));
     let root = Root {
         v: 4,
         analyzer: profile.into(),

@@ -38,7 +38,7 @@ pub fn from_manifests(manifests: &[Value]) -> Result<Bundle, &'static str> {
         add(name)?;
     }
     for m in manifests {
-        let compact = m["v"] == 3;
+        let compact = m["v"] == 3 || m["v"] == 5;
         match (compact, m["analyzer"].as_str()) {
             (false, Some("simple-1" | "identifier-1")) | (true, Some("simple" | "identifier")) => {}
             (false, Some("simple-2" | "simple-2-full"))
@@ -47,7 +47,7 @@ pub fn from_manifests(manifests: &[Value]) -> Result<Bundle, &'static str> {
         }
         match m["v"].as_u64() {
             Some(1 | 4) if m.get("engine").is_none() || m["engine"] == "bm25-v1" => add("bm25.js")?,
-            Some(2 | 3) => {
+            Some(2 | 3 | 5) => {
                 let engines = m["engines"]
                     .as_object()
                     .filter(|e| !e.is_empty())
@@ -84,6 +84,11 @@ mod tests {
                 "bm25.js",
             ),
             (fields.clone(), cfg!(feature = "fields"), "fields.js"),
+            (
+                json!({"v":5,"analyzer":"simple","engines":{"combined":{"type":"fields","ranking":"bm25f"}}}),
+                cfg!(feature = "fields"),
+                "fields.js",
+            ),
             (
                 unicode.clone(),
                 cfg!(all(feature = "bm25", feature = "unicode")),

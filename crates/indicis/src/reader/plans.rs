@@ -8,7 +8,8 @@ use serde_json::Value;
 
 pub(super) struct Publication {
     pub indexes: Vec<Manifest>,
-    pub pages: Option<super::pages::Pages>,
+    pub pages: Option<Vec<super::pages::Pages>>,
+    pub scoring: Vec<super::Params>,
     pub equality: Map<String, Map<String, String>>,
     pub layout: Option<super::compact::Layout>,
     pub engines: Vec<Stage>,
@@ -18,12 +19,13 @@ pub(super) struct Publication {
 pub(super) enum Stage {
     Single(usize),
     Merge(Fusion, Vec<Input>),
+    Bm25f(Vec<Input>),
 }
 
 pub(super) struct Input {
-    slot: usize,
+    pub slot: usize,
     name: String,
-    weight: f64,
+    pub weight: f64,
 }
 
 impl Stage {
@@ -33,6 +35,8 @@ impl Stage {
     ) -> Result<Vec<Candidate>, Error> {
         match self {
             Self::Single(slot) => rank(*slot),
+            // This engine needs raw term frequencies, never pre-ranked documents.
+            Self::Bm25f(_) => Err(Error::Invalid),
             Self::Merge(fusion, parts) => {
                 let inputs = parts
                     .iter()
@@ -56,7 +60,7 @@ impl Stage {
     fn slots(&self) -> Vec<usize> {
         match self {
             Self::Single(slot) => vec![*slot],
-            Self::Merge(_, parts) => parts.iter().map(|p| p.slot).collect(),
+            Self::Merge(_, parts) | Self::Bm25f(parts) => parts.iter().map(|p| p.slot).collect(),
         }
     }
 }
@@ -138,15 +142,27 @@ fn projection(
     Ok(slot)
 }
 
+fn shared_slot(reference: &Value, count: usize, used: &mut Set<usize>) -> Result<usize, Error> {
+    let slot = reference
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n < count)
+        .ok_or(Error::Invalid)?;
+    used.insert(slot);
+    Ok(slot)
+}
+
 fn engine(
     spec: &mut Value,
+    shared: bool,
     mut resolve: impl FnMut(Value) -> Result<usize, Error>,
 ) -> Result<Stage, Error> {
     capabilities(spec)?;
     if spec["type"] == "bm25-v1" && spec["ranking"] == "bm25-v1" {
         return resolve(spec["index"].take()).map(Stage::Single);
     }
-    if spec["type"] != "fields-v1" || spec["ranking"] != "best-field-v1" {
+    let bm25f = shared && spec["ranking"] == "bm25f-v1";
+    if spec["type"] != "fields-v1" || (!bm25f && spec["ranking"] != "best-field-v1") {
         return Err(Error::Invalid);
     }
     let fields = spec["fields"]
@@ -168,7 +184,11 @@ fn engine(
         let slot = resolve(field.get_mut("index").ok_or(Error::Invalid)?.take())?;
         parts.push(Input { slot, name, weight });
     }
-    Ok(Stage::Merge(Fusion::Max, parts))
+    Ok(if bm25f {
+        Stage::Bm25f(parts)
+    } else {
+        Stage::Merge(Fusion::Max, parts)
+    })
 }
 
 fn plan(value: &Value, slots: &Map<String, usize>) -> Result<Stage, Error> {
@@ -225,7 +245,7 @@ fn plan(value: &Value, slots: &Map<String, usize>) -> Result<Stage, Error> {
 
 impl Publication {
     pub fn parse(mut data: Value) -> Result<(Self, Analyser), Error> {
-        let shared = data["v"] == 3;
+        let shared = matches!(data["v"].as_u64(), Some(3 | 5));
         if shared {
             super::compact::normalize(&mut data)?;
         }
@@ -235,6 +255,7 @@ impl Publication {
         let mut equality = Map::<String, Map<String, String>>::new();
         let mut indexes = Vec::new();
         let mut pages = None;
+        let mut scoring = Vec::new();
         let mut engines = Vec::new();
         let mut layout = None;
         let mut plans = Map::new();
@@ -244,7 +265,7 @@ impl Publication {
                     serde_json::from_value(data).map_err(|_| Error::Invalid)?;
                 let (index, trees) = root.unpack()?;
                 indexes.push(index);
-                pages = Some(trees);
+                pages = Some(vec![trees]);
                 engines.push(Stage::Single(0));
                 plans.insert("default".into(), Stage::Single(0));
             }
@@ -252,8 +273,10 @@ impl Publication {
                 engines.push(Stage::Single(projection(data, &profile, &mut indexes)?));
                 plans.insert("default".into(), Stage::Single(0));
             }
-            Some(2 | 3) => {
-                if shared {
+            Some(2 | 3 | 5) => {
+                if data["v"] == 5 {
+                    pages = Some(super::pages::collection(&mut data, &profile, &mut indexes)?);
+                } else if shared {
                     layout = Some(super::compact::Layout::parse(
                         &mut data,
                         &profile,
@@ -271,24 +294,18 @@ impl Publication {
                         return Err(Error::Invalid);
                     }
                     slots.insert(id.clone(), engines.len());
-                    if let Some(table) = &mut layout {
-                        table.add_engine(spec)?;
-                        engines.push(engine(spec, |reference| {
-                            let slot = reference
-                                .as_u64()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .filter(|&n| n < indexes.len())
-                                .ok_or(Error::Invalid)?;
-                            used.insert(slot);
-                            Ok(slot)
+                    if shared {
+                        scoring.push(super::compact::scoring(spec)?);
+                        engines.push(engine(spec, shared, |reference| {
+                            shared_slot(&reference, indexes.len(), &mut used)
                         })?);
                     } else {
-                        engines.push(engine(spec, |value| {
+                        engines.push(engine(spec, shared, |value| {
                             projection(value, &profile, &mut indexes)
                         })?);
                     }
                 }
-                if layout.is_some() && used.len() != indexes.len() {
+                if shared && used.len() != indexes.len() {
                     return Err(Error::Invalid);
                 }
                 plans = compile_plans(&data["plans"], &slots)?;
@@ -316,6 +333,7 @@ impl Publication {
             Self {
                 indexes,
                 pages,
+                scoring,
                 equality,
                 layout,
                 engines,
@@ -327,13 +345,12 @@ impl Publication {
     pub fn plan(&self, name: &str) -> Result<&Stage, Error> {
         self.plans.get(name).ok_or(Error::Invalid)
     }
-    pub fn routes(&self, name: &str) -> Result<Vec<&Manifest>, Error> {
+    pub fn routes(&self, name: &str) -> Result<Vec<usize>, Error> {
         Ok(self
             .plan(name)?
             .slots()
             .into_iter()
             .flat_map(|slot| self.engines[slot].slots())
-            .map(|slot| &self.indexes[slot])
             .collect())
     }
 }

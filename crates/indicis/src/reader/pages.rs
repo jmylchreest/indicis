@@ -1,4 +1,4 @@
-//! V4 directories carry inclusive fences. Equal fences are intentional:
+//! Paged directories carry inclusive fences. Equal fences are intentional:
 //! one high-frequency key may span many consecutive children.
 use super::{
     Deserialize, Error, GzDecoder, Manifest, Map, Params, Postings, Read, Reader, Serialize, Set,
@@ -11,7 +11,7 @@ pub(super) fn fence(key: &str) -> String {
     key.chars().take(128).collect()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Tree {
     pub file: String,
@@ -48,8 +48,7 @@ fn valid(name: &str) -> bool {
 impl Root {
     pub(super) fn unpack(self) -> Result<(Manifest, Pages), Error> {
         let p = self.pages;
-        if self.v != 4
-            || self.bm25.k1 < 0.
+        if self.bm25.k1 < 0.
             || !(0.0..=1.0).contains(&self.bm25.b)
             || self.avgdl < 0.
             || (self.count > 0) != p.documents.is_some()
@@ -65,7 +64,7 @@ impl Root {
         }
         Ok((
             Manifest {
-                v: 4,
+                v: u32::from(self.v),
                 analyser: self.analyzer,
                 bm25: self.bm25,
                 count: self.count,
@@ -78,6 +77,71 @@ impl Root {
         ))
     }
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Projection {
+    pub avgdl: f64,
+    pub terms: Option<Tree>,
+    pub grams: Option<Tree>,
+}
+
+pub(super) fn collection(
+    data: &mut serde_json::Value,
+    profile: &str,
+    indexes: &mut Vec<Manifest>,
+) -> Result<Vec<Pages>, Error> {
+    if data.get("equality").is_some() {
+        return Err(Error::Invalid);
+    }
+    let count = data["docCount"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::Invalid)?;
+    let documents: Option<Tree> =
+        serde_json::from_value(data.get_mut("documents").ok_or(Error::Invalid)?.take())
+            .map_err(|_| Error::Invalid)?;
+    let projections = data["projections"]
+        .as_array_mut()
+        .filter(|p| (1..=128).contains(&p.len()))
+        .ok_or(Error::Invalid)?;
+    projections
+        .iter_mut()
+        .map(|value| {
+            if value.get("terms").is_none() || value.get("grams").is_none() {
+                return Err(Error::Invalid);
+            }
+            let Projection {
+                avgdl,
+                terms,
+                grams,
+            } = serde_json::from_value(value.take()).map_err(|_| Error::Invalid)?;
+            // Each projection reuses the v4 directory invariants. Scoring belongs
+            // to the engine and can differ between consumers of these postings.
+            let (index, pages) = Root {
+                v: 5,
+                analyzer: profile.into(),
+                count,
+                bm25: Params { k1: 0., b: 0. },
+                avgdl,
+                pages: Pages {
+                    documents: documents.clone(),
+                    terms,
+                    grams,
+                },
+            }
+            .unpack()?;
+            indexes.push(index);
+            Ok(pages)
+        })
+        .collect()
+}
+
+pub(super) struct Input {
+    pub lists: Postings,
+    pub lengths: Map<String, u32>,
+    pub fuzzy: Map<String, Set<String>>,
+}
+
 impl<F, R> Reader<F>
 where
     F: Fn(&str) -> io::Result<R>,
@@ -172,15 +236,13 @@ where
         Ok(paths)
     }
 
-    pub(super) fn page_rank(
+    pub(super) fn page_matches(
         &self,
         pages: &Pages,
         terms: &[&str],
         typos: bool,
-        limit: usize,
         budget: &mut u64,
-    ) -> Result<Vec<super::Candidate>, Error> {
-        let m = &self.publication.indexes[0];
+    ) -> Result<Input, Error> {
         let mut lists = Postings::new();
         let mut lengths = Map::new();
         let mut load = |lists: &mut Postings,
@@ -212,8 +274,8 @@ where
         };
         let keys = terms.iter().copied().collect::<Set<_>>();
         load(&mut lists, &keys, true, budget)?;
+        let mut alternatives = Map::<String, Set<String>>::new();
         if typos && pages.grams.is_some() {
-            let mut extra = Set::new();
             for q in keys {
                 if lists.keys().any(|t| t.starts_with(q)) {
                     continue;
@@ -237,29 +299,47 @@ where
                             return Err(Error::Limit);
                         }
                         if fuzzy(q, &t) {
-                            extra.insert(t);
+                            alternatives.entry(q.to_owned()).or_default().insert(t);
                         }
                         Ok(())
                     },
                 )?;
             }
-            extra.retain(|t| !lists.contains_key(t));
+            let extra = alternatives
+                .values()
+                .flatten()
+                .filter(|t| !lists.contains_key(*t))
+                .map(String::as_str)
+                .collect::<Set<_>>();
             if !extra.is_empty() {
-                load(
-                    &mut lists,
-                    &extra.iter().map(String::as_str).collect(),
-                    false,
-                    budget,
-                )?;
+                load(&mut lists, &extra, false, budget)?;
+                if extra.iter().any(|term| !lists.contains_key(*term)) {
+                    return Err(Error::Invalid);
+                }
             }
         }
-        let refs = lists.values().map(Vec::as_slice).collect::<Vec<_>>();
+        Ok(Input {
+            lists,
+            lengths,
+            fuzzy: alternatives,
+        })
+    }
+}
+
+impl Input {
+    pub(super) fn rank(
+        &self,
+        m: &Manifest,
+        params: &Params,
+        limit: usize,
+    ) -> Result<Vec<super::Candidate>, Error> {
+        let refs = self.lists.values().map(Vec::as_slice).collect::<Vec<_>>();
         super::streaming::rank(
             &refs,
             m,
-            &m.bm25,
+            params,
             if limit == 0 { m.count as usize } else { limit },
-            |id| Ok((*lengths.get(id).ok_or(Error::Invalid)?, true)),
+            |id| Ok((*self.lengths.get(id).ok_or(Error::Invalid)?, true)),
         )
     }
 }

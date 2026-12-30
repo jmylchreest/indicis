@@ -1,12 +1,11 @@
 import {walk,matchPages,checkedBody,newCandidate} from './pages.js';
-export {paged} from './pages.js';
 export {compact} from './compact.js';
 // Adapted from Colophon search (Apache-2.0). Modified for Indicis.
 import {profile, snippetStrategy, httpURL, withDeadline, readRemoteJSON} from './common.js';
 import {compareCodePoints} from './composition.js';
 export {hybrid,federate} from './sources.js';
 export {selectRows,transformCards} from './extensions.js';
-export {compose,combine} from './composition.js';
+export {compose,combine,compareCodePoints} from './composition.js';
 function resourceURL(directory, file) {
   if (typeof file !== 'string' || !file || /[?#:\\]/u.test(file)) {
     throw new TypeError('Invalid search index resource path');
@@ -477,21 +476,19 @@ export function open(manifest, context) {
     const terms = plan.terms.map(term => {
       const alternatives = plan.fuzzy.get(term);
       if (!alternatives) return term;
-      const words = [];
+      // A spelling can match more than one field of the same document.
+      const words = new Set();
       for (const [word, rows] of alternatives) {
-        if (containsDoc(rows, id)) words.push(word);
+        if (containsDoc(rows, id)) words.add(word);
       }
-      return Object.freeze(words);
+      return Object.freeze([...words]);
     });
     return Object.freeze({analyser: plan.analyser, terms: Object.freeze(terms)});
   }
 
-  async function rank(q, signal, analysis = new Map(), accepts) {
+  async function evidence(q, signal, analysis = new Map()) {
     const m = await getManifest(signal);
     const terms = termsFor(q, analysis);
-    const N = m.docCount;
-    const { k1, b } = m.bm25;
-    const avgdl = m.avgdl;
 
     // Prefix matching: each query term matches every index term that begins with it (so "wiki"
     // finds "wikilinks"). All prefixes of a query term share its first character, hence its shard,
@@ -501,7 +498,7 @@ export function open(manifest, context) {
     const matched = new Map(); // index term → postings
     let pagedLengths;
     if (pages) {
-      ({lengths:pagedLengths,fuzzy} = await matchPages(m,terms,matched,file=>loadShard(file,signal),trigrams,
+      ({lengths:pagedLengths,fuzzy} = await matchPages(m.pages ? m : {...m,pages},terms,matched,file=>loadShard(file,signal),trigrams,
         (q,t)=>prefixLevenshtein(q,t)<=maxEditDist(q)));
     } else await loadPostings(m, terms, signal);
     for (const term of pages ? [] : terms) {
@@ -549,15 +546,26 @@ export function open(manifest, context) {
     }
 
     const lengths = layout && matched.size ? await layout.lengths(file => loadShard(file,signal)) : null;
+    if (layout) for (const postings of matched.values()) validatePostings(postings, lengths);
+    const length = id => pages ? pagedLengths.get(id) : lengths ? lengths[layout.ordinals.get(id)] : m.docs[id].len;
+    const plan = {analyser: m.analyzer, terms: Object.freeze(terms)};
+    if (fuzzy) plan.fuzzy = fuzzy;
+    return {manifest:m,matched,length,plan:Object.freeze(plan)};
+  }
+
+  async function rank(q, signal, analysis, accepts) {
+    const {manifest:m,matched,length,plan} = await evidence(q, signal, analysis);
+    const N = m.docCount;
+    const { k1, b } = m.bm25;
+    const avgdl = m.avgdl;
     const scores = new Map();
     for (const term of [...matched.keys()].sort(compareCodePoints)) {
       const postings = matched.get(term);
-      if (layout) validatePostings(postings, lengths);
       const df = postings.length;
       const idf = Math.log((N + 1) / (df + 0.5));
       for (const [docId, tf] of postings) {
         if (accepts && !accepts(docId)) continue;
-        const dl = pages ? pagedLengths.get(docId) : lengths ? lengths[layout.ordinals.get(docId)] : m.docs[docId].len;
+        const dl = length(docId);
         const denom = tf + k1 * (1 - b + (b * dl) / avgdl);
         // Match Rust's multiplication order. Multiplying tf by k1 first can overflow.
         const score = (scores.get(docId) ?? 0) + idf * tf * (k1 + 1) / denom;
@@ -570,9 +578,7 @@ export function open(manifest, context) {
       (a, b) => b[1] - a[1] || compareCodePoints(a[0], b[0])
     );
 
-    const plan = {analyser: m.analyzer, terms: Object.freeze(terms)};
-    if (fuzzy) plan.fuzzy = fuzzy;
-    return {manifest: m, ranked, plan: Object.freeze(plan)};
+    return {manifest: m, ranked, plan};
   }
 
   // Optional passage files never participate in scoring. Read one directory
@@ -669,7 +675,7 @@ export function open(manifest, context) {
     return results;
   }
 
-  return {rank, cards, prefetch, equality:true};
+  return {rank, evidence, cards, prefetch, equality:true};
 }
 
 // Compile once per publication. The predicate belongs to one query, including

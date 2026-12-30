@@ -2,7 +2,9 @@
 
 Use a budgeted reader for repeated queries when the whole decoded index would
 be expensive to keep resident. Rust and Go share one implementation. The same
-v1, v2 or v3 files work with lazy, eager and budgeted readers. Plan names,
+v1, v2 or v3 files work with lazy, eager and budgeted readers. For
+[paged v4 and v5](static-pages.md), use lazy or budgeted readers. Automatic
+retention stays on demand. Page matches are shared within each query. Plan names,
 fuzzy matching and ranking rules come from the publication.
 
 ## SDK coverage

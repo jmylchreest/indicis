@@ -128,16 +128,23 @@ func (ix *Index) QueryEqual(query string, limit int, plan string, equality map[s
 	return (&Reader{base: ix}).QueryEqual(query, limit, plan, equality)
 }
 
+func validateQuery(query string) error {
+	if len(query) > 4096 {
+		return ErrLimit
+	}
+	if !utf8.ValidString(query) {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func (r *Reader) query(query string, limit int, plan string, equality map[string]string) ([]Result, error) {
 	ix := r.base
 	if ix.reader.Closed() {
 		return nil, ErrClosed
 	}
-	if len(query) > 4096 {
-		return nil, ErrLimit
-	}
-	if !utf8.ValidString(query) {
-		return nil, ErrInvalid
+	if err := validateQuery(query); err != nil {
+		return nil, err
 	}
 	var terms []string
 	if ix.custom != nil {
@@ -155,7 +162,10 @@ func (r *Reader) query(query string, limit int, plan string, equality map[string
 		}
 		terms = append([]string{}, tokens...)
 	}
-	hits, err := native.Search[Result](ix.reader, query, limit, terms, plan, equality)
+	return results(native.Search[Result](ix.reader, query, limit, terms, plan, equality))
+}
+
+func results(hits []native.Hit[Result], err error) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}

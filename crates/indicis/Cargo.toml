@@ -75,6 +75,11 @@ required-features = ["static"]
 harness = false
 
 [[bench]]
+name = "streamed_static"
+required-features = ["static"]
+harness = false
+
+[[bench]]
 name = "resident"
 required-features = ["trigram"]
 harness = false

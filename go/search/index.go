@@ -110,32 +110,49 @@ func Build(docs []Doc, dst Writer, opts BuildOptions) (*Manifest, error) {
 
 type publicationSpec struct{ collection, compact json.RawMessage }
 
-func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]string, spec publicationSpec) (*Manifest, error) {
-	rows := make([]native.Document, len(docs))
-	for i, d := range docs {
-		if !utf8.ValidString(d.ID) {
-			return nil, fmt.Errorf("%w: document ID must be UTF-8", ErrInvalid)
-		}
-		if opts.Passages && !opts.SkipOversizedPassages && len(d.Body) > 1<<20 {
-			return nil, fmt.Errorf("%w: passage input exceeds 1 MiB", ErrLimit)
-		}
-		rows[i] = native.Document(d)
+func validateDocument(d Doc, opts BuildOptions) error {
+	if !utf8.ValidString(d.ID) {
+		return fmt.Errorf("%w: document ID must be UTF-8", ErrInvalid)
 	}
-	var m Manifest
-	put := func(name string, data []byte) error {
-		if name == opts.ManifestName {
-			if err := json.Unmarshal(data, &m); err != nil {
+	if opts.Passages && !opts.SkipOversizedPassages && len(d.Body) > 1<<20 {
+		return fmt.Errorf("%w: passage input exceeds 1 MiB", ErrLimit)
+	}
+	return nil
+}
+
+func (m *Manifest) capture(manifest string, dst Writer) func(string, []byte) error {
+	return func(name string, data []byte) error {
+		if name == manifest {
+			if err := json.Unmarshal(data, m); err != nil {
 				return err
 			}
 		}
 		return dst.Put(name, data)
 	}
-	request := native.Publication{
+}
+
+func nativePublication(docs []Doc, opts BuildOptions, tokens map[string][]string) (native.Publication, error) {
+	rows := make([]native.Document, len(docs))
+	for i, d := range docs {
+		if err := validateDocument(d, opts); err != nil {
+			return native.Publication{}, err
+		}
+		rows[i] = native.Document(d)
+	}
+	return native.Publication{
 		Docs: rows, Profile: opts.AnalyserID, Manifest: opts.ManifestName,
 		K1: opts.BM25.K1, B: opts.BM25.B, Fuzzy: opts.Fuzzy,
 		Passages: opts.Passages, AllowLarge: true, Tokens: tokens,
+	}, nil
+}
+
+func publish(docs []Doc, dst Writer, opts BuildOptions, tokens map[string][]string, spec publicationSpec) (*Manifest, error) {
+	request, err := nativePublication(docs, opts, tokens)
+	if err != nil {
+		return nil, err
 	}
-	var err error
+	var m Manifest
+	put := m.capture(opts.ManifestName, dst)
 	if spec.collection == nil {
 		err = native.Publish(request, put)
 	} else {

@@ -81,21 +81,19 @@ fn word(c: char, continuing: bool) -> bool {
     n - start <= flags >> 1 && (continuing || flags & 1 == 0)
 }
 
-pub fn tokens(text: &str, full: bool) -> Vec<Token> {
-    let mut tokens = Vec::new();
+pub fn for_each_token(text: &str, full: bool, mut visit: impl FnMut(Token)) {
     let mut start = None;
     for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
         if word(c, start.is_some()) {
             start.get_or_insert(i);
         } else if let Some(a) = start.take() {
-            tokens.push(Token {
+            visit(Token {
                 start: a,
                 end: i,
                 term: fold(&text[a..i], full),
             });
         }
     }
-    tokens
 }
 
 // Hangul syllables are algorithmic, outside the UCD decomposition records.
