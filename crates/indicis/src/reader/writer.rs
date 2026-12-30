@@ -29,6 +29,7 @@ pub struct Document {
 }
 
 const MAX: usize = 16 << 20;
+const SOURCE_BUDGET: usize = 64 << 20;
 fn encode(data: &impl Serialize) -> Result<Vec<u8>, Error> {
     let bytes = serde_json::to_vec(data).map_err(|_| Error::Invalid)?;
     if bytes.len() > MAX {
@@ -317,7 +318,7 @@ impl<'a> Source<'a> {
         };
         options.validate()?;
         let mut sorted = Map::new();
-        let mut budget = 64usize << 20;
+        let mut budget = SOURCE_BUDGET;
         for d in docs {
             if d.id.is_empty() || sorted.insert(d.id.as_str(), d).is_some() {
                 return Err(Error::Invalid);

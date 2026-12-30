@@ -42,6 +42,32 @@ test('paged readers follow both sides of a hot key and fetch only selected cards
     assert.equal(reads.filter(key=>key==='manifest.json').length,1);
     assert.equal(reads.filter(key=>key.startsWith('fragment/')).length,1);
   }
+  const collection = {v:5,analyzer:'simple',docCount:2,documents:pages.documents,
+    projections:[{avgdl:2,terms:pages.terms,grams:pages.grams}],
+    engines:{
+      plain:{type:'bm25',ranking:'bm25',bm25:root.bm25,index:0},
+      boosted:{type:'fields',ranking:'bm25f',bm25:root.bm25,
+        fields:[{name:'title',weight:2,index:0}]},
+    },
+    plans:{default:{engines:['plain','boosted'],fusion:'sum',weights:[1,1]}}};
+  objects.set('manifest.json',JSON.stringify(collection));
+  for (const open of [createReader,modular]) {
+    reads.length = 0;
+    const reader = open(opts);
+    for (const query of ['hell','hellp']) {
+      const [hit] = await reader.query(query,1);
+      assert.equal(hit.id,'b');
+      const expected = Math.log(1.2)*(2*2.2/3.2 + 4*2.2/5.2);
+      assert.ok(Math.abs(hit.score-expected)<1e-12);
+    }
+    assert.equal(reads.filter(key=>key===left).length,1);
+    assert.equal(reads.filter(key=>key.startsWith('fragment/')).length,1);
+  }
+  for (const invalid of [{documents:null},{equality:{}},{docCount:0},{projections:[]}]) {
+    objects.set('manifest.json',JSON.stringify({...collection,...invalid}));
+    await assert.rejects(createReader(opts).query('hell'));
+  }
+  objects.set('manifest.json',JSON.stringify(root));
   objects.set(left,objects.get(right));
   await assert.rejects(createReader(opts).query('hell'),/Invalid paged index/);
 });

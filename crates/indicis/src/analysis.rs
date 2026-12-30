@@ -96,9 +96,16 @@ impl Analyser {
     #[must_use]
     pub fn tokens(self, s: &str) -> Vec<Token> {
         let mut out = vec![];
+        self.for_each_token(s, |token| out.push(token));
+        out
+    }
+
+    // Streaming writers need the identical token boundaries and normalisation
+    // without retaining an array proportional to the number of occurrences.
+    pub(crate) fn for_each_token(self, s: &str, mut visit: impl FnMut(Token)) {
         let mut emit = |a: usize, b: usize| {
             if a < b {
-                out.push(Token {
+                visit(Token {
                     term: fold(&s[a..b]),
                     start: a,
                     end: b,
@@ -107,7 +114,7 @@ impl Analyser {
         };
         match self {
             Self::Simple2 | Self::Simple2Full => {
-                return crate::unicode17::tokens(s, self == Self::Simple2Full);
+                crate::unicode17::for_each_token(s, self == Self::Simple2Full, visit);
             }
             Self::Keyword => emit(0, s.len()),
             Self::Ngram(n) | Self::Edge(n) => {
@@ -128,7 +135,7 @@ impl Analyser {
                 for (i, c) in s.char_indices().chain([(s.len(), ' ')]) {
                     if i == s.len() || (self != Self::Path && c.is_whitespace()) {
                         if i > start {
-                            out.push(Token {
+                            visit(Token {
                                 term: fold(&s[start..i]),
                                 start,
                                 end: i,
@@ -138,7 +145,7 @@ impl Analyser {
                                     t.start += start;
                                     t.end += start;
                                     if t.start != start || t.end != i {
-                                        out.push(t);
+                                        visit(t);
                                     }
                                 }
                             }
@@ -170,7 +177,6 @@ impl Analyser {
                 emit(start, s.len());
             }
         }
-        out
     }
 }
 

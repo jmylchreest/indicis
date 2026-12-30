@@ -49,6 +49,14 @@ impl Host {
             Err(Error::Unavailable)
         }
     }
+    fn put(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        if self.send(1, path, bytes) == 0 {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
+    }
+
     fn file(&self, name: &str) -> io::Result<io::Cursor<Vec<u8>>> {
         let len = usize::try_from(self.send(2, name, &[])).map_err(|_| io::ErrorKind::NotFound)?;
         if len == 0 || len > 16 << 20 {
@@ -126,7 +134,19 @@ enum Request {
     },
     Publish(Publication),
     PublishPaged(PagedRequest),
+    PublishPagedCollection {
+        #[serde(flatten)]
+        request: PagedRequest,
+        collection: indicis::StaticCollection,
+        compact: CompactConfig,
+    },
     PublishCompact(CompactRequest),
+    QueryCompact {
+        source: CompactRequest,
+        query: String,
+        limit: usize,
+        plan: String,
+    },
     PublishCollection {
         publication: Publication,
         collection: indicis::StaticCollection,
@@ -157,14 +177,7 @@ enum Request {
     },
     QueryEqual(QueryEqual),
     #[serde(alias = "query")]
-    Search {
-        plan: Option<String>,
-        id: u64,
-        manifest: String,
-        query: String,
-        limit: usize,
-        terms: Option<Vec<String>>,
-    },
+    Search(SearchRequest),
     Routes {
         plan: Option<String>,
         manifest: String,
@@ -197,20 +210,53 @@ enum Request {
 }
 
 #[derive(Deserialize)]
+struct CompactConfig {
+    #[serde(default)]
+    bm25f: std::collections::BTreeSet<String>,
+    #[serde(flatten)]
+    options: indicis::CompactOptions,
+}
+
+#[derive(Deserialize)]
 struct CompactRequest {
     publication: Publication,
     collection: indicis::StaticCollection,
-    compact: indicis::CompactOptions,
+    compact: CompactConfig,
 }
 
 impl CompactRequest {
-    fn run(self, host: &Host) -> Result<(), Error> {
+    fn publish(self, put: impl FnMut(&str, &[u8]) -> Result<(), Error>) -> Result<(), Error> {
         publish(
-            host,
             self.publication,
             Some(&self.collection),
             Some(&self.compact),
+            put,
         )
+    }
+
+    fn query(self, host: &Host, query: &str, limit: usize, plan: &str) -> Result<(), Error> {
+        // Keep the publication local to this request. The reader borrows its
+        // objects, so no host callbacks or persistent handles are needed.
+        let manifest = self.publication.manifest.clone();
+        let mut files = BTreeMap::new();
+        self.publish(|path, bytes| {
+            // The Go result card is self-contained. Browser-only passage
+            // objects still undergo publication checks but never need retaining.
+            if !path.starts_with("passage/") {
+                files.insert(path.to_owned(), bytes.to_vec());
+            }
+            Ok(())
+        })?;
+        let reader = Reader::open_manifest(
+            |path| {
+                files
+                    .get(path)
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| io::ErrorKind::NotFound.into())
+            },
+            &manifest,
+        )?;
+        host.reply(&reader.query(query, limit, plan)?)
     }
 }
 
@@ -228,10 +274,10 @@ struct Publication {
 }
 
 fn publish(
-    host: &Host,
     settings: Publication,
     collection: Option<&indicis::StaticCollection>,
-    compact: Option<&indicis::CompactOptions>,
+    compact: Option<&CompactConfig>,
+    put: impl FnMut(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let Publication {
         docs,
@@ -254,23 +300,23 @@ fn publish(
         allow_large,
         tokens: tokens.unwrap_or_default(),
     };
-    let put = |path: &str, bytes: &[u8]| {
-        if host.send(1, path, bytes) == 0 {
-            Ok(())
-        } else {
-            Err(Error::Unavailable)
-        }
-    };
     let analyser = profile(&name)?;
     if let (Some(spec), Some(config)) = (collection, compact) {
-        return config.publish(&docs, options, analyser, &settings, spec, put);
+        return config.options.publish_with_bm25f(
+            &docs,
+            options,
+            analyser,
+            &settings,
+            spec,
+            &config.bm25f,
+            put,
+        );
     }
-    collection.map_or_else(
-        || publish_configured(&docs, options, analyser, passages, &settings, put),
-        |spec| {
-            indicis::publish_collection(&docs, options, analyser, passages, &settings, spec, put)
-        },
-    )
+    if let Some(spec) = collection {
+        indicis::publish_collection(&docs, options, analyser, passages, &settings, spec, put)
+    } else {
+        publish_configured(&docs, options, analyser, passages, &settings, put)
+    }
 }
 
 // Export only execution identifiers. Text and visibility stay in Rust.
@@ -371,6 +417,30 @@ fn open_static(host: &Host, manifest: &str, eager: bool, metadata: bool) -> Resu
         host.reply(&serde_json::json!({"id":id,"count":count}))
     } else {
         host.reply(&id)
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchRequest {
+    plan: Option<String>,
+    id: u64,
+    manifest: String,
+    query: String,
+    limit: usize,
+    terms: Option<Vec<String>>,
+}
+
+impl SearchRequest {
+    fn run(&self, host: &Host) -> Result<(), Error> {
+        search_static(
+            host,
+            self.id,
+            &self.manifest,
+            &self.query,
+            self.limit,
+            self.plan.as_deref().unwrap_or("default"),
+            SearchInput::Terms(self.terms.as_deref()),
+        )
     }
 }
 
@@ -486,18 +556,30 @@ fn decode_request(input: &[u8]) -> Result<Request, Error> {
 }
 
 fn run(host: &Host, request: Request) -> Result<(), Error> {
+    let put = |path: &str, bytes: &[u8]| host.put(path, bytes);
     let open = |name: &str| Reader::open_manifest(|path| host.file(path), name);
     match request {
         Request::Ranked(action) => ranked::run(host, action),
         Request::DatabaseV1(action) => database::run(host, action),
         Request::Analyse { profile, text } => analyse(host, &profile, &text),
-        Request::PublishPaged(p) => publish_pages(host, &p.publication, &p.scratch),
-        Request::Publish(settings) => publish(host, settings, None, None),
-        Request::PublishCompact(req) => req.run(host),
+        Request::PublishPaged(p) => p.publish(host, None),
+        Request::PublishPagedCollection {
+            request,
+            collection,
+            compact,
+        } => request.publish(host, Some((&collection, &compact))),
+        Request::Publish(settings) => publish(settings, None, None, put),
+        Request::PublishCompact(req) => req.publish(put),
+        Request::QueryCompact {
+            source,
+            query,
+            limit,
+            plan,
+        } => source.query(host, &query, limit, &plan),
         Request::PublishCollection {
             publication,
             collection,
-        } => publish(host, publication, Some(&collection), None),
+        } => publish(publication, Some(&collection), None, put),
         Request::OpenBudgeted { manifest, budget } => {
             open_cached(host, &manifest, budget, false, None)
         }
@@ -522,22 +604,7 @@ fn run(host: &Host, request: Request) -> Result<(), Error> {
             &open(&manifest)?
                 .posting_files_for_plan(&query, plan.as_deref().unwrap_or("default"))?,
         ),
-        Request::Search {
-            plan,
-            id,
-            manifest,
-            query,
-            limit,
-            terms,
-        } => search_static(
-            host,
-            id,
-            &manifest,
-            &query,
-            limit,
-            plan.as_deref().unwrap_or("default"),
-            SearchInput::Terms(terms.as_deref()),
-        ),
+        Request::Search(req) => req.run(host),
         Request::QueryEqual(req) => req.run(host),
         Request::Batch { records, deleted } => {
             let rows = records
@@ -631,36 +698,59 @@ struct PagedRequest {
     scratch: String,
 }
 
-fn publish_pages(host: &Host, p: &Publication, scratch: &str) -> Result<(), Error> {
-    let docs = std::iter::from_fn(|| {
+fn documents<T: serde::de::DeserializeOwned>(
+    host: &Host,
+) -> impl Iterator<Item = Result<T, Error>> {
+    std::iter::from_fn(move || {
         host.file("document")
             .map_err(|_| Error::Unavailable)
             .and_then(|bytes| {
-                serde_json::from_slice::<Option<Document>>(&bytes.into_inner())
-                    .map_err(|_| Error::Invalid)
+                serde_json::from_slice::<Option<T>>(&bytes.into_inner()).map_err(|_| Error::Invalid)
             })
             .transpose()
-    });
-    indicis::publish_paged(
-        docs,
-        PublicationOptions {
+    })
+}
+
+impl PagedRequest {
+    fn publish(
+        &self,
+        host: &Host,
+        collection: Option<(&indicis::StaticCollection, &CompactConfig)>,
+    ) -> Result<(), Error> {
+        let p = &self.publication;
+        let options = PublicationOptions {
             manifest: &p.manifest,
             fuzzy: p.fuzzy,
-        },
-        profile(&p.profile)?,
-        p.passages,
-        &StaticSettings {
+        };
+        let analyser = profile(&p.profile)?;
+        let settings = StaticSettings {
             k1: p.k1,
             b: p.b,
+            allow_large: p.allow_large,
             ..StaticSettings::default()
-        },
-        std::path::Path::new(scratch),
-        |path, bytes| {
-            if host.send(1, path, bytes) == 0 {
-                Ok(())
-            } else {
-                Err(Error::Unavailable)
-            }
-        },
-    )
+        };
+        let scratch = std::path::Path::new(&self.scratch);
+        let put = |path: &str, bytes: &[u8]| host.put(path, bytes);
+        if let Some((spec, config)) = collection {
+            return config.options.publish_paged_with_bm25f(
+                documents(host),
+                options,
+                analyser,
+                &settings,
+                spec,
+                scratch,
+                &config.bm25f,
+                put,
+            );
+        }
+        indicis::publish_paged(
+            documents(host),
+            options,
+            analyser,
+            p.passages,
+            &settings,
+            scratch,
+            put,
+        )
+    }
 }

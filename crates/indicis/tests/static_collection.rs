@@ -427,3 +427,120 @@ fn pooled_query_reservations_end_on_error_and_unwind() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+fn split_field_documents() -> Vec<Document> {
+    [
+        ("a", "red", "moon"),
+        ("b", "red", "red reed"),
+        ("c", "moon", "red"),
+        ("d", "", ""),
+    ]
+    .into_iter()
+    .map(|(id, title, body)| Document {
+        id: id.into(),
+        title: title.into(),
+        body: body.into(),
+        url: format!("/{id}"),
+        meta: BTreeMap::from([("class".into(), id.into())]),
+    })
+    .collect()
+}
+
+#[test]
+fn compact_bm25f_scores_evidence_before_saturation() -> Result<(), Box<dyn std::error::Error>> {
+    let docs = split_field_documents();
+    let mut spec = fields();
+    spec.equality = vec!["class".into()];
+    let Some(StaticEngine::Fields { fields }) = spec.engines.get_mut("parts") else {
+        return Err(Error::Invalid.into());
+    };
+    fields[0].weight = 1.;
+    let mut files = BTreeMap::new();
+    let opts = indicis::CompactOptions {
+        inline_bytes: 1,
+        scoring: BTreeMap::from([("parts".into(), indicis::Scoring { k1: 1., b: 0. })]),
+        passages: false,
+    };
+    let publication = PublicationOptions {
+        fuzzy: true,
+        ..Default::default()
+    };
+    opts.publish(
+        &docs,
+        publication,
+        Analyser::Simple,
+        &StaticSettings::default(),
+        &spec,
+        |name, data| {
+            files.insert(name.to_owned(), data.to_vec());
+            Ok(())
+        },
+    )?;
+    let reader = Reader::open(|path| Ok(io::Cursor::new(&files[path])))?;
+    let legacy = reader.query("red moon", 10, "default")?;
+    assert_eq!(legacy[0].score, (5_f64 / 1.5).ln());
+    let mut manifest: Value = serde_json::from_slice(&files[publication.manifest])?;
+    manifest["engines"]["parts"]["ranking"] = "bm25f".into();
+    let mut published = BTreeMap::new();
+    let publish = |name: &str, published: &mut BTreeMap<String, Vec<u8>>| {
+        opts.publish_with_bm25f(
+            &docs,
+            publication,
+            Analyser::Simple,
+            &StaticSettings::default(),
+            &spec,
+            &[name.to_owned()].into(),
+            |path, data| {
+                published.insert(path.to_owned(), data.to_vec());
+                Ok(())
+            },
+        )
+    };
+    assert!(matches!(
+        publish("missing", &mut published),
+        Err(Error::Invalid)
+    ));
+    assert!(published.is_empty());
+    publish("parts", &mut published)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&published[publication.manifest])?,
+        manifest
+    );
+    files.insert(
+        publication.manifest.to_owned(),
+        published[publication.manifest].clone(),
+    );
+    assert_eq!(published, files);
+    let reader = Reader::open(|path| Ok(io::Cursor::new(&files[path])))?;
+    let red = (5_f64 / 3.5).ln();
+    let moon = (5_f64 / 2.5).ln();
+    for text in ["red moon", "red red moon", "red moo", "red monn"] {
+        let hits = reader.query(text, 10, "default")?;
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            ["a", "c", "b"],
+            "{text}"
+        );
+        assert_eq!(hits[0].score, red + moon);
+        assert_eq!(hits[1].score, hits[0].score);
+        assert_eq!(hits[2].score, red * 2. * 2. / 3.);
+    }
+    // "re" sees red and reed as one group. A repeated token counts once,
+    // while a distinct overlapping prefix supplies another contribution.
+    let prefix = red * 3. * 2. / 4.;
+    assert_eq!(reader.query("re re", 1, "default")?[0].score, prefix);
+    assert_eq!(
+        reader.query("re red", 1, "default")?[0].score,
+        prefix + red * 4. / 3.
+    );
+    let filtered = reader.query_equal(
+        "red moon",
+        1,
+        "default",
+        &BTreeMap::from([("class".into(), "c".into())]),
+    )?;
+    assert_eq!(filtered[0].score, red + moon);
+    let eager = reader.into_eager()?;
+    assert_eq!(eager.query("red monn", 10, "default")?[0].score, red + moon);
+    Ok(())
+}

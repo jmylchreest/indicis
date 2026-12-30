@@ -54,7 +54,6 @@ pub(super) struct Layout {
     pub ordinals: Map<String, usize>,
     pub fragments: Column<String>,
     pub lengths: Vec<Column<u32>>,
-    pub scoring: Vec<Params>,
 }
 
 impl Layout {
@@ -99,20 +98,19 @@ impl Layout {
             ordinals: ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect(),
             fragments,
             lengths,
-            scoring: Vec::new(),
         })
-    }
-    pub fn add_engine(&mut self, spec: &Value) -> Result<(), Error> {
-        let p: Params = serde_json::from_value(spec["bm25"].clone()).map_err(|_| Error::Invalid)?;
-        if p.k1 < 0. || !(0.0..=1.0).contains(&p.b) {
-            return Err(Error::Invalid);
-        }
-        self.scoring.push(p);
-        Ok(())
     }
     pub fn ordinal(&self, id: &str) -> Result<usize, Error> {
         self.ordinals.get(id).copied().ok_or(Error::Invalid)
     }
+}
+
+pub(super) fn scoring(spec: &Value) -> Result<Params, Error> {
+    let p: Params = serde_json::from_value(spec["bm25"].clone()).map_err(|_| Error::Invalid)?;
+    if p.k1 < 0. || !(0.0..=1.0).contains(&p.b) {
+        return Err(Error::Invalid);
+    }
+    Ok(p)
 }
 
 // Translate only schema identifiers. Application-defined plan and engine keys are opaque.
@@ -162,6 +160,7 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), Error> {
     {
         let (kind, ranking) = match (spec["type"].as_str(), spec["ranking"].as_str()) {
             (Some("bm25"), Some("bm25")) => ("bm25-v1", "bm25-v1"),
+            (Some("fields"), Some("bm25f")) => ("fields-v1", "bm25f-v1"),
             (Some("fields"), Some("best-field")) => ("fields-v1", "best-field-v1"),
             _ => return Err(Error::Invalid),
         };

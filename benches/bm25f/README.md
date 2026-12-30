@@ -90,3 +90,103 @@ Literal uses weighted substring matching. BM25F uses precomputed token counts.
 Consequently this compares complete retrieval strategies with differing
 tokenization, preprocessing and output costs. Timing excludes construction,
 process startup and JSON transport. Small-sample differences are noisy.
+
+## Static BM25F on Colophon manual sections (#248)
+
+On the original 242-section corpus the tuned three-field plan put a
+relevant result first as often as Colophon's two-engine RRF plan. RRF
+remained ahead on nDCG@10. The same pattern held on a newer 245-section
+manual. Keep BM25F opt-in. The untuned weights reduced ranking quality.
+
+| Compact v3 plan | Relevant first | nDCG@10, 55 development | nDCG@10, 17 check | nDCG@10, all 72 | MRR@10 | Recall@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Best field | 60 | .9025 | .8778 | .8966 | .8854 | .9444 |
+| BM25F, same parameters | 56 | .8448 | .8937 | .8563 | .8611 | .9583 |
+| BM25F, tuned | 65 | .9099 | .9783 | .9261 | .9426 | .9722 |
+| Two best-field engines, RRF | 65 | .9334 | .9489 | .9371 | .9375 | .9653 |
+
+The first two plans use weights 4/3/1 for page title, heading and body
+with k1 = 1.2 and b = .75. Tuned BM25F uses 16/24/1, k1 = 30 and b = 1.
+RRF uses Colophon's production `snapshotPlan`, which adds a fourth
+projection for the combined display title. All four include typo support
+and passages. The Go reader and embedded JavaScript reader agreed on the
+ordered top ten and scores within 1e-9 for all 72 queries in each plan.
+
+The BM25F parameter sweep maximized mean nDCG@10 on the 55 development
+queries only. The 1,050 combinations varied title weight (2, 4, 8, 16,
+32), heading/title ratio (.5, .75, 1, 1.25, 1.5, 2), k1 (.4, 1.2, 2.4,
+4, 10, 30, 100) and b (.01, .25, .5, .75, 1), keeping body weight at 1.
+The 17 check queries were visible during earlier exploration of matching
+semantics, so treat those results as a small cross-check. The weights are
+specific to this manual. On the newer manual, using the same parameters
+and queries, nDCG@10 was .9063, .8582, .9309 and .9422 respectively.
+Tuned BM25F and RRF each put a relevant result first 66 times.
+
+A development run illustrated why BM25F groups spellings by query token.
+For `site search`, a section mentioning `site`, `sites`, `search` and
+`searches` could otherwise get four independent contributions. Grouping
+these into two contributions raised development nDCG@10 at the original
+weights from .7550 to .8448. Each distinct token contributes once using
+all accepted prefix or typo spellings across fields, one document
+frequency over the union, and one saturation. The query `re re` has one
+group and `re red` has two, even though both can match `red`.
+
+| Plan, 242 sections | Cold JS requests | Fetched bytes | Warm Go p50 µs | Warm Go p95 µs | Snapshot bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Best field | 385 | 717,558 | 112 | 326 | 808,459 |
+| BM25F, same parameters | 384 | 722,933 | 86 | 195 | 808,454 |
+| BM25F, tuned | 371 | 693,938 | 84 | 232 | 808,456 |
+| Two best-field engines, RRF | 445 | 805,910 | 145 | 279 | 855,246 |
+
+Cold reads count the first 72-query pass through one new embedded JS reader
+with an empty object cache. These are local fetches of stored objects,
+excluding reader code and network latency. Snapshot size includes every
+published file. Warm times are medians of three runs on a shared Linux
+x86-64 host (Ryzen AI 5 340, Go 1.27.5, Node 26.15.1). Each run replays
+the queries ten times on one eager Go reader after a warmup pass. Use
+the timings as local observations.
+
+### Reproduce the four static plans
+
+Use a Colophon checkout at `56f532ce029b1c0f93aa4584ecb5a4047414d434`
+with the original documentation commit available locally. Set
+`COLOPHON` to its absolute path. Run the following from the Indicis root
+in Bash with the matching built JS assets. It uses a temporary Go workspace
+and a [test overlay](colophon_test.go.in), leaving Colophon unchanged.
+
+```bash
+(
+set -eu
+mkdir -p "$HOME/.cache/indicis"
+scratch=$(mktemp -d "$HOME/.cache/indicis/bm25f.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+export TMPDIR="$scratch"
+export INDICIS_LIB_DIR="$TMPDIR/native"
+scripts/build-purego
+platform=$(go env GOOS)_$(go env GOARCH)
+mkdir "$TMPDIR/lib"
+cp "$INDICIS_LIB_DIR/$platform.gz" "$TMPDIR/lib/lib.gz"
+printf 'module github.com/jmylchreest/indicis-go/lib/%s\n\ngo 1.21\n' "$platform" > "$TMPDIR/lib/go.mod"
+printf 'package %s\n\nimport _ "embed"\n\n//go:embed lib.gz\nvar Library []byte\n' "$platform" > "$TMPDIR/lib/lib.go"
+root=$PWD
+(cd "$TMPDIR" && go work init "$root/go" "$root/embed/go" "$COLOPHON" ./lib)
+export GOWORK="$TMPDIR/go.work" CGO_ENABLED=0
+git -C "$COLOPHON" archive 4cf9c1696a94e27c682b5144679aacbbbfb5e924 docs | tar -x -C "$TMPDIR"
+python3 - "$COLOPHON" "$TMPDIR" <<'PY'
+import json, sys
+from pathlib import Path
+repo, scratch = map(Path, sys.argv[1:])
+build = repo / 'internal/build'
+test = build / 'search_relevance_test.go'
+patched = scratch / test.name
+patched.write_text(test.read_text().replace('"../../docs"', json.dumps(str(scratch / 'docs'))))
+files = {str(build / 'zz_bm25f_test.go'): str(Path('benches/bm25f/colophon_test.go.in').resolve())}
+(scratch / 'current.json').write_text(json.dumps({'Replace': files}))
+files[str(test)] = str(patched)
+(scratch / 'original.json').write_text(json.dumps({'Replace': files}))
+PY
+cd "$COLOPHON"
+go test -overlay="$TMPDIR/original.json" -count=3 -v -run '^TestIndicisBM25F$' ./internal/build
+go test -overlay="$TMPDIR/current.json" -count=1 -v -run '^TestIndicisBM25F$' ./internal/build
+)
+```

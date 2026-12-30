@@ -1,0 +1,146 @@
+// Run as an additional Colophon internal/build test via go test -overlay.
+// See README.md for the pinned corpus and harness.
+package build
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	assets "github.com/jmylchreest/indicis/embed/go"
+	"github.com/jmylchreest/indicis/embed/go/engines"
+	"github.com/jmylchreest/indicis/go/search"
+)
+
+func TestIndicisBM25F(t *testing.T) {
+	t.Setenv("COLOPHON_PAGES", "")
+	docs := relevanceDocs(t)
+	t.Setenv("COLOPHON_CHECK", "")
+	cases := judgments(t, docs)
+	dev := len(cases)
+	t.Setenv("COLOPHON_CHECK", "1")
+	cases = append(cases, judgments(t, docs)...)
+	corpus, err := json.Marshal(docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d sections, %d queries, corpus %s", len(docs), len(cases), digest(corpus))
+	for i := range docs {
+		docs[i].ID = "manual:" + docs[i].ID
+	}
+	for _, mode := range []string{search.Fields, search.BM25F, "tuned", "dual"} {
+		t.Run(mode, func(t *testing.T) {
+			opts := publicSearchOptions("manifest.json", true)
+			collection, params := snapshotPlan(docs)
+			if mode == "dual" {
+				opts.BM25 = params
+			} else {
+				weights := []float64{4, 3, 1}
+				if mode == "tuned" {
+					weights = []float64{16, 24, 1}
+					opts.BM25 = search.Params{K1: 30, B: 1}
+				}
+				collection = compactCollection(docs, compactStrategy{fieldWeight: weights})
+				engine := collection.Engines["fields"]
+				if mode != search.Fields {
+					engine.Type = search.BM25F
+				}
+				collection.Engines["fields"] = engine
+			}
+			dir := t.TempDir()
+			manifest, err := search.BuildCompact(docs, search.DirWriter(dir), opts, collection, search.CompactOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var size int64
+			err = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+				if err == nil && !info.IsDir() {
+					size += info.Size()
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			index, err := search.OpenWithMode(os.DirFS(dir), "manifest.json", search.Eager)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer index.Close()
+
+			type hit struct {
+				ID    string  `json:"id"`
+				Score float64 `json:"score"`
+			}
+			expected := map[string][]hit{}
+			var first int
+			var mrr, ndcg, recall, development float64
+			for j, q := range cases {
+				hits, err := index.Search(q.query, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids := make([]string, len(hits))
+				expected[q.query] = []hit{}
+				for i, h := range hits {
+					ids[i] = strings.TrimPrefix(h.ID, "manual:")
+					expected[q.query] = append(expected[q.query], hit{h.ID, h.Score})
+				}
+				r, n, c := relevanceScores(q.want, ids)
+				if r == 1 {
+					first++
+				}
+				mrr += r
+				ndcg += n
+				if j < dev {
+					development += n
+				}
+				recall += c
+			}
+			count := float64(len(cases))
+			t.Logf("dev nDCG@10=%.4f check nDCG@10=%.4f", development/float64(dev), (ndcg-development)/float64(len(cases)-dev))
+			t.Logf("top1=%d MRR@10=%.4f nDCG@10=%.4f recall@5=%.4f bytes=%d", first, mrr/count, ndcg/count, recall/count, size)
+			var samples []time.Duration
+			for range 10 {
+				for _, q := range cases {
+					start := time.Now()
+					_, err := index.Search(q.query, 10)
+					samples = append(samples, time.Since(start))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			slices.Sort(samples)
+			p := func(prob float64) time.Duration { return samples[int(math.Ceil(prob*float64(len(samples))))-1] }
+			t.Logf("Go warm p50=%v p95=%v", p(.5), p(.95))
+
+			modules, err := assets.FromManifests(engines.All, manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			modules["expected.json"] = string(data)
+			modules["reader.mjs"] = "export * from './reader.js';"
+			for name, source := range modules {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(source), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := exec.Command("node", "testdata/search-v1/rank.mjs", dir, dir, "10").CombinedOutput()
+			if err != nil {
+				t.Fatalf("Go/JS parity: %v: %s", err, out)
+			}
+			t.Logf("Embedded JS: %s", out)
+		})
+	}
+}

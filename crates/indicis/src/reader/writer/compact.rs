@@ -1,7 +1,7 @@
 //! Compact publication. Physical projections are keyed by their input, never by a rank weight.
 use super::{
     Analyser, Document, Error, FieldSource, Map, PublicationOptions, Set, Sink, Source,
-    StaticCollection, StaticEngine, StaticSettings, analyse, encode, gzip_object,
+    StaticCollection, StaticEngine, StaticField, StaticSettings, analyse, encode, gzip_object,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,13 +45,18 @@ fn slot<'a>(inputs: &mut Vec<Option<&'a FieldSource>>, input: Option<&'a FieldSo
 }
 
 impl CompactOptions {
-    fn engines<'a>(
+    pub(super) fn engines<'a>(
         &self,
         spec: &'a StaticCollection,
         settings: &StaticSettings,
-        inputs: &mut Vec<Option<&'a FieldSource>>,
+        bm25f: &Set<String>,
+        mut slot: impl FnMut(Option<&'a StaticField>) -> usize,
     ) -> Result<Map<String, Value>, Error> {
-        if self.scoring.keys().any(|id| !spec.engines.contains_key(id)) {
+        if self.scoring.keys().any(|id| !spec.engines.contains_key(id))
+            || bm25f
+                .iter()
+                .any(|name| !matches!(spec.engines.get(name), Some(StaticEngine::Fields { .. })))
+        {
             return Err(Error::Invalid);
         }
         let mut engines = Map::new();
@@ -65,17 +70,22 @@ impl CompactOptions {
             }
             let value = match engine {
                 StaticEngine::Bm25 => {
-                    json!({"type":"bm25","ranking":"bm25","bm25":bm25,"index":slot(inputs,None)})
+                    json!({"type":"bm25","ranking":"bm25","bm25":bm25,"index":slot(None)})
                 }
                 StaticEngine::Fields { fields } => {
                     let fields: Vec<_> = fields
                         .iter()
                         .map(|f| {
-                            let index = slot(inputs, Some(&f.source));
+                            let index = slot(Some(f));
                             json!({"name":f.name,"weight":f.weight,"index":index})
                         })
                         .collect();
-                    json!({"type":"fields","ranking":"best-field","bm25":bm25,"fields":fields})
+                    let ranking = if bm25f.contains(name) {
+                        "bm25f"
+                    } else {
+                        "best-field"
+                    };
+                    json!({"type":"fields","ranking":ranking,"bm25":bm25,"fields":fields})
                 }
             };
             engines.insert(name.clone(), value);
@@ -93,12 +103,35 @@ impl CompactOptions {
         analyser: Analyser,
         settings: &StaticSettings,
         spec: &StaticCollection,
+        sink: impl FnMut(&str, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.publish_with_bm25f(docs, options, analyser, settings, spec, &Set::new(), sink)
+    }
+
+    /// Publish a compact snapshot with BM25F scoring for the named field engines.
+    /// Each query token combines weighted length-normalised frequencies before
+    /// saturation and uses the number of distinct matching documents across spellings and fields.
+    /// Unselected field engines retain best-field scoring. Readers must support the
+    /// new ranking before opening a manifest that requests it.
+    /// # Errors
+    /// Rejects unknown or non-field engine names and errors from [`Self::publish`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_with_bm25f(
+        &self,
+        docs: &[Document],
+        options: PublicationOptions<'_>,
+        analyser: Analyser,
+        settings: &StaticSettings,
+        spec: &StaticCollection,
+        bm25f: &Set<String>,
         mut sink: impl FnMut(&str, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let source = Source::prepare(docs, options, analyser, settings)?;
         spec.validate(&source)?;
         let mut inputs = Vec::new();
-        let engines = self.engines(spec, settings, &mut inputs)?;
+        let engines = self.engines(spec, settings, bm25f, |field| {
+            slot(&mut inputs, field.map(|f| &f.source))
+        })?;
         let cards = source.cards(self.passages, &mut sink)?;
         let mut written = Set::new();
         let mut put = |path: &str, bytes: &[u8]| {

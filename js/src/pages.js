@@ -9,7 +9,7 @@ function path(file) {
 
 export function paged(data, layouts) {
   const {pages, docCount, avgdl} = data;
-  check(pages && docCount <= 4294967295 && !!pages.documents === (docCount > 0) &&
+  check(pages && (docCount > 0 || !pages.terms) && docCount <= 4294967295 && !!pages.documents === (docCount > 0) &&
     !!pages.terms === (avgdl > 0) && (!pages.grams || pages.terms) && !('equality' in data));
   for (const tree of [pages.documents,pages.terms,pages.grams]) {
     check(tree === null || (path(tree?.file) && Number.isInteger(tree.height) && tree.height >= 0 && tree.height <= 16));

@@ -44,7 +44,7 @@ type Writer interface {
 // so only this file changes wholesale on a rebuild. See the static search specification.
 type Manifest struct {
 	Equality json.RawMessage `json:"equality,omitempty"`
-	// Compact v3 shares document identity, fragment routes and physical projections.
+	// Compact v3 and paged v5 share document identity and physical projections.
 	Documents   json.RawMessage `json:"documents,omitempty"`
 	Fragments   json.RawMessage `json:"fragments,omitempty"`
 	Projections json.RawMessage `json:"projections,omitempty"`

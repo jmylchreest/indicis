@@ -172,3 +172,91 @@ fn publication_failures_do_not_expose_a_manifest() {
     );
     assert_eq!(scratch.path().read_dir().expect("list").count(), 0);
 }
+
+#[test]
+fn paged_collection_reuses_projection_across_engines() -> Result<(), Error> {
+    use serde_json::{Value, json};
+    let mut files = build(
+        vec![doc("a", "hello"), doc("b", "hello hello")],
+        Analyser::Simple,
+    )?;
+    let v4: Value = serde_json::from_slice(&files["manifest.json"]).expect("manifest");
+    let pages = &v4["pages"];
+    let spec = json!({
+        "v":5, "analyzer":"simple", "docCount":2, "documents":pages["documents"],
+        "projections":[{"avgdl":v4["avgdl"],"terms":pages["terms"],"grams":pages["grams"]}],
+        "engines":{
+            "plain":{"type":"bm25","ranking":"bm25","bm25":v4["bm25"],"index":0},
+            "boost":{"type":"fields","ranking":"best-field","bm25":v4["bm25"],
+                "fields":[{"name":"body","weight":2.0,"index":0}]}
+        },
+        "plans":{"plain":{"engines":["plain"]},"default":{"engines":["plain","boost"],"fusion":"sum","weights":[1.,1.]}}
+    });
+    files.insert(
+        "manifest.json".into(),
+        serde_json::to_vec(&spec).expect("v5"),
+    );
+    let calls = RefCell::new(Vec::new());
+    let reader = Reader::open(|name| {
+        calls.borrow_mut().push(name.to_owned());
+        Ok(files[name].as_slice())
+    })?;
+    assert_eq!(reader.document_count(), 2);
+    assert_eq!(reader.posting_files("hell")?.len(), 1);
+    let hits = reader.query("hell", 2, "default")?;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        calls
+            .borrow()
+            .iter()
+            .filter(|path| pages["terms"]["file"] == path.as_str())
+            .count(),
+        1
+    );
+    let plain = reader.query("hell", 2, "plain")?;
+    for (a, b) in hits.iter().zip(plain.iter()) {
+        assert_eq!(a.id, b.id);
+        assert!(b.score.mul_add(-3., a.score).abs() < 1e-12);
+    }
+    for (key, value) in [
+        ("equality", json!({})),
+        ("docCount", json!(0)),
+        ("projections", json!([])),
+        (
+            "projections",
+            json!([{"avgdl":v4["avgdl"],"terms":pages["terms"]}]),
+        ),
+        ("projections", json!([{"avgdl":0,"grams":null}])),
+        ("documents", json!(null)),
+    ] {
+        let mut broken = spec.clone();
+        broken[key] = value;
+        let raw = serde_json::to_vec(&broken).expect("v5");
+        assert!(matches!(
+            Reader::open(|_| Ok(raw.as_slice())),
+            Err(Error::Invalid)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_fuzzy_reference_absent_from_own_projection() -> Result<(), Error> {
+    use serde_json::Value;
+    let mut files = build(vec![doc("a", "hello")], Analyser::Simple)?;
+    let other = build(vec![doc("b", "schedule")], Analyser::Simple)?;
+    let mut spec: Value = serde_json::from_slice(&files["manifest.json"]).expect("manifest");
+    let wrong: Value = serde_json::from_slice(&other["manifest.json"]).expect("alternate");
+    spec["pages"]["grams"] = wrong["pages"]["grams"].clone();
+    files.extend(other);
+    files.insert(
+        "manifest.json".into(),
+        serde_json::to_vec(&spec).expect("broken root"),
+    );
+    let reader = Reader::open(|name| Ok(files[name].as_slice()))?;
+    assert!(matches!(
+        reader.search("schedulx", 2, true),
+        Err(Error::Invalid)
+    ));
+    Ok(())
+}

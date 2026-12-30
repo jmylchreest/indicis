@@ -1,3 +1,4 @@
+mod bm25f;
 mod pages;
 mod residency;
 mod streaming;
@@ -76,7 +77,7 @@ pub struct Match {
     /// Display metadata.
     pub card: Card,
 }
-/// Lazy v1 through v4 static reader over caller-owned, confined object access.
+/// Lazy v1 through v5 static reader over caller-owned, confined object access.
 pub struct Reader<F> {
     get: F,
     publication: Arc<Publication>,
@@ -135,6 +136,7 @@ type Trigrams = Map<String, Vec<String>>;
 type Postings = Map<String, Vec<(String, u32)>>;
 struct Cache<'a, F> {
     reader: &'a Reader<F>,
+    pages: Map<usize, Arc<pages::Input>>,
     lengths: Map<String, Arc<Vec<u32>>>,
     budget: u64,
     lex: Map<String, Arc<Postings>>,
@@ -145,6 +147,31 @@ where
     F: Fn(&str) -> io::Result<R>,
     R: Read,
 {
+    // Every engine in a query uses the same tokens and typo policy.
+    fn page_input(
+        &mut self,
+        slot: usize,
+        terms: &[&str],
+        typos: bool,
+    ) -> Result<Arc<pages::Input>, Error> {
+        if let Some(input) = self.pages.get(&slot) {
+            return Ok(Arc::clone(input));
+        }
+        let pages = self
+            .reader
+            .publication
+            .pages
+            .as_ref()
+            .and_then(|v| v.get(slot))
+            .ok_or(Error::Invalid)?;
+        let input = Arc::new(
+            self.reader
+                .page_matches(pages, terms, typos, &mut self.budget)?,
+        );
+        self.pages.insert(slot, Arc::clone(&input));
+        Ok(input)
+    }
+
     fn terms(&mut self, m: &Manifest, t: &str) -> Result<Option<&Postings>, Error> {
         let Some(path) = shard(&m.shards, t.chars().next().ok_or(Error::Invalid)?) else {
             return Ok(None);
@@ -441,21 +468,19 @@ where
         let mut paths = Vec::new();
         let indexes = self.publication.routes(plan)?;
         let tokens = self.query_tokens(q)?;
-        if let Some(p) = &self.publication.pages {
-            return Ok(p
-                .terms
-                .iter()
-                .filter(|_| !tokens.is_empty())
-                .map(|t| t.file.as_str())
-                .collect());
-        }
         for token in tokens {
-            for index in &indexes {
-                if let Some(path) = token
-                    .term
-                    .chars()
-                    .next()
-                    .and_then(|c| shard(&index.shards, c))
+            for &slot in &indexes {
+                let path = self.publication.pages.as_ref().map_or_else(
+                    || {
+                        token
+                            .term
+                            .chars()
+                            .next()
+                            .and_then(|c| shard(&self.publication.indexes[slot].shards, c))
+                    },
+                    |pages| pages[slot].terms.as_ref().map(|t| t.file.as_str()),
+                );
+                if let Some(path) = path
                     && !paths.contains(&path)
                 {
                     paths.push(path);
@@ -566,6 +591,7 @@ where
         }
         let mut cache = Cache {
             reader: self,
+            pages: Map::new(),
             lengths: Map::new(),
             budget: reservation
                 .as_ref()
@@ -576,6 +602,9 @@ where
         // All branches share one byte budget and immutable object cache.
         // Keep every candidate until the outermost fusion has completed.
         let mut rows = stage.run(|engine| {
+            if let plans::Stage::Bm25f(fields) = &self.publication.engines[engine] {
+                return cache.rank_bm25f(fields, engine, &terms, typos, predicates);
+            }
             let single = matches!(stage, plans::Stage::Single(_))
                 && matches!(self.publication.engines[engine], plans::Stage::Single(_));
             let top = if single { limit } else { 0 };
@@ -594,6 +623,7 @@ where
             .publication
             .pages
             .as_ref()
+            .and_then(|p| p.first())
             .map(|p| self.page_cards(p, &rows, &mut cache.budget))
             .transpose()?;
         rows.into_iter()
@@ -644,10 +674,11 @@ where
             eligible: bool,
         }
         let reader = cache.reader;
-        if let Some(p) = &reader.publication.pages {
-            return reader.page_rank(p, terms, typos, top, &mut cache.budget);
-        }
         let m = &reader.publication.indexes[slot];
+        let params = reader.publication.scoring.get(engine).unwrap_or(&m.bm25);
+        if reader.publication.pages.is_some() {
+            return cache.page_input(slot, terms, typos)?.rank(m, params, top);
+        }
         let mut matched = Set::new();
         for term in terms {
             cache.expand(m, term, typos, &mut matched)?;
@@ -657,11 +688,6 @@ where
             return Ok(Vec::new());
         }
         let lengths = reader.lengths(slot, &mut cache.lengths, &mut cache.budget)?;
-        let params = reader
-            .publication
-            .layout
-            .as_ref()
-            .map_or(&m.bm25, |layout| &layout.scoring[engine]);
         let document = |id: &str| -> Result<_, Error> {
             let len = reader.length(m, id, lengths.as_deref())?;
             Ok((

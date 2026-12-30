@@ -1,3 +1,5 @@
+import {paged} from './pages.js';
+
 // Keep the wire manifest intact for loadManifest(). Only compiled indexes carry
 // these references, so legacy input cannot opt itself into lazy metadata reads.
 function check(ok) {
@@ -29,14 +31,9 @@ function column(value, size, valid) {
   return () => rows;
 }
 
-export function compact(data, layouts, capabilities) {
-  capabilities(data);
-  const analyzer = new Map([['simple','simple-1'],['identifier','identifier-1'],['unicode','simple-2'],['unicode-full','simple-2-full']]).get(data.analyzer);
-  check(analyzer && data.engines && typeof data.engines === 'object' && !Array.isArray(data.engines)
-    && data.plans && typeof data.plans === 'object' && !Array.isArray(data.plans));
-  const {documents, projections} = data;
-  check(Array.isArray(documents) && Array.isArray(projections) &&
-    projections.length > 0 && projections.length <= 128);
+function columns(data, capabilities) {
+  const {documents,projections} = data;
+  check(Array.isArray(documents));
   const ordinals = new Map();
   const encoder = new TextEncoder();
   let previous;
@@ -53,8 +50,7 @@ export function compact(data, layouts, capabilities) {
     previous = bytes;
   }
   const fragments = column(data.fragments, documents.length, safe);
-  const used = new Set();
-  const physical = projections.map(p => {
+  return projections.map(p => {
     capabilities(p);
     check(Array.isArray(p.shards) && Array.isArray(p.trigrams));
     for (const routes of [p.shards,p.trigrams]) check(routes.every(r => safe(r?.file)));
@@ -62,11 +58,33 @@ export function compact(data, layouts, capabilities) {
       n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff);
     return {lengths, fragments, ordinals};
   });
+}
+
+export function compact(data, layouts, capabilities) {
+  if (data.v === 4) return paged(data,layouts);
+  capabilities(data);
+  const analyzer = new Map([['simple','simple-1'],['identifier','identifier-1'],['unicode','simple-2'],['unicode-full','simple-2-full']]).get(data.analyzer);
+  check(analyzer && data.engines && typeof data.engines === 'object' && !Array.isArray(data.engines)
+    && data.plans && typeof data.plans === 'object' && !Array.isArray(data.plans));
+  const {documents, projections} = data;
+  check(Array.isArray(projections) &&
+    projections.length > 0 && projections.length <= 128);
+  const used = new Set();
+  const physical = data.v === 5 ? null : columns(data, capabilities);
+  if (!physical) check(!('equality' in data) && 'documents' in data);
   function compile(spec) {
     function resolve(slot) {
       check(Number.isInteger(slot) && slot >= 0 && slot < projections.length);
       used.add(slot);
-      const {avgdl,shards,trigrams} = projections[slot];
+      const projection = projections[slot];
+      if (!physical) {
+        capabilities(projection);
+        check(Object.keys(projection).every(k => ['avgdl','terms','grams'].includes(k)));
+        const {avgdl,terms,grams} = projection;
+        return paged({analyzer,bm25:spec.bm25,docCount:data.docCount,
+          avgdl,pages:{documents,terms,grams}},layouts);
+      }
+      const {avgdl,shards,trigrams} = projection;
       const index = {v:1,analyzer,docCount:documents.length,
         docs:{},bm25:spec.bm25,avgdl,shards,trigrams};
       layouts.set(index,physical[slot]);
@@ -74,9 +92,9 @@ export function compact(data, layouts, capabilities) {
     }
     if (spec.type === 'bm25' && spec.ranking === 'bm25')
       return {...spec,type:'bm25-v1',ranking:'bm25-v1',index:resolve(spec.index)};
-    check(spec.type === 'fields' && spec.ranking === 'best-field' &&
+    check(spec.type === 'fields' && (spec.ranking === 'best-field' || spec.ranking === 'bm25f') &&
       Array.isArray(spec.fields) && spec.fields.length <= 8);
-    return {...spec,type:'fields-v1',ranking:'best-field-v1',
+    return {...spec,type:'fields-v1',ranking:spec.ranking+'-v1',
       fields:spec.fields.map(f => ({...f,index:resolve(f.index)}))};
   }
   const engines = Object.entries(data.engines);

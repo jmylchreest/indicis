@@ -76,12 +76,12 @@ func FromManifests(available []Module, manifests ...any) (Bundle, error) {
 				return nil, fmt.Errorf("unsupported engine %q", m.Engine)
 			}
 			needed["bm25-v1"] = true
-		case 2, 3:
+		case 2, 3, 5:
 			if len(m.Engines) == 0 {
 				return nil, fmt.Errorf("missing engines")
 			}
 			for _, spec := range m.Engines {
-				if m.V == 3 {
+				if m.V == 3 || m.V == 5 {
 					spec.Type += "-v1"
 				}
 				if spec.Type != "bm25-v1" && spec.Type != "fields-v1" {
@@ -92,7 +92,7 @@ func FromManifests(available []Module, manifests ...any) (Bundle, error) {
 		default:
 			return nil, fmt.Errorf("unsupported version %d", m.V)
 		}
-		if m.V == 3 {
+		if m.V == 3 || m.V == 5 {
 			m.Analyzer = map[string]string{"simple": "simple-1", "identifier": "identifier-1", "unicode": "simple-2", "unicode-full": "simple-2-full"}[m.Analyzer]
 		}
 		switch m.Analyzer {

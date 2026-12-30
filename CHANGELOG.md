@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.3.2] - 2026-12-30
+
+### Added
+
+- [Static BM25F](docs/static-v3.md#combine-field-evidence) combines title, heading and body matches per query token. Enable it per engine in compact and streamed collections. Existing best-field scores and publication defaults stay unchanged. [#248](https://github.com/jmylchreest/indicis/issues/248)
+- Go [`search.QueryCompact`](docs/static-v3.md#run-one-query-in-go) builds a temporary native snapshot and runs a named plan in one call. [#249](https://github.com/jmylchreest/indicis/issues/249)
+- [Paged v5 collections](docs/static-pages.md#stream-a-collection) accept documents with custom fields one at a time. Rust and Go writers share projections across named engines, fuse scores and publish the manifest last. [#250](https://github.com/jmylchreest/indicis/issues/250)
+
+### Compatibility
+
+- Paged builds now reject any one document or fuzzy term exceeding the [64 MiB expansion budget](docs/static-pages.md#format). This limits scratch usage for exceptionally long IDs and terms.
+- Deploy matching native libraries and browser assets before using the new APIs, BM25F or v5. Readers continue to support v1 through v4. Existing sites need no rebuild.
+
 ## [0.3.1] - 2026-12-30
 
 ### Fixed

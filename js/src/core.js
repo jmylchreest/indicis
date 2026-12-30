@@ -252,7 +252,7 @@ function openIndex(opts, remote, fetch, strategy, registry, unicode, scorer, not
     if (!manifest) {
       const res = await request(manifestURL, signal);
       const data = remote ? await readRemoteJSON(res.body) : await res.json();
-      const config = negotiate(data.v === 4 ? (await scorer()).paged(data,layouts) : data.v === 3 ? (await scorer()).compact(data,layouts,capabilities) : data, registry);
+      const config = negotiate([3,4,5].includes(data.v) ? (await scorer()).compact(data,layouts,capabilities) : data, registry, layouts);
       if (data.v !== 1 && 'equality' in data) config.predicate = (await scorer()).compileEquality(data, config.docs);
       if (!manifest) {
         configuration = config;
@@ -376,7 +376,7 @@ function capabilities(data) {
 }
 const identifier = id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(id);
 
-function negotiate(data, registry) {
+function negotiate(data, registry, layouts) {
   let docs;
   capabilities(data);
   profile(data.analyzer);
@@ -388,14 +388,16 @@ function negotiate(data, registry) {
     plans.set('default',{engines:['main']});
   } else {
     check(data.v === 2 && record(data.engines) && record(data.plans));
-    const entries = Object.entries(data.engines ?? {});
+    const entries = Object.entries(data.engines);
     check(entries.length && entries.length <= 16);
     for (const [id,spec] of entries) {
       capabilities(spec);
       check(identifier(id) && identifier(spec.type) && Object.hasOwn(registry,spec.type));
       const load = registry[spec.type];
-      check(typeof load === 'function' && spec.ranking === load.ranking);
+      check(typeof load === "function");
       const indexes = load.indexes(spec);
+      check(spec.ranking === load.ranking ||
+        (load.compactRanking && spec.ranking === load.compactRanking && layouts.has(indexes[0])));
       for (const index of indexes) {
         validateIndex(index);
         check(index.analyzer === data.analyzer);
@@ -406,7 +408,7 @@ function negotiate(data, registry) {
       }
       engines.set(id,{spec,load});
     }
-    const choices = Object.entries(data.plans ?? {});
+    const choices = Object.entries(data.plans);
     check(choices.length <= 32);
     for (const [name,plan] of choices) {
       check(record(plan));
