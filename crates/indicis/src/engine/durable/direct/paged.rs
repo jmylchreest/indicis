@@ -1,7 +1,7 @@
 //! Read a committed generation without constructing a resident view.
 use super::super::binary::{Columns, RowIndex};
 use super::super::postings::{PostingSegment, weighted};
-use super::super::{Block, Bytes, Options, ranges, read_block};
+use super::super::{Block, Bytes, Options, ranges};
 use super::{
     Database, Error, Map, Order, Page, Ranked, Request, Results, Row, Storage, attributes, ranked,
 };
@@ -36,6 +36,17 @@ struct RetainedPosting {
 /// precede access checks and must not be exposed to untrusted search clients.
 #[derive(Default, Debug, Serialize)]
 pub struct PagedDiagnostics {
+    /// Encoded primary bytes fetched on cache misses.
+    pub encoded_bytes: u64,
+    /// Primary object reads after adjacent merging, excluding table probes.
+    pub primary_reads: u64,
+    /// Blocks delivered in multi-block reads.
+    pub grouped_blocks: u64,
+    /// Decoded bytes of fetched lookup blocks with no matching key.
+    pub unmatched_bytes: u64,
+    /// Key locator entry bytes read during lookup, excluding attachment.
+    pub locator_bytes: u64,
+
     /// A generation-bound field index restricted this search.
     pub secondary: bool,
     /// A cover served the search directly or supplied candidates via a locator.
@@ -191,6 +202,12 @@ impl Cached {
 }
 
 struct Pages {
+    encoded_bytes: u64,
+    primary_reads: u64,
+    grouped_blocks: u64,
+    unmatched_bytes: u64,
+    locator_bytes: u64,
+
     dirs: Map<String, (CachedDir, Option<Charge>)>,
     options: PageOptions,
     stats: PageStats,
@@ -288,14 +305,87 @@ impl Pages {
             page.materialise()
         }
     }
+    fn plan_group(
+        &mut self,
+        store: &impl Storage,
+        blocks: &[Block],
+        mut start: usize,
+        docs: Option<&[u32]>,
+        budget: usize,
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        let names: Vec<_> = blocks
+            .iter()
+            .take(32)
+            .take_while(|b| {
+                let include =
+                    !self.blocks.contains_key(&b.name) && contains_doc(docs, start, b.count);
+                start = start.saturating_add(b.count);
+                include
+            })
+            .map(|b| b.name.as_str())
+            .collect();
+        if names.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let group = store.adjacent(&names, budget)?;
+        if group.len() > names.len() {
+            return Err(Error::Invalid);
+        }
+        if !group.is_empty() {
+            self.primary_reads = self.primary_reads.saturating_add(1);
+            self.grouped_blocks = self.grouped_blocks.saturating_add(group.len() as u64);
+        }
+        Ok(group)
+    }
+    fn lookup_page(
+        &mut self,
+        store: &impl Storage,
+        block: &Block,
+        encoded: Option<Zeroizing<Vec<u8>>>,
+        (offset, candidates): (usize, Option<&[u32]>),
+        point: Option<(&str, &str)>,
+        (targets, q): (&Map<(&str, &str), Vec<usize>>, &Request),
+    ) -> Result<Vec<crate::Record>, Error> {
+        let before = self.stats.misses;
+        let decoded_before = self.stats.decoded;
+        let rows = candidates.and_then(|docs| {
+            let start = offset - block.count;
+            let skip = docs.partition_point(|&doc| (doc as usize) < start);
+            sparse_rows(
+                Some((u32::try_from(start).ok()?, &docs[skip..])),
+                block.count,
+            )
+        });
+        let data = self.load_grouped(store, block, rows.as_deref(), encoded)?;
+        let records = self.select_rows(block, &data, rows.as_deref(), point, targets, q)?;
+        if records.is_empty() && self.stats.misses != before {
+            self.unmatched_bytes = self
+                .unmatched_bytes
+                .saturating_add(self.stats.decoded - decoded_before);
+        }
+        Ok(records)
+    }
     fn select_rows(
         &mut self,
         block: &Block,
-        bytes: &Bytes,
+        data: &Loaded,
+        ids: Option<&[usize]>,
         point: Option<(&str, &str)>,
         targets: &Map<(&str, &str), Vec<usize>>,
         q: &Request,
     ) -> Result<Vec<crate::Record>, Error> {
+        if let Some(ids) = ids {
+            // Hash collisions still require exact identity checks. A retained sparse
+            // page may also contain rows selected by a previous, unrelated query.
+            let local = data.locals(ids)?;
+            let mut matches = data
+                .open(block.count)?
+                .materialise_selected(&local, Columns::Projection(q))?;
+            self.rows_examined = self.rows_examined.saturating_add(matches.len() as u64);
+            matches.retain(|r| targets.contains_key(&(r.namespace.as_str(), r.id.as_str())));
+            return Ok(matches);
+        }
+        let bytes = &data.bytes;
         let cached = self
             .blocks
             .get_mut(&block.name)
@@ -365,11 +455,14 @@ impl Pages {
             return Ok(page.data.clone());
         }
         self.stats.misses += 1;
-        let bytes = Arc::new(if let Some(encoded) = encoded {
-            super::super::decode_block(store, block, encoded)?
+        let raw = if let Some(bytes) = encoded {
+            bytes
         } else {
-            read_block(store, block)?
-        });
+            self.primary_reads = self.primary_reads.saturating_add(1);
+            store.get(&block.name)?
+        };
+        self.encoded_bytes = self.encoded_bytes.saturating_add(raw.len() as u64);
+        let bytes = Arc::new(super::super::decode_block(store, block, raw)?);
         let page = Page::open(&bytes, block.count)?;
         self.stats.decoded = self.stats.decoded.saturating_add(bytes.len() as u64);
         let mut data = Loaded {
@@ -583,6 +676,22 @@ fn dir_size(blocks: &[Block]) -> usize {
 
 fn cache_dir(pages: &mut Pages, key: &str, value: CachedDir) {
     let est = value.charge(key);
+    // Lend spare capacity to primary pages, reclaiming only a small
+    // routing working set when new selective reads arrive under pressure.
+    let cap = pages.options.cache;
+    if pages.dir_bytes.saturating_add(est) <= pages.auxiliary_limit.min(cap / 8) {
+        while pages
+            .stats
+            .used
+            .saturating_add(pages.dir_bytes)
+            .saturating_add(est)
+            > cap
+        {
+            if pages.evict().is_err() {
+                return;
+            }
+        }
+    }
     let used = pages.stats.used.saturating_add(pages.dir_bytes);
     if pages.options.cache > 0
         && pages.dir_bytes.saturating_add(est) <= pages.auxiliary_limit
@@ -800,6 +909,11 @@ impl<S: Storage> PagedReader<S> {
                 directory_reads: 0,
                 directory_hits: 0,
                 rows_examined: 0,
+                encoded_bytes: 0,
+                primary_reads: 0,
+                grouped_blocks: 0,
+                unmatched_bytes: 0,
+                locator_bytes: 0,
             },
             posting_cache: Map::new(),
             spill: None,
@@ -962,6 +1076,12 @@ impl<S: Storage> PagedReader<S> {
             directory_reads: self.pages.directory_reads,
             directory_hits: self.pages.directory_hits,
             rows_examined: self.pages.rows_examined,
+            encoded_bytes: self.pages.encoded_bytes,
+            primary_reads: self.pages.primary_reads,
+            grouped_blocks: self.pages.grouped_blocks,
+            unmatched_bytes: self.pages.unmatched_bytes,
+            locator_bytes: self.pages.locator_bytes,
+
             hits: self.stats().hits,
             misses: self.stats().misses,
             decoded: self.stats().decoded,
@@ -970,6 +1090,12 @@ impl<S: Storage> PagedReader<S> {
     }
     pub(in crate::engine::durable) const fn finish_diagnostics(&self, d: &mut PagedDiagnostics) {
         let after = self.stats();
+        d.encoded_bytes = self.pages.encoded_bytes.saturating_sub(d.encoded_bytes);
+        d.primary_reads = self.pages.primary_reads.saturating_sub(d.primary_reads);
+        d.grouped_blocks = self.pages.grouped_blocks.saturating_sub(d.grouped_blocks);
+        d.unmatched_bytes = self.pages.unmatched_bytes.saturating_sub(d.unmatched_bytes);
+        d.locator_bytes = self.pages.locator_bytes.saturating_sub(d.locator_bytes);
+
         d.directory_reads = self.pages.directory_reads.saturating_sub(d.directory_reads);
         d.directory_hits = self.pages.directory_hits.saturating_sub(d.directory_hits);
         d.rows_examined = self.pages.rows_examined.saturating_sub(d.rows_examined);
@@ -2072,7 +2198,13 @@ impl<S: Storage> PagedReader<S> {
                 .secondary
                 .iter()
                 .find(|i| i.fields.primary())
-                .map(|i| i.positions(targets.keys().copied(), cancel))
+                .map(|i| {
+                    i.positions(
+                        targets.keys().copied(),
+                        cancel,
+                        &mut self.pages.locator_bytes,
+                    )
+                })
                 .transpose()?;
             let mut offset = 0usize;
             let mut stack = vec![dir];
@@ -2109,30 +2241,29 @@ impl<S: Storage> PagedReader<S> {
                         return Err(Error::Invalid);
                     }
                     if queued.len() == 0
-                        && candidates.is_none()
                         && i + 1 < blocks.len()
                         && !self.pages.blocks.contains_key(&block.name)
                     {
-                        let names: Vec<_> = blocks[i..]
-                            .iter()
-                            .take(32)
-                            .take_while(|b| !self.pages.blocks.contains_key(&b.name))
-                            .map(|b| b.name.as_str())
-                            .collect();
-                        queued = store.adjacent(&names, *batch.budget)?.into_iter();
+                        queued = self
+                            .pages
+                            .plan_group(
+                                store,
+                                &blocks[i..],
+                                offset - block.count,
+                                candidates.as_deref(),
+                                *batch.budget,
+                            )?
+                            .into_iter();
                     }
-                    let bytes = self
-                        .pages
-                        .load_grouped(store, block, None, queued.next())?
-                        .bytes;
-                    // A successful lookup cannot skip the only block in its leaf.
-                    for record in self.pages.select_rows(
+                    let records = self.pages.lookup_page(
+                        store,
                         block,
-                        &bytes,
+                        queued.next(),
+                        (offset, candidates.as_deref()),
                         point.filter(|_| block.count < leaf_rows),
-                        &targets,
-                        batch.q,
-                    )? {
+                        (&targets, batch.q),
+                    )?;
+                    for record in records {
                         root.weights.check_record(&record)?;
                         let indices = targets
                             .get(&(record.namespace.as_str(), record.id.as_str()))

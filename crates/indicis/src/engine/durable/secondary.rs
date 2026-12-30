@@ -315,6 +315,7 @@ impl Secondary {
         &self,
         keys: impl Iterator<Item = (&'a str, &'a str)>,
         cancel: &dyn Fn() -> bool,
+        traffic: &mut u64,
     ) -> Result<Vec<u32>, Error> {
         let mut docs = Vec::new();
         for (namespace, id) in keys {
@@ -322,10 +323,11 @@ impl Secondary {
                 return Err(Error::Cancelled);
             }
             let key = routing::hash(namespace, id);
-            let start = self.boundary(key, 0, false)?;
+            let start = self.boundary_counted(key, 0, false, traffic)?;
             let mut at = start;
             while at < self.count {
                 let (k, _, _, row) = self.read(at)?;
+                *traffic = traffic.saturating_add(WIDTH);
                 if k != key {
                     break;
                 }
@@ -384,10 +386,20 @@ impl Secondary {
         Ok(())
     }
     fn boundary(&self, key: u64, value: i64, inclusive: bool) -> Result<u64, Error> {
+        self.boundary_counted(key, value, inclusive, &mut 0)
+    }
+    fn boundary_counted(
+        &self,
+        key: u64,
+        value: i64,
+        inclusive: bool,
+        traffic: &mut u64,
+    ) -> Result<u64, Error> {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let (k, v, ..) = self.read(mid)?;
+            *traffic = traffic.saturating_add(WIDTH);
             if (k, v) < (key, value) || (inclusive && (k, v) == (key, value)) {
                 lo = mid + 1;
             } else {
@@ -436,6 +448,7 @@ impl Attached {
         &self,
         keys: impl Iterator<Item = (&'a str, &'a str)>,
         cancel: &dyn Fn() -> bool,
+        traffic: &mut u64,
     ) -> Result<Vec<u32>, Error> {
         let mut iter = keys.peekable();
         let Some(&(ns, id)) = iter.peek() else {
@@ -449,7 +462,7 @@ impl Attached {
         self.parts
             .get(&part)
             .ok_or(Error::Invalid)?
-            .positions(iter, cancel)
+            .positions(iter, cancel, traffic)
     }
 }
 pub(super) fn select(

@@ -89,6 +89,10 @@ pub(super) enum Action {
         expected: u64,
     },
     SearchPacked {
+        #[serde(default)]
+        table_budget: usize,
+        #[serde(default)]
+        read_ahead: usize,
         size: u64,
         generation: u64,
         query: Box<Request>,
@@ -197,6 +201,13 @@ pub(super) enum Action {
         scope: String,
         cursor: Option<indicis::CoverCursor>,
         limit: usize,
+    },
+    CommitSharded {
+        path: String,
+        expected: u64,
+        destination: String,
+        changes: Changes,
+        specs: Vec<indicis::SecondaryFields>,
     },
     BuildShards {
         path: String,
@@ -358,6 +369,8 @@ pub(super) enum Action {
         records: Vec<Record>,
     },
     LookupBytesDiagnostics {
+        #[serde(default)]
+        io_counters: bool,
         id: u64,
         keys: Vec<indicis::Key>,
         fields: Vec<String>,
@@ -464,6 +477,7 @@ impl Action {
             | Self::JournalRanges { changes, .. }
             | Self::CommitRanges { changes, .. }
             | Self::CommitIndexed { changes, .. }
+            | Self::CommitSharded { changes, .. }
             | Self::CommitSplit { changes, .. }
             | Self::AppendRanges { changes, .. }
             | Self::Commit { changes, .. }
@@ -771,6 +785,8 @@ fn open_unified(host: &Host, req: OpenUnifiedReq) -> Result<(), Error> {
 #[derive(Deserialize)]
 pub(super) struct OpenUnifiedReq {
     #[serde(default)]
+    table_budget: usize,
+    #[serde(default)]
     resident_decoded_bytes: usize,
     path: String,
     residency: indicis::Residency,
@@ -890,12 +906,6 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
             expected,
             frames,
         } => walk_records(host, &path, expected, frames),
-        Action::SearchPacked {
-            size,
-            generation,
-            query,
-            workspace,
-        } => search_packed(host, size, generation, &query, workspace),
         Action::ExtendRanges {
             path,
             expected,
@@ -976,6 +986,22 @@ pub(super) fn run(host: &Host, action: Action) -> Result<(), Error> {
 
 fn run_packs(host: &Host, action: Action) -> Result<(), Error> {
     match action {
+        Action::SearchPacked {
+            table_budget,
+            read_ahead,
+            size,
+            generation,
+            query,
+            workspace,
+        } => search_packed(
+            host,
+            size,
+            generation,
+            &query,
+            workspace,
+            table_budget,
+            read_ahead,
+        ),
         Action::ClusterKeys {
             path,
             expected,
@@ -1074,6 +1100,51 @@ fn run_indexes(host: &Host, action: Action) -> Result<(), Error> {
                 .map(|(n, file, digest)| (*n, file.as_ref(), digest.as_str())),
             || cancelled(host),
         )?),
+        other => run_open_or_index(host, other),
+    }
+}
+fn run_open_or_index(host: &Host, action: Action) -> Result<(), Error> {
+    match action {
+        Action::Open {
+            path,
+            defer_resident,
+            options,
+        } => open(host, path, None, defer_resident, options),
+        Action::Create {
+            path,
+            weights,
+            defer_resident,
+            options,
+        } => open(host, path, Some(*weights), defer_resident, options),
+        Action::Host {
+            revision,
+            weights,
+            records,
+        } => open_host(host, revision, *weights, records),
+        Action::CommitSharded {
+            path,
+            expected,
+            destination,
+            changes,
+            specs,
+        } => {
+            if specs.is_empty() {
+                return Err(Error::Invalid);
+            }
+            match indicis::commit_sharded(
+                path.as_ref(),
+                expected,
+                changes,
+                destination.as_ref(),
+                &specs,
+                || cancelled(host),
+            ) {
+                Ok((generation, parts)) => {
+                    host.reply(&serde_json::json!({"generation":generation,"parts":parts}))
+                }
+                Err(e) => reply_ranges(host, Err(e)),
+            }
+        }
         Action::BuildShards {
             path,
             destination,
@@ -1267,6 +1338,7 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::BuildCompactCover { .. }
         | Action::BuildCover { .. }
         | Action::BuildShards { .. }
+        | Action::CommitSharded { .. }
         | Action::AppendRanges { .. }
         | Action::BuildSecondary { .. }
         | Action::StorageHints { .. }
@@ -1300,22 +1372,9 @@ fn run_existing(host: &Host, action: Action) -> Result<(), Error> {
         | Action::GroupStats { .. }
         | Action::GroupFlush { .. } => return run_group(host, action),
         Action::Maintenance { id, work } => return maintenance::run(host, id, work),
-        Action::Open {
-            path,
-            defer_resident,
-            options,
-        } => return open(host, path, None, defer_resident, options),
-        Action::Create {
-            path,
-            weights,
-            defer_resident,
-            options,
-        } => return open(host, path, Some(*weights), defer_resident, options),
-        Action::Host {
-            revision,
-            weights,
-            records,
-        } => return open_host(host, revision, *weights, records),
+        Action::Open { .. } | Action::Create { .. } | Action::Host { .. } => {
+            return Err(Error::Invalid);
+        }
         Action::PageCache { id, .. }
         | Action::LimitPages { id, .. }
         | Action::FrequencyScratch { id, .. }
@@ -1468,17 +1527,17 @@ fn send_projection(
     generation: u64,
     fields: &[String],
     values: &[Option<indicis::Projection>],
-    counters: Option<&indicis::PagedDiagnostics>,
+    counters: Option<(&indicis::PagedDiagnostics, bool)>,
 ) -> Result<(), Error> {
     let [field] = fields else {
         return Err(Error::Invalid);
     };
     let magic = if binary { b"IBYT1" } else { b"ISTR1" };
     let mut bytes = Zeroizing::new(Vec::new());
-    if let Some(d) = counters {
+    if let Some((d, extended)) = counters {
         // The timed action prefixes fixed-width counters to an intact IBYT1
         // frame. The Go decoder checks this version before borrowing any data.
-        bytes.extend_from_slice(b"IBYD1");
+        bytes.extend_from_slice(if extended { b"IBYD2" } else { b"IBYD1" });
         for value in [
             d.directory_reads,
             d.directory_hits,
@@ -1490,6 +1549,17 @@ fn send_projection(
             d.auxiliary_bytes as u64,
         ] {
             bytes.extend(value.to_le_bytes());
+        }
+        if extended {
+            for value in [
+                d.encoded_bytes,
+                d.primary_reads,
+                d.grouped_blocks,
+                d.unmatched_bytes,
+                d.locator_bytes,
+            ] {
+                bytes.extend(value.to_le_bytes());
+            }
         }
     }
     bytes.extend_from_slice(magic);
@@ -1702,7 +1772,10 @@ impl Stats {
 
 fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) -> Result<(), Error> {
     let reader = guard.reader.as_mut().ok_or(Error::Unavailable)?;
-    let timed = matches!(action, Action::LookupBytesDiagnostics { .. });
+    let (timed, extended) = match &action {
+        Action::LookupBytesDiagnostics { io_counters, .. } => (true, *io_counters),
+        _ => (false, false),
+    };
     let binary = timed || matches!(action, Action::LookupBytes { .. });
     let strings = matches!(action, Action::LookupStrings { .. });
     match action {
@@ -1764,7 +1837,7 @@ fn unified_action(host: &Host, mut guard: RestoreUnified<'_>, action: Action) ->
                     generation,
                     &fields,
                     &values,
-                    counters.as_ref(),
+                    counters.as_ref().map(|c| (c, extended)),
                 )
             } else {
                 send_search(host, &BatchReply { generation, values })
@@ -1870,7 +1943,7 @@ struct LookupResponse {
 
 fn open_snapshot(host: &Host, generation: u64, options: OpenUnifiedReq) -> Result<(), Error> {
     let reader = indicis::CollectionReader::open_with_decoded_limit(
-        FileStore::open_snapshot_source(&options.path)?,
+        FileStore::open_snapshot_with_budget(&options.path, options.table_budget)?,
         Some(generation),
         indicis::OpenOptions {
             residency: options.residency,
@@ -1937,25 +2010,28 @@ fn search_packed(
     generation: u64,
     query: &Request,
     workspace: usize,
+    table_budget: usize,
+    read_ahead: usize,
 ) -> Result<(), Error> {
-    let source = indicis::snapshot_from_ranges(size, |mut offset, buf| {
-        for part in buf.chunks_mut(1 << 20) {
-            if cancelled(host) {
-                return Err(Error::Cancelled);
+    let source =
+        indicis::snapshot_with_read_ahead(size, table_budget, read_ahead, |mut offset, buf| {
+            for part in buf.chunks_mut(1 << 20) {
+                if cancelled(host) {
+                    return Err(Error::Cancelled);
+                }
+                let data = Zeroizing::new(
+                    host.file(&format!("{offset}/{}", part.len()))
+                        .map_err(|_| Error::Unavailable)?
+                        .into_inner(),
+                );
+                if data.len() != part.len() {
+                    return Err(Error::Invalid);
+                }
+                part.copy_from_slice(&data);
+                offset += part.len() as u64;
             }
-            let data = Zeroizing::new(
-                host.file(&format!("{offset}/{}", part.len()))
-                    .map_err(|_| Error::Unavailable)?
-                    .into_inner(),
-            );
-            if data.len() != part.len() {
-                return Err(Error::Invalid);
-            }
-            part.copy_from_slice(&data);
-            offset += part.len() as u64;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
     let mut reader = indicis::CollectionReader::open_snapshot(
         source,
         generation,

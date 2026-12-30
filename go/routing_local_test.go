@@ -315,13 +315,31 @@ func TestBlockPolicyAndShards(t *testing.T) {
 	if n, e := BuildShards(ctx, path, dir, 3, SecondaryFields{}); e != nil || n != 1 {
 		t.Fatal(e, n)
 	}
-	r, err := OpenSnapshot(ctx, path, 3, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20})
+	r, err := OpenSnapshot(ctx, path, 3, OpenOptions{Residency: ResidencyLazy, Workspace: 1 << 20, LocatorDirectory: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if err = r.AttachShards(ctx, dir, SecondaryFields{}); err != nil {
+	live, err := Open(ctx, path, OpenOptions{Residency: ResidencyBudgeted, Budget: 65536, ReadOnly: true, LocatorDirectory: dir})
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer live.Close()
+	next, parts, err := CommitSharded(ctx, path, dir, 3, Changes{Records: []Record{{Namespace: "n", ID: "2", Text: "second"}}}, []SecondaryFields{{}})
+	if err != nil || next != 4 || parts != 1 {
+		t.Fatal(next, parts, err)
+	}
+	if _, _, e := CommitSharded(ctx, path, dir, 3, Changes{}, []SecondaryFields{{}}); !errors.Is(e, ErrStaleGeneration) {
+		t.Fatal(e)
+	}
+	if gen, e := live.Refresh(ctx); e != nil || gen != 4 {
+		t.Fatal(gen, e)
+	}
+	for reader, want := range map[*CollectionReader]bool{r: false, live: true} {
+		rows, _, e := reader.LookupMany(ctx, []Key{{Namespace: "n", ID: "2"}}, nil)
+		if e != nil || len(rows) != 1 || (rows[0] != nil) != want {
+			t.Fatal(rows, e)
+		}
 	}
 }
 

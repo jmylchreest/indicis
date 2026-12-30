@@ -1096,3 +1096,52 @@ fn ranked_cover_rechecks_permissions_and_preserves_order() -> Result<(), Error> 
     assert_eq!(new.total, before - 2);
     Ok(())
 }
+
+#[test]
+fn locator_cache_rechecks_order_permissions_and_projection() -> Result<(), Error> {
+    let src = tempfile::tempdir().expect("src");
+    let tmp = tempfile::tempdir().expect("scratch");
+    let rows = (0..4096).map(|i| {
+        let mut r = Record::new(
+            "n",
+            i.to_string(),
+            format!("record {i} {}", "a".repeat(400)),
+        );
+        r.numbers.insert("line".into(), i);
+        Ok(r)
+    });
+    indicis::import_stream(src.path(), projected_schema(), rows, tmp.path(), || false)?;
+    let path = tmp.path().join("keys");
+    let spec = SecondaryFields::keys();
+    let digest = build_secondary(src.path(), &path, 1, &spec, || false)?;
+    let open = |budget| {
+        CollectionReader::open(
+            FileStore::open_readonly(src.path())?,
+            OpenOptions {
+                budget,
+                residency: indicis::Residency::Automatic,
+                ..Default::default()
+            },
+            |_, id| id != "5",
+        )
+    };
+    let mut scan = open(0)?;
+    let mut r = open(256 << 10)?;
+    r.attach_secondary(&path, spec, &digest, || false)?;
+    for (i, field) in ["line", "text", "line"].into_iter().enumerate() {
+        let keys = [12, 5, 99, 307, 12, 9000].map(|id| indicis::Key {
+            namespace: "n".into(),
+            id: id.to_string(),
+        });
+        let fields = [field.to_owned()];
+        let want = scan.lookup_many_until(&keys, &fields, || false)?;
+        let (got, d) = r.lookup_many_with_diagnostics_until(&keys, &fields, || false)?;
+        assert_eq!(serde_json::json!(want), serde_json::json!(got));
+        let d = d.expect("paged");
+        assert!(d.locator_bytes > 0 && d.rows_examined == 3);
+        assert!(d.primary_bytes + d.auxiliary_bytes <= 256 << 10);
+        assert_eq!(d.primary_reads == 0, i > 0);
+        assert_eq!(d.encoded_bytes == 0, i > 0);
+    }
+    Ok(())
+}

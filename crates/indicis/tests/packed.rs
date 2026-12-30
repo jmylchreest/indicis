@@ -181,3 +181,99 @@ fn audit_pack_rejects_damage_and_stops_on_cancel() {
     std::fs::write(&pack, data).expect("damage");
     assert!(walk(1, false).is_err());
 }
+
+#[test]
+fn planned_reads_verify_every_member_and_report_ranges() -> Result<(), Error> {
+    use std::cell::Cell;
+    let src = tempfile::tempdir().expect("store");
+    let tmp = tempfile::tempdir().expect("scratch");
+    indicis::configure_block_rows(src.path(), 8)?;
+    let input = (0..2048).map(|i| Ok(Record::new("n", i.to_string(), format!("value {i}"))));
+    import_stream(src.path(), Weights::default(), input, tmp.path(), || false)?;
+    let path = tmp.path().join("pack");
+    pack_snapshot(src.path(), &path, 1, || false)?;
+    let bytes = std::fs::read(path).expect("snapshot bytes");
+    let keys: Vec<_> = (0..2048)
+        .map(|i| indicis::Key {
+            namespace: "n".into(),
+            id: i.to_string(),
+        })
+        .collect();
+    let run = |table, window, damage| -> Result<_, Error> {
+        let fetched = Cell::new(0);
+        let observed = Cell::new(0);
+        let prefetch = Cell::new(0);
+        let host = indicis::snapshot_with_range_observer(
+            bytes.len() as u64,
+            table,
+            window,
+            |at, b| {
+                let off = usize::try_from(at).expect("pack offset");
+                b.copy_from_slice(&bytes[off..off + b.len()]);
+                fetched.set(fetched.get() + b.len());
+                if damage && off == 0 {
+                    *b.last_mut().expect("nonempty payload") ^= 1;
+                }
+                Ok(())
+            },
+            |e| {
+                observed.set(observed.get() + e.fetched);
+                prefetch.set(prefetch.get() + e.prefetched);
+                assert!(e.fetched == 0 || e.fetched == e.requested + e.prefetched);
+            },
+        )?;
+        let mut reader =
+            CollectionReader::open_snapshot(host, 1, OpenOptions::default(), |_, id| id != "2")?;
+        let (rows, d) = reader.lookup_many_with_diagnostics_until(&keys, &[], || false)?;
+        assert!(
+            rows.iter()
+                .enumerate()
+                .all(|(i, v)| v.is_some() == (i != 2))
+        );
+        assert_eq!(fetched.get(), observed.get());
+        assert_eq!(prefetch.get() > 0, window > 0);
+        Ok(d.expect("paged counters"))
+    };
+    let plain = run(0, 0, false)?;
+    let grouped = run(1 << 20, 0, false)?;
+    assert_eq!(plain.primary_reads, plain.misses);
+    assert_eq!(plain.encoded_bytes, grouped.encoded_bytes);
+    assert!(grouped.grouped_blocks > 0 && grouped.primary_reads < plain.primary_reads);
+    assert!(matches!(run(1 << 20, 0, true), Err(Error::Invalid)));
+    run(1 << 20, 4096, false)?;
+    Ok(())
+}
+
+#[test]
+fn measured_layout_obeys_peak_and_ties() {
+    use indicis::{LayoutTrial, recommend_layout};
+    let mut trials = [
+        LayoutTrial {
+            keys: 32,
+            peak_bytes: 256,
+            elapsed_ns: 10,
+            transfer_bytes: 500,
+            ..Default::default()
+        },
+        LayoutTrial {
+            keys: 32,
+            peak_bytes: 512,
+            elapsed_ns: 10,
+            transfer_bytes: 300,
+            locator: true,
+            ..Default::default()
+        },
+    ];
+    assert!(
+        recommend_layout(&trials, 512)
+            .expect("unconstrained")
+            .locator
+    );
+    assert!(!recommend_layout(&trials, 256).expect("constrained").locator);
+    assert!(matches!(recommend_layout(&trials, 10), Err(Error::Limit)));
+    trials[1].keys = 12;
+    assert!(matches!(
+        recommend_layout(&trials, 512),
+        Err(Error::Invalid)
+    ));
+}

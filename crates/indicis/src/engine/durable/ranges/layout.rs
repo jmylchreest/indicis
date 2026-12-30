@@ -52,6 +52,13 @@ pub struct PageLayout {
     pub number: String,
 }
 impl PageLayout {
+    fn label<'a>(&self, r: &'a super::Record) -> Option<&'a String> {
+        match self.cluster.as_str() {
+            "" => None,
+            "text" => Some(&r.text),
+            _ => r.fields.get(&self.cluster),
+        }
+    }
     const fn check(&self) -> Result<(), Error> {
         if self.bytes > super::super::CHUNK || self.cluster.len() > 256 || self.number.len() > 256 {
             return Err(Error::Invalid);
@@ -91,11 +98,7 @@ impl Packing {
         }
         if !p.cluster.is_empty() || !p.number.is_empty() {
             let key = |r: &'a super::Record| {
-                let label = match p.cluster.as_str() {
-                    "" => None,
-                    "text" => Some(&r.text),
-                    _ => r.fields.get(&p.cluster),
-                };
+                let label = p.label(r);
                 (
                     label,
                     if p.number.is_empty() {
@@ -115,10 +118,20 @@ impl Packing {
             return max;
         }
         let mut n = 0usize;
+        let mut boundary = None;
         for (i, r) in rows[..max].iter().enumerate() {
+            // Avoid splitting a cluster when the previous page is already
+            // at least three quarters full. Oversize clusters still split.
+            if i > 0
+                && !self.pages.cluster.is_empty()
+                && n >= self.pages.bytes - self.pages.bytes / 4
+                && self.pages.label(rows[i - 1]) != self.pages.label(r)
+            {
+                boundary = Some(i);
+            }
             n = n.saturating_add(binary::estimated_size(r));
             if n > self.pages.bytes {
-                return i.max(1);
+                return boundary.unwrap_or_else(|| i.max(1));
             }
         }
         max
@@ -376,5 +389,76 @@ impl RangeHeat {
             *score /= 2;
         }
         Ok(result)
+    }
+}
+
+/// A complete replay of one layout, including opens, reads and maintenance.
+#[derive(Clone, Default)]
+pub struct LayoutTrial {
+    /// Physical ordering and target size used in the replay.
+    pub pages: PageLayout,
+    /// Whether the replay used a primary locator.
+    pub locator: bool,
+    /// Count of requested records, including misses.
+    pub keys: u64,
+    /// Total elapsed nanoseconds. Include locator preparation if appropriate.
+    pub elapsed_ns: u64,
+    /// Peak memory charge measured consistently across trials.
+    pub peak_bytes: u64,
+    /// Total host traffic, including the locator and writes.
+    pub transfer_bytes: u64,
+}
+/// Choose the fastest measured layout within a memory ceiling.
+///
+/// Replay the
+/// same keys and verify result parity before comparing. Ties prefer fewer
+/// transferred bytes, then lower memory usage. No store settings are changed.
+/// # Errors
+/// Invalid or incomparable input returns Invalid. No fitting layout returns Limit.
+pub fn recommend_layout(trials: &[LayoutTrial], budget: u64) -> Result<&LayoutTrial, Error> {
+    if budget == 0 || trials.is_empty() {
+        return Err(Error::Invalid);
+    }
+    for t in trials {
+        t.pages.check()?;
+        if t.keys == 0 || t.keys != trials[0].keys || t.peak_bytes == 0 || t.elapsed_ns == 0 {
+            return Err(Error::Invalid);
+        }
+    }
+    trials
+        .iter()
+        .filter(|t| t.peak_bytes <= budget)
+        .min_by_key(|t| (t.elapsed_ns, t.transfer_bytes, t.peak_bytes))
+        .ok_or(Error::Limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn avoid_splitting_clusters_only_near_capacity() {
+        let records: Vec<_> = (0..10)
+            .map(|i| {
+                let mut row = super::super::Record::new("n", i.to_string(), "payload");
+                row.fields
+                    .insert("path".into(), if i < 7 { "a" } else { "b" }.into());
+                row
+            })
+            .collect();
+        let refs = records.iter().collect::<Vec<_>>();
+        let unit = binary::estimated_size(refs[0]);
+        let mut layout = Packing {
+            rows: 100,
+            pages: PageLayout {
+                cluster: "path".into(),
+                bytes: unit * 9,
+                ..Default::default()
+            },
+        };
+        assert_eq!(layout.end(&refs), 7);
+        layout.pages.cluster.clear();
+        assert_eq!(layout.end(&refs), 9);
+        layout.pages.bytes = 1;
+        assert_eq!(layout.end(&refs), 1);
     }
 }

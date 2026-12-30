@@ -42,16 +42,16 @@ pub use ranges::{
     recover_changed_ranges, recover_ranges, search_pending_ranges,
 };
 pub use ranges::{
-    HeatThresholds, PageLayout, RangeHeat, RepackBudget, RepackReport, configure_block_rows,
-    configure_compact_columns, configure_pages, import_stream, import_stream_with_leaf_rows,
-    range_root, repack_range,
+    HeatThresholds, LayoutTrial, PageLayout, RangeHeat, RepackBudget, RepackReport,
+    configure_block_rows, configure_compact_columns, configure_pages, import_stream,
+    import_stream_with_leaf_rows, range_root, recommend_layout, repack_range,
 };
 mod routing;
 pub use routing::*;
 mod pack;
 pub use pack::{
-    StorageHints, pack_snapshot, snapshot_from_ranges, snapshot_from_ranges_with_budget,
-    snapshot_with_read_ahead, storage_hints,
+    RangeRead, StorageHints, pack_snapshot, snapshot_from_ranges, snapshot_from_ranges_with_budget,
+    snapshot_with_range_observer, snapshot_with_read_ahead, storage_hints,
 };
 mod secondary;
 pub use secondary::{IndexOutput, SecondaryFields, build_secondary, build_shards, commit_sharded};

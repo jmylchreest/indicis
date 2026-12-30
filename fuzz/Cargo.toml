@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-indicis = { default-features = false, features = ["standard"], path = "../crates/indicis", version = "0.3.2" }
+indicis = { default-features = false, features = ["standard"], path = "../crates/indicis", version = "0.3.3" }
 
 [[bin]]
 name = "inputs"

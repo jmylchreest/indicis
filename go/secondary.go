@@ -99,7 +99,7 @@ type PageLayout struct {
 
 // ConfigurePages sets local hints for subsequent writes. A zero value restores ordinary packing.
 func ConfigurePages(ctx context.Context, path string, pages PageLayout) error {
-	if path == "" || !utf8.ValidString(path) || !utf8.ValidString(pages.Cluster) || !utf8.ValidString(pages.Number) || pages.Bytes < 0 || pages.Bytes > 1<<20 || len(pages.Cluster) > 256 || len(pages.Number) > 256 {
+	if path == "" || !utf8.ValidString(path) || !pages.validLayout() {
 		return ErrInvalid
 	}
 	var ok bool
@@ -135,6 +135,21 @@ func ConfigureBlockRows(ctx context.Context, path string, rows int) error {
 		return ErrInvalid
 	}
 	return err
+}
+
+// CommitSharded publishes changes after refreshing the requested immutable
+// shards. Include SecondaryFields{} for key lookups. Returns generation and
+// number of rebuilt parts. Retain old shards while readers are pinned.
+func CommitSharded(ctx context.Context, path, directory string, expected uint64, changes Changes, specs []SecondaryFields) (uint64, int, error) {
+	if path == "" || directory == "" || !utf8.ValidString(path) || !utf8.ValidString(directory) || expected == 0 || !changes.validText() || len(specs) == 0 {
+		return 0, 0, ErrInvalid
+	}
+	for _, spec := range specs {
+		if !spec.valid() {
+			return 0, 0, ErrInvalid
+		}
+	}
+	return native.CommitSharded(ctx, path, directory, expected, changes.frame(), specs)
 }
 
 // BuildShards fills missing per-root indexes in a trusted external directory.

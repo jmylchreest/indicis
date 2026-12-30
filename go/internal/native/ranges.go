@@ -23,17 +23,20 @@ func databaseStatus(ctx context.Context, status string) error {
 }
 
 type rangeRequest struct {
-	Op       string `json:"op"`
-	Action   string `json:"action"`
-	Path     string `json:"path"`
-	Expected uint64 `json:"expected"`
-	Changes  any    `json:"changes"`
-	Outputs  any    `json:"outputs,omitempty"`
-	Rows     int    `json:"rows,omitempty"`
-	Bytes    uint64 `json:"bytes,omitempty"`
-	Batches  uint64 `json:"batches,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Specs       any    `json:"specs,omitempty"`
+	Op          string `json:"op"`
+	Action      string `json:"action"`
+	Path        string `json:"path"`
+	Expected    uint64 `json:"expected"`
+	Changes     any    `json:"changes"`
+	Outputs     any    `json:"outputs,omitempty"`
+	Rows        int    `json:"rows,omitempty"`
+	Bytes       uint64 `json:"bytes,omitempty"`
+	Batches     uint64 `json:"batches,omitempty"`
 }
 type rangeReply struct {
+	Parts      int
 	Generation uint64
 	Digests    []string
 	Failure    string
@@ -52,6 +55,21 @@ func (r rangeReply) validate(ctx context.Context, expected uint64, count int) er
 		}
 	}
 	return nil
+}
+
+func CommitSharded(ctx context.Context, path, directory string, expected uint64, changes Frame, specs any) (uint64, int, error) {
+	req := rangeRequest{Op: "database_v1", Action: "commit_sharded", Path: path, Destination: directory, Expected: expected, Changes: changes.Metadata, Specs: specs}
+	var reply rangeReply
+	if _, err := DatabaseCall(ctx, Frame{Metadata: req, Rows: changes.Rows}, &reply); err != nil {
+		return 0, 0, err
+	}
+	if err := reply.validate(ctx, expected, 0); err != nil {
+		return 0, 0, err
+	}
+	if reply.Parts < 0 {
+		return 0, 0, ErrInvalid
+	}
+	return reply.Generation, reply.Parts, nil
 }
 
 func ApplyRanges(ctx context.Context, action, path string, expected uint64, changes Frame, outputs any, count, rows int) (uint64, []string, error) {

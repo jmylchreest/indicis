@@ -35,3 +35,20 @@ func TestRecommendLayout(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestMeasuredLayout(t *testing.T) {
+	trials := []LayoutTrial{{Keys: 32, PeakBytes: 256, ElapsedNS: 10, TransferBytes: 500}, {Keys: 32, PeakBytes: 512, ElapsedNS: 10, TransferBytes: 300, Locator: true}}
+	if got, e := RecommendMeasuredLayout(trials, 512); e != nil || !got.Locator {
+		t.Fatal(got, e)
+	}
+	if got, e := RecommendMeasuredLayout(trials, 256); e != nil || got.Locator {
+		t.Fatal(got, e)
+	}
+	if _, e := RecommendMeasuredLayout(trials, 10); !errors.Is(e, ErrLimit) {
+		t.Fatal(e)
+	}
+	trials[1].Keys = 12
+	if _, e := RecommendMeasuredLayout(trials, 512); !errors.Is(e, ErrInvalid) {
+		t.Fatal(e)
+	}
+}

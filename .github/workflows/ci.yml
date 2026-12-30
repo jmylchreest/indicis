@@ -142,6 +142,10 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154
       - run: cargo test --workspace
+      - name: Qualify packed lookups on the runner filesystem and a range host
+        if: matrix.rust == 'stable'
+        shell: bash
+        run: cargo run --locked --release -p indicis --example storage_probe -- "$RUNNER_TEMP" 1000
       - name: Isolate checkpoint interruption from other writer leases
         run: cargo test --locked -p indicis --all-features --lib interrupted_checkpoint_and_collection -- --ignored
       - name: Verify the standalone library package

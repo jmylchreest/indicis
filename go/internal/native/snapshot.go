@@ -68,7 +68,7 @@ func InspectStorage(ctx context.Context, path string) (DeviceHints, error) {
 	return out, err
 }
 
-func SearchPacked(ctx context.Context, source io.ReaderAt, size int64, generation uint64, query any, workspace uint64, out any) error {
-	req := map[string]any{"op": "database_v1", "action": "search_packed", "size": size, "generation": generation, "query": query, "workspace": workspace}
+func SearchPacked(ctx context.Context, source io.ReaderAt, size int64, generation uint64, query any, workspace, table, window uint64, out any) error {
+	req := map[string]any{"op": "database_v1", "action": "search_packed", "table_budget": table, "read_ahead": window, "size": size, "generation": generation, "query": query, "workspace": workspace}
 	return ReadPacked(ctx, source, size, req, out)
 }

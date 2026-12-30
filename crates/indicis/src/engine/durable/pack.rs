@@ -195,6 +195,58 @@ impl<F> Pack<F> {
         self.lookup(name, 0)
     }
     fn lookup(&self, name: &str, floor: u64) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let (start, len, hash) = self.location(name, floor)?;
+        let mut buf = Zeroizing::new(vec![0; len]);
+        (self.fetch)(&self.file, start, &mut buf)?;
+        if digest(&buf) != hash
+            || (floor != 0 && !name.ends_with(&crate::digest_path("", &hash, "")))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(buf)
+    }
+    // Avoid repeating remote table probes just to discover that two objects
+    // are unrelated. Only plan from a table already admitted by the host.
+    pub(super) fn group(
+        &self,
+        names: &[&str],
+        budget: usize,
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        if self.table.is_empty() || names.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let limit = (budget / 2).min(256 << 10);
+        let mut parts = Vec::new();
+        let mut first = 0;
+        let mut total = 0;
+        for &name in names.iter().take(32) {
+            let (start, len, hash) = self.location(name, 0)?;
+            if parts.is_empty() {
+                first = start;
+            }
+            if start != first + total as u64 || len > limit - total {
+                break;
+            }
+            parts.push((total, len, hash));
+            total += len;
+        }
+        if parts.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let mut bytes = Zeroizing::new(vec![0; total]);
+        (self.fetch)(&self.file, first, &mut bytes)?;
+        parts
+            .into_iter()
+            .map(|(at, n, hash)| {
+                let data = &bytes[at..at + n];
+                if digest(data) != hash {
+                    return Err(Error::Invalid);
+                }
+                Ok(Zeroizing::new(data.to_vec()))
+            })
+            .collect()
+    }
+    fn location(&self, name: &str, floor: u64) -> Result<(u64, usize, [u8; 32]), Error> {
         let key = digest(name.as_bytes());
         let (mut lo, mut hi) = (0, self.count);
         // Once the remaining table fits in one window, finish in memory.
@@ -230,14 +282,11 @@ impl<F> Pack<F> {
                     {
                         return Err(Error::Invalid);
                     }
-                    let mut buf = Zeroizing::new(vec![0; usize::try_from(len).map_err(io)?]);
-                    (self.fetch)(&self.file, start, &mut buf)?;
-                    if digest(&buf) != e[48..]
-                        || (floor != 0 && !name.ends_with(&crate::digest_path("", &e[48..], "")))
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    return Ok(buf);
+                    return Ok((
+                        start,
+                        usize::try_from(len).map_err(io)?,
+                        e[48..].try_into().map_err(io)?,
+                    ));
                 }
             }
         }
@@ -336,6 +385,9 @@ pub fn snapshot_from_ranges_with_budget(
     Pack::from_source(fetch, size, |source, pos, buf| source(pos, buf))?.preload(budget)
 }
 impl<F> super::Storage for Pack<F> {
+    fn adjacent(&self, names: &[&str], budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+        self.group(names, budget)
+    }
     fn list(&self) -> Result<Vec<String>, Error> {
         Err(Error::Unavailable)
     }
@@ -360,6 +412,31 @@ pub fn snapshot_with_read_ahead(
     window: usize,
     fetch: impl Fn(u64, &mut [u8]) -> Result<(), Error>,
 ) -> Result<impl super::Storage, Error> {
+    snapshot_with_range_observer(size, table_budget, window, fetch, |_| {})
+}
+
+/// One successful pack request, including footer, table and metadata reads.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeRead {
+    /// Bytes requested by the pack reader.
+    pub requested: usize,
+    /// Bytes fetched from the host. Zero for a window hit.
+    pub fetched: usize,
+    /// Bytes beyond the request included in this fetch.
+    pub prefetched: usize,
+}
+
+/// Observe pack I/O without exposing keys or changing the read-ahead policy.
+/// The observer also receives reads during open. Counters belong to the caller.
+/// # Errors
+/// Same failures as [`snapshot_with_read_ahead`].
+pub fn snapshot_with_range_observer(
+    size: u64,
+    table_budget: usize,
+    window: usize,
+    fetch: impl Fn(u64, &mut [u8]) -> Result<(), Error>,
+    observe: impl Fn(RangeRead),
+) -> Result<impl super::Storage, Error> {
     if window > 16 << 20 {
         return Err(Error::Limit);
     }
@@ -370,20 +447,33 @@ pub fn snapshot_with_read_ahead(
             .filter(|&end| end <= size)
             .ok_or(Error::Invalid)?;
         if out.len() >= window {
-            return fetch(pos, out);
+            fetch(pos, out)?;
+            observe(RangeRead {
+                requested: out.len(),
+                fetched: out.len(),
+                prefetched: 0,
+            });
+            return Ok(());
         }
+        let mut fetched = 0;
         let mut guard = cache.lock().map_err(|_| Error::Unavailable)?;
         let (start, data) = &mut *guard;
         if pos < *start || end > *start + data.len() as u64 {
             let len = usize::try_from((size - pos).min(window as u64)).map_err(|_| Error::Limit)?;
             let mut next = Zeroizing::new(vec![0; len]);
             fetch(pos, &mut next)?;
+            fetched = len;
             *start = pos;
             *data = next;
         }
         let offset = usize::try_from(pos - *start).map_err(|_| Error::Limit)?;
         out.copy_from_slice(&data[offset..offset + out.len()]);
         drop(guard);
+        observe(RangeRead {
+            requested: out.len(),
+            fetched,
+            prefetched: fetched.saturating_sub(out.len()),
+        });
         Ok(())
     })
 }

@@ -475,7 +475,10 @@ impl Storage for FileStore {
         self.layout_setting(&self.block_rows, super::ranges::rows)
     }
     fn adjacent(&self, names: &[&str], budget: usize) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
-        if names.len() < 2 || self.pack.is_some() || self.base.is_some() {
+        if let Some(pack) = &self.pack {
+            return pack.group(names, budget);
+        }
+        if names.len() < 2 || self.base.is_some() {
             return Ok(Vec::new());
         }
         let Some(first) = self.extent(names[0])? else {
