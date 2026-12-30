@@ -197,8 +197,9 @@ fn mixed_run_postings_prune_and_check_case_aliases() -> Result<(), Error> {
     let generation = db.publish_weighted_pages(reader.generation(), 32)?;
     assert_eq!(reader.refresh()?, generation);
     for text in [
-        "ker",
-        "ist",
+        // A single trigram forces the probe to cover the leading case alias.
+        &"kernel"[..3],
+        &"istanbul"[..3],
         "gethttpclient",
         "XetYTTPClient",
         "GetQuartzRoute",
