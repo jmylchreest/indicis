@@ -202,8 +202,8 @@ fn paged_collection_reuses_projection_across_engines() -> Result<(), Error> {
         Ok(files[name].as_slice())
     })?;
     assert_eq!(reader.document_count(), 2);
-    assert_eq!(reader.posting_files("hel")?.len(), 1);
-    let hits = reader.query("hel", 2, "default")?;
+    assert_eq!(reader.posting_files("hell")?.len(), 1);
+    let hits = reader.query("hell", 2, "default")?;
     assert_eq!(hits.len(), 2);
     assert_eq!(
         calls
@@ -213,7 +213,7 @@ fn paged_collection_reuses_projection_across_engines() -> Result<(), Error> {
             .count(),
         1
     );
-    let plain = reader.query("hel", 2, "plain")?;
+    let plain = reader.query("hell", 2, "plain")?;
     for (a, b) in hits.iter().zip(plain.iter()) {
         assert_eq!(a.id, b.id);
         assert!(b.score.mul_add(-3., a.score).abs() < 1e-12);

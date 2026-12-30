@@ -113,6 +113,9 @@ def check(source, version, revision, work):
     sdk = work / "go"
     shutil.copytree("go", sdk)
     shutil.copytree("crates/indicis/tests", work / "crates/indicis/tests")
+    # The static Go parity test runs the standalone asset shipped by embed/go.
+    (work / "embed/go").mkdir(parents=True)
+    shutil.copyfile("embed/go/search.js", work / "embed/go/search.js")
     shutil.copyfile(source / "native-release.json", work / "native-release.json")
     proxy = work / "proxy"
     env = dict(os.environ, GOWORK="off", CGO_ENABLED="0", GOFLAGS="-modcacherw",
