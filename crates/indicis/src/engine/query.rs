@@ -837,37 +837,66 @@ impl Plan {
         })
     }
 
-    pub(super) fn restrictions(&self) -> Vec<Vec<Vec<&str>>> {
-        self.0
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .filter(|t| !t.negative)
-                    .flat_map(|t| {
-                        // Each spelling must match either a whole token prefix
-                        // or every component. Repeat whole alternatives for each
-                        // component so mixed field policies remain lossless.
-                        let count = t
-                            .variants
-                            .iter()
-                            .map(|v| v.parts.len())
-                            .max()
-                            .unwrap_or(0)
-                            .max(1);
-                        (0..count).map(move |i| {
-                            let mut choices = vec![t.value.as_str()];
-                            for variant in &t.variants {
-                                choices.push(variant.needle.as_str());
-                                if variant.parts.len() > 1 {
-                                    choices.push(&variant.parts[i % variant.parts.len()].term);
-                                }
-                            }
-                            choices
-                        })
-                    })
-                    .collect()
-            })
+    pub(super) fn restrictions(&self, fuzzy: bool) -> Vec<Vec<Vec<&str>>> {
+        self.restriction_groups(fuzzy)
+            .map(Iterator::collect)
             .collect()
+    }
+
+    // Paged readers need only a few probes. Keep the cross-product of
+    // analysers and identifier parts lazy until a planner requests it.
+    pub(super) fn restriction_groups(
+        &self,
+        fuzzy: bool,
+    ) -> impl Iterator<Item = impl Iterator<Item = Vec<&str>>> {
+        self.0.iter().map(move |group| {
+            group
+                .iter()
+                .filter(|t| !t.negative)
+                .flat_map(|t| {
+                    // Each spelling must match either a whole token prefix
+                    // or every component. Repeat whole alternatives for each
+                    // component so mixed field policies remain lossless.
+                    let count = t
+                        .variants
+                        .iter()
+                        .map(|v| v.parts.len())
+                        .max()
+                        .unwrap_or(0)
+                        .max(1);
+                    (0..count).map(move |i| {
+                        let mut choices = vec![t.value.as_str()];
+                        for variant in &t.variants {
+                            choices.push(variant.needle.as_str());
+                            if variant.parts.len() > 1 {
+                                choices.push(&variant.parts[i % variant.parts.len()].term);
+                            }
+                        }
+                        choices
+                    })
+                })
+                .filter_map(move |choices| {
+                    if !fuzzy {
+                        return Some(choices);
+                    }
+                    // With at most two scalar edits to a token prefix, one
+                    // of three disjoint triples survives. A short spelling
+                    // makes the entire clause optional.
+                    let mut grams = Vec::new();
+                    for word in choices {
+                        let mut chars = word.char_indices();
+                        let mut start = 0;
+                        for _ in 0..3 {
+                            let (offset, ch) = chars.nth(2)?;
+                            let end = offset + ch.len_utf8();
+                            grams.push(&word[start..end]);
+                            start = end;
+                        }
+                    }
+                    grams.sort_unstable();
+                    grams.dedup();
+                    Some(grams)
+                })
+        })
     }
 }

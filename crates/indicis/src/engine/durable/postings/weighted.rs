@@ -2,12 +2,14 @@
 //! Keep the sorted dictionary packed even while cached. Each seven-byte entry
 //! holds three literal bytes and the absolute end of one delta-varint list.
 //! Scores, field boundaries and permissions remain the exact verifier's job.
+mod folded;
 mod runs;
 use super::{
     Cursor, Error, LIMIT, PostingEntry, Storage, Zeroizing, codec, posting_id, read_varint,
     write_varint,
 };
 use crate::{Record, Weights};
+pub(in crate::engine::durable) use folded::Folded;
 pub(in crate::engine::durable) use runs::Runs;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -341,6 +343,36 @@ impl Segment {
         Ok(0..0)
     }
 
+    fn visit_list(
+        &self,
+        store: &impl Storage,
+        range: std::ops::Range<usize>,
+        cached: &mut Option<(usize, Zeroizing<Vec<u8>>)>,
+        reads: &mut usize,
+        mut visit: impl FnMut(u32) -> bool,
+    ) -> Result<(), Error> {
+        let loaded;
+        let list = if self.paged {
+            loaded = self.fetch(store, range, cached, reads)?;
+            loaded.as_slice()
+        } else {
+            self.raw.get(range).ok_or(Error::Invalid)?
+        };
+
+        let (mut pos, mut doc) = (0, 0_u32);
+        while pos < list.len() {
+            let delta = read_varint(list, &mut pos)?;
+            doc = doc.checked_add(delta).ok_or(Error::Invalid)?;
+            if delta == 0 || doc > self.docs {
+                return Err(Error::Invalid);
+            }
+            if !visit(doc - 1) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::engine::durable) fn intersect(
         &self,
         store: &impl Storage,
@@ -349,7 +381,10 @@ impl Segment {
         reads: &mut usize,
     ) -> Result<Option<Vec<u32>>, Error> {
         if self.runs() {
-            return self.candidates(store, terms, workspace, reads);
+            let Some(gram) = terms.iter().find_map(|t| t.as_bytes().first_chunk::<3>()) else {
+                return Ok(None);
+            };
+            return self.candidates(store, std::slice::from_ref(gram), workspace, reads);
         }
         let mut lists = Vec::new();
         for gram in terms.iter().flat_map(|t| t.as_bytes().windows(3)) {
@@ -378,38 +413,25 @@ impl Segment {
             if self.paged && i > 0 && hits.len() <= 4 {
                 break;
             }
-            let loaded;
-            let list = if self.paged {
-                loaded = self.fetch(store, range, &mut cached, reads)?;
-                loaded.as_slice()
-            } else {
-                self.raw.get(range).ok_or(Error::Invalid)?
-            };
-
-            let (mut pos, mut doc, mut keep, mut index) = (0, 0_u32, 0, 0);
-            while pos < list.len() {
-                let delta = read_varint(list, &mut pos)?;
-                doc = doc.checked_add(delta).ok_or(Error::Invalid)?;
-                if delta == 0 || doc > self.docs {
-                    return Err(Error::Invalid);
-                }
-                let id = doc - 1;
+            let (mut keep, mut index) = (0, 0);
+            self.visit_list(store, range, &mut cached, reads, |id| {
                 if i == 0 {
                     hits.push(id);
-                    continue;
+                    return true;
                 }
                 while index < hits.len() && hits[index] < id {
                     index += 1;
                 }
                 if index == hits.len() {
-                    break;
+                    return false;
                 }
                 if hits[index] == id {
                     hits[keep] = id;
                     keep += 1;
                     index += 1;
                 }
-            }
+                true
+            })?;
             if i != 0 {
                 hits.truncate(keep);
             }
@@ -454,11 +476,23 @@ mod tests {
                 query("abc").expect("cross-page").expect("candidates").len(),
                 PAGE + 8
             );
+            let plan = crate::Request::literal("ABC").plan().expect("plan");
+            let folded = Folded::new(&plan, false).expect("folded probes");
+            let union = |workspace| segment.folded_candidates(&store, &folded, workspace, &mut 0);
+            assert_eq!(union(4).expect("insufficient workspace"), None);
+            assert_eq!(
+                union(2 << 20)
+                    .expect("cross-page union")
+                    .expect("candidates")
+                    .len(),
+                PAGE + 8
+            );
             let first = page_name(&segment.raw[HEADER + 2 * STRIDE..][..32]);
             std::fs::write(dir.path().join(first), b"corrupt").expect("corrupt");
             assert_eq!(query("xyz").expect("unrelated page"), Some(vec![0, 2]));
             assert_eq!(query("absent").expect("miss"), Some(vec![]));
             assert!(matches!(query("abc"), Err(Error::Invalid)));
+            assert!(matches!(union(2 << 20), Err(Error::Invalid)));
         }
     }
 

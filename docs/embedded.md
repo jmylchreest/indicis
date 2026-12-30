@@ -361,7 +361,7 @@ An application can implement `Storage` over an object backend with exclusive acc
 
 New indexes use LZ4 by default. A successful write persists the [per-index codec](pages.md#per-index-configuration). Use `INDICIS_OPTIONS='{"compression":"gzip","cache_blocks":0}'` or Rust `Options` to override it. The FIFO cache holds up to 1,024 decompressed blocks and at most 256 MiB of payload. It is disabled by default. Call `clear_cache` or drop the database before locking. Cached records can retain sensitive data.
 
-Literal fragments can skip blocks using a trigram bitmap. Syntax and analysed searches take the conservative path. Eligible vector-only requests stream scores directly from binary blocks. The direct path ranks borrowed columns. The general path materialises candidate records in memory and applies exact checks. Verification reads every block regardless of pruning. Use the in-memory install API for authenticated source revisions. Persistent database generations do not encode replication floors.
+Literal fragments can skip blocks using a trigram bitmap. Syntax and analysed searches bypass that bitmap. Paged weighted queries can still narrow [mixed literal and analysed fields](weighted-pages.md#mixed-literal-and-analysed-fields) with published postings. Eligible vector-only requests stream scores directly from binary blocks. The direct path ranks borrowed columns. The general path materialises candidate records in memory and applies exact checks. Verification reads every block regardless of pruning. Use the in-memory install API for authenticated source revisions. Persistent database generations do not encode replication floors.
 
 ### Binary blocks
 

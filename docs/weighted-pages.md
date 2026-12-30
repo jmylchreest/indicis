@@ -56,6 +56,42 @@ the reader scans. Damaged required pages return errors. Snapshot verification
 and collection traverse all referenced pages. Split hot buckets to limit
 the number of directory reads and the cost of rebuilding after edits.
 
+## Mixed literal and analysed fields
+
+A collection can search a case-sensitive substring in `text` and a folded
+token prefix in another field, for example a `simple-1` copy of a symbol.
+The two fields can also contain different values. Publish postings once
+with `db.publish_postings()` or Go `writer.PublishPostings`. Existing
+IMFP1, IMFP2 and IMFP3 postings work without a schema or format change.
+
+The posting keys contain raw bytes from all searchable fields. The planner
+looks for a three-byte ASCII sequence required by every spelling of a
+clause, including ordered identifier components. It checks all case
+variants, including dotted I and the Kelvin sign when they fold to ASCII.
+For fuzzy token prefixes, two scalar edits can disrupt at most two of
+three disjoint triples. The planner takes the union of all three sets of
+candidates.
+A short alternative can make the clause unusable. Another required clause
+can still narrow the search.
+
+The planner considers up to 12 groups. IMFP1 and IMFP2 choose the smallest
+union by encoded length in each bucket. IMFP3 streams the pages covering
+one group. A common sequence can still produce many candidates. The normal
+verifier checks original fields, token boundaries, filters and permissions
+and computes scores and spans. Candidate counts precede access checks.
+
+Check `SearchWithDiagnostics` for posting use and rows examined. With no
+safe restriction the reader scans. Examples include a lone short fuzzy
+term, a query with no usable ASCII triple and fields using `simple-2` or
+`simple-2-full`. The latter support normalisation that raw case variants
+cannot cover. Explicit syntax, request-wide analysers, vector queries and
+subsequence matching retain their existing paths. Missing postings and
+candidate lists exceeding workspace leave the affected bucket unrestricted.
+A selected secondary index supplies its own candidates.
+
+See the [mixed-field benchmark](benchmarks/paged-fields.md) for costs on
+both selective identifiers and identifiers with a common prefix.
+
 ## Reproduce the boundary check
 
 ```sh
