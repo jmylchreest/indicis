@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.3.3] - 2026-12-30
+
 ### Added
 
 - [Durable I/O diagnostics and layout trials](docs/embedded.md#planning-packed-lookups) report primary and locator work, observe range transfers and recommend a measured configuration within a memory limit.
