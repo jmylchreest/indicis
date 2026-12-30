@@ -63,6 +63,7 @@ jobs:
         with:
           tool: typos@1.53.0
       - run: typos
+      - run: python3 -B scripts/test-release.py
       - name: Check repository links
         run: |
           curl -fsSL https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/lychee.tar.gz"

@@ -9,6 +9,10 @@ on:
         description: Exact release version without the v prefix
         type: string
         required: true
+      ci_run:
+        description: Successful dispatch of CI for the exact main pin merge
+        type: string
+        required: false
       historical:
         description: Allow a previously skipped release tag on the history of main
         type: boolean
@@ -45,6 +49,7 @@ jobs:
         id: release
         env:
           VERSION: ${{ inputs.version }}
+          CI_RUN: ${{ inputs.ci_run }}
           HISTORICAL: ${{ inputs.historical }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -79,13 +84,24 @@ jobs:
           else
             test "$commit" = "$GITHUB_SHA"
           fi
-          # The tag can arrive while the matching main build is still running.
-          for attempt in {1..60}; do
-            result=$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 --json conclusion --jq '.[0].conclusion // ""')
-            if [[ -n "$result" ]]; then break; fi
-            sleep 20
-          done
-          test "$result" = success
+          if [[ -n "$CI_RUN" ]]; then
+            [[ "$CI_RUN" =~ ^[0-9]+$ ]]
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$commit" = "$(git rev-parse refs/remotes/origin/main)"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" |
+              jq -e --arg sha "$commit" '
+                .head_sha == $sha and .head_branch == "main" and
+                .path == ".github/workflows/ci.yml" and .event == "workflow_dispatch" and
+                .conclusion == "success"'
+          else
+            # The tag can arrive while the matching main build is still running.
+            for attempt in {1..60}; do
+              result=$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" --limit 1 --json conclusion --jq '.[0].conclusion // ""')
+              if [[ -n "$result" ]]; then break; fi
+              sleep 20
+            done
+            test "$result" = success
+          fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Check the selected library without publishing credentials

@@ -188,3 +188,15 @@ GitHub's [published SSH keys](https://docs.github.com/en/authentication/keeping-
 review the Ed25519 key and fingerprint together, update the script and
 run python3 scripts/test-native-verification.py before merging. Never
 bootstrap trust from the network connection being authenticated.
+
+## Automated stable releases
+
+Merge a version change on main with a new dated changelog section matching the stable workspace version. For example, workspace version `1.2.3` needs a heading of the form `## [1.2.3] - YYYY-MM-DD`. Put changes under level-three headings. The coordinator ignores ordinary merges and existing entries. Keep main stable until publication completes.
+
+1. The coordinator waits for CI and both benchmark runs on the merged source. It dispatches a native dry run, verifies its manifest and requires the same checksum on the publishing build. Each build tests the staged libraries on Linux amd64, Linux arm64 and Windows amd64.
+2. Both profiles for all five targets publish atomically to indicis-go. The coordinator checks the tags, hashes and engine revision, updates the SDK and examples, and opens a pin PR. Separate dispatches test the generated head, including a rebuild against the published libraries. The coordinator only merges its exact generated tree. It never approves reviews or overrides branch protections.
+3. The pin merge receives a fresh CI and benchmark run. The coordinator pushes the root, Go SDK and embedded asset tags atomically. It explicitly dispatches the crates.io workflow with the verified CI run ID. After checking the public crate and installing both Go modules in a clean consumer it publishes the GitHub Release.
+
+The repository must permit Actions to create PRs. Only the release job receives write access for dispatch, the generated PR, tags and release. Native credentials remain in the native publishing workflow and crates.io credentials remain in the trusted publisher. GitHub can hold PR-triggered checks created by the Actions token for approval. The coordinator dispatches its required checks independently.
+
+If interrupted, inspect the failed job and resolve the cause. Resume **Coordinate stable release** from main with the same version including its leading v. Resume only on the original source or its generated pin merge. A complete matching set of native tags is reused. Partial or conflicting tags, an unexpected pin diff or an unrelated main commit stop the run. Never move a published tag. An unrelated engine change after native publication requires a new version. Existing manual workflows remain available for pre-releases.
