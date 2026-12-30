@@ -1,21 +1,21 @@
 {
   "origin": "github.com/jmylchreest/indicis-go",
-  "version": "v0.3.2",
-  "engineRevision": "676cdf89a3435929f6bcd219e94b9c7efd374fe7",
+  "version": "v0.3.3",
+  "engineRevision": "df9961edacc01f8129487ed0edadb30a4b06f9e8",
   "rust": "1.97.1",
   "zig": "0.17.1",
   "platforms": {
-    "darwin_amd64": "19ee91a8b7eda8d0f289cd300981349514cdfd287e1c912ae7cd94cc80cb5f2a",
-    "darwin_arm64": "94e49d7a945acbb7c32562c8d1374474c6e3aa5ccba56a4078f939e352a738c2",
-    "linux_amd64": "8aeb2bac20ad2c1b60b6b45c2e1c3ce8c15bf81c999f1a4d89bd302e5fab679a",
-    "linux_arm64": "4791cec82318040537b905d22cbab3d5aeb6e1b50fe65106887fa5b23d2a5655",
-    "windows_amd64": "9cefbad5d046d053c4d9d0c64eda992249243d5f7689dfbcff5a00d9b41cd2aa"
+    "darwin_amd64": "76de1d51f8cc7ed7ac8189d8df4f776a4d821cad9455a279e84bd698b1ee1b6c",
+    "darwin_arm64": "a65da1f5f09867df1ad65ec58545fcdfe00980cb015bfd5f0851f42ce5b185b5",
+    "linux_amd64": "9846d9791b7467501087ced46990a4ae654a3bda96e43ff02460404a5d44d850",
+    "linux_arm64": "5b717c9e792f30d2e56001d1dc2bf8d64f0b433202c29766282cb44549a45708",
+    "windows_amd64": "641e6af3653daf79dd02a5333b1bd9b486a16d1b9866c7a55aa0dd00394daa31"
   },
   "ranked": {
-    "darwin_amd64": "0372f159e409f88f7f858b16ff9efc09a65446a94b472c9e6cdf8b8503dc214f",
-    "darwin_arm64": "c3446d8d3b320d183357dc2643f61bd6504f9bc182ff190a740bacc5ce9dfc8f",
-    "linux_amd64": "5fd0e9267cb9189b3fe21c8ae2b64545a30c19fd5a90bc6b2cf46e1d3abcf50d",
-    "linux_arm64": "3f68d2c9d6c9e02bb7b71a0d87b5eb8a231df4990a5f7b0eaaa57d4370cda972",
-    "windows_amd64": "9aba8a0ae2f673451d15aff376204670c81f9feeb830949414482ebc9a798bff"
+    "darwin_amd64": "6c96dc731b159d3ade2a3bfe3b026de87b3e914cfbbdd5224db5117b9bbd8060",
+    "darwin_arm64": "a15d3f747ace2660eec2c95de141fda05e2410270fab83379c9954e8ff04eb77",
+    "linux_amd64": "76947e2e298456cfbda83a550166df8c8bd2ce55b912cac82dee8f42b6a0c91f",
+    "linux_arm64": "dc64d9b62d0f32c2796d61bb422d1fa84e875b7d7005e8bebd71d30ac5940fb0",
+    "windows_amd64": "58bb576ba7feb127802fa89b374356664d15a9f992cd0272deaf70dd57022e0e"
   }
 }
