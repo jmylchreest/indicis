@@ -67,7 +67,18 @@ func InspectStorage(ctx context.Context, path string) (StorageHints, error) {
 // SearchPacked searches a trusted, pre-authorised immutable pack. Reads are
 // synchronous and the caller retains ownership of the source and any mapping.
 func SearchPacked(ctx context.Context, source io.ReaderAt, size int64, generation uint64, q Query, workspace uint64) (Result, error) {
-	if source == nil || size < 16 || generation == 0 {
+	return SearchPackedWithOptions(ctx, source, size, generation, q, PackedOptions{Workspace: workspace})
+}
+
+// PackedOptions gives a single immutable range query separate workspace,
+// pack table and forward window allowances, in bytes.
+type PackedOptions struct{ Workspace, PackTableBytes, ReadAhead uint64 }
+
+// SearchPackedWithOptions searches an authorised immutable source. A zero
+// window uses exact reads. Require a matching native library for the hints.
+func SearchPackedWithOptions(ctx context.Context, source io.ReaderAt, size int64, generation uint64, q Query, opts PackedOptions) (Result, error) {
+	workspace := opts.Workspace
+	if source == nil || size < 16 || generation == 0 || opts.ReadAhead > 16<<20 {
 		return Result{}, ErrInvalid
 	}
 	if workspace == 0 {
@@ -77,7 +88,7 @@ func SearchPacked(ctx context.Context, source io.ReaderAt, size int64, generatio
 		Result
 		Generation uint64
 	}
-	if err := native.SearchPacked(ctx, source, size, generation, q.wire(), workspace, &result); err != nil {
+	if err := native.SearchPacked(ctx, source, size, generation, q.wire(), workspace, opts.PackTableBytes, opts.ReadAhead, &result); err != nil {
 		return Result{}, err
 	}
 	if result.Generation != generation {

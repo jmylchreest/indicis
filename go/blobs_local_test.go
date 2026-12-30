@@ -64,7 +64,7 @@ func TestOpaquePayload(t *testing.T) {
 			if d.Paged != nil {
 				t.Fatal(d.Paged)
 			}
-		} else if d.Paged == nil || d.Paged.Misses == 0 || d.Paged.Decoded == 0 || d.Paged.DirectoryReads == 0 || d.Paged.RowsExamined == 0 {
+		} else if d.Paged == nil || d.Paged.Misses == 0 || d.Paged.PrimaryReads == 0 || d.Paged.EncodedBytes == 0 || d.Paged.Decoded == 0 || d.Paged.DirectoryReads == 0 || d.Paged.RowsExamined == 0 {
 			t.Fatal(mode, d.Paged)
 		}
 		values, g, err := r.LookupBytes(ctx, keys, "payload")

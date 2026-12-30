@@ -1231,6 +1231,39 @@ Replay the same queries and edits against copies of the same generation with dif
 
 The calculation gives a byte of rewriting the same weight as a byte of reading or decoding. Replay operations in representative proportions. The result reports candidates per examined row and favours fewer examined rows when byte costs tie. It cannot predict sync delays, caching or tail latency. Check those separately before applying ConfigureBlockRows and ConfigurePages. Existing layouts and explicit overrides stay unchanged.
 
+### Planning packed lookups
+
+For repeated reads of a single immutable generation, give Rust `FileStore::open_snapshot_with_budget` or Go `OpenSnapshot` with `OpenOptions.PackTableBytes` enough space for the sorted directory (80 bytes per object). This allowance is separate from the decoded cache. A zero allowance or a larger table keeps on-demand lookup. A preloaded table lets a key batch read up to 32 consecutive uncached objects in one request, capped at 256 KiB and half the remaining projection workspace. Planning stops at gaps, cached blocks and locator exclusions. Each member retains its own integrity checks. Old packs need no conversion.
+
+For an immutable range provider use Rust `snapshot_with_range_observer` or Go `SearchPackedWithOptions`. Start with zero read-ahead. Test a forward window of up to 16 MiB when per-request latency dominates. Go splits host callbacks at 1 MiB. Hold the object version stable across all reads. The Rust observer reports bytes requested, fetched and prefetched on successful requests including open. Prefetch is the extra data fetched on a window fill. It may serve later reads. In Go instrument the caller's `io.ReaderAt` to count actual requests.
+
+For live paged collections maintain primary locator shards outside the store. Build with Rust `build_shards` and `SecondaryFields::keys()` or Go `BuildShards` and `SecondaryFields{}`. Supply the same specification on every `commit_sharded` or `CommitSharded` to finish changed shards before the new head becomes visible. Retain the old shards while pinned readers need them. Attach with `attach_shards`, `AttachShards` or the Go open option `LocatorDirectory`. Opening with this option rejects missing or invalid shards. Refresh reuses unchanged roots and drops incomplete attachments. Protect the shard directory as trusted data.
+
+```go
+keys := indicis.SecondaryFields{}
+if _, err := indicis.BuildShards(ctx, path, shards, generation, keys); err != nil {
+    return err
+}
+r, err := indicis.Open(ctx, path, indicis.OpenOptions{
+    ReadOnly: true, Residency: indicis.ResidencyBudgeted,
+    Budget: 8 << 20, LocatorDirectory: shards,
+})
+if err != nil {
+    return err
+}
+defer r.Close()
+next, rebuilt, err := indicis.CommitSharded(ctx, path, shards, generation, edits,
+    []indicis.SecondaryFields{keys})
+```
+
+Check the commit error and refresh the live reader before querying the new generation. Shard verification has an opening cost. Reuse readers where possible. Budgeted locator lookups may retain just the selected rows. Selection still checks complete key identities and respects access controls and projection changes. Routing and directory entries can reclaim up to one eighth of the local cache from primary pages during admission, subject to the auxiliary ceiling and shared pool.
+
+Use Rust `lookup_many_with_diagnostics_until` or Go `LookupBytesWithTimings` for trusted diagnostics. Primary reads count single and grouped primary fetches. Encoded bytes count compressed or raw primary objects, excluding directory probes. Grouped blocks count members of multi-block reads. Locator bytes count entry reads during lookup, excluding attachment. Unmatched bytes count fresh decodes of whole blocks yielding no requested key. This is a lower bound on wasted decoding. Operating system caches and filesystem read-ahead can make device traffic differ substantially.
+
+Replay the same operations and verify identical answers before comparing Rust `recommend_layout` or Go `RecommendMeasuredLayout` trials. Include the relevant open, update and maintenance costs in elapsed nanoseconds. Measure peak bytes consistently and include locator maintenance in transfer bytes. The fastest trial within the memory limit wins, with transfer and memory costs breaking ties. The host chooses whether to apply it. Clustered byte-target packing can now end a page at a group boundary once three quarters full. This works within each routing leaf and leaves hash routing unchanged.
+
+Run `cargo run --release --locked -p indicis --example storage_probe -- DIRECTORY 1000` on each target volume. The directory must exist. This uses disposable stores under that directory. The last argument models microseconds per range fetch in memory. Zero disables delay. Compare file and range results separately. The file benchmark uses a warm filesystem cache. See the [qualification notes](../benches/storage-io/README.md).
+
 ### Compact ordered covers
 
 For ranked literal searches with an exact equality filter on the primary

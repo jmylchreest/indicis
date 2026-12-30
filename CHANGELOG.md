@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- [Durable I/O diagnostics and layout trials](docs/embedded.md#planning-packed-lookups) report primary and locator work, observe range transfers and recommend a measured configuration within a memory limit.
+- Go exposes coordinated sharded commits, locator attachment on open, snapshot table budgets and optional read-ahead for range sources.
+
+### Changed
+
+- Packed key batches merge adjacent verified reads when the pack directory is resident. Locator lookups reuse sparse decoded selections. Clustered writers can avoid splitting a group near a page boundary. Existing packs and default search scoring remain compatible.
+
 ## [0.3.2] - 2026-12-30
 
 ### Added

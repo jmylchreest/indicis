@@ -75,6 +75,7 @@ func lookupColumn[T any](c *CollectionReader, ctx context.Context, keys []Key, f
 	if err != nil || field == "" {
 		return nil, 0, ErrInvalid
 	}
+	req.IOCounters = d != nil
 	var values []T
 	var gen uint64
 	decode := native.ResponseDecoder(func(data []byte) error {

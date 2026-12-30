@@ -6,11 +6,38 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
+type packRangeServer struct {
+	*httptest.Server
+	calls int
+}
+
+func (s *packRangeServer) ReadAt(p []byte, off int64) (int, error) {
+	req, err := http.NewRequest("GET", s.URL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+int64(len(p))-1))
+	resp, err := s.Client().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		return 0, fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	s.calls++
+	return io.ReadFull(resp.Body, p)
+}
 func TestOpenSnapshot(t *testing.T) {
 	ctx := context.Background()
 	path := t.TempDir()
@@ -55,7 +82,21 @@ func TestOpenSnapshot(t *testing.T) {
 	if got, e := SearchPacked(ctx, bytes.NewReader(data), int64(len(data)), 2, Query{Text: "original"}, 0); e != nil || got.Total != 1 {
 		t.Fatal(got, e)
 	}
-	r, err := OpenSnapshot(ctx, pack, 2, OpenOptions{Residency: ResidencyLazy})
+	srv := &packRangeServer{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "snapshot.pack", time.Time{}, bytes.NewReader(data))
+	}))}
+	defer srv.Close()
+	previous := 0
+	for _, opts := range []PackedOptions{{}, {PackTableBytes: 1 << 20, ReadAhead: 4096}} {
+		srv.calls = 0
+		got, e := SearchPackedWithOptions(ctx, srv, int64(len(data)), 2, Query{Text: "original"}, opts)
+		if e != nil || got.Total != 1 || srv.calls == 0 || previous != 0 && srv.calls >= previous {
+			t.Fatal(got.Total, e, srv.calls, previous)
+		}
+		t.Log("HTTP ranges", srv.calls)
+		previous = srv.calls
+	}
+	r, err := OpenSnapshot(ctx, pack, 2, OpenOptions{Residency: ResidencyLazy, PackTableBytes: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}

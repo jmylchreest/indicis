@@ -58,6 +58,12 @@ func DropDatabase(id DatabaseID) {
 }
 
 type PagedDiagnostics struct {
+	EncodedBytes   uint64 `json:"encoded_bytes"`
+	PrimaryReads   uint64 `json:"primary_reads"`
+	GroupedBlocks  uint64 `json:"grouped_blocks"`
+	UnmatchedBytes uint64 `json:"unmatched_bytes"`
+	LocatorBytes   uint64 `json:"locator_bytes"`
+
 	DirectoryReads                                      uint64 `json:"directory_reads"`
 	DirectoryHits                                       uint64 `json:"directory_hits"`
 	RowsExamined                                        uint64 `json:"rows_examined"`
@@ -77,8 +83,18 @@ type PagedDiagnostics struct {
 // remaining IBYT1 frame until the synchronous response decoder returns.
 func ProjectionCounters(data []byte) (PagedDiagnostics, []byte, error) {
 	var d PagedDiagnostics
-	fields := [...]*uint64{&d.DirectoryReads, &d.DirectoryHits, &d.RowsExamined, &d.Hits, &d.Misses, &d.Decoded, &d.PrimaryBytes, &d.AuxiliaryBytes}
-	if len(data) < 5+len(fields)*8 || string(data[:5]) != "IBYD1" {
+	fields := []*uint64{&d.DirectoryReads, &d.DirectoryHits, &d.RowsExamined, &d.Hits, &d.Misses, &d.Decoded, &d.PrimaryBytes, &d.AuxiliaryBytes}
+	if len(data) < 5 {
+		return PagedDiagnostics{}, nil, ErrInvalid
+	}
+	switch string(data[:5]) {
+	case "IBYD1":
+	case "IBYD2":
+		fields = append(fields, &d.EncodedBytes, &d.PrimaryReads, &d.GroupedBlocks, &d.UnmatchedBytes, &d.LocatorBytes)
+	default:
+		return PagedDiagnostics{}, nil, ErrInvalid
+	}
+	if len(data) < 5+len(fields)*8 {
 		return PagedDiagnostics{}, nil, ErrInvalid
 	}
 	data = data[5:]

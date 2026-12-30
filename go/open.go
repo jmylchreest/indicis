@@ -23,6 +23,10 @@ const (
 
 // OpenOptions configures the unified Open entry point across residency modes.
 type OpenOptions struct {
+	// PackTableBytes permits preloading a snapshot pack directory outside the decoded cache.
+	PackTableBytes uint64
+	// LocatorDirectory attaches trusted generation-bound key shards to a paged reader.
+	LocatorDirectory string
 	// ResidentDecodedBytes limits decoded blocks on full open and refresh.
 	// Zero uses 512 MiB. This is independent of Budget and process RSS.
 	// Requires a matching native library. Paged readers ignore this option.
@@ -68,6 +72,9 @@ func openCollection(ctx context.Context, path string, opts OpenOptions, generati
 	if path == "" || !utf8.ValidString(path) {
 		return nil, ErrInvalid
 	}
+	if generation == 0 && opts.PackTableBytes != 0 || !utf8.ValidString(opts.LocatorDirectory) || opts.LocatorDirectory != "" && opts.Residency == ResidencyFull {
+		return nil, ErrInvalid
+	}
 	residency := opts.Residency
 	// Resolve locally so older libraries cannot silently choose full residency.
 	if residency == ResidencyAutomatic {
@@ -88,6 +95,7 @@ func openCollection(ctx context.Context, path string, opts OpenOptions, generati
 		return nil, err
 	}
 	req := struct {
+		TableBudget          uint64    `json:"table_budget,omitempty"`
 		Generation           uint64    `json:"generation,omitempty"`
 		Op                   string    `json:"op"`
 		Action               string    `json:"action"`
@@ -101,6 +109,7 @@ func openCollection(ctx context.Context, path string, opts OpenOptions, generati
 		Pool                 any       `json:"pool,omitempty"`
 		ReadOnly             bool      `json:"read_only,omitempty"`
 	}{
+		TableBudget:          opts.PackTableBytes,
 		Op:                   "database_v1",
 		Action:               "open_unified",
 		Path:                 path,
@@ -139,6 +148,12 @@ func openCollection(ctx context.Context, path string, opts OpenOptions, generati
 		return nil, err
 	}
 	r.residency = stats.Residency
+	if opts.LocatorDirectory != "" {
+		if err := r.AttachShards(ctx, opts.LocatorDirectory, SecondaryFields{}); err != nil {
+			r.Close()
+			return nil, err
+		}
+	}
 	return r, nil
 }
 
@@ -341,8 +356,9 @@ func (c *CollectionReader) searchReport(ctx context.Context, q Query, d *ReaderD
 }
 
 type lookupRequest struct {
-	Frames bool         `json:"frames,omitempty"`
-	Cover  *CoverFields `json:"cover,omitempty"`
+	IOCounters bool         `json:"io_counters,omitempty"`
+	Frames     bool         `json:"frames,omitempty"`
+	Cover      *CoverFields `json:"cover,omitempty"`
 	*CoverQuery
 	Primary   uint64           `json:"primary"`
 	Auxiliary uint64           `json:"auxiliary"`

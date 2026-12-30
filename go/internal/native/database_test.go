@@ -25,6 +25,14 @@ func TestProjectionCounters(t *testing.T) {
 	}
 	binary.LittleEndian.PutUint64(prefix[5+3*8:], 4)
 	prefix[4] = '2'
+	for n := uint64(9); n <= 13; n++ {
+		prefix = binary.LittleEndian.AppendUint64(prefix, n)
+	}
+	d, frame, err = ProjectionCounters(append(prefix, "IBYT1"...))
+	if err != nil || d.EncodedBytes != 9 || d.LocatorBytes != 13 || string(frame) != "IBYT1" {
+		t.Fatal(d, err)
+	}
+	prefix[4] = '3'
 	if _, _, err := ProjectionCounters(prefix); err != ErrInvalid {
 		t.Fatal("unknown wire version accepted")
 	}
