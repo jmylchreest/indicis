@@ -41,7 +41,7 @@ Supply a fresh output directory. The default manifest is `manifest.json`. Use `-
 From your Go module with Go 1.22 or newer, install the reader and builder.
 
 ```sh
-go get github.com/jmylchreest/indicis/go/search@v0.3.1
+go get github.com/jmylchreest/indicis/go/search@v0.3.2
 ```
 
 See the [runnable example](../go/search/example_test.go) to build an index in memory. See the [embedded runtime requirements](embedded.md#embedded-rust-with-cgo-disabled). Use a trusted local publication. Open it once per generation and reuse the index.
@@ -71,8 +71,10 @@ scores the fields separately and keeps the original title and body
 on the result card. Supply headings as a custom field only if they
 are public.
 
-Use `search.BuildCollection` for v2 or [`search.BuildCompact`](static-v3.md)
-for v3. Readers must support the chosen collection format. A v1 index
+Use `search.BuildCollection` for v2, [`search.BuildCompact`](static-v3.md)
+for v3 or [`search.BuildPagedCollection`](static-pages.md#stream-a-collection)
+for v5. In v3 and v5, [BM25F](static-v3.md#combine-field-evidence) can
+combine evidence from terms split across fields. A v1 index
 uses one set of term frequencies and lengths for the combined title and
 body. Repeating a title changes those lengths and produces different scores.
 

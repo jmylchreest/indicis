@@ -182,7 +182,7 @@ Use matching versions for both Go modules. For a local checkout see the
 [example module replacements](../examples/static/go/go.mod).
 
 ```sh
-go get github.com/jmylchreest/indicis/go@v0.3.1 github.com/jmylchreest/indicis/embed/go@v0.3.1
+go get github.com/jmylchreest/indicis/go@v0.3.2 github.com/jmylchreest/indicis/embed/go@v0.3.2
 ```
 
 For a BM25 site using `simple-1`, add these imports and pass the manifest
@@ -241,6 +241,11 @@ without republishing.
 [Rust, Go and JavaScript](composition.md#query-a-published-plan) share the
 built-in plan format. Browser-specific extensions require a corresponding
 native implementation for portability.
+
+[Compact v3](static-v3.md) and [paged v5](static-pages.md)
+share the same `fields` adapter. A `bm25f` ranking combines evidence
+per query token. A `best-field` ranking keeps the highest weighted
+field score. Use the same plan and query options with either format.
 
 The experimental v2 envelope uses a shared `analyzer`, a map of 1–16
 `engines` and a map of 1–32 `plans`. Names match `^[a-z][a-z0-9-]{0,63}$`.
