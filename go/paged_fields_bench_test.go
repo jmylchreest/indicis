@@ -28,7 +28,11 @@ func BenchmarkPagedFields(b *testing.B) {
 	for i := range rows {
 		id := strconv.Itoa(i + 1)
 		name := "ResolveSymbol" + id
-		if (i+1)%(len(rows)/hits) == 0 {
+		if i < hits {
+			name = "quartz route"
+		} else if i < hits+12 {
+			name = "quarts route"
+		} else if (i+1)%(len(rows)/hits) == 0 {
 			name = "GetHTTPClient"
 		}
 		rows[i] = Record{Namespace: "symbols", ID: id, Text: name, Fields: map[string]string{"name": name}}
@@ -57,11 +61,18 @@ func BenchmarkPagedFields(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	quartz := map[string]any{"contains": []string{"text", "quartz"}}
+	both := map[string]any{"all": []any{quartz, map[string]any{"contains": []string{"text", "route"}}}}
+	const alternatives = `"quartz" | "route"`
 	for _, tc := range []struct {
 		name  string
 		query Query
 		total int
 	}{
+		{"required-fuzzy", Query{Text: "quartz", Fuzzy: true, Filter: quartz, Limit: hits}, hits},
+		{"complement-fuzzy", Query{Text: "quartz", Fuzzy: true, Filter: map[string]any{"not": quartz}, Limit: hits}, 12},
+		{"required-syntax", Query{Text: alternatives, Syntax: true, Filter: both, Limit: hits}, hits},
+		{"complement-syntax", Query{Text: alternatives, Syntax: true, Filter: map[string]any{"not": both}, Limit: hits}, 12},
 		{"hit", Query{Text: "GetHTTPClient", Limit: hits}, hits},
 		{"miss", Query{Text: "GetQuartzRoute", Limit: hits}, 0},
 		{"fuzzy", Query{Text: "GetHTTPClienx", Fuzzy: true, Limit: hits}, hits},

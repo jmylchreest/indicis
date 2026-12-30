@@ -1206,11 +1206,28 @@ impl<S: Storage> PagedReader<S> {
             matches.left = matches.left.checked_sub(bytes).ok_or(Error::Limit)?;
             matches.frequencies = Some(crate::external::Sort::bounded(dir, bytes));
         }
+        let mut literals = Vec::new();
         let posting = if selection.is_some() && self.db.head.version >= 2 {
             Err("secondary")
         } else {
             let available = self.db.head.version == 4 || !self.db.head.postings.is_empty();
-            PostingQuery::plan(q, w, &plan, &terms, is_direct, available)
+            let text = PostingQuery::plan(q, w, &plan, &terms, is_direct, available);
+            if text.is_err()
+                && available
+                && (q.syntax || q.fuzzy)
+                && !q.subsequence
+                && q.vector.is_none()
+                && q.analyser.is_none()
+                && w.fields.len() > 1
+                && w.fields.get("text").is_some_and(|weight| *weight > 0.)
+            {
+                required_literals(&q.filter, &mut literals);
+            }
+            if literals.is_empty() {
+                text
+            } else {
+                Ok(PostingQuery::Weighted(&literals))
+            }
         };
         if let Some(d) = &mut diagnostics {
             d.fallback = posting.as_ref().err().copied();
@@ -1417,6 +1434,28 @@ impl<S: Storage> PagedReader<S> {
             && q.group.is_none()
             && !q.explain
             && !hybrid
+    }
+}
+
+// Weighted postings cover raw text bytes regardless of how the query is
+// analysed. Other fields can also match tags absent from those postings.
+// Only conjunctions preserve necessity. A bounded prefix of each literal
+// suffices because the verifier still evaluates the entire filter.
+fn required_literals<'a>(filter: &'a crate::Filter, out: &mut Vec<&'a str>) {
+    use crate::Filter;
+    if out.len() >= 8 {
+        return;
+    }
+    match filter {
+        Filter::Contains(field, key) if field == "text" && key.len() >= 3 => {
+            out.push(&key[..key.char_indices().nth(32).map_or(key.len(), |(i, _)| i)]);
+        }
+        Filter::All(filters) => {
+            for child in filters {
+                required_literals(child, out);
+            }
+        }
+        _ => {}
     }
 }
 

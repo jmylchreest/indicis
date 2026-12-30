@@ -24,6 +24,12 @@ fn fixture(path: &Path, analyser: &str) -> Result<(Index, CollectionReader<FileS
     }))
     .expect("schema");
     let mut rows = vec![
+        row("first", "quartz route", "quartz route"),
+        row("second", "quartz route", "quartz route"),
+        row("denied", "quartz route", "quartz route"),
+        row("typo", "quarts route", "quarts route"),
+        row("partial", "quartz", "quartz"),
+        row("wrong-field", "other", "quartz route"),
         row("both", "schedule", "schedule"),
         row("literal", "reschedule", "other"),
         row("analysed", "other", "schedule kernel worker"),
@@ -103,6 +109,8 @@ fn check_pages(
     two_edits.fuzzy = true;
     let mut filtered = Request::literal("schedule");
     filtered.filter = Filter::Eq("text".into(), "schedule".into());
+    let mut required = Request::parse(r#""schedule" | "other""#)?;
+    required.filter = Filter::Contains("text".into(), "schedule".into());
     for mut q in [
         Request::literal("schedule"),
         Request::literal("GetHTTPClient"),
@@ -118,6 +126,7 @@ fn check_pages(
         typo,
         two_edits,
         filtered,
+        required,
     ] {
         let expected = scan.search(&q, |_, _| true)?;
         assert_eq!(
@@ -238,6 +247,77 @@ fn uncertain_coverage_scans_instead_of_losing_matches() -> Result<(), Error> {
         assert_eq!(d.fallback, Some("field_analyser"));
         assert_eq!(d.used, 0);
         assert!(d.published > 0 && d.unrestricted > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn required_text_literals_prune_only_positive_branches() -> Result<(), Error> {
+    let dir = tempfile::tempdir().expect("store");
+    let path = dir.path();
+    let (scan, _) = fixture(path, "simple-1")?;
+    let allow = |_: &str, id: &str| id != "denied";
+    let mut reader = CollectionReader::open(
+        FileStore::open_readonly(path)?,
+        OpenOptions {
+            residency: Residency::Budgeted,
+            budget: 4 << 20,
+            ..OpenOptions::default()
+        },
+        allow,
+    )?;
+    let contains = |value: &str| Filter::Contains("text".into(), value.into());
+    for published in [false, true] {
+        if published {
+            publish(path, &mut reader)?;
+        }
+        for syntax in [false, true] {
+            let mut q = if syntax {
+                Request::parse(r#""quartz" | "route""#)?
+            } else {
+                Request::literal("quartz")
+            };
+            q.fuzzy = !syntax;
+            q.limit = 1;
+            let required = if syntax {
+                Filter::All(vec![
+                    contains("quartz"),
+                    Filter::All(vec![contains("route")]),
+                ])
+            } else {
+                contains("quartz")
+            };
+            for (filter, mandatory) in [
+                (required.clone(), true),
+                (Filter::Not(Box::new(required.clone())), false),
+                (Filter::Any(vec![required, contains("qu")]), false),
+                (contains("qu"), false),
+            ] {
+                q.offset = 0;
+                q.filter = filter;
+
+                let want = scan.search(&q, allow)?;
+                assert!(want.total > 0);
+                for offset in 0..=want.total {
+                    q.offset = offset;
+                    let expected = scan.search(&q, allow)?;
+                    let (got, stats) = reader.search_with_diagnostics(&q)?;
+                    assert_eq!(got.total, expected.total);
+                    assert_eq!(
+                        serde_json::json!(got.hits),
+                        serde_json::json!(expected.hits)
+                    );
+                    let d = stats.paged.expect("paged");
+                    if published && mandatory {
+                        assert!(d.used > 0 && d.rows_examined <= 5, "{d:?}");
+                        assert_eq!(d.fallback, None);
+                    } else {
+                        assert_eq!(d.used, 0);
+                        assert!(d.rows_examined > 300, "{d:?}");
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
