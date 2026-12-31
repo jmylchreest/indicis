@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Paged searches over mixed fields now use mandatory literal `contains` filters on `text` to narrow short fuzzy queries and explicit alternatives when the query alone cannot narrow the scan (#253).
+
 ## [0.3.3] - 2026-12-30
 
 ### Added
